@@ -20,7 +20,7 @@ use super::{
     Browse, ColumnInfo, Dialect, IndexInfo, Outcome, Result, ServerError, SqlDriver, SqlError,
     Statement, TableDetails, TableInfo, TableKind, TableRef,
 };
-use crate::model::{Column, ColumnKind, ResultSet, Secret, SqlConfig};
+use crate::model::{Column, ColumnKind, Filter, ResultSet, Secret, SqlConfig};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -68,6 +68,18 @@ impl PgDriver {
     async fn query(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>> {
         let client = self.client.lock().await;
         client.query(sql, params).await.map_err(sql_error)
+    }
+
+    /// Runs a built statement, its parameters sent as text.
+    async fn query_statement(&self, statement: &Statement) -> Result<Vec<Row>> {
+        let client = self.client.lock().await;
+        client
+            .query_raw(&statement.sql, text_params(statement))
+            .await
+            .map_err(sql_error)?
+            .try_collect()
+            .await
+            .map_err(sql_error)
     }
 }
 
@@ -308,6 +320,23 @@ impl SqlDriver for PgDriver {
         Ok(set)
     }
 
+    async fn count(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64> {
+        let rows = self
+            .query_statement(&Dialect::Postgres.count(table, filter))
+            .await?;
+        let count: i64 = get(rows.first().ok_or_else(|| no_rows("count"))?, 0)?;
+        Ok(count as u64)
+    }
+
+    async fn estimate(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64> {
+        let rows = self
+            .query_statement(&Dialect::Postgres.estimate(table, filter))
+            .await?;
+        let line: &str = get(rows.first().ok_or_else(|| no_rows("EXPLAIN"))?, 0)?;
+        plan_rows(line)
+            .ok_or_else(|| SqlError::Connection(format!("no row estimate in the plan: {line}")))
+    }
+
     async fn apply(&self, statements: &[Statement]) -> Result<Vec<u64>> {
         let mut client = self.client.lock().await;
         let transaction = client.transaction().await.map_err(sql_error)?;
@@ -329,6 +358,20 @@ impl SqlDriver for PgDriver {
             .await
             .map_err(sql_error)
     }
+}
+
+/// The row estimate of a plan's top node, from the first line of `EXPLAIN`,
+/// such as `Seq Scan on t  (cost=0.00..18334.00 rows=1000000 width=4)`.
+fn plan_rows(line: &str) -> Option<u64> {
+    let rest = &line[line.find(" rows=")? + " rows=".len()..];
+    let digits = rest
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
+}
+
+fn no_rows(what: &str) -> SqlError {
+    SqlError::Connection(format!("the server returned no row for {what}"))
 }
 
 fn text_params(statement: &Statement) -> impl ExactSizeIterator<Item = TextParam<'_>> {
@@ -356,4 +399,26 @@ fn sql_error(error: tokio_postgres::Error) -> SqlError {
             _ => None,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_rows;
+
+    #[test]
+    fn the_row_estimate_comes_from_the_top_plan_node() {
+        assert_eq!(
+            plan_rows("Seq Scan on big_table  (cost=0.00..18334.00 rows=1000000 width=4)"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            plan_rows("Gather  (cost=1000.00..15554.33 rows=250000 width=4)"),
+            Some(250_000)
+        );
+        assert_eq!(
+            plan_rows("Result  (cost=0.00..0.01 rows=1 width=4)"),
+            Some(1)
+        );
+        assert_eq!(plan_rows("no estimate here"), None);
+    }
 }

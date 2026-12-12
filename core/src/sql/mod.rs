@@ -2,6 +2,7 @@
 //! pure SQL builders: identifier quoting, filters, browse pages, and change
 //! sets.
 
+pub mod browse;
 mod dialect;
 pub mod postgres;
 
@@ -43,6 +44,14 @@ pub trait SqlDriver: Send + Sync {
     /// Reads one page of a table. Cells hold the server's text form, and the
     /// result has the columns of `browse.columns`.
     async fn browse(&self, browse: &Browse) -> Result<ResultSet>;
+
+    /// Counts the rows of `table` that match `filter`. The server reads every
+    /// matching row, so on a big table this takes a while.
+    async fn count(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64>;
+
+    /// The planner's guess at the number of rows of `table` that match
+    /// `filter`, without reading them.
+    async fn estimate(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64>;
 
     /// Runs `statements` in one transaction and returns the rows each one
     /// changed. A failure rolls back every statement.

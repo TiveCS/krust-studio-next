@@ -76,6 +76,23 @@ impl Dialect {
         b.finish()
     }
 
+    /// `SELECT count(*)` over the rows of `table` that match `filter`.
+    pub fn count(self, table: &TableRef, filter: Option<&Filter>) -> Statement {
+        let mut b = Builder::new(self);
+        b.push("SELECT count(*) FROM ");
+        b.rows(table, filter);
+        b.finish()
+    }
+
+    /// `EXPLAIN` of a read of the rows of `table` that match `filter`. The
+    /// plan holds the planner's row estimate.
+    pub fn estimate(self, table: &TableRef, filter: Option<&Filter>) -> Statement {
+        let mut b = Builder::new(self);
+        b.push("EXPLAIN SELECT 1 FROM ");
+        b.rows(table, filter);
+        b.finish()
+    }
+
     /// One statement per change, in order. An update without changes yields
     /// no statement.
     pub fn changes(self, table: &TableRef, changes: &[RowChange]) -> Vec<Statement> {
@@ -208,13 +225,18 @@ impl Builder {
         }
     }
 
-    /// The rows of a page: table, filter, sort, limit, and offset.
-    fn page(&mut self, browse: &Browse) {
-        self.table(&browse.table);
-        if let Some(filter) = &browse.filter {
+    /// A table and the filter on its rows.
+    fn rows(&mut self, table: &TableRef, filter: Option<&Filter>) {
+        self.table(table);
+        if let Some(filter) = filter {
             self.push(" WHERE ");
             self.filter(filter);
         }
+    }
+
+    /// The rows of a page: table, filter, sort, limit, and offset.
+    fn page(&mut self, browse: &Browse) {
+        self.rows(&browse.table, browse.filter.as_ref());
         self.order_by(&browse.sort, "");
         write!(self.sql, " LIMIT {} OFFSET {}", browse.limit, browse.offset).unwrap();
     }
@@ -576,6 +598,34 @@ mod tests {
         assert_eq!(
             MariaDb.browse(&browse),
             statement("SELECT  FROM `s`.`t` LIMIT 1 OFFSET 0", &[])
+        );
+    }
+
+    #[test]
+    fn count_and_estimate_read_the_filtered_rows() {
+        let table = TableRef::new("public", "big_table");
+        let filter = cond("status", Op::Eq("paid".into()));
+        assert_eq!(
+            Postgres.count(&table, Some(&filter)),
+            statement(
+                r#"SELECT count(*) FROM "public"."big_table" WHERE "status" = $1"#,
+                &["paid"]
+            )
+        );
+        assert_eq!(
+            MariaDb.count(&table, None),
+            statement("SELECT count(*) FROM `public`.`big_table`", &[])
+        );
+        assert_eq!(
+            Postgres.estimate(&table, None),
+            statement(r#"EXPLAIN SELECT 1 FROM "public"."big_table""#, &[])
+        );
+        assert_eq!(
+            MariaDb.estimate(&table, Some(&filter)),
+            statement(
+                "EXPLAIN SELECT 1 FROM `public`.`big_table` WHERE `status` = ?",
+                &["paid"]
+            )
         );
     }
 

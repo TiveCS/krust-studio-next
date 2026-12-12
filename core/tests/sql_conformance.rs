@@ -317,6 +317,38 @@ async fn check_browse(db: &dyn SqlDriver, table: &TableRef) {
     assert!(matches!(error, SqlError::Server(_)), "{error:?}");
 }
 
+/// Exact counts and planner estimates, with and without a filter.
+async fn check_count(db: &dyn SqlDriver, type_matrix: &TableRef, big_table: &TableRef) {
+    let text_null = cond("c_text", Op::IsNull);
+    assert_eq!(db.count(type_matrix, None).await.unwrap(), 3);
+    assert_eq!(db.count(type_matrix, Some(&text_null)).await.unwrap(), 1);
+    let paid = cond("status", Op::Eq("paid".into()));
+    assert_eq!(db.count(big_table, Some(&paid)).await.unwrap(), 250_000);
+
+    // The planner's guess is near the truth on an analyzed table.
+    let estimate = db.estimate(big_table, None).await.unwrap();
+    assert!(
+        (900_000..=1_100_000).contains(&estimate),
+        "estimate {estimate}"
+    );
+    let estimate = db.estimate(big_table, Some(&paid)).await.unwrap();
+    assert!(
+        (200_000..=300_000).contains(&estimate),
+        "estimate {estimate}"
+    );
+    // It is a guess on a table that was never analyzed, but never zero.
+    assert!(db.estimate(type_matrix, None).await.unwrap() > 0);
+
+    // A value the column type cannot parse is the server's error.
+    let bad = cond("c_bigint", Op::Eq("abc".into()));
+    for error in [
+        db.count(type_matrix, Some(&bad)).await.unwrap_err(),
+        db.estimate(type_matrix, Some(&bad)).await.unwrap_err(),
+    ] {
+        assert!(matches!(error, SqlError::Server(_)), "{error:?}");
+    }
+}
+
 #[tokio::test]
 async fn postgres_type_matrix_reads_back_as_server_text() {
     let Some(db) = postgres().await else { return };
@@ -332,6 +364,17 @@ async fn postgres_type_matrix_reads_back_as_server_text() {
 async fn postgres_browse_filters_sorts_and_pages() {
     let Some(db) = postgres().await else { return };
     check_browse(&db, &TableRef::new("public", "type_matrix")).await;
+}
+
+#[tokio::test]
+async fn postgres_counts_and_estimates_rows() {
+    let Some(db) = postgres().await else { return };
+    check_count(
+        &db,
+        &TableRef::new("public", "type_matrix"),
+        &TableRef::new("public", "big_table"),
+    )
+    .await;
 }
 
 #[tokio::test]
