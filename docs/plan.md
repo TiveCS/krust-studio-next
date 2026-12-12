@@ -1,0 +1,367 @@
+# krust studio plan
+
+## Goal
+
+Build a lightweight desktop data studio with a modern UI. It replaces Beekeeper Studio for daily work on four store types: MariaDB, Postgres, Redis, and S3-compatible object storage.
+
+For the SQL stores, a user can:
+
+- browse tables with filter, search, sort, and paging,
+- insert, update, and delete rows,
+- run SQL in an editor and read the results,
+- dump a database to a file and restore it from a file.
+
+For Redis, a user can browse keys by pattern, read and edit values of every core type, and run commands. For S3, a user can browse buckets and prefixes, search, upload, download, and delete objects. Every connection can go through an SSH tunnel.
+
+## Definition of done
+
+v1 is done when this scenario passes on Windows against the stores in `dev/compose.yaml`. GPUI window tests (`gpui_kit::test`) render the real app views and drive them with pointer and keyboard input. A manual run of the release build repeats steps 1, 2, and 3.
+
+1. Create one connection per store. Each connection test succeeds. The app stores each password in the OS keychain, not in a file.
+2. Postgres and MariaDB: open the `type_matrix` table. Every column shows the value from the seed file. Filter, search, and sort change the rows that the grid shows. The grid scrolls through `big_table` (1,000,000 rows) without loading all rows.
+3. Insert a row, update a cell, and delete a row, then apply. A direct query to the database shows the three changes.
+4. Run `SELECT` and `UPDATE` statements in the SQL editor. Cancel a `SELECT pg_sleep(30)` and a `SELECT SLEEP(30)`. Both stop within 2 seconds.
+5. Dump each SQL database, drop it, restore it, and compare row counts and a checksum per table. The values match. While the dump and the restore run, the app stays responsive: other tabs scroll and accept clicks.
+6. Redis: find keys by pattern, then edit a string, a hash, a list, a set, a sorted set, and a TTL. `redis-cli` confirms each change.
+7. S3 on MinIO: list buckets, open a prefix, upload a file, download it, and delete it. The downloaded file has the same SHA-256 as the uploaded file.
+8. Connect through the SSH bastion to `pg_private`, a Postgres that the host cannot reach directly. Browse a table.
+
+## Decisions
+
+| Decision | Choice | Status |
+| --- | --- | --- |
+| UI framework | GPUI with gpui-kit | Decided after `S0` (2026-12-12). The fallback is Tauri 2 with React. |
+| Dump method | Call `pg_dump`, `pg_restore`, `psql`, `mariadb-dump`, and `mariadb` | Decided by the operator. |
+| SSH tunnels | In v1 | Decided by the operator. |
+| Windows | One main window with split panes; any tab or pane can move to its own window | Decided by the operator. |
+
+### Why GPUI
+
+gpui-kit is the component library that Longbridge builds on GPUI, the UI framework from Zed. Version 0.13.0 depends on the `gpui-pre` 0.3.16 crate family and re-exports it as `gpui_kit::*`. The repo had a commit on 2026-12-11. These facts come from reading the gpui-kit source at that commit.
+
+- The whole app is Rust. The Tauri design needs an IPC layer, generated TypeScript types, and JSON copies of every result page. GPUI removes all three.
+- gpui-kit has the parts a data studio needs. `DataTable` has virtual scrolling, resizable and movable columns, and cell selection. `Editor` has Tree-sitter highlighting with a `tree-sitter-sql` feature. `Dock` has tabs, splits, and saved layouts. It also has `Tree`, a command palette, and light and dark themes.
+- SQL autocomplete needs no language server. `CompletionProvider` in `crates/base/src/input/editor/lsp/completions.rs` is a plain Rust trait. The app implements it with schema data that it already holds.
+- Longbridge Pro, a commercial trading app with dense tables, ships on gpui-kit.
+
+### Risks of GPUI
+
+- GPUI is pre-1.0 and allows breaking changes. The app pins exact versions and upgrades gpui-kit and GPUI together.
+- `DataTable` has no built-in cell editor. It emits `DoubleClickedCell`, and the table delegate renders each cell through `render_td`. The app renders an input in the edited cell. `S0` proves this path.
+- Tests run inside the process with `gpui_kit::test`. No WebDriver tool drives a GPUI app from outside.
+- Rebuilds take longer than Vite hot reload, and styling goes through theme tokens instead of CSS.
+
+## Stack
+
+| Layer | Choice | Reason |
+| --- | --- | --- |
+| UI | `gpui-kit` =0.13.0 only (it re-exports GPUI), rustc pinned to 1.100.1 in `rust-toolchain.toml` | See "Why GPUI" and the `S0` findings. |
+| Crates | `core` for drivers and domain logic, `app` for the GPUI views | `core` has no UI types. Tests run without a window, and the fallback to Tauri keeps all of `core`. |
+| Postgres driver | `tokio-postgres` | Gives a cancel token and raw protocol access. |
+| MariaDB driver | `mysql_async` | Supports MariaDB and MySQL. Query cancel uses `KILL QUERY` on a second connection. |
+| Redis driver | `redis` crate with tokio | `SCAN`, pipelines, and every core data type. |
+| S3 client | `aws-sdk-s3` with a custom endpoint and path-style addressing | Works with MinIO, R2, and other S3-compatible stores. Supports presigned URLs and multipart upload. |
+| SSH | `russh` | Pure Rust SSH client with local port forwards. Supports password, key file, and agent auth. |
+| Secrets | `keyring` crate | Windows Credential Manager, macOS Keychain, and Linux Secret Service. |
+| Async bridge | One tokio runtime in `core` | GPUI runs its own executor. Each `core` call runs on tokio and returns its result to a GPUI task. `S0` proves this bridge. |
+
+## Core data shapes
+
+Every later PR depends on these shapes, so PR `P1` defines them before any view work.
+
+**Connection config.** A tagged enum. Each store type gets its own variant, so a Redis connection cannot carry a SQL database name. Each variant has an optional `SshTunnel`.
+
+	enum ConnectionConfig {
+		Postgres(SqlConfig),
+		MariaDb(SqlConfig),
+		Redis(RedisConfig),
+		S3(S3Config),
+	}
+
+**Sessions by family.** The app does not force one trait over all four stores. SQL stores share a `SqlDriver` trait. Redis and S3 each get their own module. An open session is an enum `Session { Sql(..), Redis(..), S3(..) }` in a registry keyed by connection id.
+
+**Cell values travel as text.** A result set is a list of columns plus rows of cells. A cell is `Null`, `Text(String)`, or `Bytes { len, preview }`. Each column carries its database type name and a `ColumnKind` (`Bool`, `Integer`, `Decimal`, `Float`, `Text`, `Json`, `Temporal`, `Uuid`, `Binary`, `Array`, `Other`). Text keeps `bigint` and `numeric` values exact. It also makes edits lossless, because the database casts the text back to the column type.
+
+**Filters are a tree, not a string.** `Filter = And(Vec<Filter>) | Or(Vec<Filter>) | Cond { column, op, value }`. A pure function compiles a filter into a parameterized `WHERE` clause per dialect. User values never reach the SQL string. Identifiers go through one quoting function per dialect.
+
+**Edits are a change set.** `RowChange = Insert { values } | Update { key, changes } | Delete { key }`, where `key` is the primary key. A pure function compiles a change set into statements per dialect. The app shows the statements, then applies them in one transaction. A table without a primary key opens read-only.
+
+## UI spec
+
+The screens live on the Troupe canvas in `design.figcraft`. Each feature has one row, with its states from left to right. This section records the behaviour the screens cannot show. When the canvas and this section disagree, this section wins, and the canvas gets fixed.
+
+### Look and type
+
+- Dark first, Zed / Linear feel, compact: 28 px grid rows, 13 px UI text. Dark only: no light mode (operator decision, 2026-12-12).
+- Colors come from the `Krust` token collection. Background `#07080A`, panel `#0B0C0E`, elevated `#121316`, accent rust `#F07A3A`, danger `#F2555A`, warning amber `#E5B54B`.
+- UI font Geist. Code, ids, numbers, dates, UUIDs and paths in JetBrains Mono. Names, emails, enums and notes in Geist. `NULL` is a muted mono token, so it looks different from the string `"NULL"`.
+- Icons are lucide.
+- Labels use plain words, never raw store commands ("Remove item", not "LREM").
+- Every control explains itself: a visible label, or a hover hint when space is tight (for example the S3 "ETag" hint).
+
+### Shell (canvas row 7)
+
+- Left to right: a rail with one icon per connection, an object tree for the active connection, then tabs. `Ctrl K` opens a palette that searches tables, Redis keys, S3 objects and actions across all connections.
+- Each connection has a color (8 presets) and an icon (12 curated icons, plus "More…" with search). The default is the store kind: Postgres blue database, MariaDB teal database, Redis red layers, S3 amber cloud.
+- Splits: any tab can split right or down, by the tab menu, by `Ctrl \`, or by dragging the tab to an edge of a pane. While a tab is dragged, the target half shows an accent tint and a "Drop to split right" label. Panes can mix connections. The focused pane draws a 2 px accent line on its active tab. The sidebar, breadcrumb and status bar follow the focused pane.
+- Tab menu: Split right, Split down, Move to new window, Pin tab, Close, Close others, Close tabs to the right, Reopen closed tab.
+- Pop-out: "Move to new window", or dropping a tab outside the window, opens a full krust window (rail, sidebar, tabs) with a "Window 2" label and a "Back to main window" button. Connections and SSH tunnels are shared across windows. Each window saves its own layout.
+- Side inspectors sit on the right. The user can resize them, collapse them, and double-click the edge to reset the width.
+
+### Activity tray (canvas row 4)
+
+- One tray in the bottom-right corner for uploads, downloads, dumps and restores from every connection.
+- While work runs, it shows one row per item with progress, speed, cancel and retry.
+- 5 s after the last item finishes, it shrinks to a chip, for example "✓ 12 uploaded | ⟳ Dump shop 48%". Clicking the chip opens the tray again.
+
+### Production connections (canvas row 1)
+
+- The connection dialog has a "Production" switch. It is off by default.
+- A Production connection shows a red "Production" tag wherever its name appears.
+- Extra guards on a Production connection:
+  - Deletes in Review & apply need a tick before Apply turns on.
+  - A restore needs the database name typed in.
+  - Redis deletes go through Review & apply instead of applying in place.
+
+### Connection dialog (canvas row 1)
+
+- The fields change per store type. S3 asks for endpoint, region, keys, an optional bucket and path-style.
+- The SSH section collapses to one row with a switch while it is off.
+- Test results and errors show inline in the footer, not in a banner.
+- Passwords go to the OS keychain, and the dialog says so under the field.
+
+### Destructive actions (canvas row 9)
+
+- Delete, drop, truncate and remove stay grey at rest. They turn red only on hover or focus.
+- The red "Delete" tag in Review & apply is a status label, not a button, so it stays red.
+
+### Table browser and Review & apply (canvas row 2)
+
+- Edits stay pending: changed cells get a marker, deleted rows get a red tint, and the toolbar shows "N changes · Discard · Review & apply".
+- Review & apply lists each change, with Undo on each one.
+  - The SQL preview starts collapsed ("SQL that will run · N lines") and remembers whether the user last left it open or closed.
+  - "Run as one transaction" is on by default.
+  - On a Production connection, any delete adds a red "Yes, delete N rows on <connection>" tick box, and Apply stays off until it is ticked.
+
+### SQL editor (canvas row 2)
+
+- Completion rows show `schema.table.column`, then the type, nullability and column comment.
+
+### Redis (canvas row 3)
+
+- Edits apply right away, and a delete asks for confirmation in place. A Production connection routes deletes through Review & apply.
+
+### S3 (canvas row 4)
+
+- Files being uploaded appear in the list as dimmed rows, with a small progress bar, a percentage and "uploading…".
+- When an uploaded name already exists, the app asks Replace, Keep both or Skip, with "Apply to all".
+- The "ETag" label has a hover hint: for multipart uploads it is not the file's MD5.
+
+### Dump (canvas row 5)
+
+- The setup dialog has two tabs, Settings and Advanced.
+  - Settings: the table picker, content, file type, options, save path and the tool check.
+  - Advanced: extra flags as free text with a live command preview (see `P7`).
+- Hovering a table row shows a content menu: Data and structure, Structure only, Leave out, and "Use this for all tables in <schema>". A table set to Structure only shows a "Structure only" chip.
+- A missing or too-old tool replaces the tool check with a card that offers Download, Choose a file, or Check again.
+  - While it downloads, the card shows a progress bar and a Cancel button, and Start dump stays off.
+  - When it is ready, the card goes back to the one-line tool check ("downloaded by krust").
+- The other states: Running (current table, bytes, speed, time left), Finished (file card, "Restore into…"), and Failed (the cause, how to fix it, the tool's message, the partial file deleted, and "Dump again without this table").
+
+### Restore (canvas row 6)
+
+- Before the restore starts, setup shows what will be skipped and why. Examples: a missing extension, or a function whose table is unticked.
+- "All or nothing" locks "Stop at the first error" on, with the hint "Always on with All or nothing".
+- A plain `.sql.gz` file hides the table picker and shows a note, because only archives can restore single tables.
+- When it finishes, the result screen lists the skipped items and offers a fix for each.
+
+### Settings (canvas row 8)
+
+- Settings opens as a dialog with a left menu: General, Appearance, Keyboard, Connections, Tools, Activity, About.
+- Tools lists each tool family:
+  - per tool: its version, where it came from (downloaded by krust, `PATH`, or a chosen file), its folder and size,
+  - a warning when it is too old for a connected server,
+  - Remove, for tools krust downloaded,
+  - Choose a file, Download another version, and Check again.
+
+## MVP (first milestone)
+
+The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
+
+## Pull requests
+
+### Landing order and dependencies
+
+| PR | Waits for |
+| --- | --- |
+| `S0` GPUI spike (throwaway) | nothing |
+| `P0` project skeleton and test stores | `S0` |
+| `P1` core types and Postgres | `P0` |
+| `P2` MariaDB | `P1` |
+| `P3` connections and app shell | `P1` |
+| `P3b` SSH tunnels | `P3` |
+| `P4` table browser | `P3` |
+| `P5` SQL editor | `P3` |
+| `P6` row editing | `P4` |
+| `P7` dump and restore | `P2`, `P3` |
+| `P8` Redis | `P3` |
+| `P9` S3 | `P3` |
+| `P10` packaging | all |
+
+- After `P3` lands, `P3b`, `P4`, `P5`, `P8`, and `P9` are independent. They touch disjoint folders: `core/src/ssh`, `core/src/sql/browse`, `core/src/sql/query`, `core/src/redis`, `core/src/s3`, and the matching `app/src/<feature>` folders.
+- `P6` waits for `P4`, because it edits rows in the grid that `P4` builds.
+- The operator reviews these PRs before merge, because each one changes an interaction: `S0`, `P3`, `P4`, `P5`, `P6`, `P8`, and `P9`.
+
+### S0: GPUI spike (throwaway)
+
+- [ ] Depends on: nothing.
+- [ ] Files: `spikes/s0/` only. Nothing in this folder ships.
+- [ ] Change: one GPUI window with a `Dock` layout. The left panel has a `Tree` of tables. The center has a `DataTable` that pages through a 1,000,000-row Postgres table, 500 rows per request, plus one editable cell. The bottom has an `Editor` with SQL highlighting and a `CompletionProvider` that suggests table names. Database calls run on tokio and return to GPUI tasks.
+- [ ] Pass: the spike builds and runs on Windows. Scrolling to row 900,000 shows the right rows. A double-click opens an input in a cell, and Enter writes the value to Postgres. Typing `SELECT * FROM b` suggests `big_table`.
+- [ ] Measure: build time, idle memory, memory after the scroll, and frame time while scrolling.
+- [ ] Fail: if the cell edit or the scroll fails and no fix appears within the spike, switch to the Tauri 2 and React fallback. Record the reason in this plan.
+- [ ] Result: the operator sees the spike run and confirms GPUI, the layout, and the density.
+
+S0 findings, 2026-12-12 (Windows 11, Postgres 17 in Podman on port 55432):
+
+- Toolchain: `gpui-kit` 0.13.0 pulls in `gpui-pre` 0.3.16, which uses the `trim_prefix_suffix` library feature. That feature is unstable on rustc 1.97.1, so the spike pins rustc 1.100.1 in `rust-toolchain.toml`. The real workspace needs the same pin. Depend on `gpui-kit` alone: it re-exports GPUI. Adding the `gpui` crate as well pulls in a second, incompatible copy.
+- Layout: the spike uses `h_resizable` and `v_resizable` instead of `Dock`. Resizable panels cover the shell in the design. `DockArea` can wait until tabs and splits are built (`P3`).
+- Paging: `TableDelegate::visible_rows_changed` starts one task per missing 500-row page, plus half a page of lookahead in each direction. The query is `WHERE id BETWEEN ...` and runs on a global tokio runtime; the GPUI task awaits the tokio `JoinHandle`. Rows that have not loaded show `…`.
+- Build: cold debug build about 5 min, cold release build 8 min 43 s, incremental build 15–20 s. Binary size: debug 75 MB, release 41.5 MB (not stripped).
+- Memory (release): 70 MB working set and 33 MB private at idle. After going to row 900,000 and the scroll benchmark: 78 MB working set and 41 MB private.
+- Frame time (release): over 600 frames, the benchmark jumps 40 rows per frame, which crosses a page about every 12 frames. p50 13.3 ms, p95 22.1 ms, p99 26.2 ms, max 57.8 ms.
+- Go to row 900,000: pass. The visible ids start at 899,999 and 900,000 (`KRUST_AUTO=1` log).
+- Postgres write path: pass. `save_note` for row 900,000 ran `UPDATE` and the row now reads `s0 auto edit` in `psql`.
+- Not yet checked by hand: the double-click editor plus Enter in the window, the `big_table` completion popup, and the operator's look at layout and density.
+- Operator decision (2026-12-12): continue to `P0` with the planned design (virtual scroll). These numbers come from the dev machine; the operator's work laptop is slower. The operator tests the finished app there. If it is too heavy, the fallback is classic pagination (Beekeeper Studio style: prev/next, page size, one page in memory).
+- GPUI gotcha: `Window::request_animation_frame` panics outside a draw. Call it from `render`.
+
+### P0: project skeleton and test stores
+
+- [ ] Depends on: `S0`.
+- [ ] Files: `Cargo.toml` (workspace), `core/`, `app/`, `dev/compose.yaml`, `dev/seed/`, `.github/workflows/ci.yml`.
+- [ ] Change: a GPUI app that opens a window with the gpui-kit theme and shows the version from `core`. The compose file starts Postgres 17, MariaDB 11, Redis 7, MinIO, an SSH bastion, and `pg_private` on a network that only the bastion can reach. Seed files create `type_matrix` (one column per common type, including `NULL`, max `bigint`, `numeric(38,10)`, `bytea` or `blob`, `json`, arrays on Postgres, time zones) and `big_table` (1,000,000 rows).
+- [ ] Result: `cargo run -p app` shows the window. `podman compose -f dev/compose.yaml up` starts every store with seed data.
+- [ ] Unit: `cargo test` and `cargo clippy` pass in CI on Windows and Linux.
+- [ ] Live: a `gpui_kit::test` window test renders the main view and reads the version text.
+- [ ] Perf: record the release binary size, cold start time, and idle memory. These numbers are the baseline for later PRs.
+
+### P1: core types and Postgres driver
+
+- [ ] Depends on: `P0`.
+- [ ] Files: `core/src/model/`, `core/src/sql/mod.rs`, `core/src/sql/postgres/`, `core/tests/sql_conformance.rs`.
+- [ ] Change: the shapes in "Core data shapes", plus a Postgres driver. The driver connects with TLS options, lists schemas, tables, views, columns, keys, and indexes, and runs a statement into a result set.
+- [ ] First gate: prove the text cell model on Postgres. The planned method prepares the statement to read column type OIDs, then runs it through the simple query protocol to read text values. Multi-statement scripts skip the prepare step and get `ColumnKind::Other`. If this method fails the `type_matrix` round trip, switch to decoding binary values by OID and record the reason in the PR.
+- [ ] Result: the conformance suite reads every `type_matrix` value back as the exact seed text.
+- [ ] Unit: the filter compiler and identifier quoting have table tests that include injection strings.
+- [ ] Live: the conformance suite runs against the compose Postgres in CI.
+- [ ] Perf: time to first page of `big_table` with `LIMIT 500`.
+
+### P2: MariaDB driver
+
+- [ ] Depends on: `P1`.
+- [ ] Files: `core/src/sql/mariadb/`, `core/tests/sql_conformance.rs` (adds the MariaDB case).
+- [ ] Change: a `SqlDriver` for MariaDB. The conformance suite runs one set of tests against both drivers.
+- [ ] Result: the shared suite passes on both databases.
+- [ ] Unit and live: the conformance suite against the compose MariaDB.
+- [ ] Perf: the same first-page metric as `P1`.
+
+### P3: connections and app shell
+
+- [ ] Depends on: `P1`.
+- [ ] UI: "Shell", "Activity tray", "Production connections" and "Connection dialog" in the UI spec. The Production flag lives in the connection config.
+- [ ] Files: `core/src/connections/`, `app/src/shell/`, `app/src/connections/`.
+- [ ] Change: create, edit, test, delete, and open connections for all four store types. Passwords and secret keys go to the keychain. Other fields go to a JSON file in the app config folder. The shell layout comes from the `S0` decision.
+- [ ] Change: many connections at once. Tabs from any connection share one tab strip, and the `Dock` splits the center into panes, so a MariaDB table, a Redis key list, and an S3 prefix can sit side by side. A tab or a pane can move to its own window, by drag or by "Move to new window". Open connections, pools, and SSH tunnels live at the app level, so every window shares them. Each window saves its own layout.
+- [ ] Live: a window test opens a MariaDB tab and a Redis tab in two panes, moves the Redis tab to a new window, and both windows keep working on one shared connection each.
+- [ ] Result: the user saves a connection, restarts the app, and reconnects without typing the password again.
+- [ ] Unit: config parsing rejects bad files with a clear error and does not crash.
+- [ ] Live: a window test creates a Postgres connection, reloads the store from disk, and reconnects. A scan of the config file finds no password.
+
+### P3b: SSH tunnels
+
+- [ ] Depends on: `P3`.
+- [ ] Files: `core/src/ssh/`, `app/src/connections/ssh_form.rs`.
+- [ ] Change: an optional tunnel on every connection. Auth by password, key file with passphrase, or SSH agent. The app checks the host key against `known_hosts` and asks the user to trust an unknown key. One tunnel per open connection, closed with the session.
+- [ ] Result: the user connects to `pg_private` through the bastion.
+- [ ] Unit: the host key check rejects a changed key.
+- [ ] Live: definition of done step 8.
+
+### P4: table browser
+
+- [ ] Depends on: `P3`.
+- [ ] UI: "Look and type" and "Table browser and Review & apply" in the UI spec.
+- [ ] Files: `core/src/sql/browse/`, `app/src/table_browser/`.
+- [ ] Change: an object tree, a table tab with server-side paging, sort by column, a filter builder per column type, and quick search over text columns. Row counts use an estimate from the catalog, with an exact count on request.
+- [ ] Result: the user filters `type_matrix` and scrolls `big_table`.
+- [ ] Live: definition of done step 2 on both SQL stores.
+- [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores.
+
+### P5: SQL editor
+
+- [ ] Depends on: `P3`.
+- [ ] UI: "SQL editor" in the UI spec.
+- [ ] Files: `core/src/sql/query/`, `app/src/sql_editor/`.
+- [ ] Change: the gpui-kit `Editor` with SQL highlighting and a `CompletionProvider` for keywords, schemas, tables, and columns. Run the current statement, the selection, or the whole script. Show one result tab per statement, with affected row counts and errors at the right line. Cancel a running query. Keep a query history per connection.
+- [ ] Result: the user runs and cancels queries on both SQL stores.
+- [ ] Live: definition of done step 4.
+
+### P6: row editing
+
+- [ ] Depends on: `P4`.
+- [ ] UI: "Table browser and Review & apply" and "Production connections" in the UI spec.
+- [ ] Files: `core/src/sql/edit/`, `app/src/table_browser/edit/`.
+- [ ] Change: edit cells in the grid, add rows, and mark rows for delete. Changed cells show a marker. The user reviews the generated statements, then applies or discards them. One transaction applies the whole change set. A failure rolls back and keeps the pending edits.
+- [ ] Unit: the change-set compiler has table tests per dialect, including `NULL` and empty-string edits.
+- [ ] Live: definition of done step 3.
+
+### P7: dump and restore
+
+- [ ] Depends on: `P2` and `P3`.
+- [ ] UI: "Dump", "Restore", "Settings" and "Activity tray" in the UI spec.
+- [ ] Files: `core/src/sql/dump/`, `app/src/dump/`.
+- [ ] Change: dump and restore through the client tools. The app finds each tool on `PATH` or takes a path in settings. It warns when `pg_dump` is older than the server major version. For a tunneled connection, the tool connects to the local end of the tunnel. Progress streams to the view, and the user can cancel.
+- [ ] Change: extra options. The Advanced tab takes free-text flags that are appended to the tool's argv after the app's own flags. They are split with shell-word rules and never run through a shell. Flags the app owns (host, port, user, database, password, output file, format) are rejected inline. Flags the UI already models (for example `--exclude-table-data`) are shown in the UI instead. The password reaches the tool through the environment or a temporary options file, never argv, so it stays out of the command preview and the log.
+- [ ] Change: missing or old tools. The app picks the tool family from the server: `pg_dump`, `pg_restore`, and `psql` for Postgres; `mariadb-dump` and `mariadb` for MariaDB; `mysqldump` and `mysql` for MySQL. A Postgres tool must be the same major version as the server or newer. The app looks in this order: a path set in Settings → Tools, tools the app downloaded, then `PATH`. When nothing fits, the setup screen offers three ways out. (1) Download the vendor's official client tools for the needed major version into the app's data folder. There is no installer and no admin rights. The download uses HTTPS from the vendor's host and must match a SHA-256 from a manifest built into the app. (2) Choose a file. (3) Install it another way, then check again. Where the vendor ships no portable build for the platform, the screen shows the package-manager command to copy instead. Settings → Tools lists each tool with its version and where it came from, and removes downloaded ones.
+- [ ] Setup: before building the manifest, confirm the vendor download URLs, archive layout, and size for each tool family on Windows, macOS, and Linux.
+- [ ] Change: content per table. Each table is full (structure and data), structure only, or left out. Postgres maps these to `--exclude-table-data` and `--exclude-table`. MariaDB maps them to `--ignore-table-data` and `--ignore-table`; if the installed `mariadb-dump` lacks `--ignore-table-data`, the app runs a structure pass and a data pass into the same file.
+- [ ] Change: big databases never block the app. The tool runs as a child process. The app never reads a dump file into memory: a restore streams the file into the tool's stdin in fixed-size chunks on a background task. Progress comes from bytes read against the file size, or from the archive's table of contents. Tool output goes to a log file on disk. The view keeps only the last lines and redraws at most 10 times a second, so a flood of messages cannot stall rendering. Archive restores use `--jobs`. Cancel kills the tool's process tree and deletes a partial dump file.
+- [ ] Setup: this machine has no `pg_dump` or `mariadb-dump` on `PATH`. CI and the dev setup install the client tools for Postgres 17 and MariaDB 11.
+- [ ] Result: the user dumps a database to a file and restores it into a new database.
+- [ ] Live: definition of done step 5.
+- [ ] Perf: dump and restore time for `big_table`.
+- [ ] Perf: dump and restore a generated 10 GB database (`dev/seed/huge.sh`, run on demand, not in the default seed). During both runs the app keeps frame time under 16 ms at p99, answers a click in another tab within 100 ms, and keeps memory under 2 times the `P0` idle baseline. Cancel stops the tool within 2 seconds.
+
+### P8: Redis browser
+
+- [ ] Depends on: `P3`.
+- [ ] UI: "Redis" and "Production connections" in the UI spec.
+- [ ] Files: `core/src/redis/`, `app/src/redis/`.
+- [ ] Change: a key tree built from `SCAN MATCH` with a `:` separator, loaded page by page. A viewer and editor for string, hash, list, set, sorted set, and stream values. TTL edit. A database selector. A command console. Redis Cluster is out of scope for v1.
+- [ ] Result: the user finds a key by pattern and edits its value.
+- [ ] Live: definition of done step 6.
+- [ ] Perf: time to show the first 1,000 keys from a database with 1,000,000 keys. The app does not call `KEYS`.
+
+### P9: S3 browser
+
+- [ ] Depends on: `P3`.
+- [ ] UI: "S3" and "Activity tray" in the UI spec.
+- [ ] Files: `core/src/s3/`, `app/src/s3/`.
+- [ ] Change: list buckets, browse prefixes with paging, search by prefix, preview text and images, upload with multipart for large files, download, delete, and copy a presigned URL.
+- [ ] Result: the user manages objects on MinIO.
+- [ ] Live: definition of done step 7.
+
+### P10: packaging and release
+
+- [ ] Depends on: every PR above.
+- [ ] Files: `.github/workflows/release.yml`, `app/packaging/`.
+- [ ] Change: signed builds for Windows (MSI), macOS (DMG), and Linux (AppImage and deb), plus an update check.
+- [ ] Live: install the Windows build on a clean machine and run the manual steps of the definition of done.
+- [ ] Perf: binary size, cold start, and idle memory against the `P0` baseline.
+
+## What stays unproven
+
+- GPUI fit. `S0` runs first and names the fallback.
+- The text cell method in `P1` has not run yet. `P1` starts with that check and names the fallback.
+- The perf limits in `P4` are targets, not measurements. `P0` measures the baseline first.
+- `podman compose` needs `podman-compose` or `docker-compose` on this machine. `P0` checks it.
