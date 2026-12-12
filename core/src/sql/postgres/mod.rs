@@ -1,0 +1,359 @@
+//! The Postgres driver, over tokio-postgres.
+
+mod text;
+mod tls;
+
+use std::{pin::pin, time::Duration};
+
+use async_trait::async_trait;
+use futures_util::TryStreamExt as _;
+use tokio::sync::Mutex;
+use tokio_postgres::{
+    CancelToken, Client, Row, SimpleQueryMessage,
+    error::{ErrorPosition, SqlState},
+    types::{FromSql, ToSql},
+};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use self::text::TextParam;
+use super::{
+    Browse, ColumnInfo, Dialect, IndexInfo, Outcome, Result, ServerError, SqlDriver, SqlError,
+    Statement, TableDetails, TableInfo, TableKind, TableRef,
+};
+use crate::model::{Column, ColumnKind, ResultSet, Secret, SqlConfig};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct PgDriver {
+    /// Held for the length of each call, so a transaction in [`apply`] owns
+    /// the session until it ends.
+    ///
+    /// [`apply`]: SqlDriver::apply
+    client: Mutex<Client>,
+    cancel: CancelToken,
+    tls: MakeRustlsConnect,
+}
+
+impl PgDriver {
+    /// Connects to `config.host` on `config.port`. For an SSH tunnel, open the
+    /// tunnel first and pass a config that points at its local end.
+    ///
+    /// Run this on the core tokio runtime ([`crate::spawn`]): the connection's
+    /// I/O task stays on the runtime that connects.
+    pub async fn connect(config: &SqlConfig, password: Option<&Secret>) -> Result<Self> {
+        let mut options = tokio_postgres::Config::new();
+        options
+            .host(&config.host)
+            .port(config.port)
+            .user(&config.user)
+            .application_name("krust")
+            .ssl_mode(tls::ssl_mode(config.tls))
+            .connect_timeout(CONNECT_TIMEOUT);
+        if let Some(database) = &config.database {
+            options.dbname(database);
+        }
+        if let Some(password) = password {
+            options.password(password.expose());
+        }
+        let tls = tls::connector();
+        let (client, connection) = options.connect(tls.clone()).await.map_err(sql_error)?;
+        tokio::spawn(connection);
+        Ok(Self {
+            cancel: client.cancel_token(),
+            client: Mutex::new(client),
+            tls,
+        })
+    }
+
+    async fn query(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>> {
+        let client = self.client.lock().await;
+        client.query(sql, params).await.map_err(sql_error)
+    }
+}
+
+#[async_trait]
+impl SqlDriver for PgDriver {
+    fn dialect(&self) -> Dialect {
+        Dialect::Postgres
+    }
+
+    async fn schemas(&self) -> Result<Vec<String>> {
+        let rows = self
+            .query(
+                r"SELECT nspname FROM pg_namespace
+                  WHERE nspname <> 'information_schema' AND nspname NOT LIKE 'pg\_%'
+                    AND has_schema_privilege(oid, 'USAGE')
+                  ORDER BY nspname",
+                &[],
+            )
+            .await?;
+        rows.iter().map(|row| get(row, 0)).collect()
+    }
+
+    async fn tables(&self, schema: &str) -> Result<Vec<TableInfo>> {
+        let rows = self
+            .query(
+                "SELECT c.relname, c.relkind
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                   AND NOT c.relispartition
+                 ORDER BY c.relname",
+                &[&schema],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let kind = match get::<i8>(row, 1)? as u8 {
+                    b'v' => TableKind::View,
+                    b'm' => TableKind::MaterializedView,
+                    b'f' => TableKind::ForeignTable,
+                    _ => TableKind::Table,
+                };
+                Ok(TableInfo {
+                    name: get(row, 0)?,
+                    kind,
+                })
+            })
+            .collect()
+    }
+
+    async fn describe(&self, table: &TableRef) -> Result<TableDetails> {
+        let relation = self
+            .query(
+                "SELECT c.oid,
+                        CASE WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0
+                             THEN c.reltuples::float8 END
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = $1 AND c.relname = $2",
+                &[&table.schema, &table.name],
+            )
+            .await?;
+        let Some(relation) = relation.first() else {
+            return Ok(TableDetails {
+                columns: Vec::new(),
+                primary_key: Vec::new(),
+                indexes: Vec::new(),
+                estimated_rows: None,
+            });
+        };
+        let oid: u32 = get(relation, 0)?;
+        let estimated_rows = get::<Option<f64>>(relation, 1)?.map(|rows| rows as u64);
+
+        let columns = self
+            .query(
+                "SELECT a.attname, format_type(a.atttypid, a.atttypmod),
+                        CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
+                        t.typcategory, NOT a.attnotnull,
+                        pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum)
+                 FROM pg_attribute a
+                 JOIN pg_type t ON t.oid = a.atttypid
+                 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+                 ORDER BY a.attnum",
+                &[&oid],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(ColumnInfo {
+                    column: Column {
+                        name: get(row, 0)?,
+                        db_type: get(row, 1)?,
+                        kind: text::catalog_kind(get(row, 2)?, get(row, 3)?),
+                    },
+                    nullable: get(row, 4)?,
+                    default: get(row, 5)?,
+                    comment: get(row, 6)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+
+        let primary_key = self
+            .query(
+                "SELECT a.attname
+                 FROM pg_index i
+                 CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                 WHERE i.indrelid = $1 AND i.indisprimary
+                 ORDER BY k.ord",
+                &[&oid],
+            )
+            .await?
+            .iter()
+            .map(|row| get(row, 0))
+            .collect::<Result<_>>()?;
+
+        // A key column that is an expression has attnum 0 and no attribute,
+        // so it falls back to the expression text.
+        let indexes = self
+            .query(
+                "SELECT ic.relname, i.indisunique, i.indisprimary,
+                        ARRAY(SELECT COALESCE(a.attname::text, pg_get_indexdef(i.indexrelid, k.ord::int, true))
+                              FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                              LEFT JOIN pg_attribute a
+                                ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND k.attnum > 0
+                              WHERE k.ord <= i.indnkeyatts
+                              ORDER BY k.ord)
+                 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+                 WHERE i.indrelid = $1
+                 ORDER BY ic.relname",
+                &[&oid],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(IndexInfo {
+                    name: get(row, 0)?,
+                    unique: get(row, 1)?,
+                    primary: get(row, 2)?,
+                    columns: get(row, 3)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+
+        Ok(TableDetails {
+            columns,
+            primary_key,
+            indexes,
+            estimated_rows,
+        })
+    }
+
+    async fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
+        let client = self.client.lock().await;
+        // The simple query protocol returns each value as the server's text
+        // but leaves out the column types, so prepare the statement first to
+        // read them. A script with several statements cannot be prepared, and
+        // a failed prepare would abort an open transaction, so SQL with a `;`
+        // before its end skips this step and its columns get
+        // `ColumnKind::Other`.
+        let mut prepared = None;
+        if !sql.trim_end().trim_end_matches(';').contains(';') {
+            let statement = client.prepare(sql).await.map_err(sql_error)?;
+            let columns: Vec<Column> = statement
+                .columns()
+                .iter()
+                .map(|column| Column {
+                    name: column.name().to_owned(),
+                    db_type: text::type_name(column.type_()),
+                    kind: text::type_kind(column.type_()),
+                })
+                .collect();
+            prepared = Some(columns);
+        }
+        let mut messages = pin!(client.simple_query_raw(sql).await.map_err(sql_error)?);
+        let mut outcomes = Vec::new();
+        let mut rows: Option<(ResultSet, Vec<ColumnKind>)> = None;
+        while let Some(message) = messages.try_next().await.map_err(sql_error)? {
+            match message {
+                SimpleQueryMessage::RowDescription(described) => {
+                    let columns = prepared
+                        .take()
+                        .filter(|columns| columns.len() == described.len())
+                        .unwrap_or_else(|| {
+                            described
+                                .iter()
+                                .map(|column| Column {
+                                    name: column.name().to_owned(),
+                                    db_type: String::new(),
+                                    kind: ColumnKind::Other,
+                                })
+                                .collect()
+                        });
+                    let kinds = columns.iter().map(|column| column.kind).collect();
+                    rows = Some((ResultSet::new(columns), kinds));
+                }
+                SimpleQueryMessage::Row(row) => {
+                    let (set, kinds) = rows
+                        .as_mut()
+                        .expect("the server describes the columns before the rows");
+                    set.push_row(
+                        kinds
+                            .iter()
+                            .enumerate()
+                            .map(|(index, kind)| text::cell(*kind, row.get(index))),
+                    );
+                }
+                SimpleQueryMessage::CommandComplete(count) => {
+                    outcomes.push(match rows.take() {
+                        Some((set, _)) => Outcome::Rows(set),
+                        None => Outcome::Affected(count),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(outcomes)
+    }
+
+    async fn browse(&self, browse: &Browse) -> Result<ResultSet> {
+        let statement = Dialect::Postgres.browse(browse);
+        let client = self.client.lock().await;
+        let mut stream = pin!(
+            client
+                .query_raw(&statement.sql, text_params(&statement))
+                .await
+                .map_err(sql_error)?
+        );
+        let mut set = ResultSet::new(browse.columns.clone());
+        while let Some(row) = stream.try_next().await.map_err(sql_error)? {
+            let cells = browse
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| Ok(text::cell(column.kind, get(&row, index)?)))
+                .collect::<Result<Vec<_>>>()?;
+            set.push_row(cells);
+        }
+        Ok(set)
+    }
+
+    async fn apply(&self, statements: &[Statement]) -> Result<Vec<u64>> {
+        let mut client = self.client.lock().await;
+        let transaction = client.transaction().await.map_err(sql_error)?;
+        let mut counts = Vec::with_capacity(statements.len());
+        for statement in statements {
+            let count = transaction
+                .execute_raw(&statement.sql, text_params(statement))
+                .await
+                .map_err(sql_error)?;
+            counts.push(count);
+        }
+        transaction.commit().await.map_err(sql_error)?;
+        Ok(counts)
+    }
+
+    async fn cancel(&self) -> Result<()> {
+        self.cancel
+            .cancel_query(self.tls.clone())
+            .await
+            .map_err(sql_error)
+    }
+}
+
+fn text_params(statement: &Statement) -> impl ExactSizeIterator<Item = TextParam<'_>> {
+    statement.params.iter().map(|param| TextParam(param))
+}
+
+fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T> {
+    row.try_get(index).map_err(sql_error)
+}
+
+fn sql_error(error: tokio_postgres::Error) -> SqlError {
+    let Some(db) = error.as_db_error() else {
+        return SqlError::Connection(error.to_string());
+    };
+    if *db.code() == SqlState::QUERY_CANCELED {
+        return SqlError::Canceled;
+    }
+    SqlError::Server(ServerError {
+        code: db.code().code().to_owned(),
+        message: db.message().to_owned(),
+        detail: db.detail().map(str::to_owned),
+        hint: db.hint().map(str::to_owned),
+        position: match db.position() {
+            Some(ErrorPosition::Original(position)) => Some(*position),
+            _ => None,
+        },
+    })
+}

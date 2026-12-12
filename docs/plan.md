@@ -82,7 +82,7 @@ Every later PR depends on these shapes, so PR `P1` defines them before any view 
 
 **Cell values travel as text.** A result set is a list of columns plus rows of cells. A cell is `Null`, `Text(String)`, or `Bytes { len, preview }`. Each column carries its database type name and a `ColumnKind` (`Bool`, `Integer`, `Decimal`, `Float`, `Text`, `Json`, `Temporal`, `Uuid`, `Binary`, `Array`, `Other`). Text keeps `bigint` and `numeric` values exact. It also makes edits lossless, because the database casts the text back to the column type.
 
-**Filters are a tree, not a string.** `Filter = And(Vec<Filter>) | Or(Vec<Filter>) | Cond { column, op, value }`. A pure function compiles a filter into a parameterized `WHERE` clause per dialect. User values never reach the SQL string. Identifiers go through one quoting function per dialect.
+**Filters are a tree, not a string.** `Filter = And(Vec<Filter>) | Or(Vec<Filter>) | Cond { column, op }`, where each `op` carries the values it needs (`Eq(value)`, `In(values)`, `IsNull`). A pure function compiles a filter into a parameterized `WHERE` clause per dialect. User values never reach the SQL string. Identifiers go through one quoting function per dialect.
 
 **Edits are a change set.** `RowChange = Insert { values } | Update { key, changes } | Delete { key }`, where `key` is the primary key. A pure function compiles a change set into statements per dialect. The app shows the statements, then applies them in one transaction. A table without a primary key opens read-only.
 
@@ -265,14 +265,28 @@ P0 findings, 2026-12-12 (Windows 11, 12 logical cores, Podman 5.8.2 machine with
 
 ### P1: core types and Postgres driver
 
-- [ ] Depends on: `P0`.
-- [ ] Files: `core/src/model/`, `core/src/sql/mod.rs`, `core/src/sql/postgres/`, `core/tests/sql_conformance.rs`.
-- [ ] Change: the shapes in "Core data shapes", plus a Postgres driver. The driver connects with TLS options, lists schemas, tables, views, columns, keys, and indexes, and runs a statement into a result set.
-- [ ] First gate: prove the text cell model on Postgres. The planned method prepares the statement to read column type OIDs, then runs it through the simple query protocol to read text values. Multi-statement scripts skip the prepare step and get `ColumnKind::Other`. If this method fails the `type_matrix` round trip, switch to decoding binary values by OID and record the reason in the PR.
-- [ ] Result: the conformance suite reads every `type_matrix` value back as the exact seed text.
-- [ ] Unit: the filter compiler and identifier quoting have table tests that include injection strings.
-- [ ] Live: the conformance suite runs against the compose Postgres in CI.
-- [ ] Perf: time to first page of `big_table` with `LIMIT 500`.
+- [x] Depends on: `P0`.
+- [x] Files: `core/src/model/`, `core/src/sql/mod.rs`, `core/src/sql/dialect.rs`, `core/src/sql/postgres/`, `core/tests/sql_conformance.rs`. Also `dev/compose.yaml` (TLS on the dev Postgres) and `.github/workflows/ci.yml` (the live suite on Linux).
+- [x] Change: the shapes in "Core data shapes", plus a Postgres driver. The driver connects with TLS options, lists schemas, tables, views, columns, keys, and indexes, and runs a statement into a result set.
+- [x] First gate: prove the text cell model on Postgres. The planned method prepares the statement to read column type OIDs, then runs it through the simple query protocol to read text values. Multi-statement scripts skip the prepare step and get `ColumnKind::Other`. If this method fails the `type_matrix` round trip, switch to decoding binary values by OID and record the reason in the PR.
+- [x] Result: the conformance suite reads every `type_matrix` value back as the server's text, which differs from the seed literal where Postgres rewrites it (see the `P0` findings).
+- [x] Unit: the filter compiler and identifier quoting have table tests that include injection strings.
+- [ ] Live: the conformance suite runs against the compose Postgres in CI. Not yet seen in CI: the Linux job now starts the compose Postgres and sets `KRUST_LIVE=1`, but the workflow has not run. Locally the suite passes with `KRUST_LIVE=1`.
+- [x] Perf: time to first page of `big_table` with `LIMIT 500`.
+
+P1 findings, 2026-12-12 (Windows 11, 12 logical cores, Postgres 17.12 in Podman, CPU about 33 % busy with other apps):
+
+- Text cells: the planned method passes. `SqlDriver::execute` prepares the statement to read the column types, then runs it through the simple query protocol. All 72 `type_matrix` cells read back as `psql` prints them, with `TimeZone` set to UTC. No binary decoding was needed.
+- Deviation for table pages: the simple query protocol cannot bind parameters, and tokio-postgres always asks for binary results in the extended protocol. `SqlDriver::browse` therefore selects each column as `CASE WHEN c IS NULL THEN NULL ELSE format('%s', c) END`. `format` calls the type's output function, so the text is the same as from the simple query protocol. The suite checks that both paths return the same 72 cells. A cast to `text` does not work: it prints `true` instead of `t`, drops the padding of `char(8)`, and prints `192.168.1.10/32` for an `inet` value.
+- Parameters travel in text format with the type left to the server, so the server parses each filter or edit value with the column type's input function, as it would parse a literal. A bad value returns the server's error.
+- Postgres runs the select list for every row that `OFFSET` skips. At `OFFSET 900000` the `format` calls took the page from 0.14 s to 1.16 s of server time. The browse query cuts the page in a subquery first, then formats only its 500 rows.
+- A failed prepare aborts an open transaction. SQL with a `;` before its end skips the prepare step, and its columns get `ColumnKind::Other`. A single statement that fails to prepare returns the prepare error, which is the server's own error for that statement.
+- Perf (release build, warm cache, each number the median of 21 runs, three test runs): opening `big_table` (`describe`, then the first `browse` page of 500 rows) takes 7.7 ms, with run medians from 6.8 to 9.3 ms. The `browse` call alone takes 2.4 ms (2.1–2.8 ms). Server execution of the page query is 0.8 ms (`EXPLAIN ANALYZE`), and a `SELECT 1` through `execute` (two round trips) takes 0.7–1.5 ms, so round trips through the Podman port forward bound both calls. `describe` sends four catalog queries, which is eight round trips. A page at `OFFSET 900000` takes 81–84 ms, bound by the server walking 900,500 index entries. Rerun with `KRUST_LIVE=1 cargo test -p krust-core --release --test sql_conformance first_page -- --nocapture`.
+- TLS: rustls with the ring provider, which the workspace already builds. The aws-lc-rs provider needs CMake and NASM on Windows. `Disable`, `Prefer`, and `Require` behave as in `libpq`, and no mode checks the server certificate. A `verify-full` mode is not built. The dev Postgres now runs with `ssl=on` and the image's self-signed certificate, and the suite checks `pg_stat_ssl` for each mode.
+- Secrets: `ConnectionConfig` has no secret fields, so serializing a connection cannot write a password. A password travels as a `Secret`, which has no `Serialize` impl and hides its value in `Debug`, and `PgDriver::connect` takes it as a separate argument.
+- Sessions: one `PgDriver` holds one connection. Calls run one at a time behind a mutex, and `apply` holds it for its whole transaction. Session state such as `SET` or a `BEGIN` sent through `execute` applies to every later call, so `P5` should open its own driver for the SQL editor. `cancel` stops whatever runs on the session. A cancelled `SELECT pg_sleep(30)` returns `SqlError::Canceled`, and the suite checks that it ends within 2 seconds.
+- `SqlDriver` uses `async-trait`, so `P3` can hold an `Arc<dyn SqlDriver>`. `Dialect::MariaDb` has quoting, placeholders, filters, browse, and change sets with unit tests, but nothing has run against MariaDB yet.
+- Not in `P1`: SSH tunnels (`PgDriver::connect` ignores `config.ssh`), exact row counts, and flags for generated or identity columns.
 
 ### P2: MariaDB driver
 
@@ -379,6 +393,6 @@ P0 findings, 2026-12-12 (Windows 11, 12 logical cores, Podman 5.8.2 machine with
 ## What stays unproven
 
 - GPUI fit. `S0` runs first and names the fallback.
-- The text cell method in `P1` has not run yet. `P1` starts with that check and names the fallback.
+- The text cell method passed on Postgres in `P1`. How MariaDB returns text is open until `P2`.
 - The perf limits in `P4` are targets, not measurements. `P0` measures the baseline first.
 - CI has not run yet. The Linux job installs the packages from gpui-kit's own CI script, and nobody has checked that list against this workspace.

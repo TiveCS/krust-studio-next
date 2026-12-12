@@ -24,6 +24,16 @@ x-postgres-health: &postgres-health
 services:
   postgres:
     image: docker.io/library/postgres:17
+    # TLS with the image's self-signed certificate, so tests can check every
+    # TLS mode. Plain connections still work.
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
+      - -c
+      - ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
     environment: *postgres-env
     ports: ["127.0.0.1:15432:5432"]
     volumes:

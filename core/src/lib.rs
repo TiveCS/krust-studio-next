@@ -5,6 +5,9 @@ use std::{future::Future, sync::LazyLock};
 
 use tokio::{runtime::Runtime, task::JoinHandle};
 
+pub mod model;
+pub mod sql;
+
 /// The krust version that the app shows.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
