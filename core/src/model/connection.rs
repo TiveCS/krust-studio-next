@@ -52,6 +52,17 @@ pub enum ColorPreset {
 }
 
 impl ColorPreset {
+    pub const ALL: [Self; 8] = [
+        Self::Blue,
+        Self::Teal,
+        Self::Green,
+        Self::Gray,
+        Self::Purple,
+        Self::Amber,
+        Self::Rust,
+        Self::Red,
+    ];
+
     /// The color as `0xRRGGBB`.
     pub const fn rgb(self) -> u32 {
         match self {
@@ -76,6 +87,75 @@ pub enum ConnectionConfig {
     MariaDb(SqlConfig),
     Redis(RedisConfig),
     S3(S3Config),
+}
+
+impl ConnectionConfig {
+    pub fn kind(&self) -> StoreKind {
+        match self {
+            Self::Postgres(_) => StoreKind::Postgres,
+            Self::MariaDb(_) => StoreKind::MariaDb,
+            Self::Redis(_) => StoreKind::Redis,
+            Self::S3(_) => StoreKind::S3,
+        }
+    }
+
+    pub fn ssh(&self) -> Option<&SshTunnel> {
+        match self {
+            Self::Postgres(config) | Self::MariaDb(config) => config.ssh.as_ref(),
+            Self::Redis(config) => config.ssh.as_ref(),
+            Self::S3(config) => config.ssh.as_ref(),
+        }
+    }
+}
+
+/// The store type of a connection, without its settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StoreKind {
+    Postgres,
+    MariaDb,
+    Redis,
+    S3,
+}
+
+impl StoreKind {
+    pub const ALL: [Self; 4] = [Self::Postgres, Self::MariaDb, Self::Redis, Self::S3];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::MariaDb => "MariaDB",
+            Self::Redis => "Redis",
+            Self::S3 => "S3",
+        }
+    }
+
+    /// The server's usual port. S3 takes an endpoint URL instead.
+    pub const fn default_port(self) -> Option<u16> {
+        match self {
+            Self::Postgres => Some(5432),
+            Self::MariaDb => Some(3306),
+            Self::Redis => Some(6379),
+            Self::S3 => None,
+        }
+    }
+
+    /// The lucide icon a new connection of this kind starts with.
+    pub const fn default_icon(self) -> &'static str {
+        match self {
+            Self::Postgres | Self::MariaDb => "database",
+            Self::Redis => "layers",
+            Self::S3 => "cloud",
+        }
+    }
+
+    pub const fn default_color(self) -> ColorPreset {
+        match self {
+            Self::Postgres => ColorPreset::Blue,
+            Self::MariaDb => ColorPreset::Teal,
+            Self::Redis => ColorPreset::Red,
+            Self::S3 => ColorPreset::Amber,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

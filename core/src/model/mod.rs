@@ -9,7 +9,7 @@ mod result;
 pub use change::{RowChange, RowKey, Value};
 pub use connection::{
     ColorPreset, Connection, ConnectionConfig, ConnectionId, RedisConfig, S3Config, Secret,
-    SqlConfig, SshAuth, SshTunnel, TlsMode,
+    SqlConfig, SshAuth, SshTunnel, StoreKind, TlsMode,
 };
 pub use filter::{Direction, Filter, Op, Sort};
 pub use result::{BYTES_PREVIEW_LEN, Cell, Column, ColumnKind, ResultSet};
