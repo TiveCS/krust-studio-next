@@ -10,6 +10,7 @@ use std::{fs, time::Duration};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, TestAppContext, Window,
+    base::test_support::texts,
     test::{TestAppContextExt as _, TestWindowExt as _},
 };
 use krust_core::{
@@ -228,6 +229,21 @@ async fn deleting_a_connection_asks_first_and_removes_its_password(cx: &mut Test
     let account = format!("{}:password", id.as_str());
     assert!(fixture.secrets.get(&account).unwrap().is_some());
 
+    // A click on the rail item connects; the wrong password fails later,
+    // which this test does not wait for.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("connect").is_some(),
+            "not connected at startup"
+        );
+        window.click("rail:c-delete-me", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert!(fixture.state.sessions.read(cx).state(&id).is_some());
+    });
+
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.click("edit-connection", cx);
@@ -286,4 +302,45 @@ fn an_unreadable_connections_file_is_reported_and_left_alone(cx: &mut TestAppCon
     })
     .unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
+}
+
+#[gpui_kit::test]
+fn a_production_connection_carries_a_red_tag_beside_its_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections.save(
+                Connection {
+                    id: ConnectionId::new("c-shop"),
+                    name: "shop".into(),
+                    color: ColorPreset::Red,
+                    icon: "database".into(),
+                    production: true,
+                    config: ConnectionConfig::Postgres(SqlConfig {
+                        host: "db.example.com".into(),
+                        port: 5432,
+                        user: "shop".into(),
+                        database: None,
+                        tls: TlsMode::Require,
+                        ssh: None,
+                    }),
+                },
+                PasswordChange::Clear,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+
+    cx.update_window(fixture.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.draw(cx).clear(cx);
+        let tags = texts(window)
+            .iter()
+            .filter(|text| text.visible() && text.text() == "Production")
+            .count();
+        assert_eq!(tags, 2, "the sidebar header and the status bar tag it");
+    })
+    .unwrap();
 }

@@ -760,10 +760,12 @@ fn production_tag(palette: &Palette) -> impl IntoElement {
         .px_1()
         .rounded(px(3.))
         .bg(palette.danger.opacity(0.16))
-        .text_size(px(10.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(palette.danger)
-        .child("Production")
+        .child(
+            Label::new("Production")
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.danger),
+        )
 }
 
 fn sidebar_note(text: &'static str, color: Hsla) -> impl IntoElement {

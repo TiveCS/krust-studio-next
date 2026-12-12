@@ -442,7 +442,9 @@ impl ConnectionDialog {
             StoreKind::S3 => "S3-compatible",
         };
         v_flex()
-            .w(px(188.))
+            // Wide enough for "MariaDB / MySQL" beside its "Soon" tag.
+            .w(px(224.))
+            .flex_none()
             .h_full()
             .p_2()
             .gap_1()
@@ -469,7 +471,7 @@ impl ConnectionDialog {
                     .role(Role::RadioButton)
                     .aria_label(name(kind))
                     .aria_selected(selected)
-                    .gap_3()
+                    .gap_2()
                     .px_2()
                     .py_2()
                     .rounded(px(6.))

@@ -200,6 +200,7 @@ The operator's first checkpoint is an MVP: connect to Postgres, manage connectio
 | `P2` MariaDB | `P1` |
 | `P3` connections and app shell | `P1` |
 | `P3b` SSH tunnels | `P3` |
+| `P3c` splits, pop-out windows, activity tray | `P3`, `P2`, `P8` |
 | `P4` table browser | `P3` |
 | `P5` SQL editor | `P3` |
 | `P6` row editing | `P4` |
@@ -299,15 +300,32 @@ P1 findings, 2026-12-12 (Windows 11, 12 logical cores, Postgres 17.12 in Podman,
 
 ### P3: connections and app shell
 
-- [ ] Depends on: `P1`.
-- [ ] UI: "Shell", "Activity tray", "Production connections" and "Connection dialog" in the UI spec. The Production flag lives in the connection config.
-- [ ] Files: `core/src/connections/`, `app/src/shell/`, `app/src/connections/`.
-- [ ] Change: create, edit, test, delete, and open connections for all four store types. Passwords and secret keys go to the keychain. Other fields go to a JSON file in the app config folder. The shell layout comes from the `S0` decision.
-- [ ] Change: many connections at once. Tabs from any connection share one tab strip, and the `Dock` splits the center into panes, so a MariaDB table, a Redis key list, and an S3 prefix can sit side by side. A tab or a pane can move to its own window, by drag or by "Move to new window". Open connections, pools, and SSH tunnels live at the app level, so every window shares them. Each window saves its own layout.
-- [ ] Live: a window test opens a MariaDB tab and a Redis tab in two panes, moves the Redis tab to a new window, and both windows keep working on one shared connection each.
-- [ ] Result: the user saves a connection, restarts the app, and reconnects without typing the password again.
-- [ ] Unit: config parsing rejects bad files with a clear error and does not crash.
-- [ ] Live: a window test creates a Postgres connection, reloads the store from disk, and reconnects. A scan of the config file finds no password.
+- [x] Depends on: `P1`.
+- [x] UI: "Shell", "Production connections" and "Connection dialog" in the UI spec, MVP scope. The Production flag lives in the connection config. "Activity tray" moved to `P3c`.
+- [x] Files: `core/src/connections/`, `app/src/shell/`, `app/src/connections/`. Also `app/src/sessions.rs`, `app/src/theme.rs` and `app/src/krust-theme.json`.
+- [x] Change: create, edit, test, delete, and open connections. The dialog offers all four store types, and only Postgres tests and opens (see "MVP"). Passwords go to the keychain. Other fields go to a JSON file in the app config folder. The shell uses `h_resizable`, as `S0` decided.
+- [x] Result: the user saves a connection, restarts the app, and reconnects without typing the password again.
+- [x] Unit: config parsing rejects bad files with a clear error and does not crash.
+- [x] Live: a window test creates a Postgres connection, reloads the store from disk, and reconnects. A scan of the config file finds no password.
+
+P3 findings, 2026-12-12 (Windows 11, Postgres 17.12 in Podman):
+
+- Store: `connections.json` lives in `dirs::config_dir()/krust` (`%APPDATA%\krust` on Windows). `KRUST_CONFIG_DIR` overrides the folder. The file is `{ "version": 1, "connections": [...] }`. A save writes `connections.json.tmp`, syncs it, then renames it over the file. A file that does not parse (bad JSON, another version, an unknown store kind, a port over 65535, duplicate ids) gives "could not read {path}: {reason}". The sidebar shows that error, the app refuses to save over the file, and the file stays as it was.
+- Secrets: `keyring` 3.6.3, with Windows Credential Manager, the macOS keychain, or the Linux Secret Service. Service `krust`, account `{connection id}:password`. A round trip through the real Credential Manager passes with `KRUST_KEYCHAIN=1`. The macOS and Linux backends have not run. A save writes the keychain first and the file second. A delete removes the file entry first and the keychain entry second.
+- Not yet: MariaDB, Redis and S3 get "Coming soon" from `krust_core::connections::connect`. With the SSH switch on, the dialog refuses Test and Save with "Coming in a later version: SSH tunnels". `connect` also refuses a config that has `ssh` set, instead of connecting directly (`P3b`).
+- Deferred to `P3c`: splits, `Dock`, pop-out windows, per-window layouts, the tab menu, and the activity tray. Also deferred: the `Ctrl K` palette, the icon "More…" search, and side inspectors. The MVP has one tab strip.
+- Sessions: the `app::sessions::Sessions` entity holds one state per connection (`Connecting`, `Open`, `Failed`), and `Sessions::sql(id)` hands out the shared `Arc<dyn SqlDriver>`. The app does not connect at startup: the active connection shows "Not connected" with a Connect button, and a click on a rail item connects it.
+- `P4` extension point: `app::shell::tabs::{TabTarget, Tab, tab_body}`. `TabTarget::Table { connection, table }` is the tab key, so opening the same table twice focuses its tab. `tab_body` turns a target into the tab's `AnyView`. `P4` replaces `ColumnsTab` (`app/src/shell/columns_tab.rs`, the column list from `describe`) in the `Table` arm. A new kind of tab adds a `TabTarget` variant and an arm.
+- Fonts: Geist is not installed on this machine, so the UI uses the gpui-kit default font. JetBrains Mono shows column types when it is installed. Bundling both fonts is `P10` work.
+- Real app: a connection created through the dialog passed Test ("Connected · PostgreSQL 17.12 · 176 ms"), and the tree listed `big_table` and `type_matrix`. `type_matrix` opened with 24 columns. After a restart the connection was in the rail, and Connect opened it with the keychain password. Screenshots: `docs/screens/p3-shell.png`, `docs/screens/p3-connection-dialog.png`. The Troupe computer-use session was not available, so a PowerShell script drove the window through Windows UI Automation.
+- gpui-kit and GPUI gotchas:
+  - A closed dialog view is released before its queued events arrive, unless something else holds it. The real app hid this behind the close animation; window tests with reduced motion lost the Saved event. The shell now keeps the last dialog entity.
+  - The test scheduler fails a test when a tokio thread wakes a GPUI task ("Your test is not deterministic"). Window tests call `cx.executor().allow_parking()`.
+  - A flex child with `overflow_y_scroll` still grows to its widest content. The dialog form needs `min_w_0`, or its right column falls outside the dialog. A window test caught this.
+  - Under the `test-support` feature, `.test_support()` changes an element's type, so helpers that use it return `AnyElement`.
+  - `texts()` sees `Label` text only, not plain strings in a `div`.
+  - A real window exposes AccessKit to Windows UI Automation. Buttons support Invoke, inputs support Value (the masked password field does not), and tree items support SelectionItem, where Select acts as a click. A rail item with role `Tab` supports SelectionItem, but Select does not click it.
+- Not checked: the CI run.
 
 ### P3b: SSH tunnels
 
@@ -317,6 +335,13 @@ P1 findings, 2026-12-12 (Windows 11, 12 logical cores, Postgres 17.12 in Podman,
 - [ ] Result: the user connects to `pg_private` through the bastion.
 - [ ] Unit: the host key check rejects a changed key.
 - [ ] Live: definition of done step 8.
+
+### P3c: splits, pop-out windows and activity tray
+
+- [ ] Depends on: `P3`, and `P2` and `P8` for the live test.
+- [ ] UI: "Activity tray", and the splits, tab menu and pop-out parts of "Shell" in the UI spec.
+- [ ] Change: many connections at once. Tabs from any connection share one tab strip, and the `Dock` splits the center into panes, so a MariaDB table, a Redis key list, and an S3 prefix can sit side by side. A tab or a pane can move to its own window, by drag or by "Move to new window". Open connections, pools, and SSH tunnels live at the app level, so every window shares them. Each window saves its own layout.
+- [ ] Live: a window test opens a MariaDB tab and a Redis tab in two panes, moves the Redis tab to a new window, and both windows keep working on one shared connection each.
 
 ### P4: table browser
 
