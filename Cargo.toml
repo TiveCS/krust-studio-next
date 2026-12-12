@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["core", "app"]
+# Throwaway spikes keep their own lockfile and target folder.
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+# gpui-kit re-exports GPUI. Never add the `gpui` crate: it pulls in a second copy.
+gpui-kit = "=0.13.0"
+krust-core = { path = "core" }
+tokio = { version = "1.54.2", features = ["rt-multi-thread"] }

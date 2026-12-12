@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main, mvp]
+  pull_request:
+
+jobs:
+  rust:
+    name: Clippy and tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # Installs the toolchain that rust-toolchain.toml pins, with clippy.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # The packages gpui-kit's own CI installs (script/install-linux.sh),
+      # minus WebKit, which only its webview crate needs.
+      - name: Install GPUI system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ clang libfontconfig-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libvulkan1
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Window tests run on GPUI's headless test platform; no display needed.
+      - run: cargo test --workspace --locked

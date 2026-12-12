@@ -1,0 +1,91 @@
+# Local test stores for krust. Every password here is a local dev value.
+#
+#   podman compose -f dev/compose.yaml up -d --build --wait   start; seeds on first run
+#   bash dev/check.sh                                         check every store
+#   podman compose -f dev/compose.yaml down -v                stop and delete the data
+#
+# Ports bind to 127.0.0.1 only, below 49152: Windows reserves random port
+# ranges above that for Hyper-V. pg_private has no host port: reach it through
+# the bastion (ssh -p 12222 krust@127.0.0.1, then forward to pg_private:5432).
+name: krust-dev
+
+x-postgres-env: &postgres-env
+  POSTGRES_USER: krust
+  POSTGRES_PASSWORD: krust-dev
+  POSTGRES_DB: krust
+
+x-postgres-health: &postgres-health
+  # TCP, so the check fails while the seed runs on the socket-only init server.
+  test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "krust", "-d", "krust"]
+  interval: 5s
+  timeout: 5s
+  retries: 60
+
+services:
+  postgres:
+    image: docker.io/library/postgres:17
+    environment: *postgres-env
+    ports: ["127.0.0.1:15432:5432"]
+    volumes:
+      - ./seed/postgres:/docker-entrypoint-initdb.d:ro
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck: *postgres-health
+
+  mariadb:
+    image: docker.io/library/mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: krust-dev-root
+      MARIADB_USER: krust
+      MARIADB_PASSWORD: krust-dev
+      MARIADB_DATABASE: krust
+    ports: ["127.0.0.1:13306:3306"]
+    volumes:
+      - ./seed/mariadb:/docker-entrypoint-initdb.d:ro
+      - mariadb-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  redis:
+    image: docker.io/library/redis:7-alpine
+    command: ["redis-server", "--requirepass", "krust-dev"]
+    ports: ["127.0.0.1:16379:6379"]
+
+  # MinIO no longer publishes images on Docker Hub or Quay; Chainguard builds
+  # current releases.
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: krust
+      MINIO_ROOT_PASSWORD: krust-dev
+    ports: ["127.0.0.1:19000:9000", "127.0.0.1:19001:9001"]
+    volumes:
+      - minio-data:/data
+
+  bastion:
+    build: ./bastion
+    image: localhost/krust-dev-bastion
+    ports: ["127.0.0.1:12222:22"]
+    networks: [default, private]
+
+  pg_private:
+    image: docker.io/library/postgres:17
+    environment: *postgres-env
+    volumes:
+      - ./seed/postgres/01_type_matrix.sql:/docker-entrypoint-initdb.d/01_type_matrix.sql:ro
+      - pg-private-data:/var/lib/postgresql/data
+    healthcheck: *postgres-health
+    networks: [private]
+
+networks:
+  private:
+    internal: true
+
+volumes:
+  postgres-data:
+  mariadb-data:
+  minio-data:
+  pg-private-data:

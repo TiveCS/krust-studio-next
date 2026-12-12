@@ -1,0 +1,91 @@
+-- One column per common MariaDB type. Row 1 holds ordinary values, row 2
+-- holds edge values, row 3 is NULL in every column but the key.
+-- TIMESTAMP converts to and from the session time zone; DATETIME does not.
+SET NAMES utf8mb4;
+SET time_zone = '+00:00';
+
+CREATE TABLE type_matrix (
+    id              INT PRIMARY KEY,
+    c_bool          BOOLEAN,
+    c_tinyint       TINYINT,
+    c_smallint      SMALLINT,
+    c_int           INT,
+    c_bigint        BIGINT,
+    c_bigint_u      BIGINT UNSIGNED,
+    c_decimal       DECIMAL(38, 10),
+    c_float         FLOAT,
+    c_double        DOUBLE,
+    c_varchar       VARCHAR(64),
+    c_char          CHAR(8),
+    c_text          TEXT,
+    c_date          DATE,
+    c_time          TIME(6),
+    c_datetime      DATETIME(6),
+    c_timestamp     TIMESTAMP(6) NULL,
+    c_year          YEAR,
+    c_json          JSON,
+    c_blob          BLOB,
+    c_varbinary     VARBINARY(16),
+    c_enum          ENUM('new', 'paid', 'shipped'),
+    c_set           SET('red', 'green', 'blue'),
+    c_uuid          UUID,
+    c_inet6         INET6
+) CHARACTER SET utf8mb4;
+
+INSERT INTO type_matrix VALUES (
+    1,
+    TRUE,
+    12,
+    1234,
+    42,
+    1234567890123,
+    1234567890123,
+    '12345.6789000000',
+    3.25,
+    2.718281828459045,
+    'varchar value',
+    'char',
+    'plain text',
+    '2026-12-12',
+    '08:30:00',
+    '2026-12-12 08:30:00',
+    '2026-12-12 01:30:00',
+    2026,
+    '{"name": "krust", "tags": ["a", "b"]}',
+    X'DEADBEEF',
+    X'0102',
+    'paid',
+    'red,blue',
+    'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11',
+    '192.168.1.10'
+), (
+    2,
+    FALSE,
+    -128,
+    -32768,
+    2147483647,
+    9223372036854775807,
+    18446744073709551615,
+    '9999999999999999999999999999.9999999999',
+    -1.5e-30,
+    1.7976931348623157e308,
+    '',
+    'x',
+    'NULL',
+    '1000-01-01',
+    '-838:59:59.000000',
+    '9999-12-31 23:59:59.999999',
+    '2038-01-19 03:14:07.999999',
+    1901,
+    '{"emoji": "🦀", "quote": "a \\"b\\" c", "nested": {"n": null}}',
+    X'00FF00',
+    X'',
+    'new',
+    '',
+    '00000000-0000-0000-0000-000000000000',
+    '2001:db8::1'
+), (
+    3,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+);

@@ -238,13 +238,30 @@ S0 findings, 2026-12-12 (Windows 11, Postgres 17 in Podman on port 55432):
 
 ### P0: project skeleton and test stores
 
-- [ ] Depends on: `S0`.
-- [ ] Files: `Cargo.toml` (workspace), `core/`, `app/`, `dev/compose.yaml`, `dev/seed/`, `.github/workflows/ci.yml`.
-- [ ] Change: a GPUI app that opens a window with the gpui-kit theme and shows the version from `core`. The compose file starts Postgres 17, MariaDB 11, Redis 7, MinIO, an SSH bastion, and `pg_private` on a network that only the bastion can reach. Seed files create `type_matrix` (one column per common type, including `NULL`, max `bigint`, `numeric(38,10)`, `bytea` or `blob`, `json`, arrays on Postgres, time zones) and `big_table` (1,000,000 rows).
-- [ ] Result: `cargo run -p app` shows the window. `podman compose -f dev/compose.yaml up` starts every store with seed data.
-- [ ] Unit: `cargo test` and `cargo clippy` pass in CI on Windows and Linux.
-- [ ] Live: a `gpui_kit::test` window test renders the main view and reads the version text.
-- [ ] Perf: record the release binary size, cold start time, and idle memory. These numbers are the baseline for later PRs.
+- [x] Depends on: `S0`.
+- [x] Files: `Cargo.toml` (workspace), `rust-toolchain.toml`, `core/`, `app/`, `dev/compose.yaml`, `dev/bastion/`, `dev/seed/`, `dev/check.sh`, `dev/perf.ps1`, `.github/workflows/ci.yml`.
+- [x] Change: a GPUI app that opens a window with the gpui-kit theme and shows the version from `core`. The compose file starts Postgres 17, MariaDB 11, Redis 7, MinIO, an SSH bastion, and `pg_private` on a network that only the bastion can reach. Seed files create `type_matrix` (one column per common type, including `NULL`, max `bigint`, `numeric(38,10)`, `bytea` or `blob`, `json`, arrays on Postgres, time zones) and `big_table` (1,000,000 rows).
+- [x] Result: `cargo run -p app` shows the window. `podman compose -f dev/compose.yaml up` starts every store with seed data.
+- [ ] Unit: `cargo test` and `cargo clippy` pass in CI on Windows and Linux. Not yet seen in CI: both pass locally on Windows, and the workflow has not run.
+- [x] Live: a `gpui_kit::test` window test renders the main view and reads the version text.
+- [x] Perf: record the release binary size, cold start time, and idle memory. These numbers are the baseline for later PRs.
+
+P0 findings, 2026-12-12 (Windows 11, 12 logical cores, Podman 5.8.2 machine with 2 GB):
+
+- Crates: the `core/` package is named `krust-core`, because a package named `core` collides with Rust's built-in `core` crate. The `app/` package builds the binary `krust`. The root workspace excludes `spikes/`.
+- Window test: `app/tests/main_window.rs` opens the window through `app::open_main_window`, the function `main` calls. It reads painted text with `gpui_kit::base::test_support::texts`, which is `#[doc(hidden)]`. Text shows up there only when a component such as `Label` paints it; a plain string child does not. When the view stops showing the version, the test fails. GPUI's test window does not record the title from `WindowOptions`, so the title is checked by launching the real app.
+- Lockfile: `Cargo.lock` started from the `S0` lock, so the GPUI crate family keeps the versions that `S0` proved. The `test-support` feature adds `proptest` 1.12. A stale local index cache hid that version until the cache file was deleted.
+- Compose: `podman compose` runs the `docker-compose` 5.1.3 found on `PATH` as its provider. No fallback script is needed. Windows paths in bind mounts work. A fresh `up -d --build --wait` seeds everything in about 22 s. `dev/check.sh` checks every store: 14 checks, all pass.
+- Ports: Postgres 15432, MariaDB 13306, Redis 16379, MinIO 19000 (console 19001), bastion 12222, all on 127.0.0.1. The first choice, 53306, was inside a Windows excluded port range. Hyper-V reserves random ranges above 49152, so the stack stays below it.
+- Logins (local dev values): Postgres and `pg_private` `krust` / `krust-dev`, database `krust`. MariaDB `krust` / `krust-dev`, database `krust`, root password `krust-dev-root`. Redis password `krust-dev`. MinIO `krust` / `krust-dev`. Bastion `krust` / `krust-dev`.
+- MinIO: Docker Hub and Quay no longer serve MinIO images, so compose uses `cgr.dev/chainguard/minio:latest` (MinIO RELEASE.2026-12-10).
+- Bastion: an Alpine image built from `dev/bastion/Dockerfile`, with password login and TCP forwarding on. A one-off test forwarded a local port through the bastion to `pg_private:5432` with a temporary key, and Postgres answered. A container on the public network cannot reach `pg_private`.
+- Seeds: `type_matrix` has three rows: ordinary values, edge values, and all `NULL`. Both `big_table` seeds hold the same deterministic rows. Postgres prints some seed literals in another form: `'-3 years 2 mons'` reads back as `-2 years -10 mons`, and `char(8)` pads with spaces. The `P1` conformance suite must expect the server's text, not the literal.
+- Build: cold debug build 6 min 18 s, cold release build 8 min 38 s, incremental build 11–13 s. The `test-support` feature builds the GPUI crates a second time, about 2 min 15 s cold.
+- Binary size: release `krust.exe` 20.5 MB (21,504,512 bytes, not stripped), debug 58.1 MB.
+- Time to window (release): from `Start-Process` to a visible window titled `krust`, median 758 ms over 11 runs, range 689–999 ms. The first launch of a newly built binary took 1,784 ms. `dev/perf.ps1` reruns the measurement. Not profiled, so the limiter is unknown. One debug run took 906 ms, which suggests the time goes to OS and GPU setup, not to krust code (a guess).
+- Idle memory (release, 5 s after the window appears): working set median 51.2 MB (40.9–51.5), private 26.2 MB (26.0–26.3), over the same 11 runs. The first launch of a newly built binary used 85.1 MB working set and 43.7 MB private.
+- Every run exited cleanly when its window closed. Other apps held the CPU at about 40–50 % during the runs.
 
 ### P1: core types and Postgres driver
 
@@ -364,4 +381,4 @@ S0 findings, 2026-12-12 (Windows 11, Postgres 17 in Podman on port 55432):
 - GPUI fit. `S0` runs first and names the fallback.
 - The text cell method in `P1` has not run yet. `P1` starts with that check and names the fallback.
 - The perf limits in `P4` are targets, not measurements. `P0` measures the baseline first.
-- `podman compose` needs `podman-compose` or `docker-compose` on this machine. `P0` checks it.
+- CI has not run yet. The Linux job installs the packages from gpui-kit's own CI script, and nobody has checked that list against this workspace.
