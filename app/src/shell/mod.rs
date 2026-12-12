@@ -1,0 +1,776 @@
+//! The main window: a rail with one button per connection, the object tree
+//! of the active connection, a tab strip, and a status bar. See "Shell" in
+//! the UI spec. Splits, pop-out windows and the activity tray come in `P3c`.
+
+mod columns_tab;
+pub mod tabs;
+pub mod tree;
+
+use std::collections::HashMap;
+
+use gpui_kit::component::{
+    Disableable as _, Sizable as _, TitleBar,
+    button::{Button, ButtonVariants as _},
+    h_flex, h_resizable,
+    label::Label,
+    resizable_panel, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use krust_core::model::{Connection, ConnectionConfig, ConnectionId};
+
+use self::{
+    tabs::{Tab, TabTarget, tab_body},
+    tree::{ObjectTree, TreeEvent},
+};
+use crate::{
+    AppState,
+    connections::{ConnectionDialog, DialogEvent, open_connection_dialog},
+    sessions::{SessionEvent, SessionState},
+    theme::{Palette, connection_color, lucide},
+};
+
+pub struct Shell {
+    state: AppState,
+    /// The connection whose tree the sidebar shows.
+    active: Option<ConnectionId>,
+    trees: HashMap<ConnectionId, Entity<ObjectTree>>,
+    tabs: Vec<Tab>,
+    active_tab: Option<usize>,
+    /// The last connection dialog opened. Holding it keeps the view alive
+    /// after it closes, so its Saved or Deleted event still arrives.
+    dialog: Option<(Entity<ConnectionDialog>, Subscription)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Shell {
+    pub fn new(state: AppState, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.observe(&state.connections, |this, connections, cx| {
+                // Keep the active connection when it still exists.
+                let list = connections.read(cx).list();
+                if !this
+                    .active
+                    .as_ref()
+                    .is_some_and(|id| list.iter().any(|c| &c.id == id))
+                {
+                    this.active = list.first().map(|c| c.id.clone());
+                }
+                cx.notify();
+            }),
+            cx.observe(&state.sessions, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&state.sessions, window, Self::on_session_event),
+        ];
+        let active = state
+            .connections
+            .read(cx)
+            .list()
+            .first()
+            .map(|connection| connection.id.clone());
+        Self {
+            state,
+            active,
+            trees: HashMap::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+            dialog: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn on_session_event(
+        &mut self,
+        sessions: &Entity<crate::sessions::Sessions>,
+        event: &SessionEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SessionEvent::Opened(id) => {
+                let Some(driver) = sessions.read(cx).sql(id) else {
+                    return;
+                };
+                let tree = cx.new(|cx| ObjectTree::new(driver, window, cx));
+                let connection = id.clone();
+                cx.subscribe_in(
+                    &tree,
+                    window,
+                    move |this, _, event, window, cx| match event {
+                        TreeEvent::OpenTable(table) => this.open_tab(
+                            TabTarget::Table {
+                                connection: connection.clone(),
+                                table: table.clone(),
+                            },
+                            window,
+                            cx,
+                        ),
+                    },
+                )
+                .detach();
+                self.trees.insert(id.clone(), tree);
+            }
+            SessionEvent::Closed(id) => {
+                self.trees.remove(id);
+                self.close_tabs_of(id);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Makes `id` the active connection and connects it unless it is open
+    /// or connecting.
+    pub fn activate(&mut self, id: ConnectionId, cx: &mut Context<Self>) {
+        self.active = Some(id.clone());
+        self.connect(&id, cx);
+        cx.notify();
+    }
+
+    fn connect(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+        let connections = self.state.connections.read(cx);
+        let Some(connection) = connections.get(id).cloned() else {
+            return;
+        };
+        let password = connections.password(id);
+        self.state
+            .sessions
+            .update(cx, |sessions, cx| match password {
+                Ok(password) => sessions.connect(&connection, password, cx),
+                Err(error) => sessions.fail(connection.id.clone(), error.to_string(), cx),
+            });
+    }
+
+    fn disconnect(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+        self.state
+            .sessions
+            .update(cx, |sessions, cx| sessions.close(id, cx));
+    }
+
+    pub fn open_dialog(
+        &mut self,
+        editing: Option<ConnectionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.connections.read(cx).load_error().is_some() {
+            return;
+        }
+        let dialog = open_connection_dialog(self.state.clone(), editing, window, cx);
+        let events = cx.subscribe(&dialog, |this, _, event, cx| match event {
+            DialogEvent::Saved(id) => {
+                let id = id.clone();
+                // A saved change takes effect on the next connect.
+                this.disconnect(&id, cx);
+                this.activate(id, cx);
+            }
+            DialogEvent::Deleted(id) => {
+                this.trees.remove(id);
+                this.close_tabs_of(id);
+                cx.notify();
+            }
+        });
+        self.dialog = Some((dialog, events));
+    }
+
+    fn open_tab(&mut self, target: TabTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.target == target) {
+            self.active_tab = Some(index);
+        } else {
+            let Some(driver) = self.state.sessions.read(cx).sql(target.connection()) else {
+                return;
+            };
+            let body = tab_body(&target, driver, window, cx);
+            self.tabs.push(Tab { target, body });
+            self.active_tab = Some(self.tabs.len() - 1);
+        }
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        self.active_tab = match self.active_tab {
+            _ if self.tabs.is_empty() => None,
+            Some(active) if active > index => Some(active - 1),
+            Some(active) => Some(active.min(self.tabs.len() - 1)),
+            None => None,
+        };
+        cx.notify();
+    }
+
+    fn close_tabs_of(&mut self, id: &ConnectionId) {
+        let active = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.target.clone());
+        self.tabs.retain(|tab| tab.target.connection() != id);
+        self.active_tab = active
+            .and_then(|target| self.tabs.iter().position(|tab| tab.target == target))
+            .or((!self.tabs.is_empty()).then_some(0));
+    }
+
+    fn active_connection<'a>(&self, cx: &'a App) -> Option<&'a Connection> {
+        self.state.connections.read(cx).get(self.active.as_ref()?)
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        v_flex()
+            .id("shell")
+            .size_full()
+            .bg(palette.background)
+            .text_color(palette.text)
+            .text_size(px(13.))
+            .child(self.render_title_bar(&palette, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .child(self.render_rail(&palette, cx))
+                    .child(
+                        h_resizable("shell-split")
+                            .child(
+                                resizable_panel()
+                                    .size(px(264.))
+                                    .size_range(px(180.)..px(480.))
+                                    .child(self.render_sidebar(&palette, cx)),
+                            )
+                            .child(resizable_panel().child(self.render_main(&palette, cx))),
+                    ),
+            )
+            .child(self.render_status_bar(&palette, cx))
+    }
+}
+
+impl Shell {
+    fn render_title_bar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut crumbs: Vec<SharedString> = Vec::new();
+        if let Some(connection) = self.active_connection(cx) {
+            crumbs.push(connection.name.clone().into());
+            if let ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) =
+                &connection.config
+                && let Some(database) = &sql.database
+            {
+                crumbs.push(database.clone().into());
+            }
+            if let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index))
+                && tab.target.connection() == &connection.id
+            {
+                crumbs.push(tab.target.path());
+            }
+        }
+        TitleBar::new().child(
+            h_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("krust"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.muted)
+                        .child(crumbs.join("  /  ")),
+                ),
+        )
+    }
+
+    fn render_rail(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let connections = self.state.connections.read(cx).list();
+        let sessions = self.state.sessions.read(cx);
+        v_flex()
+            .id("rail")
+            .w(px(48.))
+            .h_full()
+            .flex_none()
+            .py_2()
+            .gap(px(6.))
+            .items_center()
+            .bg(palette.panel)
+            .border_r_1()
+            .border_color(palette.border)
+            .children(connections.iter().map(|connection| {
+                let active = self.active.as_ref() == Some(&connection.id);
+                let dot = match sessions.state(&connection.id) {
+                    Some(SessionState::Open(_)) => Some(palette.success),
+                    Some(SessionState::Connecting { .. }) => Some(palette.warning),
+                    Some(SessionState::Failed(_)) => Some(palette.danger),
+                    None => None,
+                };
+                let tooltip: SharedString = if connection.production {
+                    format!("{} · Production", connection.name).into()
+                } else {
+                    connection.name.clone().into()
+                };
+                let id = connection.id.clone();
+                div()
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .when(active, |slot| {
+                        slot.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(8.))
+                                .w(px(2.))
+                                .h(px(16.))
+                                .bg(palette.accent),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "rail:{}",
+                                connection.id.as_str()
+                            )))
+                            .test_support()
+                            // One connection is active at a time, like a tab list.
+                            .role(Role::Tab)
+                            .aria_label(connection.name.clone())
+                            .aria_selected(active)
+                            .relative()
+                            .size(px(32.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if connection.production {
+                                palette.danger.opacity(0.7)
+                            } else {
+                                transparent_black()
+                            })
+                            .when(active, |button| button.bg(palette.elevated))
+                            .hover(|button| button.bg(palette.elevated))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tooltip.clone())
+                                    .build(window, cx)
+                            })
+                            .child(
+                                lucide(&connection.icon)
+                                    .size(px(16.))
+                                    .text_color(connection_color(connection.color)),
+                            )
+                            .when_some(dot, |button, color| {
+                                button.child(
+                                    div()
+                                        .absolute()
+                                        .right(px(2.))
+                                        .bottom(px(2.))
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(palette.panel)
+                                        .bg(color),
+                                )
+                            })
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.activate(id.clone(), cx)),
+                            ),
+                    )
+            }))
+            .when(!connections.is_empty(), |rail| {
+                rail.child(div().w(px(20.)).h(px(1.)).my_1().bg(palette.border))
+            })
+            .child(
+                Button::new("add-connection")
+                    .ghost()
+                    .icon(lucide("plus"))
+                    .tooltip("New connection")
+                    .accessibility_label("New connection")
+                    .disabled(self.state.connections.read(cx).load_error().is_some())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_dialog(None, window, cx)),
+                    ),
+            )
+    }
+
+    fn render_sidebar(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let base = v_flex()
+            .id("sidebar")
+            .size_full()
+            .bg(palette.panel)
+            .border_r_1()
+            .border_color(palette.border);
+
+        if let Some(error) = self.state.connections.read(cx).load_error() {
+            return base
+                .p_3()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(palette.danger)
+                        .child(Label::new("krust could not read your saved connections")),
+                )
+                .child(
+                    div()
+                        .id("store-error")
+                        .test_support()
+                        .aria_label(error.to_string())
+                        .text_size(px(12.))
+                        .text_color(palette.muted)
+                        .child(error.to_string()),
+                )
+                .child(
+                    div().text_size(px(12.)).text_color(palette.muted).child(
+                        "Fix or move the file, then restart krust. krust does not change it.",
+                    ),
+                )
+                .into_any_element();
+        }
+
+        let Some(connection) = self.active_connection(cx).cloned() else {
+            return base
+                .p_4()
+                .gap_3()
+                .items_center()
+                .justify_center()
+                .child(div().text_color(palette.muted).child("No connections yet"))
+                .child(
+                    Button::new("sidebar-add")
+                        .label("Add a connection")
+                        .small()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_dialog(None, window, cx)),
+                        ),
+                )
+                .into_any_element();
+        };
+
+        let id = connection.id.clone();
+        let state = self.state.sessions.read(cx).state(&id);
+        let open = matches!(state, Some(SessionState::Open(_)));
+        let database = match &connection.config {
+            ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) => {
+                sql.database.clone().unwrap_or_default()
+            }
+            ConnectionConfig::Redis(redis) => format!("db {}", redis.database),
+            ConnectionConfig::S3(s3) => s3.bucket.clone().unwrap_or_default(),
+        };
+        let header = h_flex()
+            .h(px(36.))
+            .pl_3()
+            .pr_1()
+            .gap_2()
+            .child(
+                Label::new(connection.name.clone())
+                    .text_size(px(13.))
+                    .truncate(),
+            )
+            .when(connection.production, |header| {
+                header.child(production_tag(palette))
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(palette.muted)
+                    .child(database),
+            )
+            .when(open, |header| {
+                let tree = self.trees.get(&id).cloned();
+                header.child(
+                    Button::new("refresh-tree")
+                        .ghost()
+                        .xsmall()
+                        .icon(lucide("refresh-cw"))
+                        .tooltip("Reload schemas")
+                        .accessibility_label("Reload schemas")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(tree) = &tree {
+                                tree.update(cx, |tree, cx| tree.reload(cx));
+                            }
+                        })),
+                )
+            })
+            .child({
+                let id = id.clone();
+                Button::new("edit-connection")
+                    .ghost()
+                    .xsmall()
+                    .icon(lucide("pencil"))
+                    .tooltip("Edit connection")
+                    .accessibility_label("Edit connection")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_dialog(Some(id.clone()), window, cx)
+                    }))
+            })
+            .when(open, |header| {
+                let id = id.clone();
+                header.child(
+                    Button::new("disconnect")
+                        .ghost()
+                        .xsmall()
+                        .icon(lucide("unplug"))
+                        .tooltip("Disconnect")
+                        .accessibility_label("Disconnect")
+                        .on_click(cx.listener(move |this, _, _, cx| this.disconnect(&id, cx))),
+                )
+            });
+
+        let body =
+            match state {
+                Some(SessionState::Open(_)) => match self.trees.get(&id) {
+                    Some(tree) => div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(tree.clone())
+                        .into_any_element(),
+                    None => div().into_any_element(),
+                },
+                Some(SessionState::Connecting { .. }) => {
+                    sidebar_note("Connecting…", palette.muted).into_any_element()
+                }
+                Some(SessionState::Failed(error)) => {
+                    v_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("connect-error")
+                                .test_support()
+                                .aria_label(SharedString::from(error.clone()))
+                                .text_size(px(12.))
+                                .text_color(palette.danger)
+                                .child(error.clone()),
+                        )
+                        .child(Button::new("retry").label("Try again").small().on_click(
+                            cx.listener(move |this, _, _, cx| this.activate(id.clone(), cx)),
+                        ))
+                        .into_any_element()
+                }
+                None => {
+                    v_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.muted)
+                                .child("Not connected"),
+                        )
+                        .child(Button::new("connect").label("Connect").small().on_click(
+                            cx.listener(move |this, _, _, cx| this.activate(id.clone(), cx)),
+                        ))
+                        .into_any_element()
+                }
+            };
+        base.child(header).child(body).into_any_element()
+    }
+
+    fn render_main(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if self.tabs.is_empty() {
+            let empty = self.state.connections.read(cx).list().is_empty();
+            return v_flex()
+                .id("welcome")
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .bg(palette.background)
+                .when(empty, |welcome| {
+                    welcome
+                        .child(
+                            Label::new("krust")
+                                .text_2xl()
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            Label::new(format!("v{}", krust_core::VERSION))
+                                .text_sm()
+                                .text_color(palette.muted),
+                        )
+                        .child(
+                            div().pt_3().child(
+                                Button::new("welcome-add")
+                                    .label("Add a connection")
+                                    .primary()
+                                    .small()
+                                    .disabled(
+                                        self.state.connections.read(cx).load_error().is_some(),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_dialog(None, window, cx)
+                                    })),
+                            ),
+                        )
+                })
+                .when(!empty, |welcome| {
+                    welcome.child(
+                        div()
+                            .text_color(palette.muted)
+                            .child("Open a table from the tree."),
+                    )
+                })
+                .into_any_element();
+        }
+        let active = self.active_tab.unwrap_or(0);
+        let connections = self.state.connections.read(cx);
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .id("tab-strip")
+                    .h(px(34.))
+                    .flex_none()
+                    .bg(palette.panel)
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .overflow_x_scroll()
+                    .children(self.tabs.iter().enumerate().map(|(index, tab)| {
+                        let selected = index == active;
+                        let color = connections
+                            .get(tab.target.connection())
+                            .map_or(palette.muted, |c| connection_color(c.color));
+                        h_flex()
+                            .id(SharedString::from(format!("tab:{}", tab.target.path())))
+                            .test_support()
+                            .role(Role::Tab)
+                            .aria_label(tab.target.title())
+                            .aria_selected(selected)
+                            .h_full()
+                            .pl_3()
+                            .pr_1()
+                            .gap_2()
+                            .flex_none()
+                            .cursor_pointer()
+                            .border_r_1()
+                            .border_color(palette.border)
+                            .text_size(px(12.))
+                            .relative()
+                            .when(selected, |tab| {
+                                tab.bg(palette.background).text_color(palette.text).child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(px(2.))
+                                        .bg(palette.accent),
+                                )
+                            })
+                            .when(!selected, |tab| tab.text_color(palette.muted))
+                            .child(
+                                lucide(tab.target.icon())
+                                    .size(px(13.))
+                                    .text_color(if selected { color } else { palette.muted }),
+                            )
+                            .child(tab.target.title())
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "tab-close:{}",
+                                    tab.target.path()
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .icon(lucide("x"))
+                                .tooltip("Close")
+                                .accessibility_label("Close tab")
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.close_tab(index, cx)
+                                    },
+                                )),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.active_tab = Some(index);
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.tabs[active].body.clone()),
+            )
+            .into_any_element()
+    }
+
+    fn render_status_bar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (dot, text, production): (Hsla, SharedString, bool) = match self.active_connection(cx) {
+            None => (palette.muted, "No connection".into(), false),
+            Some(connection) => {
+                let route = if connection.config.ssh().is_some() {
+                    "via SSH"
+                } else {
+                    "direct"
+                };
+                let (dot, text) = match self.state.sessions.read(cx).state(&connection.id) {
+                    Some(SessionState::Open(connected)) => (
+                        palette.success,
+                        format!("{}  ·  {}  ·  {route}", connected.server, connection.name),
+                    ),
+                    Some(SessionState::Connecting { .. }) => (
+                        palette.warning,
+                        format!("Connecting to {}…", connection.name),
+                    ),
+                    Some(SessionState::Failed(_)) => (
+                        palette.danger,
+                        format!("{}  ·  connection failed", connection.name),
+                    ),
+                    None => (
+                        palette.muted,
+                        format!("{}  ·  not connected", connection.name),
+                    ),
+                };
+                (dot, text.into(), connection.production)
+            }
+        };
+        h_flex()
+            .id("status-bar")
+            .h(px(24.))
+            .flex_none()
+            .px_3()
+            .gap_2()
+            .bg(palette.panel)
+            .border_t_1()
+            .border_color(palette.border)
+            .text_size(px(11.))
+            .text_color(palette.muted)
+            .child(div().size(px(6.)).rounded_full().bg(dot))
+            .child(
+                div()
+                    .id("status-connection")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .child(Label::new(text)),
+            )
+            .when(production, |bar| bar.child(production_tag(palette)))
+            .child(div().flex_1())
+            .child(Label::new(format!("krust v{}", krust_core::VERSION)))
+    }
+}
+
+fn production_tag(palette: &Palette) -> impl IntoElement {
+    div()
+        .px_1()
+        .rounded(px(3.))
+        .bg(palette.danger.opacity(0.16))
+        .text_size(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.danger)
+        .child("Production")
+}
+
+fn sidebar_note(text: &'static str, color: Hsla) -> impl IntoElement {
+    div()
+        .px_3()
+        .py_2()
+        .text_size(px(12.))
+        .text_color(color)
+        .child(text)
+}

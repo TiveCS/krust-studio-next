@@ -290,6 +290,8 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "krust-core",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,49 +1,57 @@
 //! The krust desktop app: GPUI views over `krust_core`.
 
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, label::Label, v_flex};
-use gpui_kit::*;
+pub mod connections;
+pub mod sessions;
+pub mod shell;
+mod theme;
 
-/// Initializes gpui-kit with the dark theme. krust has no light mode.
+use gpui_kit::component::TitleBar;
+use gpui_kit::*;
+use krust_core::connections::{ConnectionStore, StoreError};
+
+use crate::{connections::Connections, sessions::Sessions, shell::Shell};
+
+/// Initializes gpui-kit with the Krust dark theme. krust has no light mode.
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
-    Theme::change(ThemeMode::Dark, None, cx);
+    theme::install(cx);
+}
+
+/// State that every window shares: the saved connections and the open
+/// sessions.
+#[derive(Clone)]
+pub struct AppState {
+    pub connections: Entity<Connections>,
+    pub sessions: Entity<Sessions>,
+}
+
+impl AppState {
+    /// `store` is the opened connection store, or the error that kept it from
+    /// opening. The app opens either way and shows the error.
+    pub fn new(store: Result<ConnectionStore, StoreError>, cx: &mut App) -> Self {
+        Self {
+            connections: cx.new(|_| Connections::new(store)),
+            sessions: cx.new(|_| Sessions::default()),
+        }
+    }
 }
 
 /// Opens the main window. The task resolves once the window is open.
-pub fn open_main_window(cx: &mut App) -> Task<Result<(AnyWindowHandle, Entity<MainView>)>> {
+pub fn open_main_window(
+    state: AppState,
+    cx: &mut App,
+) -> Task<Result<(AnyWindowHandle, Entity<Shell>)>> {
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
             title: Some("krust".into()),
-            ..Default::default()
+            ..TitleBar::title_bar_options()
         }),
-        ..Default::default()
+        window_min_size: Some(size(px(960.), px(600.))),
+        ..TitleBar::window_options()
     };
-    gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| MainView))
-}
-
-pub struct MainView;
-
-impl Render for MainView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_1()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(
-                Label::new("krust")
-                    .text_2xl()
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                Label::new(format!("v{}", krust_core::VERSION))
-                    .text_sm()
-                    .text_color(theme.muted_foreground),
-            )
-    }
+    gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| Shell::new(state, window, cx))
+    })
 }
