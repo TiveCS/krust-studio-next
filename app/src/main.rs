@@ -1,3 +1,6 @@
+// A release build on Windows opens no console window next to the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use gpui_kit::TaskExt as _;
 use krust_core::connections::ConnectionStore;
 
