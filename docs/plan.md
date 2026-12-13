@@ -188,16 +188,15 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. Nothing is merged or pushed.
+MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. Nothing is merged or pushed.
 
 - End to end, the operator can:
-  - Create, edit, test and delete Postgres connections, with the password in the OS keychain, and flag one as Production.
+  - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
   - Connect, browse schemas and tables, and open a table in a tab.
   - Scroll a million rows, sort, filter per column type, search text columns, and count rows.
   - Edit cells (`NULL` apart from empty text), add rows with defaults, and mark rows for delete.
   - Review the changes and their SQL, then apply them in one transaction. A Production delete needs its tick first. A failure rolls back and keeps the edits.
 - Deferred:
-  - `P2` MariaDB.
   - `P3b` SSH tunnels.
   - `P3c` splits, pop-out windows and the activity tray.
   - `P5` SQL editor.
@@ -210,7 +209,8 @@ MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - CI first ran on PR #1 (2026-12-13): clippy and tests pass on `ubuntu-latest` and `windows-latest`, including the live Postgres suite on Linux.
   - Only Windows has run. The macOS and Linux keychains are untested (`P3`).
   - No TLS mode checks the server certificate. `verify-full` is not built (`P1`).
-  - Page reads fail the 150 ms target deep in a sort on a column without an index, and for quick search on `big_table`. Keyset reads and search indexes are left for later (`P4`).
+  - Page reads fail the 150 ms target deep in a sort on a column without an index, and for quick search on `big_table`. Keyset reads and search indexes are left for later (`P4`). On MariaDB they also fail in key order past about row 350,000; a deferred join is left for later (`P2`).
+  - The live MariaDB suite has not run in CI yet (`P2`). MySQL 8 has not run at all.
   - Memory grows slowly past the page cache on long scrolls. Not investigated (`P4`).
   - Column widths last only as long as the tab (`P4`).
   - Windows UI Automation sometimes finds no accessibility tree on a fresh window. Once, the window shrank to its size before DPI scaling (`P4`).
@@ -321,12 +321,35 @@ P1 findings, 2026-12-12 (Windows 11, 12 logical cores, Postgres 17.12 in Podman,
 
 ### P2: MariaDB driver
 
-- [ ] Depends on: `P1`.
-- [ ] Files: `core/src/sql/mariadb/`, `core/tests/sql_conformance.rs` (adds the MariaDB case).
-- [ ] Change: a `SqlDriver` for MariaDB. The conformance suite runs one set of tests against both drivers.
-- [ ] Result: the shared suite passes on both databases.
-- [ ] Unit and live: the conformance suite against the compose MariaDB.
-- [ ] Perf: the same first-page metric as `P1`.
+- [x] Depends on: `P1`.
+- [x] Files: `core/src/sql/mariadb/`, `core/tests/sql_conformance.rs` (adds the MariaDB case). Also `core/src/sql/dialect.rs` (the MariaDB select list and `LIKE`), `core/src/connections/session.rs` (MariaDB sessions), `app/src/connections/dialog.rs`, `app/src/shell/` (the tree opens the connection's database), `app/src/table_browser/grid.rs`, the window tests with their store-aware helpers in `app/tests/common/mod.rs`, and `.github/workflows/ci.yml` (the compose MariaDB in the live job).
+- [x] Change: a `SqlDriver` for MariaDB. The conformance suite runs one set of tests against both drivers.
+- [x] Result: the shared suite passes on both databases.
+- [ ] Unit and live: the conformance suite against the compose MariaDB. Passes locally with `KRUST_LIVE=1`; CI now starts the compose MariaDB, and that job has not run yet.
+- [x] Perf: the same first-page metric as `P1`.
+
+P2 findings, 2026-12-13 (Windows 11, 12 logical cores, MariaDB 11.8.10 and Postgres 17.12 in Podman):
+
+- Text cells: `execute` runs the statement through the text protocol (`query_iter`), so every value arrives as the server's own text. `browse` binds parameters, which needs the binary protocol, so it selects each column as `CAST(col AS CHAR)` and gets text there too. A `BINARY`, `VARBINARY` or `BLOB` column is selected raw and becomes `Cell::Bytes`. The cast has no alias, so `ORDER BY` still sorts by the column. All 75 `type_matrix` cells read back as the `mariadb` client prints them, with `time_zone` set to UTC, and the suite checks that both paths return the same cells. Rejected: decoding binary values in Rust, because `FLOAT` text and the fraction digits of `TIME` and `DATETIME` would have to copy the server's own formatting; and SQL-level `PREPARE` with user variables, which costs extra round trips. A `browse` without parameters goes through the text protocol in one round trip.
+- Warnings: MariaDB answers a bad value such as `c_int = 'abc'` with warning 1292 ("Truncated incorrect DECIMAL value") and runs on. `browse`, `count` and `estimate` with parameters, and each `apply` statement, read the statement's warning count and fail on the first warning or error from `SHOW WARNINGS`; notes pass. The failed `apply` rolls back. One gap: `id = 'abc'` on a primary key gives no warning at all ("Impossible WHERE noticed after reading const tables"), only no rows. 11.8 compares an integer column with a string parameter as `DECIMAL`, so `c_bigint = 9223372036854775806` finds no row. MySQL 8 may compare such values as doubles; not tested.
+- `EXPLAIN` plans `c_int = 'abc'` without a warning, so the estimate came back while the page read failed. The release app then showed "Rows 1–3 of about 3" with three loading rows under the error. The grid now drops an estimate when a read fails, on both stores.
+- Errors: `ServerError.code` holds the MariaDB error number (`1062`, `1054`, `1045`, `1292`), not the SQLSTATE. MariaDB sends no error position.
+- `LIKE`: the filter compiles to `CAST(col AS CHAR) LIKE ?`. The connection collation `utf8mb4_uca1400_ai_ci` ignores case, but `JSON` columns are `utf8mb4_bin`, where a plain `LIKE` is case-sensitive; the cast puts them in the connection collation.
+- Cancel: `KILL QUERY <id>` on a second connection, opened with the session's options and closed after. The killed statement returns error 1317, which becomes `SqlError::Canceled`. A `SELECT SLEEP(30)` ends within 2 seconds.
+- Connection: `mysql_async` 0.37 with rustls and the ring provider, and pure-Rust compression, so no CMake or NASM. `Disable`, `Prefer` and `Require` behave as on Postgres; `Prefer` falls back to plain when the server offers no TLS. No mode checks the server certificate. The dev MariaDB has TLS on with its generated certificate, and the suite checks `Ssl_cipher` for each mode. `CLIENT_FOUND_ROWS` is set, so an `UPDATE` that sets a value it already had counts the row, as Postgres does.
+- Catalog: `information_schema`, without the system schemas. `COLUMN_TYPE` is the type the grid shows (`bigint(20)`, `varchar(40)`). A nullable column without a default reports the text `NULL`, which becomes no default. `AUTO_INCREMENT` has no default in the catalog, so `describe` reports the default `auto_increment`; without it the add-row editor opened on `id`. `JSON` is `LONGTEXT` with a check, so its kind is Text. `BOOLEAN` is `tinyint(1)`, kind Integer. `uuid` and `inet6` arrive as text on the wire.
+- Estimates: `rows` from `EXPLAIN`. MariaDB keeps no histograms by default, so a filtered estimate equals the full scan: `status = paid` estimates 993,685 rows where Postgres estimates about 250,000. The unfiltered estimate is 993,685 for 1,000,000 rows.
+- Sort: MariaDB puts `NULL` first in ascending order, Postgres last. The grid shows each server's order.
+- Perf (release build, warm cache, medians, one test run): opening `big_table` (`describe`, then the first `browse` page of 500 rows) takes 5.1 ms over 21 runs (3.8–7.9 ms); Postgres took 12.9 ms in the same run. `describe` sends three catalog queries (3.3 ms) and `browse` takes 1.9 ms. A `SELECT 1` takes 0.55 ms, one round trip. Deep pages are slower than on Postgres: a key-order page at row 100,000 takes 42 ms, at 500,000 203 ms, and at 900,000 359 ms (Postgres 103 ms), over 11 runs each. The cost is InnoDB reading full rows as `OFFSET` skips them, not the casts: the same page without `CAST` takes as long, and selecting only `id` at that offset takes about 0.12 s. A deferred join (cut the page on the key in a subquery, then join for the columns) should bring it near that; not built. Sorted by `total` at row 900,000: 1.28 s (Postgres 0.77 s). Search for `user99999@`: 1.28 s. Exact count: 109 ms. Rerun with `KRUST_LIVE=1 cargo test -p krust-core --release --test sql_conformance -- --nocapture first_page table_browser_reads`.
+- Window tests (`KRUST_LIVE=1`): most `table_browser` and `row_editing` checks now run on both stores, 13 and 8 tests in all: `type_matrix` values, scroll to row 900,000, sort, filter from the menus, quick search, a bad filter value, `NULL` apart from empty text, insert, update and delete in one apply (DoD step 3) and a failing apply. Each MariaDB edit test creates its own table in `krust` and drops it. The Production and read-only tests and Ctrl C stay on Postgres. A window test creates, tests, saves and opens a MariaDB connection from the dialog.
+- Real app: the release build on a temporary `KRUST_CONFIG_DIR`, with the password written to Credential Manager by `cmdkey`, against the dev MariaDB. It connected ("MariaDB 11.8.10 · local-maria"), opened `big_table`, jumped to row 934,551 from the scroll bar (page 470 ms), and counted 1,000,000 rows. In `type_matrix` it filtered `c_int > 0` to 2 rows, sorted by `c_bigint` descending, and showed the server's error for `c_int = abc`. On a scratch table `p2_demo` it changed a status, set a note to `NULL` from the cell menu, added a row with only a name (the editor opened on `name`, `id` showed `DEFAULT`), marked a row for delete, and applied the four changes in one transaction. The `mariadb` client showed all four, with the note a real `NULL` and the new row's `id` 5 from `AUTO_INCREMENT`. The table, the keychain entry and the config folder were removed afterward. Not repeated in the real app: quick search and creating the connection in the dialog (both pass in window tests). Screenshots: `docs/screens/p2-big-table.png`, `p2-type-matrix-filtered-sorted.png`, `p2-error.png`, `p2-pending-edits.png`, `p2-review-apply.png`.
+- Automation: posted messages and `PrintWindow` again, as in `P6`. A posted `WM_LBUTTONDBLCLK` did not open the cell editor; a click and a posted Enter did.
+- Open items:
+  - Deep pages in key order pass 150 ms only to about row 350,000 (see Perf).
+  - A filter value is checked by the server only where the server warns. `id = 'abc'` on a key reads as a key no row has.
+  - Filters escape `%` and `_` with a backslash, the default `LIKE` escape. With `NO_BACKSLASH_ESCAPES` in the server's `sql_mode` that may not hold. Not tested.
+  - A `BLOB` edit stores the typed text's bytes, as `bytea` edits do on Postgres.
+  - MySQL 8 has not run. The driver names a MySQL server "MySQL 8.0.36", and `EXPLAIN`'s `filtered` column is used when present.
 
 ### P3: connections and app shell
 
@@ -380,8 +403,8 @@ P3 findings, 2026-12-12 (Windows 11, Postgres 17.12 in Podman):
 - [x] Files: `core/src/sql/browse/`, `app/src/table_browser/`. Also `SqlDriver::count` and `SqlDriver::estimate` with their `Dialect` statements, and `dev/perf-browse.ps1`.
 - [x] Change: an object tree, a table tab with server-side paging, sort by column, a filter builder per column type, and quick search over text columns. Row counts use an estimate from the catalog, with an exact count on request.
 - [x] Result: the user filters `type_matrix` and scrolls `big_table`.
-- [ ] Live: definition of done step 2 on both SQL stores. Postgres passes in window tests and in the release build. MariaDB waits for `P2`.
-- [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores. Memory passes. Page time passes in key order, filtered on the first pages, and on every page the scroll test read. It fails for pages deep in a sort on a column without an index, and for quick search on `big_table` (see the findings). MariaDB waits for `P2`.
+- [ ] Live: definition of done step 2 on both SQL stores. Postgres passes in window tests and in the release build. MariaDB passes in window tests; the release build repeated all of it except quick search (`P2` findings).
+- [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores. Memory passes. Page time passes in key order, filtered on the first pages, and on every page the scroll test read. It fails for pages deep in a sort on a column without an index, and for quick search on `big_table` (see the findings). On MariaDB page time also fails in key order past about row 350,000, and memory was not measured (`P2` findings).
 
 P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
@@ -416,7 +439,7 @@ P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
   - Windows UI Automation sometimes finds no accessibility tree on a fresh window (2 of 8 starts in one probe). `dev/perf-browse.ps1` starts another run when that happens. Not investigated.
   - Once, during screenshots, the window shrank to its size before DPI scaling (1294 × 807) while GPUI kept the 1618 × 1009 layout, which cut off the right side. It did not happen again after a restart. Not investigated.
 - Real app: the release build on a temporary `KRUST_CONFIG_DIR`, with the password written to Credential Manager by `cmdkey` (target `{id}:password.krust`). The run connected, opened `big_table`, scrolled to row 900,229, and counted 1,000,000 rows. It filtered `status is one of paid, shipped` and `total > 900` to about 49,914 rows, and sorted by `total` descending. In `type_matrix` it showed the `NULL` tokens, searched for `null` (1 row), and showed the error for `id = abc`. Screenshots: `docs/screens/p4-big-table.png`, `p4-filter-builder.png`, `p4-filtered-sorted.png`, `p4-type-matrix.png`, `p4-search.png`, `p4-error.png`.
-- Not checked: MariaDB (`P2`), the CI run, macOS and Linux. Column widths last only as long as the tab.
+- Not checked: macOS and Linux. Column widths last only as long as the tab. MariaDB is covered in the `P2` findings.
 
 ### P5: SQL editor
 
@@ -434,7 +457,7 @@ P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 - [x] Files: `core/src/sql/edit/`, `app/src/table_browser/edit/`. Also `app/src/table_browser/grid.rs` and `mod.rs`, `app/src/shell/tabs.rs` (the tab gets its connection's name and Production flag), and `app/tests/row_editing.rs` with shared helpers in `app/tests/common/mod.rs`.
 - [x] Change: edit cells in the grid, add rows, and mark rows for delete. Changed cells show a marker. The user reviews the generated statements, then applies or discards them. One transaction applies the whole change set. A failure rolls back and keeps the pending edits.
 - [x] Unit: the change-set compiler has table tests per dialect, including `NULL` and empty-string edits. `P1`'s `changes_compile_to_one_statement_each` covers `NULL` and `''` on both dialects. `P6` adds the text `NULL` and injection strings as bound values on both dialects, plus 11 tests of the pending-edit state in `core/src/sql/edit/tests.rs`.
-- [x] Live: definition of done step 3, on Postgres, in window tests and in the release build. MariaDB waits for `P2`.
+- [x] Live: definition of done step 3, on Postgres and on MariaDB (`P2`), in window tests and in the release build.
 
 P6 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
@@ -454,7 +477,7 @@ P6 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
   - Multi-line text is edited in a single-line input. Not checked.
   - After an apply, no notice says how many rows changed.
   - Once, the first plain `cargo test` printed a rustc proc-macro panic (`RunningSameThreadGuard`) and no results. A rerun built and passed.
-- Not checked: MariaDB (`P2`), the CI run, macOS and Linux.
+- Not checked: macOS and Linux. MariaDB is covered in the `P2` findings; the Production and read-only tests run on Postgres only.
 
 ### P7: dump and restore
 
@@ -503,6 +526,6 @@ P6 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 ## What stays unproven
 
 - GPUI fit. `S0` runs first and names the fallback.
-- The text cell method passed on Postgres in `P1`. How MariaDB returns text is open until `P2`.
+- The text cell method passed on Postgres in `P1` and on MariaDB 11.8 in `P2`. MySQL 8 has not run.
 - The perf limits in `P4` are targets, not measurements. `P0` measures the baseline first.
 - CI has not run yet. The Linux job installs the packages from gpui-kit's own CI script, and nobody has checked that list against this workspace.
