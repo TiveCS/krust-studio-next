@@ -1,0 +1,509 @@
+//! Row editing in the grid: the inline cell editor, delete marks and new
+//! rows. The pending edits live in the grid's [`Edits`], keyed by primary
+//! key, so they follow their rows through sort, filter and reload. Review &
+//! apply ([`review`]) turns them into statements.
+//!
+//! [`Edits`]: krust_core::sql::edit::Edits
+
+mod review;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    input::{Input, InputEvent, InputState},
+    menu::{PopupMenu, PopupMenuItem},
+    table::TableState,
+};
+use gpui_kit::*;
+use krust_core::model::{Cell, Value};
+pub use krust_core::sql::edit::Target;
+
+pub use self::review::{Review, open_review};
+use super::grid::{Grid, Line};
+use crate::theme::Palette;
+
+actions!(table_browser, [EditCell, CancelEdit, DeleteRow]);
+
+pub(super) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("enter", EditCell, Some("TableBrowser > DataTable")),
+        KeyBinding::new("f2", EditCell, Some("TableBrowser > DataTable")),
+        KeyBinding::new("delete", DeleteRow, Some("TableBrowser > DataTable")),
+        // Bound after the input's own Escape, so it wins inside the editor.
+        KeyBinding::new("escape", CancelEdit, Some("CellEditor > Input")),
+    ]);
+}
+
+/// The inline editor of one cell.
+pub struct CellEditor {
+    pub(super) target: Target,
+    /// Data column.
+    pub(super) column: usize,
+    /// The row's cells when the edit began; a new row has none.
+    row: Option<Vec<Cell>>,
+    input: Entity<InputState>,
+    /// The user typed. Until then the editor writes nothing, so opening a
+    /// `NULL` cell and pressing Enter does not turn it into empty text.
+    touched: bool,
+    _events: Subscription,
+}
+
+impl CellEditor {
+    pub(super) fn render(
+        &self,
+        palette: &Palette,
+        cx: &mut Context<TableState<Grid>>,
+    ) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        div()
+            .id("cell-editor")
+            .test_support()
+            .key_context("CellEditor")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pr_1()
+            .bg(palette.elevated)
+            .border_1()
+            .border_color(palette.accent)
+            .on_action(cx.listener(|table, _: &CancelEdit, window, cx| {
+                Grid::close_editor(table, window, cx)
+            }))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.input)
+                        .id("cell-input")
+                        .xsmall()
+                        .bordered(false),
+                ),
+            )
+            .child(
+                // Acts on mouse down and keeps the focus where it is, so the
+                // input does not lose it and write its text first.
+                div()
+                    .id("cell-set-null")
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label("Set NULL")
+                    .flex_none()
+                    .px_1()
+                    .rounded(px(3.))
+                    .font_family(mono)
+                    .text_size(px(10.))
+                    .text_color(palette.muted)
+                    .cursor_pointer()
+                    .hover(|chip| chip.bg(palette.hover).text_color(palette.text))
+                    .child("NULL")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|table, _, window, cx| {
+                            cx.stop_propagation();
+                            window.prevent_default();
+                            Grid::write_editor(table, Some(Value::Null), window, cx);
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Grid {
+    /// Opens the inline editor on table row `row`, data column `column`. Does
+    /// nothing on a read-only table, on a row marked for delete, or on a row
+    /// whose page has not loaded.
+    pub(super) fn begin_edit(
+        table: &mut TableState<Self>,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = table.delegate();
+        let Some(edits) = grid.edits() else {
+            return;
+        };
+        if column >= grid.columns().len() {
+            return;
+        }
+        let (target, cells, shown) = match grid.line(row) {
+            Line::Draft(draft) => (
+                Target::Draft(draft.id),
+                None,
+                match &draft.values[column] {
+                    None => Start::Default,
+                    Some(value) => Start::from_value(value),
+                },
+            ),
+            Line::Row(_) => {
+                let Some(cells) = grid.row_cells(row) else {
+                    return;
+                };
+                let Some(key) = edits.key(cells) else {
+                    return;
+                };
+                let edit = edits.row(cells);
+                if edit.is_some_and(|edit| edit.deleted) {
+                    return;
+                }
+                let shown = match edit.and_then(|edit| edit.value(column)) {
+                    Some(value) => Start::from_value(value),
+                    None => match &cells[column] {
+                        Cell::Null => Start::Null,
+                        Cell::Text(text) => Start::Text(text.clone()),
+                        Cell::Bytes { .. } => Start::Bytes,
+                    },
+                };
+                (Target::Row(key), Some(cells.to_vec()), shown)
+            }
+        };
+        if grid
+            .editing
+            .as_ref()
+            .is_some_and(|editor| editor.target == target && editor.column == column)
+        {
+            return;
+        }
+        // An editor open on another cell writes what it holds first.
+        Self::commit(table, window, cx);
+
+        let (text, placeholder) = match shown {
+            Start::Text(text) => (text, ""),
+            Start::Null => (String::new(), "NULL"),
+            Start::Default => (String::new(), "DEFAULT"),
+            Start::Bytes => (String::new(), r"\x… replaces the whole value"),
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(text)
+        });
+        let events = cx.subscribe_in(&input, window, |table, _, event, window, cx| {
+            match event {
+                // A click elsewhere keeps what the user typed: it is only
+                // staged, and Review & apply can take it back.
+                InputEvent::PressEnter { .. } | InputEvent::Blur => Self::commit(table, window, cx),
+                InputEvent::Change => {
+                    if let Some(editor) = &mut table.delegate_mut().editing {
+                        editor.touched = true;
+                    }
+                }
+                InputEvent::Focus => {}
+            }
+        });
+        table.delegate_mut().editing = Some(CellEditor {
+            target,
+            column,
+            row: cells,
+            input: input.clone(),
+            touched: false,
+            _events: events,
+        });
+        table.set_selected_cell(row, column + 1, cx);
+        if !table.visible_range().rows().contains(&row) {
+            table.scroll_to_row(row, cx);
+        }
+        table.scroll_to_col(column + 1, cx);
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Stages what the open editor holds, if the user typed, and closes it.
+    pub(super) fn commit(
+        table: &mut TableState<Self>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let Some(editor) = table.delegate().editing.as_ref() else {
+            return;
+        };
+        let value = editor
+            .touched
+            .then(|| Value::Text(editor.input.read(cx).value().to_string()));
+        match value {
+            Some(value) => Self::write_editor(table, Some(value), window, cx),
+            None => Self::close_editor(table, window, cx),
+        }
+    }
+
+    /// Stages `value` in the cell the editor is open on, and closes it.
+    fn write_editor(
+        table: &mut TableState<Self>,
+        value: Option<Value>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = table.delegate_mut();
+        if let Some(editor) = grid.editing.take() {
+            grid.stage(&editor.target, editor.row.as_deref(), editor.column, value);
+        }
+        Self::close_editor(table, window, cx);
+    }
+
+    /// Closes the editor without writing, and gives the focus back to the
+    /// grid.
+    pub(super) fn close_editor(
+        table: &mut TableState<Self>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        table.delegate_mut().editing = None;
+        table.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Writes `value` to `column` of a target. `None` gives a new row's
+    /// column back to its default; a row the table holds has no default to
+    /// go back to.
+    fn stage(
+        &mut self,
+        target: &Target,
+        row: Option<&[Cell]>,
+        column: usize,
+        value: Option<Value>,
+    ) {
+        let Some(edits) = &mut self.edits else {
+            return;
+        };
+        match (target, row, value) {
+            (Target::Draft(id), _, value) => edits.set_draft(*id, column, value),
+            (Target::Row(_), Some(cells), Some(value)) => {
+                edits.set(cells, column, value);
+            }
+            (Target::Row(_), ..) => {}
+        }
+    }
+
+    /// The target of table row `row` and, for a row the table holds, its
+    /// cells.
+    fn target(&self, row: usize) -> Option<(Target, Option<Vec<Cell>>)> {
+        let edits = self.edits()?;
+        match self.line(row) {
+            Line::Draft(draft) => Some((Target::Draft(draft.id), None)),
+            Line::Row(_) => {
+                let cells = self.row_cells(row)?;
+                Some((Target::Row(edits.key(cells)?), Some(cells.to_vec())))
+            }
+        }
+    }
+
+    /// Writes `value` to a cell, as "Set NULL" and "Use default" do.
+    pub(super) fn set_cell(
+        table: &mut TableState<Self>,
+        row: usize,
+        column: usize,
+        value: Option<Value>,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = table.delegate_mut();
+        if let Some((target, cells)) = grid.target(row) {
+            grid.stage(&target, cells.as_deref(), column, value);
+        }
+        cx.notify();
+    }
+
+    /// Takes back the pending value of one cell.
+    pub(super) fn revert_cell(
+        table: &mut TableState<Self>,
+        row: usize,
+        column: usize,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = table.delegate_mut();
+        if let Some((_, Some(cells))) = grid.target(row)
+            && let Some(edits) = &mut grid.edits
+        {
+            edits.revert(&cells, column);
+        }
+        cx.notify();
+    }
+
+    /// Marks table row `row` for delete, or takes the mark back. A new row
+    /// is removed.
+    pub(super) fn toggle_delete(
+        table: &mut TableState<Self>,
+        row: usize,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = table.delegate_mut();
+        let Some((target, cells)) = grid.target(row) else {
+            return;
+        };
+        if grid
+            .editing
+            .as_ref()
+            .is_some_and(|editor| editor.target == target)
+        {
+            grid.editing = None;
+        }
+        let Some(edits) = &mut grid.edits else {
+            return;
+        };
+        match (&target, cells) {
+            (Target::Row(_), Some(cells)) => {
+                edits.toggle_delete(&cells);
+            }
+            (Target::Draft(_), _) => {
+                edits.undo(&target);
+                table.clear_selection(cx);
+            }
+            (Target::Row(_), None) => {}
+        }
+        cx.notify();
+    }
+
+    /// Adds a new row above the table's rows, and opens the editor on its
+    /// first column without a default.
+    pub(super) fn add_row(
+        table: &mut TableState<Self>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        Self::commit(table, window, cx);
+        let grid = table.delegate_mut();
+        let Some(edits) = &mut grid.edits else {
+            return;
+        };
+        edits.add_draft();
+        let row = grid.drafts() - 1;
+        let column = grid
+            .columns()
+            .iter()
+            .position(|info| info.default.is_none())
+            .unwrap_or(0);
+        Self::begin_edit(table, row, column, window, cx);
+    }
+
+    /// Takes back one change, as Undo in Review & apply does.
+    pub(super) fn undo(
+        table: &mut TableState<Self>,
+        target: &Target,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        if let Some(edits) = &mut table.delegate_mut().edits {
+            edits.undo(target);
+        }
+        if matches!(target, Target::Draft(_)) {
+            table.clear_selection(cx);
+        }
+        cx.notify();
+    }
+
+    /// Drops every pending edit.
+    pub(super) fn discard(table: &mut TableState<Self>, cx: &mut Context<TableState<Self>>) {
+        let grid = table.delegate_mut();
+        grid.editing = None;
+        let had_drafts = grid.drafts() > 0;
+        if let Some(edits) = &mut grid.edits {
+            edits.clear();
+        }
+        if had_drafts {
+            table.clear_selection(cx);
+        }
+        cx.notify();
+    }
+}
+
+/// What the editor starts from.
+enum Start {
+    Text(String),
+    Null,
+    /// A column of a new row left to its default.
+    Default,
+    /// Bytes: the grid holds a preview only, so the editor starts empty.
+    Bytes,
+}
+
+impl Start {
+    fn from_value(value: &Value) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Text(text) => Self::Text(text.clone()),
+        }
+    }
+}
+
+/// What a menu item does to the cell at a table row and data column.
+type CellAction =
+    fn(&mut TableState<Grid>, usize, usize, &mut Window, &mut Context<TableState<Grid>>);
+
+/// The right-click menu of a data cell. It acts on the clicked cell, which
+/// becomes the selected cell.
+pub(super) fn cell_menu(
+    menu: PopupMenu,
+    table: WeakEntity<TableState<Grid>>,
+    row: usize,
+    column: usize,
+    _: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(state) = table.upgrade() else {
+        return menu;
+    };
+    state.update(cx, |table, cx| table.set_selected_cell(row, column + 1, cx));
+    let grid = state.read(cx).delegate();
+    let nullable = grid.columns()[column].nullable;
+    let item = |label: &'static str, run: CellAction| {
+        let state = state.clone();
+        PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            state.update(cx, |table, cx| run(table, row, column, window, cx));
+        })
+    };
+    let edit = item("Edit cell", |table, row, column, window, cx| {
+        Grid::begin_edit(table, row, column, window, cx)
+    });
+    let set_null = item("Set NULL", |table, row, column, _, cx| {
+        Grid::set_cell(table, row, column, Some(Value::Null), cx)
+    })
+    .disabled(!nullable);
+    let add_row = item("Add row", |table, _, _, window, cx| {
+        Grid::add_row(table, window, cx)
+    });
+    match grid.line(row) {
+        Line::Draft(draft) => {
+            let defaulted = draft.values[column].is_none();
+            menu.item(edit)
+                .item(set_null)
+                .item(
+                    item("Use default", |table, row, column, _, cx| {
+                        Grid::set_cell(table, row, column, None, cx)
+                    })
+                    .disabled(defaulted),
+                )
+                .separator()
+                .item(item("Remove new row", |table, row, _, _, cx| {
+                    Grid::toggle_delete(table, row, cx)
+                }))
+        }
+        Line::Row(_) => {
+            let Some(edit_state) = grid
+                .row_cells(row)
+                .map(|cells| grid.edits().and_then(|edits| edits.row(cells)))
+            else {
+                return menu;
+            };
+            if edit_state.is_some_and(|edit| edit.deleted) {
+                return menu.item(item("Restore row", |table, row, _, _, cx| {
+                    Grid::toggle_delete(table, row, cx)
+                }));
+            }
+            let changed = edit_state.is_some_and(|edit| edit.value(column).is_some());
+            menu.item(edit)
+                .item(set_null)
+                .item(
+                    item("Revert cell", |table, row, column, _, cx| {
+                        Grid::revert_cell(table, row, column, cx)
+                    })
+                    .disabled(!changed),
+                )
+                .separator()
+                .item(add_row)
+                .item(item("Delete row", |table, row, _, _, cx| {
+                    Grid::toggle_delete(table, row, cx)
+                }))
+        }
+    }
+}

@@ -1,0 +1,59 @@
+//! The krust desktop app: GPUI views over `krust_core`.
+
+pub mod connections;
+pub mod sessions;
+pub mod shell;
+pub mod table_browser;
+mod theme;
+
+use gpui_kit::component::TitleBar;
+use gpui_kit::*;
+use krust_core::connections::{ConnectionStore, StoreError};
+
+use crate::{connections::Connections, sessions::Sessions, shell::Shell};
+
+/// Initializes gpui-kit with the Krust dark theme. krust has no light mode.
+pub fn init(cx: &mut App) {
+    gpui_kit::init(cx);
+    theme::install(cx);
+    table_browser::init(cx);
+}
+
+/// State that every window shares: the saved connections and the open
+/// sessions.
+#[derive(Clone)]
+pub struct AppState {
+    pub connections: Entity<Connections>,
+    pub sessions: Entity<Sessions>,
+}
+
+impl AppState {
+    /// `store` is the opened connection store, or the error that kept it from
+    /// opening. The app opens either way and shows the error.
+    pub fn new(store: Result<ConnectionStore, StoreError>, cx: &mut App) -> Self {
+        Self {
+            connections: cx.new(|_| Connections::new(store)),
+            sessions: cx.new(|_| Sessions::default()),
+        }
+    }
+}
+
+/// Opens the main window. The task resolves once the window is open.
+pub fn open_main_window(
+    state: AppState,
+    cx: &mut App,
+) -> Task<Result<(AnyWindowHandle, Entity<Shell>)>> {
+    let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("krust".into()),
+            ..TitleBar::title_bar_options()
+        }),
+        window_min_size: Some(size(px(960.), px(600.))),
+        ..TitleBar::window_options()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| Shell::new(state, window, cx))
+    })
+}

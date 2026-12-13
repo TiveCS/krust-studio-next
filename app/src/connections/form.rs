@@ -1,0 +1,359 @@
+//! The connection dialog's fields, and the parse from what the user typed to
+//! a [`ConnectionConfig`]. Pure: no GPUI types, so the rules test without a
+//! window.
+
+use krust_core::model::{ConnectionConfig, RedisConfig, S3Config, SqlConfig, StoreKind, TlsMode};
+
+/// One text field of the dialog. Which fields show, and in which rows,
+/// depends on the store kind ([`rows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Field {
+    Host,
+    Port,
+    Database,
+    User,
+    Password,
+    RedisDatabase,
+    Endpoint,
+    Region,
+    AccessKey,
+    Bucket,
+}
+
+impl Field {
+    pub const ALL: [Self; 10] = [
+        Self::Host,
+        Self::Port,
+        Self::Database,
+        Self::User,
+        Self::Password,
+        Self::RedisDatabase,
+        Self::Endpoint,
+        Self::Region,
+        Self::AccessKey,
+        Self::Bucket,
+    ];
+
+    /// The element id, for tests and accessibility.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Host => "field-host",
+            Self::Port => "field-port",
+            Self::Database => "field-database",
+            Self::User => "field-user",
+            Self::Password => "field-password",
+            Self::RedisDatabase => "field-redis-database",
+            Self::Endpoint => "field-endpoint",
+            Self::Region => "field-region",
+            Self::AccessKey => "field-access-key",
+            Self::Bucket => "field-bucket",
+        }
+    }
+
+    pub const fn label(self, kind: StoreKind) -> &'static str {
+        match (self, kind) {
+            (Self::Host, _) => "Host",
+            (Self::Port, _) => "Port",
+            (Self::Database, _) => "Database",
+            (Self::User, StoreKind::Redis) => "Username",
+            (Self::User, _) => "User",
+            (Self::Password, StoreKind::S3) => "Secret access key",
+            (Self::Password, _) => "Password",
+            (Self::RedisDatabase, _) => "Database number",
+            (Self::Endpoint, _) => "Endpoint",
+            (Self::Region, _) => "Region",
+            (Self::AccessKey, _) => "Access key ID",
+            (Self::Bucket, _) => "Bucket",
+        }
+    }
+
+    pub const fn placeholder(self, kind: StoreKind) -> &'static str {
+        match (self, kind) {
+            (Self::Host, _) => "localhost or db.example.com",
+            (Self::Port, _) => "",
+            (Self::Database, StoreKind::Postgres) => "The user's database",
+            (Self::Database, _) => "Optional",
+            (Self::User, StoreKind::Redis) => "default",
+            (Self::User, _) => "",
+            (Self::Password, _) => "",
+            (Self::RedisDatabase, _) => "0",
+            (Self::Endpoint, _) => "https://s3.amazonaws.com",
+            (Self::Region, _) => "us-east-1",
+            (Self::AccessKey, _) => "",
+            (Self::Bucket, _) => "All buckets",
+        }
+    }
+
+    /// Fields that share a row get a wide and a narrow column.
+    pub const fn is_narrow(self) -> bool {
+        matches!(self, Self::Port | Self::RedisDatabase)
+    }
+}
+
+/// The rows of text fields for each store kind.
+pub fn rows(kind: StoreKind) -> &'static [&'static [Field]] {
+    use Field::*;
+    match kind {
+        StoreKind::Postgres | StoreKind::MariaDb => {
+            &[&[Host, Port], &[Database, User], &[Password]]
+        }
+        StoreKind::Redis => &[&[Host, Port], &[User, RedisDatabase], &[Password]],
+        StoreKind::S3 => &[&[Endpoint], &[Region, AccessKey], &[Password], &[Bucket]],
+    }
+}
+
+/// What the user typed and picked, before parsing. Text fields hold the raw
+/// input; [`Draft::config`] trims and checks it.
+#[derive(Clone, Debug, Default)]
+pub struct Draft {
+    pub host: String,
+    pub port: String,
+    pub database: String,
+    pub user: String,
+    pub redis_database: String,
+    pub endpoint: String,
+    pub region: String,
+    pub access_key: String,
+    pub bucket: String,
+    pub tls: TlsMode,
+    pub redis_tls: bool,
+    pub path_style: bool,
+}
+
+impl Draft {
+    pub fn set(&mut self, field: Field, value: String) {
+        let slot = match field {
+            Field::Host => &mut self.host,
+            Field::Port => &mut self.port,
+            Field::Database => &mut self.database,
+            Field::User => &mut self.user,
+            Field::RedisDatabase => &mut self.redis_database,
+            Field::Endpoint => &mut self.endpoint,
+            Field::Region => &mut self.region,
+            Field::AccessKey => &mut self.access_key,
+            Field::Bucket => &mut self.bucket,
+            // The password goes to the keychain, never into the config.
+            Field::Password => return,
+        };
+        *slot = value;
+    }
+
+    /// The config for `kind`, or the first problem, written for the dialog
+    /// footer. The dialog cannot set up SSH tunnels yet (`P3b`), so the
+    /// config has none.
+    pub fn config(&self, kind: StoreKind) -> Result<ConnectionConfig, String> {
+        let ssh = None;
+        Ok(match kind {
+            StoreKind::Postgres | StoreKind::MariaDb => {
+                let sql = SqlConfig {
+                    host: required(&self.host, "Host")?,
+                    port: port(&self.port)?,
+                    user: required(&self.user, "User")?,
+                    database: optional(&self.database),
+                    tls: self.tls,
+                    ssh,
+                };
+                if kind == StoreKind::Postgres {
+                    ConnectionConfig::Postgres(sql)
+                } else {
+                    ConnectionConfig::MariaDb(sql)
+                }
+            }
+            StoreKind::Redis => ConnectionConfig::Redis(RedisConfig {
+                host: required(&self.host, "Host")?,
+                port: port(&self.port)?,
+                username: optional(&self.user),
+                database: match self.redis_database.trim() {
+                    "" => 0,
+                    text => text
+                        .parse()
+                        .map_err(|_| "Database number must be a whole number".to_owned())?,
+                },
+                tls: self.redis_tls,
+                ssh,
+            }),
+            StoreKind::S3 => {
+                let endpoint = required(&self.endpoint, "Endpoint")?;
+                if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+                    return Err("Endpoint must start with http:// or https://".into());
+                }
+                ConnectionConfig::S3(S3Config {
+                    endpoint,
+                    region: optional(&self.region).unwrap_or_else(|| "us-east-1".into()),
+                    access_key_id: required(&self.access_key, "Access key ID")?,
+                    bucket: optional(&self.bucket),
+                    path_style: self.path_style,
+                    ssh,
+                })
+            }
+        })
+    }
+
+    /// Fills the fields from a saved config.
+    pub fn from_config(config: &ConnectionConfig) -> Self {
+        let mut draft = Self::default();
+        match config {
+            ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) => {
+                draft.host.clone_from(&sql.host);
+                draft.port = sql.port.to_string();
+                draft.user.clone_from(&sql.user);
+                draft.database = sql.database.clone().unwrap_or_default();
+                draft.tls = sql.tls;
+            }
+            ConnectionConfig::Redis(redis) => {
+                draft.host.clone_from(&redis.host);
+                draft.port = redis.port.to_string();
+                draft.user = redis.username.clone().unwrap_or_default();
+                draft.redis_database = redis.database.to_string();
+                draft.redis_tls = redis.tls;
+            }
+            ConnectionConfig::S3(s3) => {
+                draft.endpoint.clone_from(&s3.endpoint);
+                draft.region.clone_from(&s3.region);
+                draft.access_key.clone_from(&s3.access_key_id);
+                draft.bucket = s3.bucket.clone().unwrap_or_default();
+                draft.path_style = s3.path_style;
+            }
+        }
+        draft
+    }
+
+    pub fn get(&self, field: Field) -> &str {
+        match field {
+            Field::Host => &self.host,
+            Field::Port => &self.port,
+            Field::Database => &self.database,
+            Field::User => &self.user,
+            Field::RedisDatabase => &self.redis_database,
+            Field::Endpoint => &self.endpoint,
+            Field::Region => &self.region,
+            Field::AccessKey => &self.access_key,
+            Field::Bucket => &self.bucket,
+            Field::Password => "",
+        }
+    }
+}
+
+/// The connection name, or the footer message when it is empty.
+pub fn name(text: &str) -> Result<String, String> {
+    required(text, "Name")
+}
+
+fn required(text: &str, label: &str) -> Result<String, String> {
+    match text.trim() {
+        "" => Err(format!("{label} is required")),
+        text => Ok(text.to_owned()),
+    }
+}
+
+fn optional(text: &str) -> Option<String> {
+    Some(text.trim())
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn port(text: &str) -> Result<u16, String> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|port| *port > 0)
+        .ok_or_else(|| "Port must be a whole number from 1 to 65535".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn postgres_draft() -> Draft {
+        Draft {
+            host: " 127.0.0.1 ".into(),
+            port: "15432".into(),
+            user: "krust".into(),
+            database: "".into(),
+            ..Draft::default()
+        }
+    }
+
+    #[test]
+    fn a_postgres_draft_trims_and_leaves_an_empty_database_to_the_server() {
+        let config = postgres_draft().config(StoreKind::Postgres).unwrap();
+        assert_eq!(
+            config,
+            ConnectionConfig::Postgres(SqlConfig {
+                host: "127.0.0.1".into(),
+                port: 15432,
+                user: "krust".into(),
+                database: None,
+                tls: TlsMode::Prefer,
+                ssh: None,
+            })
+        );
+        assert_eq!(
+            Draft::from_config(&config).config(StoreKind::Postgres),
+            Ok(config)
+        );
+    }
+
+    #[test]
+    fn bad_input_names_the_field() {
+        type Edit = fn(&mut Draft);
+        let cases: [(Edit, &str); 5] = [
+            (|d| d.host = "  ".into(), "Host is required"),
+            (|d| d.user = String::new(), "User is required"),
+            (
+                |d| d.port = "abc".into(),
+                "Port must be a whole number from 1 to 65535",
+            ),
+            (
+                |d| d.port = "0".into(),
+                "Port must be a whole number from 1 to 65535",
+            ),
+            (
+                |d| d.port = "70000".into(),
+                "Port must be a whole number from 1 to 65535",
+            ),
+        ];
+        for (edit, message) in cases {
+            let mut draft = postgres_draft();
+            edit(&mut draft);
+            assert_eq!(draft.config(StoreKind::Postgres), Err(message.into()));
+        }
+        assert_eq!(name(" "), Err("Name is required".into()));
+    }
+
+    #[test]
+    fn s3_needs_an_http_endpoint_and_defaults_the_region() {
+        let mut draft = Draft {
+            endpoint: "127.0.0.1:19000".into(),
+            access_key: "krust".into(),
+            path_style: true,
+            ..Draft::default()
+        };
+        assert_eq!(
+            draft.config(StoreKind::S3),
+            Err("Endpoint must start with http:// or https://".into())
+        );
+        draft.endpoint = "http://127.0.0.1:19000".into();
+        let ConnectionConfig::S3(s3) = draft.config(StoreKind::S3).unwrap() else {
+            panic!("an S3 config");
+        };
+        assert_eq!(s3.region, "us-east-1");
+        assert!(s3.path_style);
+    }
+
+    #[test]
+    fn every_kind_lays_out_each_field_once_and_the_password_never_reaches_the_draft() {
+        for kind in StoreKind::ALL {
+            let fields: Vec<Field> = rows(kind)
+                .iter()
+                .flat_map(|row| row.iter().copied())
+                .collect();
+            let unique: std::collections::HashSet<_> = fields.iter().collect();
+            assert_eq!(fields.len(), unique.len(), "{kind:?}");
+            assert!(fields.contains(&Field::Password), "{kind:?}");
+        }
+        let mut draft = Draft::default();
+        draft.set(Field::Password, "secret".into());
+        assert!(!format!("{draft:?}").contains("secret"));
+    }
+}

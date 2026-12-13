@@ -1,0 +1,341 @@
+//! The connection dialog and the shell, driven through the real views with
+//! pointer and keyboard input.
+//!
+//! The live parts run when `KRUST_LIVE=1`, against the dev Postgres in
+//! `dev/compose.yaml`.
+
+mod common;
+
+use std::{fs, time::Duration};
+
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, TestAppContext, Window,
+    base::test_support::texts,
+    test::{TestAppContextExt as _, TestWindowExt as _},
+};
+use krust_core::{
+    connections::{ConnectionStore, FILE_NAME, PasswordChange, SecretStore as _},
+    model::{ColorPreset, Connection, ConnectionConfig, ConnectionId, Secret, SqlConfig, TlsMode},
+};
+
+const WAIT: Duration = Duration::from_secs(2);
+const LIVE_WAIT: Duration = Duration::from_secs(20);
+
+/// Clicks a dialog field and replaces its text.
+fn fill(window: &mut Window, field: &'static str, text: &str, cx: &mut App) {
+    let mut dialog = window.within("dialog");
+    dialog.click(field, cx);
+    dialog.press("ctrl-a", cx);
+    dialog.input(text, cx);
+}
+
+/// The accessible label of `id`, or an empty string when it is not shown.
+fn label(window: &Window, id: &'static str) -> String {
+    window
+        .try_find(id)
+        .and_then(|element| element.label().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn dialog_label(window: &mut Window, id: &'static str) -> String {
+    window
+        .within("dialog")
+        .try_find(id)
+        .and_then(|element| element.label().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+async fn open_new_connection_dialog(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("welcome-add", cx);
+    })
+    .unwrap();
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("dialog").is_some()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_postgres_connection_made_in_the_dialog_reloads_from_disk_without_its_password(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    open_new_connection_dialog(cx, window).await;
+
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(
+            window.within("dialog").find("field-port").value(),
+            Some("5432"),
+            "a new Postgres connection starts on the default port"
+        );
+        fill(window, "field-name", "local-dev", cx);
+        fill(window, "field-host", "127.0.0.1", cx);
+        fill(window, "field-port", "15432", cx);
+        fill(window, "field-database", "krust", cx);
+        fill(window, "field-user", "krust", cx);
+        fill(window, "field-password", "krust-dev", cx);
+        window.within("dialog").click("save", cx);
+    })
+    .unwrap();
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("dialog").is_none()
+    })
+    .await;
+
+    // The store kept the connection, and the password went to the secret
+    // store only.
+    let saved = cx.update(|cx| fixture.state.connections.read(cx).list().to_vec());
+    assert_eq!(saved.len(), 1);
+    let id = saved[0].id.clone();
+    assert_eq!(saved[0].name, "local-dev");
+    let reloaded = ConnectionStore::open(dir.path(), fixture.secrets.clone()).unwrap();
+    assert_eq!(reloaded.list(), saved.as_slice());
+    assert_eq!(
+        reloaded.get(&id).unwrap().config,
+        ConnectionConfig::Postgres(SqlConfig {
+            host: "127.0.0.1".into(),
+            port: 15432,
+            user: "krust".into(),
+            database: Some("krust".into()),
+            tls: TlsMode::Prefer,
+            ssh: None,
+        })
+    );
+    assert_eq!(
+        reloaded.password(&id).unwrap().unwrap().expose(),
+        "krust-dev"
+    );
+    let file = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+    assert!(
+        !file.contains("krust-dev"),
+        "the password reached the file: {file}"
+    );
+
+    // Save and connect made it the active connection; the rail shows it.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(format!("rail:{}", id.as_str())).visible());
+    })
+    .unwrap();
+
+    if !common::live() {
+        return;
+    }
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("table:public.type_matrix").is_some()
+            && window.try_find("table:public.big_table").is_some()
+    });
+    cx.update_window(window, |_, window, cx| {
+        let status = label(window, "status-connection");
+        assert!(
+            status.starts_with("PostgreSQL 17") && status.contains("local-dev"),
+            "status bar: {status}"
+        );
+        window.click("table:public.type_matrix", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "row-count") == "3 rows"
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.find("tab:public.type_matrix").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    open_new_connection_dialog(cx, window).await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("kind-mariadbmysql", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("dialog").find("field-port").value(),
+            Some("3306"),
+            "the port follows the store type"
+        );
+        fill(window, "field-host", "127.0.0.1", cx);
+        fill(window, "field-user", "root", cx);
+        window.within("dialog").click("test", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        dialog_label(window, "footer-status").starts_with("Coming soon")
+    });
+
+    // An SSH tunnel is refused before anything connects.
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("kind-postgresql", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("dialog").find("field-port").value(),
+            Some("5432")
+        );
+        window.within("dialog").click("ssh-switch", cx);
+        window.within("dialog").click("test", cx);
+        window.render_frame(cx);
+        let footer = dialog_label(window, "footer-status");
+        assert!(
+            footer.starts_with("Coming in a later version: SSH tunnels"),
+            "footer: {footer}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn deleting_a_connection_asks_first_and_removes_its_password(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    let id = ConnectionId::new("c-delete-me");
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections.save(
+                Connection {
+                    id: id.clone(),
+                    name: "scratch".into(),
+                    color: ColorPreset::Teal,
+                    icon: "database".into(),
+                    production: false,
+                    config: ConnectionConfig::Postgres(SqlConfig {
+                        host: "127.0.0.1".into(),
+                        port: 15432,
+                        user: "krust".into(),
+                        database: None,
+                        tls: TlsMode::Prefer,
+                        ssh: None,
+                    }),
+                },
+                PasswordChange::Set(Secret::new("scratch-password")),
+                cx,
+            )
+        })
+    })
+    .unwrap();
+    let account = format!("{}:password", id.as_str());
+    assert!(fixture.secrets.get(&account).unwrap().is_some());
+
+    // A click on the rail item connects; the wrong password fails later,
+    // which this test does not wait for.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("connect").is_some(),
+            "not connected at startup"
+        );
+        window.click("rail:c-delete-me", cx);
+    })
+    .unwrap();
+    cx.update(|cx| {
+        assert!(fixture.state.sessions.read(cx).state(&id).is_some());
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("edit-connection", cx);
+    })
+    .unwrap();
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("dialog").is_some()
+    })
+    .await;
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("delete", cx);
+        window.render_frame(cx);
+        // Nothing is gone until the delete is confirmed.
+        assert!(window.within("dialog").try_find("delete-confirm").is_some());
+        window.within("dialog").click("delete-keep", cx);
+        window.render_frame(cx);
+        assert!(window.within("dialog").try_find("delete-confirm").is_none());
+        window.within("dialog").click("delete", cx);
+        window.within("dialog").click("delete-confirm", cx);
+    })
+    .unwrap();
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("dialog").is_none()
+    })
+    .await;
+
+    assert!(cx.update(|cx| fixture.state.connections.read(cx).list().is_empty()));
+    assert!(
+        ConnectionStore::open(dir.path(), fixture.secrets.clone())
+            .unwrap()
+            .list()
+            .is_empty()
+    );
+    assert_eq!(fixture.secrets.get(&account).unwrap(), None);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("welcome-add").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn an_unreadable_connections_file_is_reported_and_left_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(FILE_NAME);
+    fs::write(&path, "{ not json").unwrap();
+    let fixture = common::open(cx, dir.path());
+
+    cx.update_window(fixture.window, |_, window, cx| {
+        window.render_frame(cx);
+        let error = label(window, "store-error");
+        assert!(
+            error.contains(&path.display().to_string()),
+            "the error names the file: {error}"
+        );
+    })
+    .unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
+}
+
+#[gpui_kit::test]
+fn a_production_connection_carries_a_red_tag_beside_its_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections.save(
+                Connection {
+                    id: ConnectionId::new("c-shop"),
+                    name: "shop".into(),
+                    color: ColorPreset::Red,
+                    icon: "database".into(),
+                    production: true,
+                    config: ConnectionConfig::Postgres(SqlConfig {
+                        host: "db.example.com".into(),
+                        port: 5432,
+                        user: "shop".into(),
+                        database: None,
+                        tls: TlsMode::Require,
+                        ssh: None,
+                    }),
+                },
+                PasswordChange::Clear,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+
+    cx.update_window(fixture.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.draw(cx).clear(cx);
+        let tags = texts(window)
+            .iter()
+            .filter(|text| text.visible() && text.text() == "Production")
+            .count();
+        assert_eq!(tags, 2, "the sidebar header and the status bar tag it");
+    })
+    .unwrap();
+}

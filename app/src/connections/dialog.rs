@@ -1,0 +1,1006 @@
+//! The connection dialog: pick a store type, fill in its fields, test, save,
+//! or delete. See "Connection dialog" and "Production connections" in the UI
+//! spec.
+
+use std::{collections::HashMap, time::Instant};
+
+use gpui_kit::component::{
+    Disableable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    label::Label,
+    switch::Switch,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use krust_core::{
+    connections::{PasswordChange, connect},
+    model::{ColorPreset, Connection, ConnectionConfig, ConnectionId, Secret, StoreKind, TlsMode},
+};
+
+use super::form::{self, Draft, Field};
+use crate::{
+    AppState,
+    theme::{Palette, connection_color, lucide},
+};
+
+/// The curated icons. "More…" with search comes later.
+const ICONS: [&str; 12] = [
+    "database",
+    "server",
+    "cloud",
+    "box",
+    "layers",
+    "hard-drive",
+    "archive",
+    "globe",
+    "cpu",
+    "flask-conical",
+    "zap",
+    "shopping-cart",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialogEvent {
+    /// The connection was saved; the shell opens it.
+    Saved(ConnectionId),
+    Deleted(ConnectionId),
+}
+
+/// The footer's left side: the result of the last action.
+enum Footer {
+    Idle,
+    /// Holds the test; dropping it stops waiting for the result.
+    Testing {
+        _task: Task<()>,
+    },
+    Passed(SharedString),
+    Problem(SharedString),
+    ConfirmDelete,
+}
+
+pub struct ConnectionDialog {
+    state: AppState,
+    /// The connection being edited; `None` for a new one.
+    editing: Option<ConnectionId>,
+    has_saved_password: bool,
+    kind: StoreKind,
+    color: ColorPreset,
+    icon: SharedString,
+    production: bool,
+    tls: TlsMode,
+    redis_tls: bool,
+    path_style: bool,
+    ssh: bool,
+    name: Entity<InputState>,
+    fields: HashMap<Field, Entity<InputState>>,
+    footer: Footer,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<DialogEvent> for ConnectionDialog {}
+
+/// Opens the dialog for a new connection (`editing` is `None`) or for a
+/// saved one.
+pub fn open_connection_dialog(
+    state: AppState,
+    editing: Option<ConnectionId>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ConnectionDialog> {
+    let dialog = cx.new(|cx| ConnectionDialog::new(state, editing, window, cx));
+    let content = dialog.clone();
+    // The builder runs on every rebuild of the dialog layer; focus the name
+    // only on the first.
+    let first_build = std::cell::Cell::new(true);
+    window.open_dialog(cx, move |surface, window, cx| {
+        if first_build.replace(false) {
+            let name = content.read(cx).name.clone();
+            name.update(cx, |name, cx| name.focus(window, cx));
+        }
+        surface
+            .w(px(780.))
+            .p_0()
+            .close_button(false)
+            .child(content.clone())
+    });
+    dialog
+}
+
+impl ConnectionDialog {
+    fn new(
+        state: AppState,
+        editing: Option<ConnectionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let saved = editing
+            .as_ref()
+            .and_then(|id| state.connections.read(cx).get(id).cloned());
+        let has_saved_password = editing.as_ref().is_some_and(|id| {
+            state
+                .connections
+                .read(cx)
+                .password(id)
+                .is_ok_and(|password| password.is_some())
+        });
+        let kind = saved
+            .as_ref()
+            .map_or(StoreKind::Postgres, |saved| saved.config.kind());
+        let draft = saved
+            .as_ref()
+            .map_or_else(Draft::default, |saved| Draft::from_config(&saved.config));
+
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("prod-postgres")
+                .default_value(
+                    saved
+                        .as_ref()
+                        .map_or("", |saved| saved.name.as_str())
+                        .to_owned(),
+                )
+        });
+        let mut fields = HashMap::new();
+        for field in Field::ALL {
+            let value = match field {
+                Field::Port if saved.is_none() => kind
+                    .default_port()
+                    .map_or_else(String::new, |port| port.to_string()),
+                _ => draft.get(field).to_owned(),
+            };
+            let placeholder = match field {
+                Field::Password if has_saved_password => {
+                    "Saved in the OS keychain. Type to replace it."
+                }
+                _ => field.placeholder(kind),
+            };
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .masked(field == Field::Password)
+                    .default_value(value)
+            });
+            fields.insert(field, input);
+        }
+
+        let mut subscriptions = Vec::new();
+        for input in fields.values().chain([&name]) {
+            subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change)
+                    && matches!(this.footer, Footer::Passed(_) | Footer::Problem(_))
+                {
+                    this.footer = Footer::Idle;
+                    cx.notify();
+                }
+            }));
+        }
+
+        Self {
+            editing,
+            has_saved_password,
+            kind,
+            color: saved
+                .as_ref()
+                .map_or(kind.default_color(), |saved| saved.color),
+            icon: saved.as_ref().map_or(kind.default_icon().into(), |saved| {
+                saved.icon.clone().into()
+            }),
+            production: saved.as_ref().is_some_and(|saved| saved.production),
+            tls: draft.tls,
+            redis_tls: draft.redis_tls,
+            path_style: draft.path_style,
+            ssh: saved
+                .as_ref()
+                .is_some_and(|saved| saved.config.ssh().is_some()),
+            state,
+            name,
+            fields,
+            footer: Footer::Idle,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn value(&self, field: Field, cx: &App) -> String {
+        self.fields[&field].read(cx).value().to_string()
+    }
+
+    /// Switches the store type. The port, icon and color follow the new type
+    /// unless the user changed them.
+    fn set_kind(&mut self, kind: StoreKind, window: &mut Window, cx: &mut Context<Self>) {
+        let old = self.kind;
+        if old == kind {
+            return;
+        }
+        let port = self.value(Field::Port, cx);
+        if port.trim().is_empty() || old.default_port().map(|p| p.to_string()) == Some(port) {
+            let new_port = kind
+                .default_port()
+                .map_or_else(String::new, |port| port.to_string());
+            self.fields[&Field::Port].update(cx, |input, cx| input.set_value(new_port, window, cx));
+        }
+        if self.icon.as_ref() == old.default_icon() {
+            self.icon = kind.default_icon().into();
+        }
+        if self.color == old.default_color() {
+            self.color = kind.default_color();
+        }
+        for field in Field::ALL {
+            let placeholder = match field {
+                Field::Password if self.has_saved_password => {
+                    "Saved in the OS keychain. Type to replace it."
+                }
+                _ => field.placeholder(kind),
+            };
+            self.fields[&field].update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
+        }
+        self.kind = kind;
+        self.footer = Footer::Idle;
+        cx.notify();
+    }
+
+    fn draft(&self, cx: &App) -> Draft {
+        let mut draft = Draft {
+            tls: self.tls,
+            redis_tls: self.redis_tls,
+            path_style: self.path_style,
+            ..Draft::default()
+        };
+        for field in Field::ALL {
+            draft.set(field, self.value(field, cx));
+        }
+        draft
+    }
+
+    /// The config and the password to use, or a footer problem.
+    fn checked_config(&self, cx: &App) -> Result<(ConnectionConfig, Option<Secret>), String> {
+        if self.ssh {
+            return Err("Coming in a later version: SSH tunnels. Turn SSH off to continue.".into());
+        }
+        let config = self.draft(cx).config(self.kind)?;
+        let typed = self.value(Field::Password, cx);
+        let password = if !typed.is_empty() {
+            Some(Secret::new(typed))
+        } else if let Some(id) = &self.editing {
+            self.state
+                .connections
+                .read(cx)
+                .password(id)
+                .map_err(|error| error.to_string())?
+        } else {
+            None
+        };
+        Ok((config, password))
+    }
+
+    fn test(&mut self, cx: &mut Context<Self>) {
+        let (config, password) = match self.checked_config(cx) {
+            Ok(checked) => checked,
+            Err(problem) => return self.problem(problem, cx),
+        };
+        let started = Instant::now();
+        let opening = krust_core::spawn(async move {
+            connect(&config, password.as_ref())
+                .await
+                .map(|connected| connected.server)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = opening.await;
+            let elapsed = started.elapsed().as_millis();
+            this.update(cx, |this, cx| {
+                this.footer = match result {
+                    Ok(Ok(server)) => {
+                        Footer::Passed(format!("Connected · {server} · {elapsed} ms").into())
+                    }
+                    Ok(Err(error)) => Footer::Problem(error.to_string().into()),
+                    Err(error) => Footer::Problem(format!("The test stopped: {error}").into()),
+                };
+                cx.notify();
+            })
+            .ok();
+        });
+        self.footer = Footer::Testing { _task: task };
+        cx.notify();
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = match form::name(&self.name.read(cx).value()) {
+            Ok(name) => name,
+            Err(problem) => return self.problem(problem, cx),
+        };
+        let config = match self.checked_config(cx) {
+            Ok((config, _)) => config,
+            Err(problem) => return self.problem(problem, cx),
+        };
+        let connections = self.state.connections.clone();
+        let id = match &self.editing {
+            Some(id) => id.clone(),
+            None => match connections.read(cx).new_id() {
+                Ok(id) => id,
+                Err(error) => return self.problem(error.to_string(), cx),
+            },
+        };
+        let typed = self.value(Field::Password, cx);
+        let password = match (typed.is_empty(), self.editing.is_some()) {
+            (false, _) => PasswordChange::Set(Secret::new(typed)),
+            (true, true) => PasswordChange::Keep,
+            (true, false) => PasswordChange::Clear,
+        };
+        let connection = Connection {
+            id: id.clone(),
+            name,
+            color: self.color,
+            icon: self.icon.to_string(),
+            production: self.production,
+            config,
+        };
+        match connections.update(cx, |connections, cx| {
+            connections.save(connection, password, cx)
+        }) {
+            Ok(()) => {
+                window.close_dialog(cx);
+                cx.emit(DialogEvent::Saved(id));
+            }
+            Err(error) => self.problem(error.to_string(), cx),
+        }
+    }
+
+    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.editing.clone() else {
+            return;
+        };
+        let deleted = self
+            .state
+            .connections
+            .update(cx, |connections, cx| connections.delete(&id, cx));
+        match deleted {
+            Ok(()) => {
+                self.state
+                    .sessions
+                    .update(cx, |sessions, cx| sessions.close(&id, cx));
+                window.close_dialog(cx);
+                cx.emit(DialogEvent::Deleted(id));
+            }
+            Err(error) => self.problem(error.to_string(), cx),
+        }
+    }
+
+    fn problem(&mut self, problem: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.footer = Footer::Problem(problem.into());
+        cx.notify();
+    }
+}
+
+impl Render for ConnectionDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let title = if self.editing.is_some() {
+            "Edit connection"
+        } else {
+            "New connection"
+        };
+        v_flex()
+            .id("connection-dialog")
+            .w_full()
+            .text_color(palette.text)
+            .child(
+                h_flex()
+                    .px_5()
+                    .h(px(48.))
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .child(
+                        Label::new(title)
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .mr_3()
+                            .child("Esc"),
+                    )
+                    .child(
+                        Button::new("dialog-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("x"))
+                            .tooltip("Close")
+                            .accessibility_label("Close")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .h(px(560.))
+                    .items_start()
+                    .child(self.render_kinds(&palette, cx))
+                    .child(self.render_form(&palette, cx)),
+            )
+            .child(self.render_footer(&palette, cx))
+    }
+}
+
+impl ConnectionDialog {
+    fn render_kinds(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let subtitle = |kind: StoreKind| match kind {
+            StoreKind::Postgres => "9.6 – 17",
+            StoreKind::MariaDb => "10.5+ / 8.0+",
+            StoreKind::Redis => "6 – 7.4",
+            StoreKind::S3 => "AWS, R2, MinIO",
+        };
+        let name = |kind: StoreKind| match kind {
+            StoreKind::Postgres => "PostgreSQL",
+            StoreKind::MariaDb => "MariaDB / MySQL",
+            StoreKind::Redis => "Redis",
+            StoreKind::S3 => "S3-compatible",
+        };
+        v_flex()
+            // Wide enough for "MariaDB / MySQL" beside its "Soon" tag.
+            .w(px(224.))
+            .flex_none()
+            .h_full()
+            .p_2()
+            .gap_1()
+            .border_r_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .px_2()
+                    .pt_2()
+                    .pb_1()
+                    .text_size(px(11.))
+                    .text_color(palette.muted)
+                    .child("TYPE"),
+            )
+            .children(StoreKind::ALL.into_iter().map(|kind| {
+                let selected = kind == self.kind;
+                let id = SharedString::from(format!(
+                    "kind-{}",
+                    name(kind).to_lowercase().replace([' ', '/'], "")
+                ));
+                h_flex()
+                    .id(id)
+                    .test_support()
+                    .role(Role::RadioButton)
+                    .aria_label(name(kind))
+                    .aria_selected(selected)
+                    .gap_2()
+                    .px_2()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if selected {
+                        palette.border
+                    } else {
+                        transparent_black()
+                    })
+                    .when(selected, |row| row.bg(palette.elevated))
+                    .hover(|row| row.bg(palette.elevated))
+                    .child(
+                        div()
+                            .size(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .bg(palette.panel)
+                            .child(
+                                lucide(kind.default_icon())
+                                    .size(px(15.))
+                                    .text_color(connection_color(kind.default_color())),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .whitespace_nowrap()
+                                    .child(name(kind)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(palette.muted)
+                                    .child(subtitle(kind)),
+                            ),
+                    )
+                    .when(kind != StoreKind::Postgres, |row| {
+                        row.child(
+                            div()
+                                .px_1()
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_size(px(10.))
+                                .text_color(palette.muted)
+                                .child("Soon"),
+                        )
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.set_kind(kind, window, cx)),
+                    )
+            }))
+    }
+
+    fn render_form(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = connection_color(self.color);
+        v_flex()
+            .id("connection-form")
+            .flex_1()
+            // Shrink to the dialog instead of growing to the widest text.
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .px_5()
+            .py_4()
+            .gap_4()
+            // Name, with the icon it will carry.
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_end()
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.elevated)
+                            .child(lucide(&self.icon).size(px(16.)).text_color(accent)),
+                    )
+                    .child(field_block(
+                        "Name",
+                        Input::new(&self.name).id("field-name").aria_label("Name"),
+                        palette,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(row_label("Color", palette))
+                    .children(ColorPreset::ALL.into_iter().map(|color| {
+                        let selected = color == self.color;
+                        div()
+                            .id(SharedString::from(
+                                format!("color-{color:?}").to_lowercase(),
+                            ))
+                            .test_support()
+                            .role(Role::RadioButton)
+                            .aria_label(format!("{color:?}"))
+                            .aria_selected(selected)
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .border_2()
+                            .border_color(if selected {
+                                palette.text
+                            } else {
+                                transparent_black()
+                            })
+                            .child(
+                                div()
+                                    .size(px(12.))
+                                    .rounded_full()
+                                    .bg(connection_color(color)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.color = color;
+                                cx.notify();
+                            }))
+                    })),
+            )
+            .child(h_flex().gap_1().child(row_label("Icon", palette)).children(
+                ICONS.into_iter().map(|icon| {
+                    let selected = self.icon.as_ref() == icon;
+                    div()
+                        .id(SharedString::from(format!("icon-{icon}")))
+                        .test_support()
+                        .role(Role::RadioButton)
+                        .aria_label(icon)
+                        .aria_selected(selected)
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if selected {
+                            accent
+                        } else {
+                            transparent_black()
+                        })
+                        .when(selected, |cell| cell.bg(palette.elevated))
+                        .hover(|cell| cell.bg(palette.elevated))
+                        .child(lucide(icon).size(px(15.)).text_color(if selected {
+                            accent
+                        } else {
+                            palette.muted
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.icon = icon.into();
+                            cx.notify();
+                        }))
+                }),
+            ))
+            .child(section_heading("CONNECTION", palette))
+            .children(form::rows(self.kind).iter().map(|row| {
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .children(row.iter().map(|&field| {
+                        let mut input = Input::new(&self.fields[&field])
+                            .id(field.id())
+                            .aria_label(field.label(self.kind));
+                        if field == Field::Password {
+                            input = input.mask_toggle();
+                        }
+                        let block = field_block(field.label(self.kind), input, palette);
+                        let block = if field.is_narrow() {
+                            div().w(px(120.)).child(block)
+                        } else {
+                            div().flex_1().min_w_0().child(block)
+                        };
+                        block.when(field == Field::Password, |block| {
+                            block.child(
+                                div()
+                                    .mt_1()
+                                    .text_size(px(11.))
+                                    .text_color(palette.muted)
+                                    .child("Stored in the OS keychain, never in the config file."),
+                            )
+                        })
+                    }))
+            }))
+            .child(self.render_ssh(palette, cx))
+            .child(self.render_transport(palette, cx))
+            .child(card(
+                "production",
+                lucide("flag").text_color(palette.danger),
+                "Production",
+                "Red tag everywhere. Asks before deletes, restores and other risky changes.",
+                Switch::new("production-switch")
+                    .checked(self.production)
+                    .color(palette.danger)
+                    .accessibility_label("Production")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.production = *checked;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                palette,
+            ))
+    }
+
+    fn render_ssh(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        card(
+            "ssh",
+            lucide("lock").text_color(palette.muted),
+            "Connect through SSH",
+            "Reach a database that is only open inside a private network.",
+            Switch::new("ssh-switch")
+                .checked(self.ssh)
+                .accessibility_label("Connect through SSH")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.ssh = *checked;
+                    this.footer = Footer::Idle;
+                    cx.notify();
+                }))
+                .into_any_element(),
+            palette,
+        )
+        .when(self.ssh, |card| {
+            card.child(
+                h_flex()
+                    .id("ssh-coming")
+                    .gap_2()
+                    .pt_3()
+                    .text_size(px(12.))
+                    .text_color(palette.warning)
+                    .child(lucide("clock").size(px(14.)))
+                    .child(Label::new(
+                        "Coming in a later version: SSH tunnels. Turn this off to save.",
+                    )),
+            )
+        })
+    }
+
+    /// TLS for SQL and Redis, path-style addressing for S3.
+    fn render_transport(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        match self.kind {
+            StoreKind::Postgres | StoreKind::MariaDb => {
+                let modes = [
+                    (TlsMode::Disable, "Off", "tls-off"),
+                    (TlsMode::Prefer, "If available", "tls-prefer"),
+                    (TlsMode::Require, "Required", "tls-require"),
+                ];
+                let control = segmented(
+                    modes.into_iter().map(|(mode, label, id)| {
+                        (
+                            id,
+                            label,
+                            mode == self.tls,
+                            cx.listener(
+                                move |this: &mut Self,
+                                      _: &ClickEvent,
+                                      _: &mut Window,
+                                      cx: &mut Context<Self>| {
+                                    this.tls = mode;
+                                    cx.notify();
+                                },
+                            ),
+                        )
+                    }),
+                    palette,
+                );
+                card(
+                    "tls",
+                    lucide("shield").text_color(palette.muted),
+                    "Encryption (TLS)",
+                    "Encrypts traffic to the server. No mode checks the certificate yet.",
+                    control.into_any_element(),
+                    palette,
+                )
+                .into_any_element()
+            }
+            StoreKind::Redis => card(
+                "tls",
+                lucide("shield").text_color(palette.muted),
+                "Encryption (TLS)",
+                "Encrypts traffic to the server.",
+                Switch::new("redis-tls-switch")
+                    .checked(self.redis_tls)
+                    .accessibility_label("Encryption (TLS)")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.redis_tls = *checked;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                palette,
+            )
+            .into_any_element(),
+            StoreKind::S3 => card(
+                "path-style",
+                lucide("folder-tree").text_color(palette.muted),
+                "Path-style addressing",
+                "Address buckets as endpoint/bucket. MinIO needs this.",
+                Switch::new("path-style-switch")
+                    .checked(self.path_style)
+                    .accessibility_label("Path-style addressing")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.path_style = *checked;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                palette,
+            )
+            .into_any_element(),
+        }
+    }
+
+    fn render_footer(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (status, color, icon): (SharedString, Hsla, Option<&str>) = match &self.footer {
+            Footer::Idle => ("".into(), palette.muted, None),
+            Footer::Testing { .. } => ("Testing…".into(), palette.muted, Some("loader")),
+            Footer::Passed(text) => (text.clone(), palette.success, Some("check")),
+            Footer::Problem(text) => (text.clone(), palette.danger, Some("circle-alert")),
+            Footer::ConfirmDelete => (
+                "Delete this connection and its saved password?".into(),
+                palette.danger,
+                None,
+            ),
+        };
+        let confirming = matches!(self.footer, Footer::ConfirmDelete);
+        let quiet = ButtonCustomVariant::new(cx)
+            .color(transparent_black())
+            .foreground(palette.muted)
+            .hover(palette.hover)
+            .hover_foreground(palette.danger)
+            .active(palette.elevated);
+        h_flex()
+            .px_5()
+            .h(px(56.))
+            .gap_2()
+            .border_t_1()
+            .border_color(palette.border)
+            .child(
+                h_flex()
+                    .id("footer-status")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(status.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .when_some(icon, |row, icon| row.child(lucide(icon).size(px(14.))))
+                    .child(Label::new(status).truncate()),
+            )
+            .when(confirming, |footer| {
+                footer
+                    .child(
+                        Button::new("delete-keep")
+                            .label("Keep")
+                            .small()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.footer = Footer::Idle;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("delete-confirm")
+                            .label("Delete")
+                            .danger()
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
+                    )
+            })
+            .when(!confirming, |footer| {
+                footer
+                    .when(self.editing.is_some(), |footer| {
+                        footer.child(
+                            Button::new("delete")
+                                .label("Delete")
+                                .small()
+                                .custom(quiet)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.footer = Footer::ConfirmDelete;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("test")
+                            .label("Test connection")
+                            .small()
+                            .disabled(matches!(self.footer, Footer::Testing { .. }))
+                            .on_click(cx.listener(|this, _, _, cx| this.test(cx))),
+                    )
+                    .child(
+                        Button::new("cancel")
+                            .label("Cancel")
+                            .small()
+                            .ghost()
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("save")
+                            .label(if self.editing.is_some() {
+                                "Save"
+                            } else {
+                                "Save and connect"
+                            })
+                            .small()
+                            .primary()
+                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                    )
+            })
+    }
+}
+
+fn row_label(text: &'static str, palette: &Palette) -> Div {
+    div()
+        .w(px(44.))
+        .text_size(px(12.))
+        .text_color(palette.muted)
+        .child(text)
+}
+
+fn section_heading(text: &'static str, palette: &Palette) -> Div {
+    div()
+        .text_size(px(11.))
+        .text_color(palette.muted)
+        .child(text)
+}
+
+fn field_block(label: &'static str, input: impl IntoElement, palette: &Palette) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(palette.muted)
+                .child(label),
+        )
+        .child(input)
+}
+
+/// A bordered row with an icon, a title, a description, and a control on the
+/// right. Extra children go below.
+fn card(
+    id: &'static str,
+    icon: gpui_kit::component::Icon,
+    title: &'static str,
+    description: &'static str,
+    control: AnyElement,
+    palette: &Palette,
+) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .px_4()
+        .py_3()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(palette.border)
+        .child(
+            h_flex()
+                .gap_3()
+                .child(icon.size(px(16.)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_size(px(13.)).child(title))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(palette.muted)
+                                .child(description),
+                        ),
+                )
+                .child(control),
+        )
+}
+
+/// A row of mutually exclusive options.
+fn segmented(
+    options: impl Iterator<
+        Item = (
+            &'static str,
+            &'static str,
+            bool,
+            impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        ),
+    >,
+    palette: &Palette,
+) -> impl IntoElement {
+    h_flex()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(palette.border)
+        .children(options.map(|(id, label, selected, on_click)| {
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::RadioButton)
+                .aria_label(label)
+                .aria_selected(selected)
+                .px_2()
+                .py(px(3.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(if selected {
+                    palette.text
+                } else {
+                    palette.muted
+                })
+                .when(selected, |option| option.bg(palette.elevated))
+                .hover(|option| option.text_color(palette.text))
+                .child(label)
+                .on_click(on_click)
+        }))
+}

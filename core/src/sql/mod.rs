@@ -1,0 +1,185 @@
+//! SQL stores. Each driver implements [`SqlDriver`]. [`Dialect`] holds the
+//! pure SQL builders: identifier quoting, filters, browse pages, and change
+//! sets.
+
+pub mod browse;
+mod dialect;
+pub mod edit;
+pub mod postgres;
+
+use std::fmt;
+
+use async_trait::async_trait;
+
+pub use dialect::Dialect;
+
+use crate::model::{Column, Filter, ResultSet, Sort};
+
+pub type Result<T, E = SqlError> = std::result::Result<T, E>;
+
+/// One open SQL session.
+///
+/// A driver holds one connection, so session state such as `SET` or a
+/// transaction that [`SqlDriver::execute`] opens applies to every call. Calls
+/// from several tasks run one at a time. Call the methods on the core tokio
+/// runtime ([`crate::spawn`]).
+#[async_trait]
+pub trait SqlDriver: Send + Sync {
+    fn dialect(&self) -> Dialect;
+
+    /// Schemas the user can use, without the system schemas. On MariaDB a
+    /// schema is a database.
+    async fn schemas(&self) -> Result<Vec<String>>;
+
+    /// Tables and views in `schema`, by name.
+    async fn tables(&self, schema: &str) -> Result<Vec<TableInfo>>;
+
+    /// Columns, primary key, indexes, and the row estimate of one table. A
+    /// table that does not exist comes back with no columns.
+    async fn describe(&self, table: &TableRef) -> Result<TableDetails>;
+
+    /// Runs SQL that the user wrote, which may hold several statements, and
+    /// returns one outcome per statement. Cells hold the server's text form.
+    async fn execute(&self, sql: &str) -> Result<Vec<Outcome>>;
+
+    /// Reads one page of a table. Cells hold the server's text form, and the
+    /// result has the columns of `browse.columns`.
+    async fn browse(&self, browse: &Browse) -> Result<ResultSet>;
+
+    /// Counts the rows of `table` that match `filter`. The server reads every
+    /// matching row, so on a big table this takes a while.
+    async fn count(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64>;
+
+    /// The planner's guess at the number of rows of `table` that match
+    /// `filter`, without reading them.
+    async fn estimate(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64>;
+
+    /// Runs `statements` in one transaction and returns the rows each one
+    /// changed. A failure rolls back every statement.
+    async fn apply(&self, statements: &[Statement]) -> Result<Vec<u64>>;
+
+    /// Asks the server to stop the call that runs now on this session. The
+    /// stopped call returns [`SqlError::Canceled`].
+    async fn cancel(&self) -> Result<()>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TableRef {
+    pub schema: String,
+    pub name: String,
+}
+
+impl TableRef {
+    pub fn new(schema: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            schema: schema.into(),
+            name: name.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableInfo {
+    pub name: String,
+    pub kind: TableKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TableKind {
+    Table,
+    View,
+    MaterializedView,
+    ForeignTable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableDetails {
+    pub columns: Vec<ColumnInfo>,
+    /// Primary key columns in key order. Empty when the table has no primary
+    /// key, and then the table is read-only.
+    pub primary_key: Vec<String>,
+    pub indexes: Vec<IndexInfo>,
+    /// The row count from the catalog statistics. `None` when the table was
+    /// never analyzed.
+    pub estimated_rows: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnInfo {
+    pub column: Column,
+    pub nullable: bool,
+    /// The default expression, such as `nextval('t_id_seq'::regclass)`.
+    pub default: Option<String>,
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexInfo {
+    pub name: String,
+    /// Key columns in index order. An expression index lists the expression.
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub primary: bool,
+}
+
+/// One page of a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Browse {
+    pub table: TableRef,
+    /// Columns to read, usually every column from [`SqlDriver::describe`].
+    pub columns: Vec<Column>,
+    pub filter: Option<Filter>,
+    /// Add the primary key last so that pages do not overlap.
+    pub sort: Vec<Sort>,
+    pub limit: u32,
+    pub offset: u64,
+}
+
+/// SQL with its bound parameters. Each parameter is text that the database
+/// casts to the type the statement expects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Statement {
+    pub sql: String,
+    pub params: Vec<String>,
+}
+
+/// What one statement of a script returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Rows(ResultSet),
+    /// A statement without a result set, with the rows it changed.
+    Affected(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SqlError {
+    /// The server rejected the statement or the login.
+    Server(ServerError),
+    /// [`SqlDriver::cancel`] or a statement timeout stopped the statement.
+    Canceled,
+    /// Connecting failed, or the connection broke: I/O, TLS, or protocol.
+    Connection(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerError {
+    /// The SQLSTATE code, such as `42P01`.
+    pub code: String,
+    pub message: String,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+    /// The 1-based character offset in the SQL where the error was found.
+    pub position: Option<u32>,
+}
+
+impl fmt::Display for SqlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Server(error) => write!(f, "{} ({})", error.message, error.code),
+            Self::Canceled => f.write_str("the statement was canceled"),
+            Self::Connection(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SqlError {}

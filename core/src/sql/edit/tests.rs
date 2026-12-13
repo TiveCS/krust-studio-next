@@ -1,0 +1,265 @@
+use super::*;
+
+/// `items (id, name, note)` with primary key `id`.
+fn edits() -> Edits {
+    Edits::new(
+        vec!["id".into(), "name".into(), "note".into()],
+        &["id".into()],
+    )
+    .unwrap()
+}
+
+fn text(value: &str) -> Cell {
+    Cell::Text(value.into())
+}
+
+fn row(id: &str, name: &str, note: Option<&str>) -> Vec<Cell> {
+    vec![text(id), text(name), note.map_or(Cell::Null, text)]
+}
+
+fn key(id: &str) -> RowKey {
+    RowKey::new(vec![("id".into(), id.into())]).unwrap()
+}
+
+fn table() -> TableRef {
+    TableRef::new("public", "items")
+}
+
+/// The SQL and parameters of each statement, for Postgres.
+fn sql(edits: &Edits) -> Vec<(String, Vec<String>)> {
+    edits
+        .statements(Dialect::Postgres, &table())
+        .into_iter()
+        .map(|(_, statement)| (statement.sql, statement.params))
+        .collect()
+}
+
+fn statement(sql: &str, params: &[&str]) -> (String, Vec<String>) {
+    (
+        sql.to_string(),
+        params.iter().map(|param| param.to_string()).collect(),
+    )
+}
+
+#[test]
+fn a_table_without_a_primary_key_is_read_only() {
+    assert!(Edits::new(vec!["a".into()], &[]).is_none());
+    assert!(Edits::new(vec!["a".into()], &["missing".into()]).is_none());
+}
+
+#[test]
+fn null_and_empty_text_are_different_edits() {
+    let mut edits = edits();
+    let alpha = row("1", "alpha", Some("first"));
+    assert!(edits.set(&alpha, 2, Value::Null));
+    let beta = row("2", "beta", None);
+    assert!(edits.set(&beta, 2, Value::Text(String::new())));
+    assert_eq!(edits.len(), 2);
+    assert_eq!(
+        sql(&edits),
+        [
+            statement(
+                r#"UPDATE "public"."items" SET "note" = NULL WHERE "id" = $1"#,
+                &["1"]
+            ),
+            statement(
+                r#"UPDATE "public"."items" SET "note" = $1 WHERE "id" = $2"#,
+                &["", "2"]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_edit_back_to_the_value_the_row_had_is_no_change() {
+    let mut edits = edits();
+    let alpha = row("1", "alpha", None);
+    edits.set(&alpha, 1, Value::Text("renamed".into()));
+    edits.set(&alpha, 1, Value::Text("renamed again".into()));
+    assert_eq!(
+        edits.row(&alpha).unwrap().value(1),
+        Some(&Value::Text("renamed again".into()))
+    );
+    edits.set(&alpha, 1, Value::Text("alpha".into()));
+    assert!(edits.is_empty());
+    // NULL over NULL changes nothing either; the empty string does.
+    edits.set(&alpha, 2, Value::Null);
+    assert!(edits.is_empty());
+    edits.set(&alpha, 2, Value::Text(String::new()));
+    assert_eq!(edits.len(), 1);
+}
+
+#[test]
+fn edits_follow_their_row_by_key_wherever_it_shows() {
+    let mut edits = edits();
+    // Row 2 of a page, before a reload.
+    edits.set(&row("7", "seven", None), 1, Value::Text("SEVEN".into()));
+    // After a sort the same row is the first of another page, and the cells
+    // were read again.
+    let reloaded = row("7", "seven", None);
+    let edit = edits.row(&reloaded).expect("the edit finds its row by key");
+    assert_eq!(edit.value(1), Some(&Value::Text("SEVEN".into())));
+    assert_eq!(edit.value(2), None);
+    assert!(edits.row(&row("8", "seven", None)).is_none());
+    assert!(edits.row(&row("70", "seven", None)).is_none());
+}
+
+#[test]
+fn a_row_without_a_text_key_cannot_be_edited() {
+    let mut edits = edits();
+    let keyless = vec![Cell::Null, text("x"), Cell::Null];
+    assert!(!edits.set(&keyless, 1, Value::Text("y".into())));
+    assert!(!edits.toggle_delete(&keyless));
+    assert!(edits.is_empty());
+}
+
+#[test]
+fn a_delete_wins_over_edits_and_undo_brings_them_back() {
+    let mut edits = edits();
+    let alpha = row("1", "alpha", None);
+    edits.set(&alpha, 1, Value::Text("renamed".into()));
+    edits.toggle_delete(&alpha);
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits.deletes(), 1);
+    assert_eq!(
+        sql(&edits),
+        [statement(
+            r#"DELETE FROM "public"."items" WHERE "id" = $1"#,
+            &["1"]
+        )]
+    );
+
+    edits.undo(&Target::Row(key("1")));
+    assert_eq!(edits.deletes(), 0);
+    assert_eq!(
+        sql(&edits),
+        [statement(
+            r#"UPDATE "public"."items" SET "name" = $1 WHERE "id" = $2"#,
+            &["renamed", "1"]
+        )]
+    );
+    edits.undo(&Target::Row(key("1")));
+    assert!(edits.is_empty());
+
+    // A delete mark taken back on a row without edits leaves nothing.
+    edits.toggle_delete(&alpha);
+    edits.toggle_delete(&alpha);
+    assert!(edits.is_empty());
+}
+
+#[test]
+fn reverting_a_cell_keeps_the_other_edits_of_its_row() {
+    let mut edits = edits();
+    let alpha = row("1", "alpha", Some("first"));
+    edits.set(&alpha, 1, Value::Text("renamed".into()));
+    edits.set(&alpha, 2, Value::Null);
+    edits.revert(&alpha, 1);
+    assert_eq!(edits.row(&alpha).unwrap().after, [(2, Value::Null)]);
+    edits.revert(&alpha, 2);
+    assert!(edits.is_empty());
+}
+
+#[test]
+fn new_rows_leave_unset_columns_to_their_default() {
+    let mut edits = edits();
+    let empty = edits.add_draft();
+    let named = edits.add_draft();
+    edits.set_draft(named, 1, Some(Value::Text("delta".into())));
+    edits.set_draft(named, 2, Some(Value::Null));
+    assert_eq!(edits.drafts().count(), 2);
+    assert_eq!(
+        sql(&edits),
+        [
+            statement(r#"INSERT INTO "public"."items" DEFAULT VALUES"#, &[]),
+            statement(
+                r#"INSERT INTO "public"."items" ("name", "note") VALUES ($1, NULL)"#,
+                &["delta"]
+            ),
+        ]
+    );
+
+    // Back to the default, then the whole row goes.
+    edits.set_draft(named, 2, None);
+    assert_eq!(edits.draft(named).unwrap().values[2], None);
+    edits.undo(&Target::Draft(empty));
+    assert_eq!(
+        edits.drafts().map(|draft| draft.id).collect::<Vec<_>>(),
+        [named]
+    );
+    edits.undo(&Target::Draft(named));
+    assert!(edits.is_empty());
+}
+
+#[test]
+fn changes_run_in_the_order_the_user_first_made_them() {
+    let mut edits = edits();
+    let alpha = row("1", "alpha", None);
+    let beta = row("2", "beta", None);
+    edits.set(&alpha, 1, Value::Text("a".into()));
+    let draft = edits.add_draft();
+    edits.toggle_delete(&beta);
+    // A later edit to the first row keeps its place.
+    edits.set(&alpha, 2, Value::Text("note".into()));
+    let targets: Vec<_> = edits
+        .statements(Dialect::Postgres, &table())
+        .into_iter()
+        .map(|(target, _)| target)
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            Target::Row(key("1")),
+            Target::Draft(draft),
+            Target::Row(key("2"))
+        ]
+    );
+    assert_eq!(
+        sql(&edits)[0],
+        statement(
+            r#"UPDATE "public"."items" SET "name" = $1, "note" = $2 WHERE "id" = $3"#,
+            &["a", "note", "1"]
+        )
+    );
+}
+
+#[test]
+fn an_applied_change_leaves_the_rest_pending() {
+    let mut edits = edits();
+    let alpha = row("1", "alpha", None);
+    edits.set(&alpha, 1, Value::Text("a".into()));
+    edits.toggle_delete(&alpha);
+    let draft = edits.add_draft();
+    edits.applied(&Target::Row(key("1")));
+    assert!(
+        edits.row(&alpha).is_none(),
+        "the edits went with the delete"
+    );
+    assert_eq!(edits.len(), 1);
+    edits.applied(&Target::Draft(draft));
+    assert!(edits.is_empty());
+
+    edits.set(&alpha, 1, Value::Text("a".into()));
+    edits.add_draft();
+    edits.clear();
+    assert!(edits.is_empty());
+}
+
+#[test]
+fn a_composite_key_matches_every_key_column() {
+    let mut edits = Edits::new(
+        vec!["order_id".into(), "line".into(), "qty".into()],
+        &["order_id".into(), "line".into()],
+    )
+    .unwrap();
+    let line = vec![text("10"), text("2"), text("5")];
+    edits.set(&line, 2, Value::Text("6".into()));
+    assert!(edits.row(&[text("10"), text("2"), text("5")]).is_some());
+    assert!(edits.row(&[text("10"), text("3"), text("5")]).is_none());
+    assert_eq!(
+        sql(&edits),
+        [statement(
+            r#"UPDATE "public"."items" SET "qty" = $1 WHERE "order_id" = $2 AND "line" = $3"#,
+            &["6", "10", "2"]
+        )]
+    );
+}

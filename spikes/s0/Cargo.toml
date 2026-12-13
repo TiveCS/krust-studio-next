@@ -1,0 +1,11 @@
+[package]
+name = "s0"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+gpui-kit = { version = "=0.13.0", features = ["tree-sitter-sql"] }
+lsp-types = { version = "0.97", features = ["proposed"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros"] }
+tokio-postgres = "0.7.19"
