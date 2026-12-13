@@ -2,6 +2,7 @@
 //! of the active connection, a tab strip, and a status bar. See "Shell" in
 //! the UI spec. Splits, pop-out windows and the activity tray come in `P3c`.
 
+mod discard;
 pub mod tabs;
 pub mod tree;
 
@@ -19,6 +20,7 @@ use gpui_kit::*;
 use krust_core::model::{Connection, ConnectionConfig, ConnectionId};
 
 use self::{
+    discard::Discard,
     tabs::{Tab, TabTarget, tab_body},
     tree::{ObjectTree, TreeEvent},
 };
@@ -42,8 +44,36 @@ pub struct Shell {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Something the user closes that may hold edits waiting for Review &
+/// apply.
+#[derive(Clone)]
+enum Closing {
+    Tab(TabTarget),
+    /// A disconnect closes the connection's tabs.
+    Connection(ConnectionId),
+    Window,
+}
+
+impl Closing {
+    fn closes(&self, tab: &TabTarget) -> bool {
+        match self {
+            Self::Tab(target) => target == tab,
+            Self::Connection(id) => tab.connection() == id,
+            Self::Window => true,
+        }
+    }
+}
+
 impl Shell {
     pub fn new(state: AppState, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let shell = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| {
+                    shell.may_close(&Closing::Window, window, cx)
+                })
+                .unwrap_or(true)
+        });
         let subscriptions = vec![
             cx.observe(&state.connections, |this, connections, cx| {
                 // Keep the active connection when it still exists.
@@ -190,10 +220,88 @@ impl Shell {
         cx.notify();
     }
 
-    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
-            return;
+    /// Closes `closing` unless it would drop pending edits; then asks first.
+    fn close(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
+        if self.may_close(&closing, window, cx) {
+            self.close_now(closing, window, cx);
         }
+    }
+
+    /// Whether `closing` drops no pending edits. When it would, this asks,
+    /// and "Discard and …" closes it.
+    fn may_close(
+        &mut self,
+        closing: &Closing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pending: Vec<(SharedString, usize)> = self
+            .tabs
+            .iter()
+            .filter(|tab| closing.closes(&tab.target))
+            .map(|tab| (tab.target.title(), tab.body.pending_edits(cx)))
+            .filter(|(_, edits)| *edits > 0)
+            .collect();
+        if pending.is_empty() {
+            return true;
+        }
+        let edits: usize = pending.iter().map(|(_, edits)| edits).sum();
+        let changes = format!("{edits} {}", if edits == 1 { "change" } else { "changes" });
+        let tabs = and_list(pending.iter().map(|(title, _)| title.as_ref()));
+        let text = match closing {
+            Closing::Tab(target) => Discard {
+                title: format!("Discard {changes} to {}?", target.title()).into(),
+                detail: "They wait for Review & apply. Closing the tab drops them.".into(),
+                action: "Discard and close",
+            },
+            Closing::Connection(id) => {
+                let name = self
+                    .state
+                    .connections
+                    .read(cx)
+                    .get(id)
+                    .map_or_else(|| id.as_str().to_owned(), |c| c.name.clone());
+                Discard {
+                    title: format!("Discard {changes} on {name}?").into(),
+                    detail: format!(
+                        "Changes in {tabs} wait for Review & apply. \
+                         Disconnecting closes the tabs and drops them."
+                    )
+                    .into(),
+                    action: "Discard and disconnect",
+                }
+            }
+            Closing::Window => Discard {
+                title: format!("Discard {changes}?").into(),
+                detail: format!(
+                    "Changes in {tabs} wait for Review & apply. Closing krust drops them."
+                )
+                .into(),
+                action: "Discard and close",
+            },
+        };
+        let shell = cx.entity().downgrade();
+        let closing = closing.clone();
+        discard::confirm(text, window, cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| shell.close_now(closing.clone(), window, cx))
+                .ok();
+        });
+        false
+    }
+
+    fn close_now(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
+        match closing {
+            Closing::Tab(target) => self.remove_tab(&target, cx),
+            Closing::Connection(id) => self.disconnect(&id, cx),
+            Closing::Window => window.remove_window(),
+        }
+    }
+
+    fn remove_tab(&mut self, target: &TabTarget, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| &tab.target == target) else {
+            return;
+        };
         self.tabs.remove(index);
         self.active_tab = match self.active_tab {
             _ if self.tabs.is_empty() => None,
@@ -412,9 +520,8 @@ impl Shell {
                 .p_3()
                 .gap_2()
                 .child(
-                    div()
-                        .text_color(palette.danger)
-                        .child(Label::new("krust could not read your saved connections")),
+                    Label::new("krust could not read your saved connections")
+                        .text_color(palette.danger),
                 )
                 .child(
                     div()
@@ -518,7 +625,9 @@ impl Shell {
                         .icon(lucide("unplug"))
                         .tooltip("Disconnect")
                         .accessibility_label("Disconnect")
-                        .on_click(cx.listener(move |this, _, _, cx| this.disconnect(&id, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close(Closing::Connection(id.clone()), window, cx)
+                        })),
                 )
             });
 
@@ -672,7 +781,8 @@ impl Shell {
                                     .text_color(if selected { color } else { palette.muted }),
                             )
                             .child(tab.target.title())
-                            .child(
+                            .child({
+                                let target = tab.target.clone();
                                 Button::new(SharedString::from(format!(
                                     "tab-close:{}",
                                     tab.target.path()
@@ -683,12 +793,12 @@ impl Shell {
                                 .tooltip("Close")
                                 .accessibility_label("Close tab")
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                    move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.close_tab(index, cx)
+                                        this.close(Closing::Tab(target.clone()), window, cx)
                                     },
-                                )),
-                            )
+                                ))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.active_tab = Some(index);
                                 cx.notify();
@@ -703,7 +813,7 @@ impl Shell {
                     div()
                         .absolute()
                         .inset_0()
-                        .child(self.tabs[active].body.clone()),
+                        .child(self.tabs[active].body.view()),
                 ),
             )
             .into_any_element()
@@ -757,11 +867,11 @@ impl Shell {
                     .test_support()
                     .role(Role::Status)
                     .aria_label(text.clone())
-                    .child(Label::new(text)),
+                    .child(Label::new(text).text_color(palette.muted)),
             )
             .when(production, |bar| bar.child(production_tag(palette)))
             .child(div().flex_1())
-            .child(Label::new(format!("krust v{}", krust_core::VERSION)))
+            .child(Label::new(format!("krust v{}", krust_core::VERSION)).text_color(palette.muted))
     }
 }
 
@@ -776,6 +886,16 @@ pub(crate) fn production_tag(palette: &Palette) -> impl IntoElement {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.danger),
         )
+}
+
+/// `a`, `a and b`, or `a, b and c`.
+fn and_list<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    let items: Vec<&str> = items.collect();
+    match items.split_last() {
+        None => String::new(),
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 fn sidebar_note(text: &'static str, color: Hsla) -> impl IntoElement {

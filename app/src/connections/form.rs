@@ -2,10 +2,13 @@
 //! a [`ConnectionConfig`]. Pure: no GPUI types, so the rules test without a
 //! window.
 
+use std::path::PathBuf;
+
 use krust_core::model::{ConnectionConfig, RedisConfig, S3Config, SqlConfig, StoreKind, TlsMode};
 
 /// One text field of the dialog. Which fields show, and in which rows,
-/// depends on the store kind ([`rows`]).
+/// depends on the store kind ([`rows`]). The CA file shows in the TLS card
+/// when the mode is Verify.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
     Host,
@@ -18,10 +21,11 @@ pub enum Field {
     Region,
     AccessKey,
     Bucket,
+    CaFile,
 }
 
 impl Field {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Host,
         Self::Port,
         Self::Database,
@@ -32,6 +36,7 @@ impl Field {
         Self::Region,
         Self::AccessKey,
         Self::Bucket,
+        Self::CaFile,
     ];
 
     /// The element id, for tests and accessibility.
@@ -47,6 +52,7 @@ impl Field {
             Self::Region => "field-region",
             Self::AccessKey => "field-access-key",
             Self::Bucket => "field-bucket",
+            Self::CaFile => "field-ca-file",
         }
     }
 
@@ -64,6 +70,7 @@ impl Field {
             (Self::Region, _) => "Region",
             (Self::AccessKey, _) => "Access key ID",
             (Self::Bucket, _) => "Bucket",
+            (Self::CaFile, _) => "CA certificate",
         }
     }
 
@@ -81,6 +88,7 @@ impl Field {
             (Self::Region, _) => "us-east-1",
             (Self::AccessKey, _) => "",
             (Self::Bucket, _) => "All buckets",
+            (Self::CaFile, _) => "The system's trusted roots",
         }
     }
 
@@ -116,6 +124,8 @@ pub struct Draft {
     pub access_key: String,
     pub bucket: String,
     pub tls: TlsMode,
+    /// The CA file path, used when `tls` is Verify.
+    pub ca_file: String,
     pub redis_tls: bool,
     pub path_style: bool,
 }
@@ -132,6 +142,7 @@ impl Draft {
             Field::Region => &mut self.region,
             Field::AccessKey => &mut self.access_key,
             Field::Bucket => &mut self.bucket,
+            Field::CaFile => &mut self.ca_file,
             // The password goes to the keychain, never into the config.
             Field::Password => return,
         };
@@ -151,6 +162,10 @@ impl Draft {
                     user: required(&self.user, "User")?,
                     database: optional(&self.database),
                     tls: self.tls,
+                    ca_file: match self.tls {
+                        TlsMode::VerifyFull => optional(&self.ca_file).map(PathBuf::from),
+                        TlsMode::Disable | TlsMode::Prefer | TlsMode::Require => None,
+                    },
                     ssh,
                 };
                 if kind == StoreKind::Postgres {
@@ -199,6 +214,11 @@ impl Draft {
                 draft.user.clone_from(&sql.user);
                 draft.database = sql.database.clone().unwrap_or_default();
                 draft.tls = sql.tls;
+                draft.ca_file = sql
+                    .ca_file
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
             }
             ConnectionConfig::Redis(redis) => {
                 draft.host.clone_from(&redis.host);
@@ -229,6 +249,7 @@ impl Draft {
             Field::Region => &self.region,
             Field::AccessKey => &self.access_key,
             Field::Bucket => &self.bucket,
+            Field::CaFile => &self.ca_file,
             Field::Password => "",
         }
     }
@@ -285,12 +306,46 @@ mod tests {
                 user: "krust".into(),
                 database: None,
                 tls: TlsMode::Prefer,
+                ca_file: None,
                 ssh: None,
             })
         );
         assert_eq!(
             Draft::from_config(&config).config(StoreKind::Postgres),
             Ok(config)
+        );
+    }
+
+    #[test]
+    fn only_verify_keeps_the_ca_file() {
+        let mut draft = Draft {
+            tls: TlsMode::VerifyFull,
+            ca_file: " C:\\certs\\ca.pem ".into(),
+            ..postgres_draft()
+        };
+        let config = draft.config(StoreKind::MariaDb).unwrap();
+        let ConnectionConfig::MariaDb(sql) = &config else {
+            panic!("a MariaDB config");
+        };
+        assert_eq!(sql.ca_file, Some(PathBuf::from("C:\\certs\\ca.pem")));
+        assert_eq!(
+            Draft::from_config(&config).config(StoreKind::MariaDb),
+            Ok(config)
+        );
+
+        draft.tls = TlsMode::Require;
+        let ConnectionConfig::Postgres(sql) = draft.config(StoreKind::Postgres).unwrap() else {
+            panic!("a Postgres config");
+        };
+        assert_eq!(sql.ca_file, None);
+        draft.tls = TlsMode::VerifyFull;
+        draft.ca_file = "  ".into();
+        let ConnectionConfig::Postgres(sql) = draft.config(StoreKind::Postgres).unwrap() else {
+            panic!("a Postgres config");
+        };
+        assert_eq!(
+            sql.ca_file, None,
+            "an empty field trusts the system's roots"
         );
     }
 

@@ -169,14 +169,20 @@ pub struct SqlConfig {
     pub database: Option<String>,
     #[serde(default)]
     pub tls: TlsMode,
+    /// The PEM file of the certificate authorities that
+    /// [`TlsMode::VerifyFull`] trusts, in place of the system's roots, as
+    /// `libpq`'s `sslrootcert`. The other modes ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshTunnel>,
 }
 
 /// TLS for a SQL connection, with the meaning that `libpq` gives each mode.
 ///
-/// No mode checks the server certificate, so these modes protect against
-/// eavesdropping but not against a server that impersonates the real one.
+/// Only `VerifyFull` checks the server certificate. The other modes protect
+/// against eavesdropping but not against a server that impersonates the
+/// real one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TlsMode {
@@ -187,6 +193,10 @@ pub enum TlsMode {
     Prefer,
     /// Use TLS, and fail when the server does not offer it.
     Require,
+    /// Use TLS, and fail unless the server's certificate chains to a trusted
+    /// root and names the host krust connects to.
+    #[serde(rename = "verify-full")]
+    VerifyFull,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,7 +289,8 @@ mod tests {
                 port: 5432,
                 user: "krust".into(),
                 database: Some("shop".into()),
-                tls: TlsMode::Require,
+                tls: TlsMode::VerifyFull,
+                ca_file: Some("/etc/ssl/shop-ca.pem".into()),
                 ssh: Some(SshTunnel {
                     host: "bastion.example.com".into(),
                     port: 22,
@@ -305,7 +316,8 @@ mod tests {
                     "port": 5432,
                     "user": "krust",
                     "database": "shop",
-                    "tls": "require",
+                    "tls": "verify-full",
+                    "ca_file": "/etc/ssl/shop-ca.pem",
                     "ssh": {
                         "host": "bastion.example.com",
                         "port": 22,
@@ -333,6 +345,7 @@ mod tests {
                 user: "krust".into(),
                 database: None,
                 tls: TlsMode::Prefer,
+                ca_file: None,
                 ssh: None,
             })
         );

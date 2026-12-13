@@ -284,6 +284,7 @@ mod tests {
                 user: "krust".into(),
                 database: Some("krust".into()),
                 tls: TlsMode::Prefer,
+                ca_file: None,
                 ssh: None,
             }),
         }

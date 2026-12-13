@@ -42,7 +42,11 @@ enum State {
     Applying {
         _task: Task<()>,
     },
-    Failed(SharedString),
+    Failed {
+        message: SharedString,
+        /// The change whose row is gone, when that stopped the apply.
+        missing: Option<Target>,
+    },
 }
 
 pub struct Review {
@@ -87,12 +91,42 @@ pub fn open_review(
     review
 }
 
-/// What an apply did: the changes it applied, and the error that stopped
-/// it.
+/// What an apply did: the changes it applied, and why it stopped.
 struct Applied {
     targets: Vec<Target>,
-    error: Option<String>,
+    stop: Option<Stop>,
     one_transaction: bool,
+}
+
+/// Why an apply stopped.
+enum Stop {
+    /// The change to this target matched no row: the row is gone, or its key
+    /// changed after the grid read it.
+    NoRow(Target),
+    Error(String),
+}
+
+impl Stop {
+    /// `error` from applying `targets`, the statements' targets in order.
+    fn new(error: SqlError, targets: &[Target]) -> Self {
+        match error {
+            SqlError::NoRow { statement } if statement < targets.len() => {
+                Self::NoRow(targets[statement].clone())
+            }
+            error => Self::Error(error_text(&error)),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Self::NoRow(Target::Row(key)) => format!(
+                "Row {} no longer exists or was changed.",
+                key_text(key.columns())
+            ),
+            Self::NoRow(Target::Draft(_)) => "A new row was not inserted.".into(),
+            Self::Error(error) => error.clone(),
+        }
+    }
 }
 
 impl Review {
@@ -129,7 +163,7 @@ impl Review {
             _task: cx.spawn_in(window, async move |this, cx| {
                 let applied = running.await.unwrap_or_else(|error| Applied {
                     targets: Vec::new(),
-                    error: Some(format!("the call stopped: {error}")),
+                    stop: Some(Stop::Error(format!("the call stopped: {error}"))),
                     one_transaction,
                 });
                 this.update_in(cx, |this, window, cx| {
@@ -162,14 +196,15 @@ impl Review {
                 Grid::reload(table, cx);
             }
         });
-        match applied.error {
+        match applied.stop {
             None => {
                 self.state = State::Idle;
                 window.close_dialog(cx);
             }
-            Some(error) => {
-                self.state = State::Failed(
-                    if applied.one_transaction {
+            Some(stop) => {
+                let error = stop.text();
+                self.state = State::Failed {
+                    message: if applied.one_transaction {
                         format!("Nothing was changed: the transaction rolled back. {error}")
                     } else {
                         format!(
@@ -178,7 +213,11 @@ impl Review {
                         )
                     }
                     .into(),
-                );
+                    missing: match stop {
+                        Stop::NoRow(target) => Some(target),
+                        Stop::Error(_) => None,
+                    },
+                };
             }
         }
         cx.notify();
@@ -186,7 +225,7 @@ impl Review {
 
     fn undo(&mut self, target: &Target, cx: &mut Context<Self>) {
         // The error may name the change that goes.
-        if matches!(self.state, State::Failed(_)) {
+        if matches!(self.state, State::Failed { .. }) {
             self.state = State::Idle;
         }
         self.grid
@@ -206,12 +245,12 @@ async fn run(
         return match driver.apply(&statements).await {
             Ok(_) => Applied {
                 targets,
-                error: None,
+                stop: None,
                 one_transaction,
             },
             Err(error) => Applied {
+                stop: Some(Stop::new(error, &targets)),
                 targets: Vec::new(),
-                error: Some(error_text(&error)),
                 one_transaction,
             },
         };
@@ -221,7 +260,7 @@ async fn run(
         if let Err(error) = driver.apply(std::slice::from_ref(&statement)).await {
             return Applied {
                 targets,
-                error: Some(error_text(&error)),
+                stop: Some(Stop::new(error, std::slice::from_ref(&target))),
                 one_transaction,
             };
         }
@@ -229,7 +268,7 @@ async fn run(
     }
     Applied {
         targets,
-        error: None,
+        stop: None,
         one_transaction,
     }
 }
@@ -264,11 +303,16 @@ impl Render for Review {
         let table_name = format!("{}.{}", grid.table().schema, grid.table().name);
         let columns = grid.columns();
         let primary_key = grid.primary_key();
+        let (error, missing) = match &self.state {
+            State::Failed { message, missing } => (Some(message.clone()), missing.as_ref()),
+            State::Idle | State::Applying { .. } => (None, None),
+        };
         let card = Card {
             review: cx.entity().downgrade(),
             columns,
             primary_key,
             can_undo: !self.applying(),
+            missing,
             palette: &palette,
             mono: cx.theme().mono_font_family.clone(),
         };
@@ -282,10 +326,6 @@ impl Render for Review {
         let applying = self.applying();
         let sql_open = cx.try_global::<SqlPreviewOpen>().is_some_and(|open| open.0);
         let lines = sql.lines().count();
-        let error = match &self.state {
-            State::Failed(error) => Some(error.clone()),
-            State::Idle | State::Applying { .. } => None,
-        };
 
         v_flex()
             .id("review-dialog")
@@ -584,6 +624,8 @@ struct Card<'a> {
     columns: &'a [ColumnInfo],
     primary_key: &'a [String],
     can_undo: bool,
+    /// The change whose row is gone, after an apply stopped on it.
+    missing: Option<&'a Target>,
     palette: &'a Palette,
     mono: SharedString,
 }
@@ -684,6 +726,7 @@ impl Card<'_> {
             Entry::Draft(_) => None,
         };
         let target = entry.target();
+        let missing = self.missing == Some(&target);
         let label = SharedString::from(format!("{tag} {key}"));
         v_flex()
             .id(("review-change", index))
@@ -693,7 +736,11 @@ impl Card<'_> {
             .p_3()
             .rounded(px(6.))
             .border_1()
-            .border_color(palette.border)
+            .border_color(if missing {
+                palette.danger.opacity(0.6)
+            } else {
+                palette.border
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -728,6 +775,21 @@ impl Card<'_> {
                             }),
                     ),
             )
+            .when(missing, |card| {
+                card.child(
+                    h_flex()
+                        .id("review-missing")
+                        .test_support()
+                        .gap_1()
+                        .text_size(px(12.))
+                        .text_color(palette.danger)
+                        .child(lucide("circle-alert").size(px(13.)))
+                        .child(
+                            Label::new("No row matched: it no longer exists or was changed.")
+                                .text_color(palette.danger),
+                        ),
+                )
+            })
             .children(details)
             .into_any_element()
     }

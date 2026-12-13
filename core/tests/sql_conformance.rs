@@ -54,6 +54,7 @@ impl Store {
             user: "krust".into(),
             database: Some("krust".into()),
             tls,
+            ca_file: None,
             ssh: None,
         }
     }
@@ -63,10 +64,18 @@ impl Store {
         tls: TlsMode,
         password: &str,
     ) -> Result<Arc<dyn SqlDriver>, SqlError> {
-        let (config, password) = (self.config(tls), Secret::new(password));
+        self.connect_config(&self.config(tls), password).await
+    }
+
+    async fn connect_config(
+        self,
+        config: &SqlConfig,
+        password: &str,
+    ) -> Result<Arc<dyn SqlDriver>, SqlError> {
+        let password = Secret::new(password);
         let db: Arc<dyn SqlDriver> = match self {
-            Self::Postgres => Arc::new(PgDriver::connect(&config, Some(&password)).await?),
-            Self::MariaDb => Arc::new(MariaDbDriver::connect(&config, Some(&password)).await?),
+            Self::Postgres => Arc::new(PgDriver::connect(config, Some(&password)).await?),
+            Self::MariaDb => Arc::new(MariaDbDriver::connect(config, Some(&password)).await?),
         };
         Ok(db)
     }
@@ -898,6 +907,8 @@ async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
         ]
     );
 
+    // A key that matches no row fails the apply, and the change before it
+    // rolls back.
     let deletes = dialect.changes(
         &table,
         &[
@@ -905,7 +916,20 @@ async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
             RowChange::Delete { key: key("404") },
         ],
     );
-    assert_eq!(db.apply(&deletes).await.unwrap(), [1, 0]);
+    assert_eq!(
+        db.apply(&deletes).await,
+        Err(SqlError::NoRow { statement: 1 })
+    );
+    let gone = dialect.changes(
+        &table,
+        &[RowChange::Update {
+            key: key("404"),
+            changes: vec![("note".into(), text("x"))],
+        }],
+    );
+    assert_eq!(db.apply(&gone).await, Err(SqlError::NoRow { statement: 0 }));
+    assert_eq!(read_all().await.len(), 3, "the delete of id 2 rolled back");
+    assert_eq!(db.apply(&deletes[..1]).await.unwrap(), [1]);
     // An update counts the row it matched, even when no value changed.
     let same = dialect.changes(
         &table,
@@ -1025,6 +1049,76 @@ async fn tls_modes_reach_the_server(store: Store) {
         let set = single_rows(db.execute(sql).await.unwrap());
         assert_eq!(firsts(&set), [encrypted], "{mode:?}");
     }
+}
+
+/// The dev servers present self-signed certificates, which no trusted root
+/// signs: Verify refuses them, while Require still connects.
+async fn verify_full_checks_the_certificate(store: Store) {
+    if !live() {
+        return;
+    }
+    let error = store
+        .try_connect(TlsMode::VerifyFull, "krust-dev")
+        .await
+        .err()
+        .expect("the system's roots do not trust the dev certificate");
+    let SqlError::Connection(message) = &error else {
+        panic!("expected a connection error, got {error:?}");
+    };
+    eprintln!("{store:?}: VerifyFull: {message}");
+    assert!(message.contains("certificate"), "{message}");
+    store
+        .try_connect(TlsMode::Require, "krust-dev")
+        .await
+        .unwrap();
+
+    let missing = SqlConfig {
+        ca_file: Some("no-such-ca.pem".into()),
+        ..store.config(TlsMode::VerifyFull)
+    };
+    let error = store.connect_config(&missing, "krust-dev").await.err();
+    assert!(
+        matches!(&error, Some(SqlError::Connection(message))
+            if message.starts_with("could not read the CA file no-such-ca.pem")),
+        "{error:?}"
+    );
+
+    // The dev Postgres's certificate names `localhost`. Trusted as the CA,
+    // it passes for `localhost` and fails for `127.0.0.1`. The MariaDB
+    // server makes its certificate at start and keeps it in memory.
+    if store != Store::Postgres {
+        return;
+    }
+    let reader = store.connect_with(TlsMode::Disable).await;
+    let pem = single_rows(
+        reader
+            .execute("SELECT pg_read_file(current_setting('ssl_cert_file'))")
+            .await
+            .unwrap(),
+    );
+    let ca = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(ca.path(), firsts(&pem)[0].as_bytes()).unwrap();
+    let trusted = SqlConfig {
+        ca_file: Some(ca.path().into()),
+        ..store.config(TlsMode::VerifyFull)
+    };
+    let error = store.connect_config(&trusted, "krust-dev").await.err();
+    let Some(SqlError::Connection(message)) = &error else {
+        panic!("127.0.0.1 is not a name in the certificate: {error:?}");
+    };
+    eprintln!("{store:?}: VerifyFull with the CA, by IP: {message}");
+    assert!(message.contains("127.0.0.1"), "{message}");
+    let by_name = SqlConfig {
+        host: "localhost".into(),
+        ..trusted
+    };
+    let db = store.connect_config(&by_name, "krust-dev").await.unwrap();
+    let set = single_rows(
+        db.execute("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(firsts(&set), ["t"]);
 }
 
 async fn wrong_password_is_a_server_error(store: Store) {
@@ -1223,6 +1317,7 @@ for_each_store!(
     apply_writes_a_change_set_in_one_transaction,
     cancel_stops_a_running_statement,
     tls_modes_reach_the_server,
+    verify_full_checks_the_certificate,
     wrong_password_is_a_server_error,
     first_page_of_big_table,
     table_browser_reads_of_big_table,

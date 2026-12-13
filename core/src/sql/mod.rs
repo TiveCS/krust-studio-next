@@ -7,6 +7,7 @@ mod dialect;
 pub mod edit;
 pub mod mariadb;
 pub mod postgres;
+mod tls;
 
 use std::fmt;
 
@@ -56,7 +57,9 @@ pub trait SqlDriver: Send + Sync {
     async fn estimate(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64>;
 
     /// Runs `statements` in one transaction and returns the rows each one
-    /// changed. A failure rolls back every statement.
+    /// changed. Each statement must change a row: an update or a delete
+    /// whose key matches no row fails with [`SqlError::NoRow`]. A failure
+    /// rolls back every statement.
     async fn apply(&self, statements: &[Statement]) -> Result<Vec<u64>>;
 
     /// Asks the server to stop the call that runs now on this session. The
@@ -160,6 +163,9 @@ pub enum SqlError {
     Canceled,
     /// Connecting failed, or the connection broke: I/O, TLS, or protocol.
     Connection(String),
+    /// The statement at this index of [`SqlDriver::apply`] changed no row:
+    /// the row its key names is gone, or its key changed.
+    NoRow { statement: usize },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +186,9 @@ impl fmt::Display for SqlError {
             Self::Server(error) => write!(f, "{} ({})", error.message, error.code),
             Self::Canceled => f.write_str("the statement was canceled"),
             Self::Connection(message) => f.write_str(message),
+            Self::NoRow { statement } => {
+                write!(f, "statement {} matched no row", statement + 1)
+            }
         }
     }
 }
