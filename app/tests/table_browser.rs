@@ -221,3 +221,258 @@ fn big_table_scrolls_to_row_900_000_without_loading_every_row(cx: &mut TestAppCo
     })
     .unwrap();
 }
+
+/// Table column of `c_text` in `type_matrix`.
+const C_TEXT: usize = 9;
+
+/// The text of a cell, scrolling the grid right until its column is on
+/// screen: the grid renders only the columns in view.
+fn reveal(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize) -> String {
+    for _ in 0..40 {
+        let shown = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let shown = cell(window, row, col);
+                if shown.is_none() {
+                    window.scroll("table", ScrollDelta::Pixels(point(px(-200.), px(0.))), cx);
+                }
+                shown
+            })
+            .unwrap();
+        if let Some(text) = shown {
+            return text;
+        }
+        cx.run_until_parked();
+    }
+    panic!("cell ({row}, {col}) never came on screen");
+}
+
+/// Waits until the toolbar shows `rows`.
+fn settle_rows(cx: &mut TestAppContext, window: AnyWindowHandle, rows: &str) {
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "row-count") == rows && cell(window, 0, 0).is_some()
+    });
+}
+
+#[gpui_kit::test]
+fn sorting_a_column_cycles_ascending_descending_and_off(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_table(cx, dir.path(), "type_matrix");
+    settle_rows(cx, window, "3 rows");
+
+    // Sort by `c_integer`. Postgres sorts NULL as the largest value: last
+    // ascending, first descending.
+    let header = ("th", 4usize);
+    let expect = |order: [Option<&str>; 3], cx: &mut TestAppContext| {
+        common::settle(cx, window, LIVE_WAIT, |window, _| {
+            (0..3).all(|row| cell(window, row, 4).as_deref() == order[row].or(Some("NULL")))
+        });
+    };
+    cx.update_window(window, |_, window, cx| window.click(header, cx))
+        .unwrap();
+    expect([Some("42"), Some("2147483647"), None], cx);
+    cx.update_window(window, |_, window, cx| window.click(header, cx))
+        .unwrap();
+    expect([None, Some("2147483647"), Some("42")], cx);
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(cell(window, 0, 1).as_deref(), Some("3"));
+        window.click(header, cx);
+    })
+    .unwrap();
+    // Off: the primary key orders the rows again.
+    expect([Some("42"), Some("2147483647"), None], cx);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(cell(window, 0, 1).as_deref(), Some("1"));
+        assert_eq!(cell(window, 2, 1).as_deref(), Some("3"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_filter_built_from_menus_narrows_the_rows_and_its_chip_clears_it(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_table(cx, dir.path(), "type_matrix");
+    settle_rows(cx, window, "3 rows");
+
+    // Filter > column c_text > operator "contains" > value "plain".
+    cx.update_window(window, |_, window, cx| {
+        window.click("filter-toggle", cx);
+        window.click(("filter-column", 0usize), cx);
+        window.within("popup-menu").find_by_label("c_text");
+        window.within("popup-menu").click(C_TEXT - 1, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("filter-column", 0usize)).label(),
+            Some("c_text")
+        );
+        window.click(("filter-op", 0usize), cx);
+        window.within("popup-menu").find_by_label("contains");
+        window.within("popup-menu").click(0usize, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("filter-value", 0usize), cx);
+        window.input("plain", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_rows(cx, window, "1 row");
+    assert_eq!(reveal(cx, window, 0, 1), "1");
+    assert_eq!(reveal(cx, window, 0, C_TEXT), "plain text");
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find(("filter-chip", 0usize)).label(),
+            Some("c_text contains plain")
+        );
+        assert!(
+            window.try_find(("filter-value", 0usize)).is_none(),
+            "Enter applies and closes the builder"
+        );
+    })
+    .unwrap();
+
+    cx.update_window(window, |_, window, cx| {
+        window.click(("filter-chip-remove", 0usize), cx)
+    })
+    .unwrap();
+    settle_rows(cx, window, "3 rows");
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find(("filter-chip", 0usize)).is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn quick_search_narrows_type_matrix_to_matching_text(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_table(cx, dir.path(), "type_matrix");
+    settle_rows(cx, window, "3 rows");
+
+    // The string "NULL" in row 2 matches; the NULL in row 3 does not.
+    cx.update_window(window, |_, window, cx| {
+        window.click("grid-search", cx);
+        window.input("null", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    settle_rows(cx, window, "1 row");
+    assert_eq!(reveal(cx, window, 0, 1), "2");
+    assert_eq!(reveal(cx, window, 0, C_TEXT), "NULL");
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window.within(cell_id(0, C_TEXT)).try_find("null").is_none(),
+            "the string NULL is text, not the token"
+        );
+    })
+    .unwrap();
+
+    // Clearing the box restores the table after the typing pause.
+    cx.update_window(window, |_, window, cx| {
+        window.click("grid-search", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        assert_eq!(window.find("grid-search").value(), Some(""));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            label(window, "row-count"),
+            "1 row",
+            "the search waits for a pause"
+        );
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(400));
+    settle_rows(cx, window, "3 rows");
+}
+
+#[gpui_kit::test]
+fn a_bad_filter_value_shows_the_server_error_inline(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_table(cx, dir.path(), "type_matrix");
+    settle_rows(cx, window, "3 rows");
+
+    // The builder starts on the first column, `id = …`.
+    cx.update_window(window, |_, window, cx| {
+        window.click("filter-toggle", cx);
+        window.click(("filter-value", 0usize), cx);
+        window.input("abc", cx);
+        window.click("filter-apply", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("grid-error").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        let error = window
+            .find("grid-error")
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(error.contains("abc"), "error: {error}");
+        assert_eq!(
+            window.find(("filter-chip", 0usize)).label(),
+            Some("id = abc")
+        );
+    })
+    .unwrap();
+
+    // Removing the condition clears the error and restores the rows.
+    cx.update_window(window, |_, window, cx| {
+        window.click(("filter-chip-remove", 0usize), cx)
+    })
+    .unwrap();
+    settle_rows(cx, window, "3 rows");
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("grid-error").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_c_copies_the_selected_cell(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_table(cx, dir.path(), "type_matrix");
+    settle_rows(cx, window, "3 rows");
+
+    cx.update_window(window, |_, window, cx| {
+        window.click(cell_id(0, 2), cx);
+        window.press("ctrl-c", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("t".to_string())
+    );
+    // A NULL copies as empty text, not as the word.
+    cx.update_window(window, |_, window, cx| {
+        window.click(cell_id(2, 2), cx);
+        window.press("ctrl-c", cx);
+    })
+    .unwrap();
+    // GPUI reads an empty clipboard string as no text.
+    let copied = cx.read_from_clipboard().expect("the cell was copied");
+    assert_eq!(copied.text(), None);
+}

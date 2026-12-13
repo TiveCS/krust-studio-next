@@ -689,11 +689,16 @@ impl Shell {
                             }))
                     })),
             )
+            // The tab fills the space left over, whatever its content's
+            // natural width: an absolute child adds nothing to the min-content
+            // size, so a wide grid cannot push the main area past the window.
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.tabs[active].body.clone()),
+                div().flex_1().min_h_0().relative().child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(self.tabs[active].body.clone()),
+                ),
             )
             .into_any_element()
     }

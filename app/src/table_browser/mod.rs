@@ -1,22 +1,32 @@
 //! A table tab: a toolbar, the grid of rows, and a status line. See "Table
 //! browser" in the UI spec.
 
+mod filters;
 mod grid;
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
+    Disableable as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Input, InputEvent, InputState},
     label::Label,
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     table::{DataTable, TableDelegate as _, TableEvent, TableSelection, TableState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use krust_core::sql::{SqlDriver, TableDetails, TableRef, browse::RowCount};
+use krust_core::{
+    model::ColumnKind,
+    sql::{
+        SqlDriver, TableDetails, TableRef,
+        browse::{OpKind, Query, RowCount, search_filter},
+    },
+};
 
+use self::filters::{Condition, Match, combine};
 pub use self::grid::Grid;
 use crate::{
     shell::tree::Load,
@@ -38,13 +48,7 @@ pub fn init(cx: &mut App) {
 
 pub struct TableBrowser {
     table: TableRef,
-    state: Load<Browser>,
-}
-
-/// The tab once the table's columns are known.
-struct Browser {
-    grid: Entity<TableState<Grid>>,
-    _subscriptions: Vec<Subscription>,
+    state: Load<Entity<Browser>>,
 }
 
 impl TableBrowser {
@@ -66,13 +70,10 @@ impl TableBrowser {
                     Ok(Ok(details)) if details.columns.is_empty() => {
                         Load::Failed("The table has no columns, or it no longer exists.".into())
                     }
-                    Ok(Ok(details)) => Load::Ready(Browser::new(
-                        driver,
-                        this.table.clone(),
-                        details,
-                        window,
-                        cx,
-                    )),
+                    Ok(Ok(details)) => {
+                        let table = this.table.clone();
+                        Load::Ready(cx.new(|cx| Browser::new(driver, table, details, window, cx)))
+                    }
                     Ok(Err(error)) => Load::Failed(error.to_string().into()),
                     Err(error) => Load::Failed(format!("the call stopped: {error}").into()),
                 };
@@ -86,22 +87,265 @@ impl TableBrowser {
             state: Load::Loading,
         }
     }
+}
 
-    /// The grid, once the table's columns are known.
-    pub fn grid(&self) -> Option<&Entity<TableState<Grid>>> {
+impl Render for TableBrowser {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
         match &self.state {
-            Load::Ready(browser) => Some(&browser.grid),
-            Load::Loading | Load::Failed(_) => None,
+            Load::Ready(browser) => browser.clone().into_any_element(),
+            Load::Loading => note("Reading columns…", palette.muted).into_any_element(),
+            Load::Failed(error) => div()
+                .id("table-error")
+                .test_support()
+                .aria_label(error.clone())
+                .child(note(error.clone(), palette.danger))
+                .into_any_element(),
         }
+    }
+}
+
+/// Typing in the search box applies after this pause; Enter applies at once.
+const SEARCH_DELAY: Duration = Duration::from_millis(300);
+
+/// A table tab once the table's columns are known.
+pub struct Browser {
+    title: SharedString,
+    grid: Entity<TableState<Grid>>,
+    search: Entity<InputState>,
+    /// The search text the grid shows.
+    searched: String,
+    search_delay: Task<()>,
+    filters_open: bool,
+    /// The conditions in the filter builder, applied or not.
+    drafts: Vec<Draft>,
+    how: Match,
+    /// The conditions the grid shows, as chips.
+    applied: Vec<Condition>,
+    applied_how: Match,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// One row of the filter builder.
+struct Draft {
+    /// Data column index.
+    column: usize,
+    op: OpKind,
+    value: Entity<InputState>,
+    _enter: Subscription,
+}
+
+impl Browser {
+    fn new(
+        driver: Arc<dyn SqlDriver>,
+        table: TableRef,
+        details: TableDetails,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let text_columns = details
+            .columns
+            .iter()
+            .filter(|info| info.column.kind == ColumnKind::Text)
+            .count();
+        let title = format!("{}.{}", table.schema, table.name).into();
+        let grid = cx.new(|cx| {
+            let mut state = TableState::new(Grid::new(driver, table, details), window, cx)
+                .cell_selectable(true)
+                .row_header(false)
+                .col_selectable(false)
+                .col_movable(false);
+            Grid::reload(&mut state, cx);
+            state
+        });
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(match text_columns {
+                0 => "No text columns to search".to_string(),
+                1 => "Search 1 text column".to_string(),
+                n => format!("Search {n} text columns"),
+            })
+        });
+        let subscriptions = vec![
+            cx.observe(&grid, |_, _, cx| cx.notify()),
+            cx.subscribe(&grid, |_, grid, event: &TableEvent, cx| {
+                if let TableEvent::ColumnWidthsChanged(widths) = event {
+                    let widths = widths.clone();
+                    grid.update(cx, |grid, _| grid.delegate_mut().set_widths(widths));
+                }
+            }),
+            cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.search_delay = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(SEARCH_DELAY).await;
+                        this.update(cx, |this, cx| this.apply_search(cx)).ok();
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.search_delay = Task::ready(());
+                    this.apply_search(cx);
+                }
+                _ => {}
+            }),
+        ];
+        Self {
+            title,
+            grid,
+            search,
+            searched: String::new(),
+            search_delay: Task::ready(()),
+            filters_open: false,
+            drafts: Vec::new(),
+            how: Match::All,
+            applied: Vec::new(),
+            applied_how: Match::All,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Shows the rows that pass the applied conditions and the search, in
+    /// the current sort.
+    fn requery(&mut self, cx: &mut Context<Self>) {
+        let grid = self.grid.read(cx).delegate();
+        let columns: Vec<_> = grid
+            .columns()
+            .iter()
+            .map(|info| info.column.clone())
+            .collect();
+        let query = Query {
+            filter: combine(
+                &self.applied,
+                self.applied_how,
+                search_filter(&columns, &self.searched),
+            ),
+            sort: grid.query().sort.clone(),
+        };
+        if &query != grid.query() {
+            self.grid
+                .update(cx, |grid, cx| Grid::set_query(grid, query, cx));
+        }
+        cx.notify();
+    }
+
+    fn apply_search(&mut self, cx: &mut Context<Self>) {
+        self.searched = self.search.read(cx).value().to_string();
+        self.requery(cx);
+    }
+
+    fn toggle_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filters_open = !self.filters_open;
+        if self.filters_open && self.drafts.is_empty() {
+            self.add_draft(0, OpKind::for_kind(self.kind(0, cx))[0], "", window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The kind of a data column.
+    fn kind(&self, column: usize, cx: &App) -> ColumnKind {
+        self.grid.read(cx).delegate().columns()[column].column.kind
+    }
+
+    fn add_draft(
+        &mut self,
+        column: usize,
+        op: OpKind,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("value")
+                .default_value(value.to_string())
+        });
+        let enter = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.apply_filters(cx);
+            }
+        });
+        self.drafts.push(Draft {
+            column,
+            op,
+            value: input,
+            _enter: enter,
+        });
+        cx.notify();
+    }
+
+    fn set_draft_column(&mut self, index: usize, column: usize, cx: &mut Context<Self>) {
+        let ops = OpKind::for_kind(self.kind(column, cx));
+        if let Some(draft) = self.drafts.get_mut(index) {
+            draft.column = column;
+            if !ops.contains(&draft.op) {
+                draft.op = ops[0];
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_draft_op(&mut self, index: usize, op: OpKind, cx: &mut Context<Self>) {
+        if let Some(draft) = self.drafts.get_mut(index) {
+            draft.op = op;
+        }
+        cx.notify();
+    }
+
+    fn remove_draft(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.drafts.len() {
+            self.drafts.remove(index);
+        }
+        cx.notify();
+    }
+
+    fn apply_filters(&mut self, cx: &mut Context<Self>) {
+        let grid = self.grid.read(cx).delegate();
+        self.applied = self
+            .drafts
+            .iter()
+            .map(|draft| Condition {
+                column: grid.columns()[draft.column].column.name.clone(),
+                op: draft.op,
+                value: draft.value.read(cx).value().to_string(),
+            })
+            .collect();
+        self.applied_how = self.how;
+        self.filters_open = false;
+        self.requery(cx);
+    }
+
+    /// Removes one applied condition; the builder follows the chips.
+    fn remove_condition(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.applied.len() {
+            return;
+        }
+        self.applied.remove(index);
+        let applied = self.applied.clone();
+        let grid = self.grid.read(cx).delegate();
+        let columns: Vec<String> = grid
+            .columns()
+            .iter()
+            .map(|info| info.column.name.clone())
+            .collect();
+        self.drafts.clear();
+        for condition in applied {
+            if let Some(column) = columns.iter().position(|name| *name == condition.column) {
+                self.add_draft(column, condition.op, &condition.value, window, cx);
+            }
+        }
+        self.how = self.applied_how;
+        self.requery(cx);
+    }
+
+    fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        self.drafts.clear();
+        self.applied.clear();
+        self.filters_open = false;
+        self.requery(cx);
     }
 
     /// Copies the selected cell, or the selected row as tab-separated text.
     /// A `NULL` copies as empty text.
     fn copy(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(grid) = self.grid() else {
-            return;
-        };
-        let state = grid.read(cx);
+        let state = self.grid.read(cx);
         let grid = state.delegate();
         let text = match state.selection() {
             TableSelection::Cell(row, col) => grid.cell_text(row, col, cx),
@@ -115,61 +359,10 @@ impl TableBrowser {
     }
 }
 
-impl Browser {
-    fn new(
-        driver: Arc<dyn SqlDriver>,
-        table: TableRef,
-        details: TableDetails,
-        window: &mut Window,
-        cx: &mut Context<TableBrowser>,
-    ) -> Self {
-        let grid = cx.new(|cx| {
-            let mut state = TableState::new(Grid::new(driver, table, details), window, cx)
-                .cell_selectable(true)
-                .row_header(false)
-                .col_selectable(false)
-                .col_movable(false);
-            Grid::reload(&mut state, cx);
-            state
-        });
-        let subscriptions = vec![
-            cx.observe(&grid, |_, _, cx| cx.notify()),
-            cx.subscribe(&grid, |_, grid, event: &TableEvent, cx| {
-                if let TableEvent::ColumnWidthsChanged(widths) = event {
-                    let widths = widths.clone();
-                    grid.update(cx, |grid, _| grid.delegate_mut().set_widths(widths));
-                }
-            }),
-        ];
-        Self {
-            grid,
-            _subscriptions: subscriptions,
-        }
-    }
-}
-
-impl Render for TableBrowser {
+impl Render for Browser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let base = v_flex()
-            .id("table-browser")
-            .size_full()
-            .bg(palette.background)
-            .text_size(px(13.));
-        let browser = match &self.state {
-            Load::Loading => return base.child(note("Reading columns…", palette.muted)),
-            Load::Failed(error) => {
-                return base.child(
-                    div()
-                        .id("table-error")
-                        .test_support()
-                        .aria_label(error.clone())
-                        .child(note(error.clone(), palette.danger)),
-                );
-            }
-            Load::Ready(browser) => browser,
-        };
-        let grid = browser.grid.clone();
+        let grid = self.grid.clone();
         let state = grid.read(cx);
         let delegate = state.delegate();
         let error = delegate.error().cloned();
@@ -179,7 +372,15 @@ impl Render for TableBrowser {
             delegate.last_read(),
         );
 
-        base.child(self.render_toolbar(&grid, &palette, cx))
+        v_flex()
+            .id("table-browser")
+            .size_full()
+            .bg(palette.background)
+            .text_size(px(13.))
+            .child(self.render_toolbar(&palette, cx))
+            .when(self.filters_open, |browser| {
+                browser.child(self.render_filters(&palette, cx))
+            })
             .when_some(error, |browser, error| {
                 browser.child(
                     h_flex()
@@ -208,10 +409,7 @@ impl Render for TableBrowser {
                         DataTable::new(&grid)
                             .with_size(px(28.))
                             .bordered(false)
-                            .accessibility_label(SharedString::from(format!(
-                                "{}.{}",
-                                self.table.schema, self.table.name
-                            ))),
+                            .accessibility_label(self.title.clone()),
                     ),
             )
             .child(
@@ -233,26 +431,81 @@ impl Render for TableBrowser {
     }
 }
 
-impl TableBrowser {
-    fn render_toolbar(
-        &self,
-        grid: &Entity<TableState<Grid>>,
-        palette: &Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let delegate = grid.read(cx).delegate();
+impl Browser {
+    fn render_toolbar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let delegate = self.grid.read(cx).delegate();
         let count = delegate.count();
         let counting = delegate.counting();
         let rows = row_count_text(count);
+        let grid = self.grid.clone();
         h_flex()
             .id("grid-toolbar")
-            .h(px(40.))
+            .min_h(px(40.))
             .flex_none()
+            .flex_wrap()
             .px_2()
+            .py_1()
             .gap_2()
             .border_b_1()
             .border_color(palette.border)
             .bg(palette.panel)
+            .when(
+                self.applied.len() > 1 && self.applied_how == Match::Any,
+                |toolbar| {
+                    toolbar.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.muted)
+                            .child("any of"),
+                    )
+                },
+            )
+            .children(self.applied.iter().enumerate().map(|(index, condition)| {
+                let chip = SharedString::from(condition.chip());
+                h_flex()
+                    .id(("filter-chip", index))
+                    .test_support()
+                    .aria_label(chip.clone())
+                    .h(px(24.))
+                    .pl_2()
+                    .gap_1()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.elevated)
+                    .text_size(px(12.))
+                    .child(Label::new(chip))
+                    .child(
+                        Button::new(("filter-chip-remove", index))
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("x"))
+                            .tooltip("Remove this condition")
+                            .accessibility_label("Remove this condition")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.remove_condition(index, window, cx)
+                            })),
+                    )
+            }))
+            .child(
+                Button::new("filter-toggle")
+                    .ghost()
+                    .small()
+                    .icon(lucide("list-filter"))
+                    .label("Filter")
+                    .selected(self.filters_open)
+                    .tooltip("Show only rows that match conditions")
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_filters(window, cx))),
+            )
+            .child(
+                div().w(px(260.)).child(
+                    Input::new(&self.search)
+                        .id("grid-search")
+                        .small()
+                        .cleanable(true)
+                        .prefix(lucide("search").size(px(13.)).text_color(palette.muted)),
+                ),
+            )
             .child(div().flex_1())
             .child(
                 div()
@@ -278,8 +531,7 @@ impl TableBrowser {
                         })),
                 )
             })
-            .child({
-                let grid = grid.clone();
+            .child(
                 Button::new("reload-rows")
                     .ghost()
                     .xsmall()
@@ -288,8 +540,174 @@ impl TableBrowser {
                     .accessibility_label("Reload rows")
                     .on_click(cx.listener(move |_, _, _, cx| {
                         grid.update(cx, Grid::reload);
-                    }))
+                    })),
+            )
+    }
+
+    fn render_filters(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let columns: Rc<[(SharedString, ColumnKind)]> = self
+            .grid
+            .read(cx)
+            .delegate()
+            .columns()
+            .iter()
+            .map(|info| {
+                (
+                    SharedString::from(info.column.name.clone()),
+                    info.column.kind,
+                )
             })
+            .collect();
+        let this = cx.entity().downgrade();
+        v_flex()
+            .id("filter-panel")
+            .flex_none()
+            .px_2()
+            .py_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(palette.border)
+            .bg(palette.panel)
+            .children(self.drafts.iter().enumerate().map(|(index, draft)| {
+                let (name, kind) = columns[draft.column].clone();
+                let column_menu = {
+                    let (columns, this, current) = (columns.clone(), this.clone(), draft.column);
+                    move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                        columns.iter().enumerate().fold(
+                            menu.scrollable(true).max_h(px(360.)),
+                            |menu, (column, (name, _))| {
+                                let this = this.clone();
+                                menu.item(
+                                    PopupMenuItem::new(name.clone())
+                                        .checked(column == current)
+                                        .on_click(move |_, _, cx| {
+                                            this.update(cx, |this, cx| {
+                                                this.set_draft_column(index, column, cx)
+                                            })
+                                            .ok();
+                                        }),
+                                )
+                            },
+                        )
+                    }
+                };
+                let op_menu = {
+                    let (this, current) = (this.clone(), draft.op);
+                    move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                        OpKind::for_kind(kind).iter().fold(menu, |menu, op| {
+                            let (this, op) = (this.clone(), *op);
+                            menu.item(
+                                PopupMenuItem::new(op.label())
+                                    .checked(op == current)
+                                    .on_click(move |_, _, cx| {
+                                        this.update(cx, |this, cx| {
+                                            this.set_draft_op(index, op, cx)
+                                        })
+                                        .ok();
+                                    }),
+                            )
+                        })
+                    }
+                };
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .text_size(px(11.))
+                            .text_color(palette.muted)
+                            .child(match (index, self.how) {
+                                (0, _) => "where",
+                                (_, Match::All) => "and",
+                                (_, Match::Any) => "or",
+                            }),
+                    )
+                    .child(
+                        Button::new(("filter-column", index))
+                            .outline()
+                            .small()
+                            .label(name)
+                            .dropdown_menu(column_menu),
+                    )
+                    .child(
+                        Button::new(("filter-op", index))
+                            .outline()
+                            .small()
+                            .label(draft.op.label())
+                            .dropdown_menu(op_menu),
+                    )
+                    .when(draft.op.takes_value(), |row| {
+                        row.child(
+                            div().w(px(240.)).child(
+                                Input::new(&draft.value).id(("filter-value", index)).small(),
+                            ),
+                        )
+                    })
+                    .child(
+                        Button::new(("filter-remove", index))
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("x"))
+                            .tooltip("Remove this condition")
+                            .accessibility_label("Remove this condition")
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.remove_draft(index, cx)),
+                            ),
+                    )
+            }))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("filter-add")
+                            .ghost()
+                            .small()
+                            .icon(lucide("plus"))
+                            .label("Add condition")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let column = this.drafts.last().map_or(0, |draft| draft.column);
+                                let op = OpKind::for_kind(this.kind(column, cx))[0];
+                                this.add_draft(column, op, "", window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("filter-match-all")
+                            .ghost()
+                            .small()
+                            .label("Match all")
+                            .selected(self.how == Match::All)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.how = Match::All;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("filter-match-any")
+                            .ghost()
+                            .small()
+                            .label("Match any")
+                            .selected(self.how == Match::Any)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.how = Match::Any;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("filter-clear")
+                            .ghost()
+                            .small()
+                            .label("Clear")
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_filters(cx))),
+                    )
+                    .child(
+                        Button::new("filter-apply")
+                            .primary()
+                            .small()
+                            .label("Apply")
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_filters(cx))),
+                    ),
+            )
     }
 }
 
