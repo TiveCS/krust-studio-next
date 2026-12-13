@@ -898,6 +898,8 @@ async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
         ]
     );
 
+    // A key that matches no row fails the apply, and the change before it
+    // rolls back.
     let deletes = dialect.changes(
         &table,
         &[
@@ -905,7 +907,20 @@ async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
             RowChange::Delete { key: key("404") },
         ],
     );
-    assert_eq!(db.apply(&deletes).await.unwrap(), [1, 0]);
+    assert_eq!(
+        db.apply(&deletes).await,
+        Err(SqlError::NoRow { statement: 1 })
+    );
+    let gone = dialect.changes(
+        &table,
+        &[RowChange::Update {
+            key: key("404"),
+            changes: vec![("note".into(), text("x"))],
+        }],
+    );
+    assert_eq!(db.apply(&gone).await, Err(SqlError::NoRow { statement: 0 }));
+    assert_eq!(read_all().await.len(), 3, "the delete of id 2 rolled back");
+    assert_eq!(db.apply(&deletes[..1]).await.unwrap(), [1]);
     // An update counts the row it matched, even when no value changed.
     let same = dialect.changes(
         &table,

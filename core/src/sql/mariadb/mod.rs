@@ -352,7 +352,7 @@ impl SqlDriver for MariaDbDriver {
             .await
             .map_err(sql_error)?;
         let mut counts = Vec::with_capacity(statements.len());
-        for statement in statements {
+        for (index, statement) in statements.iter().enumerate() {
             let result = match transaction
                 .exec_iter(statement.sql.as_str(), params(statement))
                 .await
@@ -363,9 +363,13 @@ impl SqlDriver for MariaDbDriver {
                     return Err(sql_error(error));
                 }
             };
+            // With `client_found_rows`, an update counts the rows it matched.
             let (count, warnings) = (result.affected_rows(), result.warnings());
             let checked = match result.drop_result().await {
-                Ok(()) => refuse_warnings(&mut transaction, warnings).await,
+                Ok(()) => match refuse_warnings(&mut transaction, warnings).await {
+                    Ok(()) if count == 0 => Err(SqlError::NoRow { statement: index }),
+                    checked => checked,
+                },
                 Err(error) => Err(sql_error(error)),
             };
             if let Err(error) = checked {

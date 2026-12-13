@@ -341,11 +341,15 @@ impl SqlDriver for PgDriver {
         let mut client = self.client.lock().await;
         let transaction = client.transaction().await.map_err(sql_error)?;
         let mut counts = Vec::with_capacity(statements.len());
-        for statement in statements {
+        for (index, statement) in statements.iter().enumerate() {
             let count = transaction
                 .execute_raw(&statement.sql, text_params(statement))
                 .await
                 .map_err(sql_error)?;
+            if count == 0 {
+                transaction.rollback().await.ok();
+                return Err(SqlError::NoRow { statement: index });
+            }
             counts.push(count);
         }
         transaction.commit().await.map_err(sql_error)?;
