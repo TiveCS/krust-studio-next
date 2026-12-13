@@ -345,13 +345,48 @@ P3 findings, 2026-12-12 (Windows 11, Postgres 17.12 in Podman):
 
 ### P4: table browser
 
-- [ ] Depends on: `P3`.
-- [ ] UI: "Look and type" and "Table browser and Review & apply" in the UI spec.
-- [ ] Files: `core/src/sql/browse/`, `app/src/table_browser/`.
-- [ ] Change: an object tree, a table tab with server-side paging, sort by column, a filter builder per column type, and quick search over text columns. Row counts use an estimate from the catalog, with an exact count on request.
-- [ ] Result: the user filters `type_matrix` and scrolls `big_table`.
-- [ ] Live: definition of done step 2 on both SQL stores.
-- [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores.
+- [x] Depends on: `P3`.
+- [x] UI: "Look and type" and "Table browser and Review & apply" in the UI spec, without the editing parts, which are `P6`.
+- [x] Files: `core/src/sql/browse/`, `app/src/table_browser/`. Also `SqlDriver::count` and `SqlDriver::estimate` with their `Dialect` statements, and `dev/perf-browse.ps1`.
+- [x] Change: an object tree, a table tab with server-side paging, sort by column, a filter builder per column type, and quick search over text columns. Row counts use an estimate from the catalog, with an exact count on request.
+- [x] Result: the user filters `type_matrix` and scrolls `big_table`.
+- [ ] Live: definition of done step 2 on both SQL stores. Postgres passes in window tests and in the release build. MariaDB waits for `P2`.
+- [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores. Memory passes. Page time passes in key order, filtered on the first pages, and on every page the scroll test read. It fails for pages deep in a sort on a column without an index, and for quick search on `big_table` (see the findings). MariaDB waits for `P2`.
+
+P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
+
+- Paging: `krust_core::sql::browse`. `PAGE_ROWS` is 500. `Query { filter, sort }` turns into a `Browse` per page, and `Query::page` adds the primary key, ascending, after the user's sort, so pages never overlap. `PageCache` keeps 20 pages (10,000 rows). It reads one page at a time, nearest the visible rows first, and drops the pages farthest from them. A new query clears it, and a read for an old query is dropped.
+- Row count: the toolbar shows `~1,000,000 rows` from `SqlDriver::estimate`, which reads the planner's row estimate from `EXPLAIN`. It works with a filter, and it works on `type_matrix`, which was never analyzed (`reltuples` is -1). Count runs `SELECT count(*)`. Page reads correct the count: a short page makes it exact, and a full page at the estimated end raises it.
+- Grid: column 0 is the row number. `NULL` is a muted mono token, and copies as empty text. Bytes show a hex preview and the size. Text shows up to 256 characters on one line, then an ellipsis. Numbers, dates, ids and uuids are mono, and numbers are right-aligned. A header click cycles ascending, descending and off. gpui-kit's own sort cycles descending first, so the grid draws its own header. `json` columns do not sort, because Postgres has no ordering for `json`. Postgres sorts `NULL` last ascending and first descending, and the grid keeps that order.
+- Filters: each `ColumnKind` has its operators (`OpKind::for_kind`). "is one of" splits the value on commas. The conditions match all or any (one level, no nested groups). Chips remove one condition each. Search runs `ILIKE` over the text columns, joined with `OR`, after a 300 ms pause or at once on Enter. A server error, such as a bad number, shows in a banner, and reads stop until the query changes.
+- `P6` hooks: `Grid::cell(row, data_col)` reads a loaded cell. `render_td`, `cell_label` and `cell_text` draw a cell. `Grid::columns()` and the `primary_key` field build a `RowKey`. `Grid::reload` reads again after an apply. Rows in `PageCache` are keyed by position, so pending edits must key on the primary key. The `Browser` toolbar has room for "N changes · Discard · Review & apply". `TableEvent::DoubleClickedCell` can start an edit.
+- Perf, release build, median of 5 runs of `dev/perf-browse.ps1` (a run scrolls about 250 rows per step to row 100,000, which reads about 200 pages):
+
+  | | Working set | Private |
+  | --- | --- | --- |
+  | Idle, before UI Automation | 44.4 MB | 28.3 MB |
+  | `big_table` open | 57.5 MB | 37.2 MB |
+  | After 100,000 rows | 67.6 MB (65.9–69.7) | 46.9 MB (46.5–48.7) |
+  | Limit, 2 × `P0` idle | 102 MB | 52 MB |
+
+  UI Automation turns on the accessibility tree, which adds part of the growth after idle. One run to row 300,000 ended at 71.2 MB and 50.5 MB, so memory still grows slowly past the page cache. That is not investigated. The status line's page time had a median of 11 ms per run (10–12 ms), and the worst was 30 ms.
+- Page time per read, release build, median of 11 (`KRUST_LIVE=1 cargo test -p krust-core --release --test sql_conformance table_browser_reads -- --nocapture`):
+  - Key order: row 0, 3.9 ms. Row 100,000, 15 ms. Row 500,000, 66 ms. Row 900,000, 107 ms. `OFFSET` walks the index, so the time grows with depth.
+  - Sorted by `total`, which has no index: row 0, 137 ms. Row 100,000, 581 ms. Row 900,000, 1.13 s. The server sorts the table for each page.
+  - `status = 'paid'`: row 0, 3.9 ms. Row 200,000, 161 ms.
+  - Quick search for `user99999@`: 1.17 s. It scans the table with four `ILIKE`s.
+  - Estimate: 1.7 ms, or 1.9 ms filtered. Exact count: 57 ms, or 88 ms filtered.
+  - Keyset reads in place of `OFFSET`, and an index hint for search, are left for later.
+- Gotchas:
+  - `use gpui_kit::*` brings in a `test` attribute macro that hides `#[test]` ("recursion limit reached"). Unit test modules in those files import names one by one.
+  - The table finds its visible rows while it paints, after the status line has rendered. In the release build the status said "Rows 0–0" until the next input. The grid now asks for another frame from `visible_rows_changed`. Window tests did not catch this, because they render frame after frame. A UI Automation run of the release build did.
+  - A wide grid pushed the main area past the right edge of the window, because the tab's content sets the panel's minimum width. The tab body now sits in an absolute layer. A window test caught this: a click on Apply landed outside the window.
+  - The grid renders only the columns on screen, and `cell_label` is `None` until a row's page has loaded. Tests scroll right to reach later columns and wait for labels.
+  - GPUI test timers run on a fake clock. The search pause needs `cx.executor().advance_clock`.
+  - Windows UI Automation sometimes finds no accessibility tree on a fresh window (2 of 8 starts in one probe). `dev/perf-browse.ps1` starts another run when that happens. Not investigated.
+  - Once, during screenshots, the window shrank to its size before DPI scaling (1294 × 807) while GPUI kept the 1618 × 1009 layout, which cut off the right side. It did not happen again after a restart. Not investigated.
+- Real app: the release build on a temporary `KRUST_CONFIG_DIR`, with the password written to Credential Manager by `cmdkey` (target `{id}:password.krust`). The run connected, opened `big_table`, scrolled to row 900,229, and counted 1,000,000 rows. It filtered `status is one of paid, shipped` and `total > 900` to about 49,914 rows, and sorted by `total` descending. In `type_matrix` it showed the `NULL` tokens, searched for `null` (1 row), and showed the error for `id = abc`. Screenshots: `docs/screens/p4-big-table.png`, `p4-filter-builder.png`, `p4-filtered-sorted.png`, `p4-type-matrix.png`, `p4-search.png`, `p4-error.png`.
+- Not checked: MariaDB (`P2`), the CI run, macOS and Linux. Column widths last only as long as the tab.
 
 ### P5: SQL editor
 
