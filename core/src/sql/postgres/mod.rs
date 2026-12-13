@@ -55,7 +55,7 @@ impl PgDriver {
         if let Some(password) = password {
             options.password(password.expose());
         }
-        let tls = tls::connector();
+        let tls = tls::connector(config)?;
         let (client, connection) = options.connect(tls.clone()).await.map_err(sql_error)?;
         tokio::spawn(connection);
         Ok(Self {
@@ -388,7 +388,7 @@ fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T> {
 
 fn sql_error(error: tokio_postgres::Error) -> SqlError {
     let Some(db) = error.as_db_error() else {
-        return SqlError::Connection(error.to_string());
+        return super::tls::connection_error(&error);
     };
     if *db.code() == SqlState::QUERY_CANCELED {
         return SqlError::Canceled;

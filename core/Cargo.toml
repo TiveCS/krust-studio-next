@@ -15,6 +15,8 @@ mysql_async = { version = "0.37.1", default-features = false, features = ["minim
 # ring is the crypto provider that the workspace already builds; aws-lc-rs
 # needs CMake and NASM on Windows.
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+# The system's trusted roots, for TLS that checks the server certificate.
+rustls-native-certs = "0.8.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { workspace = true, features = ["sync", "time"] }

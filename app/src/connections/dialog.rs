@@ -538,6 +538,7 @@ impl ConnectionDialog {
         let accent = connection_color(self.color);
         v_flex()
             .id("connection-form")
+            .test_support()
             .flex_1()
             // Shrink to the dialog instead of growing to the widest text.
             .min_w_0()
@@ -731,6 +732,7 @@ impl ConnectionDialog {
                     (TlsMode::Disable, "Off", "tls-off"),
                     (TlsMode::Prefer, "If available", "tls-prefer"),
                     (TlsMode::Require, "Required", "tls-require"),
+                    (TlsMode::VerifyFull, "Verify", "tls-verify"),
                 ];
                 let control = segmented(
                     modes.into_iter().map(|(mode, label, id)| {
@@ -755,10 +757,35 @@ impl ConnectionDialog {
                     "tls",
                     lucide("shield").text_color(palette.muted),
                     "Encryption (TLS)",
-                    "Encrypts traffic to the server. No mode checks the certificate yet.",
+                    "Encrypts traffic to the server. Verify also checks the server's \
+                     certificate and host name.",
                     control.into_any_element(),
                     palette,
                 )
+                .when(self.tls == TlsMode::VerifyFull, |card| {
+                    let field = Field::CaFile;
+                    card.child(
+                        div()
+                            .pt_3()
+                            .child(field_block(
+                                field.label(self.kind),
+                                Input::new(&self.fields[&field])
+                                    .id(field.id())
+                                    .aria_label(field.label(self.kind)),
+                                palette,
+                            ))
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_size(px(11.))
+                                    .text_color(palette.muted)
+                                    .child(
+                                        "Optional: a PEM file of the authorities to trust. \
+                                         Empty trusts the system's roots.",
+                                    ),
+                            ),
+                    )
+                })
                 .into_any_element()
             }
             StoreKind::Redis => card(

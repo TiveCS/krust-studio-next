@@ -4203,6 +4203,7 @@ dependencies = [
  "keyring",
  "mysql_async",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",

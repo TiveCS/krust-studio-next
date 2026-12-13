@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 use super::{
     Browse, ColumnInfo, Dialect, IndexInfo, Outcome, Result, ServerError, SqlDriver, SqlError,
     Statement, TableDetails, TableInfo, TableKind, TableRef,
+    tls::{connection_error, trusted_roots},
 };
 use crate::model::{Column, Filter, ResultSet, Secret, SqlConfig, TlsMode};
 
@@ -59,15 +60,27 @@ impl MariaDbDriver {
             .client_found_rows(true)
             // Stay on TCP: the server's socket is not this machine's.
             .prefer_socket(false);
-        // Encrypt, but accept any certificate, as `libpq` does in `prefer`
-        // and `require` mode.
-        let tls = SslOpts::default()
-            .with_danger_accept_invalid_certs(true)
-            .with_danger_skip_domain_validation(true);
+        let tls = match config.tls {
+            // The trusted roots only; mysql_async checks the chain and the
+            // host name.
+            TlsMode::VerifyFull => SslOpts::default()
+                .with_root_certs(
+                    trusted_roots(config.ca_file.as_deref())?
+                        .into_iter()
+                        .map(|cert| cert.to_vec().into())
+                        .collect(),
+                )
+                .with_disable_built_in_roots(true),
+            // Encrypt, but accept any certificate, as `libpq` does in
+            // `prefer` and `require` mode.
+            TlsMode::Disable | TlsMode::Prefer | TlsMode::Require => SslOpts::default()
+                .with_danger_accept_invalid_certs(true)
+                .with_danger_skip_domain_validation(true),
+        };
         let encrypted = Opts::from(plain.clone().ssl_opts(tls));
         let (conn, opts) = match config.tls {
             TlsMode::Disable => open(Opts::from(plain)).await,
-            TlsMode::Require => open(encrypted).await,
+            TlsMode::Require | TlsMode::VerifyFull => open(encrypted).await,
             TlsMode::Prefer => match open(encrypted).await {
                 Err(mysql_async::Error::Driver(DriverError::NoClientSslFlagFromServer)) => {
                     open(Opts::from(plain)).await
@@ -447,7 +460,7 @@ fn sql_error(error: mysql_async::Error) -> SqlError {
             hint: None,
             position: None,
         }),
-        mysql_async::Error::Io(IoError::Io(error)) => SqlError::Connection(error.to_string()),
+        mysql_async::Error::Io(IoError::Io(error)) => connection_error(&error),
         mysql_async::Error::Driver(error) => SqlError::Connection(error.to_string()),
         other => SqlError::Connection(other.to_string()),
     }

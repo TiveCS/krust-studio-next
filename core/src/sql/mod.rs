@@ -7,6 +7,7 @@ mod dialect;
 pub mod edit;
 pub mod mariadb;
 pub mod postgres;
+mod tls;
 
 use std::fmt;
 
