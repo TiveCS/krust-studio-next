@@ -1,0 +1,72 @@
+name: Release
+
+# Builds the installers on every OS. A pull request that touches packaging
+# builds them and keeps them as run artifacts; a `v*` tag also attaches them
+# to a draft GitHub release, which a person reviews and publishes. The update
+# check in the app reads only published releases.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - app/packaging/**
+      - app/build.rs
+      - app/Cargo.toml
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+jobs:
+  package:
+    name: Package (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            formats: wix,nsis
+          - os: macos-latest
+            formats: dmg
+          # The oldest supported runner, so the binary runs on older glibc.
+          - os: ubuntu-22.04
+            formats: deb,appimage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      # Also caches ~/.cargo/bin, so cargo-packager installs once.
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GPUI system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ clang libfontconfig-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libvulkan1
+      - run: cargo install cargo-packager --version 0.11.8 --locked
+      - run: cargo packager --release --formats ${{ matrix.formats }}
+      # The shared libraries the Linux binary loads, to check the deb's
+      # Depends list against.
+      - name: List shared libraries
+        if: runner.os == 'Linux'
+        run: ldd target/release/krust
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krust-${{ runner.os }}
+          path: target/packages/krust*
+          if-no-files-found: error
+
+  publish:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "krust $GITHUB_REF_NAME" --generate-notes packages/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
