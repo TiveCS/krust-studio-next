@@ -21,8 +21,52 @@ use krust_core::{
     model::{
         Cell, ColorPreset, Connection, ConnectionConfig, ConnectionId, Secret, SqlConfig, TlsMode,
     },
-    sql::{Outcome, SqlDriver as _, postgres::PgDriver},
+    sql::{Outcome, SqlDriver, SqlError, TableRef, mariadb::MariaDbDriver, postgres::PgDriver},
 };
+
+/// A SQL store in `dev/compose.yaml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Store {
+    Postgres,
+    MariaDb,
+}
+
+impl Store {
+    pub fn config(self) -> ConnectionConfig {
+        match self {
+            Self::Postgres => ConnectionConfig::Postgres(dev_postgres()),
+            Self::MariaDb => ConnectionConfig::MariaDb(SqlConfig {
+                port: 13306,
+                ..dev_postgres()
+            }),
+        }
+    }
+
+    /// The schema that holds the seed tables: on MariaDB, the database.
+    pub fn schema(self) -> &'static str {
+        match self {
+            Self::Postgres => "public",
+            Self::MariaDb => "krust",
+        }
+    }
+
+    /// A session of its own, outside the app.
+    pub fn driver(self) -> Arc<dyn SqlDriver> {
+        let password = Secret::new("krust-dev");
+        let driver: Result<Arc<dyn SqlDriver>, SqlError> = match self.config() {
+            ConnectionConfig::Postgres(config) => block(async move {
+                let driver = PgDriver::connect(&config, Some(&password)).await?;
+                Ok(Arc::new(driver) as Arc<dyn SqlDriver>)
+            }),
+            ConnectionConfig::MariaDb(config) => block(async move {
+                let driver = MariaDbDriver::connect(&config, Some(&password)).await?;
+                Ok(Arc::new(driver) as Arc<dyn SqlDriver>)
+            }),
+            other => unreachable!("{other:?} is not a SQL store"),
+        };
+        driver.unwrap_or_else(|error| panic!("connect to the dev {self:?}: {error}"))
+    }
+}
 
 pub struct Fixture {
     pub window: AnyWindowHandle,
@@ -126,13 +170,24 @@ pub fn label(window: &Window, id: impl Into<ElementId>) -> String {
 /// Opens the main window with a connection to the dev Postgres, connects,
 /// and opens `table` from the object tree.
 pub fn open_table(cx: &mut TestAppContext, dir: &Path, table: &str) -> AnyWindowHandle {
-    open_table_on(cx, dir, table, false)
+    open_table_in(cx, dir, Store::Postgres, table, false)
 }
 
 /// [`open_table`] on a connection that is Production or not.
 pub fn open_table_on(
     cx: &mut TestAppContext,
     dir: &Path,
+    table: &str,
+    production: bool,
+) -> AnyWindowHandle {
+    open_table_in(cx, dir, Store::Postgres, table, production)
+}
+
+/// [`open_table`] on `store`, on a connection that is Production or not.
+pub fn open_table_in(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    store: Store,
     table: &str,
     production: bool,
 ) -> AnyWindowHandle {
@@ -148,7 +203,7 @@ pub fn open_table_on(
                     color: ColorPreset::Blue,
                     icon: "database".into(),
                     production,
-                    config: ConnectionConfig::Postgres(dev_postgres()),
+                    config: store.config(),
                 },
                 PasswordChange::Set(Secret::new("krust-dev")),
                 cx,
@@ -161,7 +216,10 @@ pub fn open_table_on(
         window.click("rail:c-local-dev", cx);
     })
     .unwrap();
-    let item = ElementId::from(SharedString::from(format!("table:public.{table}")));
+    let item = ElementId::from(SharedString::from(format!(
+        "table:{}.{table}",
+        store.schema()
+    )));
     settle(cx, window, LIVE_WAIT, |window, _| {
         window.try_find(item.clone()).is_some()
     });
@@ -194,31 +252,35 @@ pub fn block<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static
     result.recv().expect("the core runtime ran the future")
 }
 
-/// A table that a test creates on the dev Postgres and drops when it ends,
-/// so the seed tables stay as seeded. Queries go through a connection of
-/// their own, not through the app.
+/// A table that a test creates on a dev store and drops when it ends, so
+/// the seed tables stay as seeded. Queries go through a connection of their
+/// own, not through the app.
 pub struct Scratch {
     pub name: String,
-    driver: Arc<PgDriver>,
+    table: TableRef,
+    driver: Arc<dyn SqlDriver>,
 }
 
 impl Scratch {
-    /// Creates `public.<prefix>_<unique>` with `columns`, then runs `setup`,
-    /// where `{table}` stands for the quoted table name.
+    /// Creates `public.<prefix>_<unique>` on the dev Postgres with `columns`,
+    /// then runs `setup`, where `{table}` stands for the quoted table name.
     pub fn create(prefix: &str, columns: &str, setup: &str) -> Self {
+        Self::create_in(Store::Postgres, prefix, columns, setup)
+    }
+
+    /// [`Scratch::create`] in the seed schema of `store`.
+    pub fn create_in(store: Store, prefix: &str, columns: &str, setup: &str) -> Self {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos()
             % 1_000_000_000;
         let name = format!("{prefix}_{}_{unique}", std::process::id());
-        let driver = Arc::new(
-            block(async {
-                PgDriver::connect(&dev_postgres(), Some(&Secret::new("krust-dev"))).await
-            })
-            .expect("connect to the dev Postgres"),
-        );
-        let scratch = Self { name, driver };
+        let scratch = Self {
+            table: TableRef::new(store.schema(), &name),
+            name,
+            driver: store.driver(),
+        };
         scratch.run(&format!("CREATE TABLE {{table}} ({columns})"));
         if !setup.is_empty() {
             scratch.run(setup);
@@ -227,7 +289,7 @@ impl Scratch {
     }
 
     fn quoted(&self) -> String {
-        format!("public.\"{}\"", self.name)
+        self.driver.dialect().quote_table(&self.table)
     }
 
     pub fn run(&self, sql: &str) -> Vec<Outcome> {
