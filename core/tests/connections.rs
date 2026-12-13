@@ -9,10 +9,18 @@ use std::{env, sync::Arc};
 use krust_core::{
     connections::{ConnectError, ConnectionStore, MemorySecrets, PasswordChange, Session, connect},
     model::{
-        ColorPreset, Connection, ConnectionConfig, RedisConfig, Secret, SqlConfig, SshAuth,
-        SshTunnel, StoreKind, TlsMode,
+        ColorPreset, Connection, ConnectionConfig, RedisConfig, S3Config, Secret, SqlConfig,
+        SshAuth, SshTunnel, StoreKind, TlsMode,
     },
 };
+
+fn live() -> bool {
+    let live = env::var("KRUST_LIVE").is_ok_and(|value| value == "1");
+    if !live {
+        eprintln!("skipped: set KRUST_LIVE=1 to run against dev/compose.yaml");
+    }
+    live
+}
 
 fn dev_postgres() -> SqlConfig {
     SqlConfig {
@@ -27,7 +35,6 @@ fn dev_postgres() -> SqlConfig {
 
 #[tokio::test]
 async fn stores_krust_cannot_open_yet_say_so_instead_of_connecting() {
-    let mariadb = ConnectionConfig::MariaDb(dev_postgres());
     let redis = ConnectionConfig::Redis(RedisConfig {
         host: "127.0.0.1".into(),
         port: 16379,
@@ -36,7 +43,15 @@ async fn stores_krust_cannot_open_yet_say_so_instead_of_connecting() {
         tls: false,
         ssh: None,
     });
-    for (config, kind) in [(mariadb, StoreKind::MariaDb), (redis, StoreKind::Redis)] {
+    let s3 = ConnectionConfig::S3(S3Config {
+        endpoint: "http://127.0.0.1:19000".into(),
+        region: "us-east-1".into(),
+        access_key_id: "krust".into(),
+        bucket: None,
+        path_style: true,
+        ssh: None,
+    });
+    for (config, kind) in [(redis, StoreKind::Redis), (s3, StoreKind::S3)] {
         let error = connect(&config, None).await.err().unwrap();
         assert_eq!(error, ConnectError::ComingSoon(kind));
         assert!(error.to_string().starts_with("Coming soon"), "{error}");
@@ -59,8 +74,7 @@ async fn stores_krust_cannot_open_yet_say_so_instead_of_connecting() {
 
 #[tokio::test]
 async fn a_saved_postgres_connection_reopens_from_disk_and_lists_its_tables() {
-    if !env::var("KRUST_LIVE").is_ok_and(|value| value == "1") {
-        eprintln!("skipped: set KRUST_LIVE=1 to run against dev/compose.yaml");
+    if !live() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -105,4 +119,25 @@ async fn a_saved_postgres_connection_reopens_from_disk_and_lists_its_tables() {
     for expected in ["big_table", "type_matrix"] {
         assert!(tables.iter().any(|name| name == expected), "{tables:?}");
     }
+}
+
+#[tokio::test]
+async fn a_mariadb_connection_opens_and_names_the_server() {
+    if !live() {
+        return;
+    }
+    let config = ConnectionConfig::MariaDb(SqlConfig {
+        port: 13306,
+        ..dev_postgres()
+    });
+    let connected = connect(&config, Some(&Secret::new("krust-dev")))
+        .await
+        .expect("connect to the dev MariaDB");
+    assert!(
+        connected.server.starts_with("MariaDB 11."),
+        "{}",
+        connected.server
+    );
+    let Session::Sql(driver) = connected.session;
+    assert_eq!(driver.schemas().await.unwrap(), ["krust"]);
 }

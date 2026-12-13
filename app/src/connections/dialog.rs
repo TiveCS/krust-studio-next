@@ -442,7 +442,7 @@ impl ConnectionDialog {
             StoreKind::S3 => "S3-compatible",
         };
         v_flex()
-            // Wide enough for "MariaDB / MySQL" beside its "Soon" tag.
+            // Wide enough for "MariaDB / MySQL" beside a "Soon" tag.
             .w(px(224.))
             .flex_none()
             .h_full()
@@ -516,7 +516,7 @@ impl ConnectionDialog {
                                     .child(subtitle(kind)),
                             ),
                     )
-                    .when(kind != StoreKind::Postgres, |row| {
+                    .when(matches!(kind, StoreKind::Redis | StoreKind::S3), |row| {
                         row.child(
                             div()
                                 .px_1()

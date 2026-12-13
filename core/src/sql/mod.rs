@@ -5,6 +5,7 @@
 pub mod browse;
 mod dialect;
 pub mod edit;
+pub mod mariadb;
 pub mod postgres;
 
 use std::fmt;
@@ -163,7 +164,8 @@ pub enum SqlError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerError {
-    /// The SQLSTATE code, such as `42P01`.
+    /// The SQLSTATE code on Postgres, such as `42P01`. The error number on
+    /// MariaDB, such as `1062`.
     pub code: String,
     pub message: String,
     pub detail: Option<String>,

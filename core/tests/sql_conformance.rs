@@ -1,11 +1,16 @@
 //! The SQL driver conformance suite, against the stores in `dev/compose.yaml`.
 //!
+//! Every check here runs once per store: the `postgres` and `mariadb` modules
+//! at the end hold one test for each check. Where the databases differ, such
+//! as the text a type prints or an error code, [`Store`] holds each store's
+//! answer.
+//!
 //! The live tests run when `KRUST_LIVE=1`. Without it they print "skipped"
-//! and pass, so `cargo test` works without the stack. The `check_*` functions
-//! take any [`SqlDriver`], so each driver runs the same checks.
+//! and pass, so `cargo test` works without the stack.
 
 use std::{
     env,
+    ops::RangeInclusive,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -16,8 +21,9 @@ use krust_core::{
         Sort, SqlConfig, TlsMode, Value,
     },
     sql::{
-        Browse, Dialect, IndexInfo, Outcome, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
+        Browse, IndexInfo, Outcome, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
         browse::{PAGE_ROWS, Query, search_filter},
+        mariadb::MariaDbDriver,
         postgres::PgDriver,
     },
 };
@@ -30,34 +36,94 @@ fn live() -> bool {
     live
 }
 
-fn postgres_config(tls: TlsMode) -> SqlConfig {
-    SqlConfig {
-        host: "127.0.0.1".into(),
-        port: 15432,
-        user: "krust".into(),
-        database: Some("krust".into()),
-        tls,
-        ssh: None,
-    }
+/// A store in `dev/compose.yaml`, and what differs between the stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Store {
+    Postgres,
+    MariaDb,
 }
 
-async fn postgres_with(tls: TlsMode) -> PgDriver {
-    let driver = PgDriver::connect(&postgres_config(tls), Some(&Secret::new("krust-dev")))
-        .await
-        .expect("connect to the dev Postgres");
-    // timestamptz prints in the session time zone.
-    assert_eq!(
-        driver.execute("SET TimeZone = 'UTC'").await.unwrap(),
-        [Outcome::Affected(0)]
-    );
-    driver
-}
-
-async fn postgres() -> Option<PgDriver> {
-    if !live() {
-        return None;
+impl Store {
+    fn config(self, tls: TlsMode) -> SqlConfig {
+        SqlConfig {
+            host: "127.0.0.1".into(),
+            port: match self {
+                Self::Postgres => 15432,
+                Self::MariaDb => 13306,
+            },
+            user: "krust".into(),
+            database: Some("krust".into()),
+            tls,
+            ssh: None,
+        }
     }
-    Some(postgres_with(TlsMode::Disable).await)
+
+    async fn try_connect(
+        self,
+        tls: TlsMode,
+        password: &str,
+    ) -> Result<Arc<dyn SqlDriver>, SqlError> {
+        let (config, password) = (self.config(tls), Secret::new(password));
+        let db: Arc<dyn SqlDriver> = match self {
+            Self::Postgres => Arc::new(PgDriver::connect(&config, Some(&password)).await?),
+            Self::MariaDb => Arc::new(MariaDbDriver::connect(&config, Some(&password)).await?),
+        };
+        Ok(db)
+    }
+
+    /// A session with times printed in UTC, as the expected values are.
+    async fn connect_with(self, tls: TlsMode) -> Arc<dyn SqlDriver> {
+        let db = self
+            .try_connect(tls, "krust-dev")
+            .await
+            .unwrap_or_else(|error| panic!("connect to the dev {self:?}: {error}"));
+        let utc = match self {
+            Self::Postgres => "SET TimeZone = 'UTC'",
+            Self::MariaDb => "SET time_zone = '+00:00'",
+        };
+        assert_eq!(db.execute(utc).await.unwrap(), [Outcome::Affected(0)]);
+        db
+    }
+
+    async fn connect(self) -> Option<Arc<dyn SqlDriver>> {
+        if !live() {
+            return None;
+        }
+        Some(self.connect_with(TlsMode::Disable).await)
+    }
+
+    /// The schema that holds the seed tables: on MariaDB, the database.
+    fn table(self, name: &str) -> TableRef {
+        let schema = match self {
+            Self::Postgres => "public",
+            Self::MariaDb => "krust",
+        };
+        TableRef::new(schema, name)
+    }
+
+    fn type_matrix(self) -> &'static [Expected] {
+        match self {
+            Self::Postgres => &POSTGRES_TYPE_MATRIX,
+            Self::MariaDb => &MARIADB_TYPE_MATRIX,
+        }
+    }
+
+    /// The error code for a duplicate primary key.
+    fn duplicate_key(self) -> &'static str {
+        match self {
+            Self::Postgres => "23505",
+            Self::MariaDb => "1062",
+        }
+    }
+
+    /// The error code for a column that does not exist, and where the error
+    /// says it was found.
+    fn unknown_column(self) -> (&'static str, Option<u32>) {
+        match self {
+            Self::Postgres => ("42703", Some(8)),
+            Self::MariaDb => ("1054", None),
+        }
+    }
 }
 
 /// Each cell as text, with bytes as `\x` and hex digits, the way Postgres
@@ -109,12 +175,13 @@ fn by_id() -> Vec<Sort> {
     }]
 }
 
-/// One `type_matrix` column: name, catalog type, prepared-statement type,
-/// kind, and the server's text for rows 1, 2, and 3.
+/// One `type_matrix` column: name, catalog type, the type and kind a result
+/// set reports, the catalog kind, and the server's text for rows 1, 2, and 3.
 struct Expected {
     name: &'static str,
     catalog_type: &'static str,
     statement_type: &'static str,
+    statement_kind: ColumnKind,
     kind: ColumnKind,
     values: [Option<&'static str>; 3],
 }
@@ -130,8 +197,18 @@ const fn col(
         name,
         catalog_type,
         statement_type,
+        statement_kind: kind,
         kind,
         values,
+    }
+}
+
+impl Expected {
+    /// A result set names the wire type, which can be another kind than the
+    /// catalog type: MariaDB sends a `uuid` as a string.
+    const fn sent_as(mut self, kind: ColumnKind) -> Self {
+        self.statement_kind = kind;
+        self
     }
 }
 
@@ -170,6 +247,43 @@ const POSTGRES_TYPE_MATRIX: [Expected; 24] = {
     ]
 };
 
+/// The values from `dev/seed/mariadb/01_type_matrix.sql` as the `mariadb`
+/// client prints them with `time_zone` set to UTC. MariaDB rewrites some
+/// literals: `TIME(6)` and `DATETIME(6)` print six fraction digits, `CHAR(8)`
+/// drops its padding, and an IPv4 address in `INET6` reads back mapped. Its
+/// `BOOLEAN` is `TINYINT(1)`, and its `JSON` is `LONGTEXT`.
+#[rustfmt::skip]
+const MARIADB_TYPE_MATRIX: [Expected; 25] = {
+    use ColumnKind::*;
+    [
+        col("id", "int(11)", "int", Integer, [Some("1"), Some("2"), Some("3")]),
+        col("c_bool", "tinyint(1)", "tinyint", Integer, [Some("1"), Some("0"), None]),
+        col("c_tinyint", "tinyint(4)", "tinyint", Integer, [Some("12"), Some("-128"), None]),
+        col("c_smallint", "smallint(6)", "smallint", Integer, [Some("1234"), Some("-32768"), None]),
+        col("c_int", "int(11)", "int", Integer, [Some("42"), Some("2147483647"), None]),
+        col("c_bigint", "bigint(20)", "bigint", Integer, [Some("1234567890123"), Some("9223372036854775807"), None]),
+        col("c_bigint_u", "bigint(20) unsigned", "bigint unsigned", Integer, [Some("1234567890123"), Some("18446744073709551615"), None]),
+        col("c_decimal", "decimal(38,10)", "decimal", Decimal, [Some("12345.6789000000"), Some("9999999999999999999999999999.9999999999"), None]),
+        col("c_float", "float", "float", Float, [Some("3.25"), Some("-1.5e-30"), None]),
+        col("c_double", "double", "double", Float, [Some("2.718281828459045"), Some("1.7976931348623157e308"), None]),
+        col("c_varchar", "varchar(64)", "varchar", Text, [Some("varchar value"), Some(""), None]),
+        col("c_char", "char(8)", "char", Text, [Some("char"), Some("x"), None]),
+        col("c_text", "text", "text", Text, [Some("plain text"), Some("NULL"), None]),
+        col("c_date", "date", "date", Temporal, [Some("2026-12-12"), Some("1000-01-01"), None]),
+        col("c_time", "time(6)", "time", Temporal, [Some("08:30:00.000000"), Some("-838:59:59.000000"), None]),
+        col("c_datetime", "datetime(6)", "datetime", Temporal, [Some("2026-12-12 08:30:00.000000"), Some("9999-12-31 23:59:59.999999"), None]),
+        col("c_timestamp", "timestamp(6)", "timestamp", Temporal, [Some("2026-12-12 01:30:00.000000"), Some("2038-01-19 03:14:07.999999"), None]),
+        col("c_year", "year(4)", "year", Temporal, [Some("2026"), Some("1901"), None]),
+        col("c_json", "longtext", "text", Text, [Some(r#"{"name": "krust", "tags": ["a", "b"]}"#), Some(r#"{"emoji": "🦀", "quote": "a \"b\" c", "nested": {"n": null}}"#), None]),
+        col("c_blob", "blob", "blob", Binary, [Some(r"\xdeadbeef"), Some(r"\x00ff00"), None]),
+        col("c_varbinary", "varbinary(16)", "varbinary", Binary, [Some(r"\x0102"), Some(r"\x"), None]),
+        col("c_enum", "enum('new','paid','shipped')", "enum", Text, [Some("paid"), Some("new"), None]),
+        col("c_set", "set('red','green','blue')", "set", Text, [Some("red,blue"), Some(""), None]),
+        col("c_uuid", "uuid", "char", Uuid, [Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), Some("00000000-0000-0000-0000-000000000000"), None]).sent_as(Text),
+        col("c_inet6", "inet6", "char", Other, [Some("::ffff:192.168.1.10"), Some("2001:db8::1"), None]).sent_as(Text),
+    ]
+};
+
 fn expected_rows(expected: &[Expected]) -> Vec<Vec<Option<String>>> {
     (0..3)
         .map(|row| {
@@ -182,12 +296,17 @@ fn expected_rows(expected: &[Expected]) -> Vec<Vec<Option<String>>> {
 }
 
 /// Reads `type_matrix` through `execute` and through `browse`. Both must
-/// return the server's text for every value, and agree on column kinds.
-async fn check_type_matrix(db: &dyn SqlDriver, table: &TableRef, expected: &[Expected]) {
+/// return the server's text for every value: `execute` takes the text the
+/// server sends, `browse` the text of a statement with parameters.
+async fn type_matrix_reads_back_as_server_text(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let (table, expected) = (store.table("type_matrix"), store.type_matrix());
     let set = single_rows(
         db.execute(&format!(
             "SELECT * FROM {} ORDER BY id",
-            db.dialect().quote_table(table)
+            db.dialect().quote_table(&table)
         ))
         .await
         .unwrap(),
@@ -197,7 +316,7 @@ async fn check_type_matrix(db: &dyn SqlDriver, table: &TableRef, expected: &[Exp
         .map(|column| Column {
             name: column.name.into(),
             db_type: column.statement_type.into(),
-            kind: column.kind,
+            kind: column.statement_kind,
         })
         .collect();
     assert_eq!(set.columns(), statement_columns);
@@ -206,7 +325,7 @@ async fn check_type_matrix(db: &dyn SqlDriver, table: &TableRef, expected: &[Exp
         expected_rows(expected)
     );
 
-    let details = db.describe(table).await.unwrap();
+    let details = db.describe(&table).await.unwrap();
     let catalog_columns: Vec<_> = expected
         .iter()
         .map(|column| Column {
@@ -223,29 +342,36 @@ async fn check_type_matrix(db: &dyn SqlDriver, table: &TableRef, expected: &[Exp
     assert_eq!(described, catalog_columns);
     assert_eq!(details.primary_key, ["id"]);
 
-    let page = db
-        .browse(&Browse {
-            table: table.clone(),
-            columns: described.clone(),
-            filter: None,
-            sort: by_id(),
-            limit: 10,
-            offset: 0,
-        })
-        .await
-        .unwrap();
-    assert_eq!(page.columns(), described);
-    assert_eq!(
-        page.rows().map(texts).collect::<Vec<_>>(),
-        expected_rows(expected)
-    );
+    // A filter makes the read a statement with parameters.
+    for filter in [None, Some(cond("id", Op::Gt("0".into())))] {
+        let page = db
+            .browse(&Browse {
+                table: table.clone(),
+                columns: described.clone(),
+                filter,
+                sort: by_id(),
+                limit: 10,
+                offset: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.columns(), described);
+        assert_eq!(
+            page.rows().map(texts).collect::<Vec<_>>(),
+            expected_rows(expected)
+        );
+    }
 }
 
-/// Filters, sort, and paging on `type_matrix`, which has `id`, `c_text`, and
-/// `c_bigint` on every store.
-async fn check_browse(db: &dyn SqlDriver, table: &TableRef) {
+/// Filters, sort, and paging on `type_matrix`, which has `id`, `c_text`,
+/// `c_bigint`, and `c_json` on every store.
+async fn browse_filters_sorts_and_pages(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let table = store.table("type_matrix");
     let columns: Vec<_> = db
-        .describe(table)
+        .describe(&table)
         .await
         .unwrap()
         .columns
@@ -273,6 +399,11 @@ async fn check_browse(db: &dyn SqlDriver, table: &TableRef) {
         (cond("c_text", Op::Ne("NULL".into())), vec!["1"]),
         (cond("c_bigint", Op::Gt("1234567890123".into())), vec!["2"]),
         (cond("c_bigint", Op::Le("1234567890123".into())), vec!["1"]),
+        // One less than the largest bigint: no rounding through a float.
+        (
+            cond("c_bigint", Op::Eq("9223372036854775806".into())),
+            vec![],
+        ),
         (
             cond("c_bigint", Op::In(vec!["1".into(), "1234567890123".into()])),
             vec!["1"],
@@ -281,6 +412,9 @@ async fn check_browse(db: &dyn SqlDriver, table: &TableRef) {
         (cond("c_text", Op::Contains("AIN T".into())), vec!["1"]),
         (cond("c_text", Op::StartsWith("nu".into())), vec!["2"]),
         (cond("c_text", Op::EndsWith("TEXT".into())), vec!["1"]),
+        // Case is ignored on a column whose own collation keeps it, such as
+        // MariaDB's `json`.
+        (cond("c_json", Op::Contains("KRUST".into())), vec!["1"]),
         // Wildcards in a value match only themselves.
         (cond("c_text", Op::Contains("_".into())), vec![]),
         (cond("c_text", Op::Contains("%".into())), vec![]),
@@ -310,125 +444,213 @@ async fn check_browse(db: &dyn SqlDriver, table: &TableRef) {
     assert_eq!(ids(None, by_id(), 1, 1).await.unwrap(), ["2"]);
     assert_eq!(ids(None, by_id(), 10, 0).await.unwrap(), ["1", "2", "3"]);
 
+    // A sort reads the column, not its text: 9 sorts before 10.
+    let by_bigint = vec![Sort {
+        column: "c_bigint".into(),
+        direction: Direction::Desc,
+    }];
+    let found = ids(Some(cond("c_bigint", Op::IsNotNull)), by_bigint, 10, 0);
+    assert_eq!(found.await.unwrap(), ["2", "1"]);
+
     // The database casts each value to the column type, and rejects text
     // that does not parse.
     let error = ids(Some(cond("c_bigint", Op::Eq("abc".into()))), by_id(), 10, 0)
         .await
         .unwrap_err();
-    assert!(matches!(error, SqlError::Server(_)), "{error:?}");
+    let SqlError::Server(error) = error else {
+        panic!("expected a server error, got {error:?}");
+    };
+    assert!(error.message.contains("abc"), "{error:?}");
 }
 
 /// Exact counts and planner estimates, with and without a filter.
-async fn check_count(db: &dyn SqlDriver, type_matrix: &TableRef, big_table: &TableRef) {
+async fn counts_and_estimates_rows(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let (type_matrix, big_table) = (store.table("type_matrix"), store.table("big_table"));
     let text_null = cond("c_text", Op::IsNull);
-    assert_eq!(db.count(type_matrix, None).await.unwrap(), 3);
-    assert_eq!(db.count(type_matrix, Some(&text_null)).await.unwrap(), 1);
+    assert_eq!(db.count(&type_matrix, None).await.unwrap(), 3);
+    assert_eq!(db.count(&type_matrix, Some(&text_null)).await.unwrap(), 1);
     let paid = cond("status", Op::Eq("paid".into()));
-    assert_eq!(db.count(big_table, Some(&paid)).await.unwrap(), 250_000);
+    assert_eq!(db.count(&big_table, Some(&paid)).await.unwrap(), 250_000);
 
     // The planner's guess is near the truth on an analyzed table.
-    let estimate = db.estimate(big_table, None).await.unwrap();
+    let estimate = db.estimate(&big_table, None).await.unwrap();
     assert!(
         (900_000..=1_100_000).contains(&estimate),
         "estimate {estimate}"
     );
-    let estimate = db.estimate(big_table, Some(&paid)).await.unwrap();
-    assert!(
-        (200_000..=300_000).contains(&estimate),
-        "estimate {estimate}"
-    );
+    // Postgres keeps statistics on `status`. MariaDB keeps none unless
+    // `ANALYZE ... PERSISTENT` collected them, so its guess is the scan.
+    let filtered: RangeInclusive<u64> = match store {
+        Store::Postgres => 200_000..=300_000,
+        Store::MariaDb => 900_000..=1_100_000,
+    };
+    let estimate = db.estimate(&big_table, Some(&paid)).await.unwrap();
+    assert!(filtered.contains(&estimate), "estimate {estimate}");
     // It is a guess on a table that was never analyzed, but never zero.
-    assert!(db.estimate(type_matrix, None).await.unwrap() > 0);
+    assert!(db.estimate(&type_matrix, None).await.unwrap() > 0);
 
     // A value the column type cannot parse is the server's error.
     let bad = cond("c_bigint", Op::Eq("abc".into()));
     for error in [
-        db.count(type_matrix, Some(&bad)).await.unwrap_err(),
-        db.estimate(type_matrix, Some(&bad)).await.unwrap_err(),
+        db.count(&type_matrix, Some(&bad)).await.unwrap_err(),
+        db.estimate(&type_matrix, Some(&bad)).await.unwrap_err(),
     ] {
         assert!(matches!(error, SqlError::Server(_)), "{error:?}");
     }
 }
 
-#[tokio::test]
-async fn postgres_type_matrix_reads_back_as_server_text() {
-    let Some(db) = postgres().await else { return };
-    check_type_matrix(
-        &db,
-        &TableRef::new("public", "type_matrix"),
-        &POSTGRES_TYPE_MATRIX,
-    )
-    .await;
+/// What a store's catalog test creates, and what describing it must return.
+struct Catalog {
+    schema: &'static str,
+    setup: &'static [&'static str],
+    teardown: &'static str,
+    tables: [(&'static str, TableKind); 2],
+    /// Name, type, nullable, default, and comment of each column.
+    columns: [(
+        &'static str,
+        &'static str,
+        bool,
+        Option<&'static str>,
+        Option<&'static str>,
+    ); 4],
+    indexes: [(&'static str, [&'static str; 2], bool); 2],
 }
 
-#[tokio::test]
-async fn postgres_browse_filters_sorts_and_pages() {
-    let Some(db) = postgres().await else { return };
-    check_browse(&db, &TableRef::new("public", "type_matrix")).await;
+impl Store {
+    /// Objects named `conformance_*`: a table `conformance_orders` with a
+    /// two-column primary key, a unique index, and a view over it.
+    fn catalog(self) -> Catalog {
+        match self {
+            // DDL in Postgres is transactional, so the rollback leaves no
+            // trace.
+            Self::Postgres => Catalog {
+                schema: "krust_conformance",
+                setup: &[
+                    "BEGIN",
+                    "CREATE SCHEMA krust_conformance;
+                     CREATE TABLE krust_conformance.conformance_orders (
+                         id bigint,
+                         line integer,
+                         status text NOT NULL DEFAULT 'new',
+                         total numeric(12, 2),
+                         PRIMARY KEY (line, id)
+                     );
+                     COMMENT ON COLUMN krust_conformance.conformance_orders.status IS 'Where the order is';
+                     CREATE UNIQUE INDEX orders_lower_status ON krust_conformance.conformance_orders (lower(status), total);
+                     CREATE VIEW krust_conformance.conformance_open_orders AS SELECT * FROM krust_conformance.conformance_orders;",
+                ],
+                teardown: "ROLLBACK",
+                tables: [
+                    ("conformance_open_orders", TableKind::View),
+                    ("conformance_orders", TableKind::Table),
+                ],
+                columns: [
+                    ("id", "bigint", false, None, None),
+                    ("line", "integer", false, None, None),
+                    (
+                        "status",
+                        "text",
+                        false,
+                        Some("'new'::text"),
+                        Some("Where the order is"),
+                    ),
+                    ("total", "numeric(12,2)", true, None, None),
+                ],
+                indexes: [
+                    ("conformance_orders_pkey", ["line", "id"], true),
+                    ("orders_lower_status", ["lower(status)", "total"], false),
+                ],
+            },
+            // MariaDB commits DDL at once, and the dev user may create
+            // tables only in its own database.
+            Self::MariaDb => Catalog {
+                schema: "krust",
+                setup: &[
+                    "DROP VIEW IF EXISTS conformance_open_orders;
+                     DROP TABLE IF EXISTS conformance_orders;
+                     CREATE TABLE conformance_orders (
+                         id bigint,
+                         line int,
+                         status varchar(16) NOT NULL DEFAULT 'new' COMMENT 'Where the order is',
+                         total decimal(12, 2),
+                         PRIMARY KEY (line, id),
+                         UNIQUE KEY orders_status_total (status, total)
+                     );
+                     CREATE VIEW conformance_open_orders AS SELECT * FROM conformance_orders;",
+                ],
+                teardown: "DROP VIEW conformance_open_orders; DROP TABLE conformance_orders;",
+                tables: [
+                    ("conformance_open_orders", TableKind::View),
+                    ("conformance_orders", TableKind::Table),
+                ],
+                columns: [
+                    ("id", "bigint(20)", false, None, None),
+                    ("line", "int(11)", false, None, None),
+                    (
+                        "status",
+                        "varchar(16)",
+                        false,
+                        Some("'new'"),
+                        Some("Where the order is"),
+                    ),
+                    ("total", "decimal(12,2)", true, None, None),
+                ],
+                indexes: [
+                    ("orders_status_total", ["status", "total"], false),
+                    ("PRIMARY", ["line", "id"], true),
+                ],
+            },
+        }
+    }
 }
 
-#[tokio::test]
-async fn postgres_counts_and_estimates_rows() {
-    let Some(db) = postgres().await else { return };
-    check_count(
-        &db,
-        &TableRef::new("public", "type_matrix"),
-        &TableRef::new("public", "big_table"),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn postgres_catalog_lists_and_describes_objects() {
-    let Some(db) = postgres().await else { return };
-    // DDL in Postgres is transactional, so the rollback leaves no trace.
-    db.execute("BEGIN").await.unwrap();
-    let outcomes = db
-        .execute(
-            "CREATE SCHEMA krust_conformance;
-             CREATE TABLE krust_conformance.orders (
-                 id bigint,
-                 line integer,
-                 status text NOT NULL DEFAULT 'new',
-                 total numeric(12, 2),
-                 PRIMARY KEY (line, id)
-             );
-             COMMENT ON COLUMN krust_conformance.orders.status IS 'Where the order is';
-             CREATE UNIQUE INDEX orders_lower_status ON krust_conformance.orders (lower(status), total);
-             CREATE VIEW krust_conformance.open_orders AS SELECT * FROM krust_conformance.orders;
-             CREATE MATERIALIZED VIEW krust_conformance.order_totals AS SELECT sum(total) FROM krust_conformance.orders;",
-        )
-        .await
-        .unwrap();
-    assert_eq!(outcomes.len(), 6);
+async fn catalog_lists_and_describes_objects(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let catalog = store.catalog();
+    for sql in catalog.setup {
+        db.execute(sql).await.unwrap();
+    }
 
     let schemas = db.schemas().await.unwrap();
-    assert!(schemas.contains(&"public".to_string()), "{schemas:?}");
+    assert!(schemas.contains(&catalog.schema.to_string()), "{schemas:?}");
     assert!(
-        schemas.contains(&"krust_conformance".to_string()),
+        schemas.contains(&store.table("type_matrix").schema),
         "{schemas:?}"
     );
+    let system = [
+        "information_schema",
+        "mysql",
+        "performance_schema",
+        "sys",
+        "pg_catalog",
+    ];
     assert!(
         !schemas
             .iter()
-            .any(|schema| schema.starts_with("pg_") || schema == "information_schema")
+            .any(|schema| schema.starts_with("pg_") || system.contains(&schema.as_str())),
+        "{schemas:?}"
     );
 
-    let table = |name: &str, kind| TableInfo {
+    let tables: Vec<TableInfo> = db
+        .tables(catalog.schema)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|table| table.name.starts_with("conformance_"))
+        .collect();
+    let expected = catalog.tables.map(|(name, kind)| TableInfo {
         name: name.into(),
         kind,
-    };
-    assert_eq!(
-        db.tables("krust_conformance").await.unwrap(),
-        [
-            table("open_orders", TableKind::View),
-            table("order_totals", TableKind::MaterializedView),
-            table("orders", TableKind::Table),
-        ]
-    );
+    });
+    assert_eq!(tables, expected);
 
     let orders = db
-        .describe(&TableRef::new("krust_conformance", "orders"))
+        .describe(&TableRef::new(catalog.schema, "conformance_orders"))
         .await
         .unwrap();
     let summary: Vec<_> = orders
@@ -444,42 +666,18 @@ async fn postgres_catalog_lists_and_describes_objects() {
             )
         })
         .collect();
-    assert_eq!(
-        summary,
-        [
-            ("id", "bigint", false, None, None),
-            ("line", "integer", false, None, None),
-            (
-                "status",
-                "text",
-                false,
-                Some("'new'::text"),
-                Some("Where the order is")
-            ),
-            ("total", "numeric(12,2)", true, None, None),
-        ]
-    );
+    assert_eq!(summary, catalog.columns);
     assert_eq!(orders.primary_key, ["line", "id"]);
-    assert_eq!(
-        orders.indexes,
-        [
-            IndexInfo {
-                name: "orders_lower_status".into(),
-                columns: vec!["lower(status)".into(), "total".into()],
-                unique: true,
-                primary: false,
-            },
-            IndexInfo {
-                name: "orders_pkey".into(),
-                columns: vec!["line".into(), "id".into()],
-                unique: true,
-                primary: true,
-            },
-        ]
-    );
+    let indexes = catalog.indexes.map(|(name, columns, primary)| IndexInfo {
+        name: name.into(),
+        columns: columns.map(str::to_owned).to_vec(),
+        unique: true,
+        primary,
+    });
+    assert_eq!(orders.indexes, indexes);
 
     let view = db
-        .describe(&TableRef::new("krust_conformance", "open_orders"))
+        .describe(&TableRef::new(catalog.schema, "conformance_open_orders"))
         .await
         .unwrap();
     assert_eq!(view.columns.len(), 4);
@@ -487,32 +685,36 @@ async fn postgres_catalog_lists_and_describes_objects() {
     assert_eq!(view.estimated_rows, None);
 
     let missing = db
-        .describe(&TableRef::new("public", "no_such_table"))
+        .describe(&TableRef::new(catalog.schema, "no_such_table"))
         .await
         .unwrap();
     assert!(missing.columns.is_empty());
-    db.execute("ROLLBACK").await.unwrap();
+    db.execute(catalog.teardown).await.unwrap();
 
-    let big = db
-        .describe(&TableRef::new("public", "big_table"))
-        .await
-        .unwrap();
+    let big = db.describe(&store.table("big_table")).await.unwrap();
     let estimate = big.estimated_rows.expect("big_table is analyzed");
     assert!((900_000..=1_100_000).contains(&estimate), "{estimate}");
 }
 
-#[tokio::test]
-async fn postgres_execute_returns_one_outcome_per_statement() {
-    let Some(db) = postgres().await else { return };
-    let outcomes = db
-        .execute(
+async fn execute_returns_one_outcome_per_statement(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let script = match store {
+        Store::Postgres => {
             "CREATE TEMP TABLE script_rows (n int);
              INSERT INTO script_rows VALUES (1), (2);
              SELECT n FROM script_rows ORDER BY n;
-             DROP TABLE script_rows;",
-        )
-        .await
-        .unwrap();
+             DROP TABLE script_rows;"
+        }
+        Store::MariaDb => {
+            "CREATE TEMPORARY TABLE script_rows (n int);
+             INSERT INTO script_rows VALUES (1), (2);
+             SELECT n FROM script_rows ORDER BY n;
+             DROP TEMPORARY TABLE script_rows;"
+        }
+    };
+    let outcomes = db.execute(script).await.unwrap();
     let [first, second, Outcome::Rows(set), last] = <[Outcome; 4]>::try_from(outcomes).unwrap()
     else {
         panic!("the third statement returns rows");
@@ -525,21 +727,32 @@ async fn postgres_execute_returns_one_outcome_per_statement() {
             Outcome::Affected(0)
         ]
     );
-    // A script skips the prepare step, so its columns have no type.
-    assert_eq!(
-        set.columns(),
-        [Column {
+    // Postgres skips the prepare step for a script, so its columns have no
+    // type. MariaDB describes every result set it sends.
+    let script_column = match store {
+        Store::Postgres => Column {
             name: "n".into(),
             db_type: String::new(),
             kind: ColumnKind::Other,
-        }]
-    );
+        },
+        Store::MariaDb => Column {
+            name: "n".into(),
+            db_type: "int".into(),
+            kind: ColumnKind::Integer,
+        },
+    };
+    assert_eq!(set.columns(), [script_column]);
     assert_eq!(firsts(&set), ["1", "2"]);
 
-    let empty = single_rows(db.execute("SELECT 1 AS one WHERE false").await.unwrap());
+    let empty = single_rows(
+        db.execute("SELECT 1 AS one FROM type_matrix WHERE 1 = 0")
+            .await
+            .unwrap(),
+    );
     assert!(empty.is_empty());
     assert_eq!(empty.columns()[0].kind, ColumnKind::Integer);
 
+    let (code, position) = store.unknown_column();
     let SqlError::Server(error) = db
         .execute("SELECT nope FROM type_matrix")
         .await
@@ -547,7 +760,7 @@ async fn postgres_execute_returns_one_outcome_per_statement() {
     else {
         panic!("expected a server error");
     };
-    assert_eq!((error.code.as_str(), error.position), ("42703", Some(8)));
+    assert_eq!((error.code.as_str(), error.position), (code, position));
 
     // A bad statement inside a transaction reports its own error, not
     // "current transaction is aborted".
@@ -555,28 +768,62 @@ async fn postgres_execute_returns_one_outcome_per_statement() {
     let SqlError::Server(error) = db.execute("SELECT nope").await.unwrap_err() else {
         panic!("expected a server error");
     };
-    assert_eq!(error.code, "42703");
+    assert_eq!(error.code, code);
     db.execute("ROLLBACK").await.unwrap();
+
+    // A later statement's error fails the script.
+    let error = db.execute("SELECT 1; SELECT nope").await.unwrap_err();
+    assert!(matches!(error, SqlError::Server(_)), "{error:?}");
+    let set = single_rows(db.execute("SELECT 1").await.unwrap());
+    assert_eq!(firsts(&set), ["1"]);
 }
 
-#[tokio::test]
-async fn postgres_apply_writes_a_change_set_in_one_transaction() {
-    let Some(db) = postgres().await else { return };
-    let quote = |name: &str| Dialect::Postgres.quote_ident(name);
-    let (table_name, name_column) = (r#"we"ird; DROP TABLE type_matrix; --"#, r#"na"me"#);
-    db.execute(&format!(
-        "CREATE TEMP TABLE {} (id int PRIMARY KEY, {} text, note text DEFAULT 'none')",
-        quote(table_name),
-        quote(name_column)
-    ))
-    .await
-    .unwrap();
-    let temp_schema = single_rows(
-        db.execute("SELECT nspname::text FROM pg_namespace WHERE oid = pg_my_temp_schema()")
-            .await
-            .unwrap(),
+async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let dialect = db.dialect();
+    let quote = |name: &str| dialect.quote_ident(name);
+    // Both quote characters, so the name breaks out of a quoted identifier
+    // unless each dialect doubles its own.
+    let table_name = format!(
+        "we\"i`rd {}; DROP TABLE type_matrix; --",
+        std::process::id()
     );
-    let table = TableRef::new(firsts(&temp_schema).remove(0), table_name);
+    let name_column = "na\"m`e";
+    let columns = format!(
+        "(id int PRIMARY KEY, {} text, note text DEFAULT 'none')",
+        quote(name_column)
+    );
+    let table = match store {
+        Store::Postgres => {
+            db.execute(&format!(
+                "CREATE TEMP TABLE {} {columns}",
+                quote(&table_name)
+            ))
+            .await
+            .unwrap();
+            let temp_schema = single_rows(
+                db.execute(
+                    "SELECT nspname::text FROM pg_namespace WHERE oid = pg_my_temp_schema()",
+                )
+                .await
+                .unwrap(),
+            );
+            TableRef::new(firsts(&temp_schema).remove(0), &table_name)
+        }
+        // MariaDB's catalog does not show temporary tables.
+        Store::MariaDb => {
+            let table = store.table(&table_name);
+            db.execute(&format!(
+                "CREATE TABLE {} {columns}",
+                dialect.quote_table(&table)
+            ))
+            .await
+            .unwrap();
+            table
+        }
+    };
     let details = db.describe(&table).await.unwrap();
     assert_eq!(details.primary_key, ["id"]);
     let read_all = async || {
@@ -623,7 +870,7 @@ async fn postgres_apply_writes_a_change_set_in_one_transaction() {
             changes: vec![("note".into(), text("x'; DROP TABLE type_matrix; --"))],
         },
     ];
-    let statements = Dialect::Postgres.changes(&table, &changes);
+    let statements = dialect.changes(&table, &changes);
     assert_eq!(db.apply(&statements).await.unwrap(), [1, 1, 1, 1]);
     assert_eq!(
         read_all().await,
@@ -638,7 +885,7 @@ async fn postgres_apply_writes_a_change_set_in_one_transaction() {
         ]
     );
 
-    let deletes = Dialect::Postgres.changes(
+    let deletes = dialect.changes(
         &table,
         &[
             RowChange::Delete { key: key("2") },
@@ -646,9 +893,18 @@ async fn postgres_apply_writes_a_change_set_in_one_transaction() {
         ],
     );
     assert_eq!(db.apply(&deletes).await.unwrap(), [1, 0]);
+    // An update counts the row it matched, even when no value changed.
+    let same = dialect.changes(
+        &table,
+        &[RowChange::Update {
+            key: key("3"),
+            changes: vec![("note".into(), text("none"))],
+        }],
+    );
+    assert_eq!(db.apply(&same).await.unwrap(), [1]);
 
     // The second insert breaks the primary key, so the first one rolls back.
-    let failing = Dialect::Postgres.changes(
+    let failing = dialect.changes(
         &table,
         &[
             RowChange::Insert {
@@ -662,7 +918,22 @@ async fn postgres_apply_writes_a_change_set_in_one_transaction() {
     let SqlError::Server(error) = db.apply(&failing).await.unwrap_err() else {
         panic!("expected a server error");
     };
-    assert_eq!(error.code, "23505");
+    assert_eq!(error.code, store.duplicate_key());
+    // A value the column cannot hold fails too, instead of turning into 0.
+    let bad = dialect.changes(
+        &table,
+        &[
+            RowChange::Insert {
+                values: vec![("id".into(), text("5"))],
+            },
+            RowChange::Update {
+                key: key("3"),
+                changes: vec![("id".into(), text("abc"))],
+            },
+        ],
+    );
+    let error = db.apply(&bad).await.unwrap_err();
+    assert!(matches!(error, SqlError::Server(_)), "{error:?}");
     assert_eq!(
         read_all().await,
         [
@@ -681,16 +952,25 @@ async fn postgres_apply_writes_a_change_set_in_one_transaction() {
             .unwrap(),
     );
     assert_eq!(firsts(&type_matrix), ["3"]);
+    if store == Store::MariaDb {
+        db.execute(&format!("DROP TABLE {}", dialect.quote_table(&table)))
+            .await
+            .unwrap();
+    }
 }
 
-#[tokio::test]
-async fn postgres_cancel_stops_a_running_statement() {
-    let Some(db) = postgres().await else { return };
-    let db = Arc::new(db);
+async fn cancel_stops_a_running_statement(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let sleep = match store {
+        Store::Postgres => "SELECT pg_sleep(30)",
+        Store::MariaDb => "SELECT SLEEP(30)",
+    };
     let started = Instant::now();
     let sleeper = tokio::spawn({
         let db = db.clone();
-        async move { db.execute("SELECT pg_sleep(30)").await }
+        async move { db.execute(sleep).await }
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
     db.cancel().await.unwrap();
@@ -706,42 +986,51 @@ async fn postgres_cancel_stops_a_running_statement() {
     assert_eq!(firsts(&set), ["1"]);
 }
 
-#[tokio::test]
-async fn postgres_tls_modes_reach_the_server() {
+async fn tls_modes_reach_the_server(store: Store) {
     if !live() {
         return;
     }
+    let (sql, yes, no) = match store {
+        Store::Postgres => (
+            "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+            "t",
+            "f",
+        ),
+        Store::MariaDb => (
+            "SELECT variable_value <> '' FROM information_schema.session_status
+             WHERE variable_name = 'Ssl_cipher'",
+            "1",
+            "0",
+        ),
+    };
     for (mode, encrypted) in [
-        (TlsMode::Disable, "f"),
-        (TlsMode::Prefer, "t"),
-        (TlsMode::Require, "t"),
+        (TlsMode::Disable, no),
+        (TlsMode::Prefer, yes),
+        (TlsMode::Require, yes),
     ] {
-        let db = postgres_with(mode).await;
-        let set = single_rows(
-            db.execute("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
-                .await
-                .unwrap(),
-        );
+        let db = store.connect_with(mode).await;
+        let set = single_rows(db.execute(sql).await.unwrap());
         assert_eq!(firsts(&set), [encrypted], "{mode:?}");
     }
 }
 
-#[tokio::test]
-async fn postgres_wrong_password_is_a_server_error() {
+async fn wrong_password_is_a_server_error(store: Store) {
     if !live() {
         return;
     }
-    let error = PgDriver::connect(
-        &postgres_config(TlsMode::Disable),
-        Some(&Secret::new("wrong")),
-    )
-    .await
-    .err()
-    .expect("the login fails");
+    let error = store
+        .try_connect(TlsMode::Disable, "wrong")
+        .await
+        .err()
+        .expect("the login fails");
     let SqlError::Server(error) = error else {
         panic!("expected a server error, got {error:?}");
     };
-    assert_eq!(error.code, "28P01");
+    let code = match store {
+        Store::Postgres => "28P01",
+        Store::MariaDb => "1045",
+    };
+    assert_eq!(error.code, code);
 }
 
 /// Median, min, and max of `runs`, for the perf report.
@@ -757,10 +1046,11 @@ fn spread(mut runs: Vec<Duration>) -> String {
 
 /// Time to the first page of `big_table`: what the table browser does when a
 /// table opens. Run with `--release --nocapture` to read the numbers.
-#[tokio::test]
-async fn postgres_first_page_of_big_table() {
-    let Some(db) = postgres().await else { return };
-    let table = TableRef::new("public", "big_table");
+async fn first_page_of_big_table(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let table = store.table("big_table");
     const RUNS: usize = 21;
     let mut round_trips = Vec::new();
     for _ in 0..RUNS {
@@ -769,7 +1059,7 @@ async fn postgres_first_page_of_big_table() {
         round_trips.push(started.elapsed());
     }
     eprintln!(
-        "SELECT 1 through execute, {RUNS} runs: {}",
+        "{store:?}: SELECT 1 through execute, {RUNS} runs: {}",
         spread(round_trips)
     );
 
@@ -803,7 +1093,7 @@ async fn postgres_first_page_of_big_table() {
             totals.push(done - started);
         }
         eprintln!(
-            "big_table OFFSET {offset} LIMIT 500, {RUNS} runs: describe + browse {}; describe {}; browse {}",
+            "{store:?}: big_table OFFSET {offset} LIMIT 500, {RUNS} runs: describe + browse {}; describe {}; browse {}",
             spread(totals),
             spread(describes),
             spread(browses)
@@ -814,10 +1104,11 @@ async fn postgres_first_page_of_big_table() {
 /// Time of each read the table browser makes on `big_table`: pages along a
 /// scroll, in key order, sorted, filtered and searched, and the row counts.
 /// Run with `--release --nocapture` to read the numbers.
-#[tokio::test]
-async fn postgres_table_browser_reads_of_big_table() {
-    let Some(db) = postgres().await else { return };
-    let table = TableRef::new("public", "big_table");
+async fn table_browser_reads_of_big_table(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let table = store.table("big_table");
     let details = db.describe(&table).await.unwrap();
     let columns: Vec<Column> = details
         .columns
@@ -862,7 +1153,10 @@ async fn postgres_table_browser_reads_of_big_table() {
                 runs.push(started.elapsed());
                 assert!(set.len() <= PAGE_ROWS as usize);
             }
-            eprintln!("page at row {row}, {name}, {RUNS} runs: {}", spread(runs));
+            eprintln!(
+                "{store:?}: page at row {row}, {name}, {RUNS} runs: {}",
+                spread(runs)
+            );
         }
     }
 
@@ -877,9 +1171,46 @@ async fn postgres_table_browser_reads_of_big_table() {
             counts.push(started.elapsed());
         }
         eprintln!(
-            "{name}, {RUNS} runs: estimate {}; exact count {}",
+            "{store:?}: {name}, {RUNS} runs: estimate {}; exact count {}",
             spread(estimates),
             spread(counts)
         );
     }
 }
+
+/// One test per check and store, such as `mariadb::cancel_stops_a_running_statement`.
+macro_rules! for_each_store {
+    ($($check:ident),* $(,)?) => {
+        mod postgres {
+            $(
+                #[tokio::test]
+                async fn $check() {
+                    super::$check(super::Store::Postgres).await;
+                }
+            )*
+        }
+
+        mod mariadb {
+            $(
+                #[tokio::test]
+                async fn $check() {
+                    super::$check(super::Store::MariaDb).await;
+                }
+            )*
+        }
+    };
+}
+
+for_each_store!(
+    type_matrix_reads_back_as_server_text,
+    browse_filters_sorts_and_pages,
+    counts_and_estimates_rows,
+    catalog_lists_and_describes_objects,
+    execute_returns_one_outcome_per_statement,
+    apply_writes_a_change_set_in_one_transaction,
+    cancel_stops_a_running_statement,
+    tls_modes_reach_the_server,
+    wrong_password_is_a_server_error,
+    first_page_of_big_table,
+    table_browser_reads_of_big_table,
+);
