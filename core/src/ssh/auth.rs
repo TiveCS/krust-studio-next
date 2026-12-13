@@ -149,11 +149,6 @@ pub(crate) fn expand_tilde(path: &Path) -> PathBuf {
     if let Ok(rest) = path.strip_prefix("~") {
         return home.join(rest);
     }
-    if let Some(raw) = path.to_str()
-        && let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
-    {
-        return home.join(rest);
-    }
     path.to_path_buf()
 }
 
@@ -371,6 +366,11 @@ sJWR7W+cGvJ/vLsw==\n\
             expand_tilde(Path::new("~/.ssh/id_ed25519")),
             home.join(".ssh").join("id_ed25519")
         );
+        assert_eq!(
+            expand_tilde(Path::new("~other/id_ed25519")),
+            Path::new("~other/id_ed25519")
+        );
+        #[cfg(windows)]
         assert_eq!(
             expand_tilde(Path::new(r"~\.ssh\id_ed25519")),
             home.join(".ssh").join("id_ed25519")
