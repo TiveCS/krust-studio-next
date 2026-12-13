@@ -11,6 +11,7 @@ use gpui_kit::*;
 use krust_core::{
     connections::{ConnectionStore, StoreError},
     ssh::KnownHosts,
+    update::{RELEASES_URL, Release, Version, latest_release},
 };
 
 use crate::{connections::Connections, sessions::Sessions, shell::Shell};
@@ -22,13 +23,16 @@ pub fn init(cx: &mut App) {
     table_browser::init(cx);
 }
 
-/// State that every window shares: the saved connections, open sessions, and
-/// the `known_hosts` file used for SSH host-key verification.
+/// State that every window shares: the saved connections, open sessions, the
+/// `known_hosts` file used for SSH host-key verification, and a newer krust
+/// release when there is one.
 #[derive(Clone)]
 pub struct AppState {
     pub connections: Entity<Connections>,
     pub sessions: Entity<Sessions>,
     pub known_hosts: Option<KnownHosts>,
+    /// A release newer than this build, set by [`check_for_update`].
+    pub update: Entity<Option<Release>>,
 }
 
 impl AppState {
@@ -39,6 +43,7 @@ impl AppState {
             connections: cx.new(|_| Connections::new(store)),
             sessions: cx.new(|_| Sessions::default()),
             known_hosts: KnownHosts::default_path(),
+            update: cx.new(|_| None),
         }
     }
 
@@ -53,8 +58,29 @@ impl AppState {
             connections: cx.new(|_| Connections::new(store)),
             sessions: cx.new(|_| Sessions::default()),
             known_hosts: Some(known_hosts),
+            update: cx.new(|_| None),
         }
     }
+}
+
+/// Asks GitHub once for the newest krust release and keeps it in
+/// `state.update` when it is newer than this build. Offline, no release yet,
+/// a rate limit or any other failure leaves `update` empty, so nothing shows.
+/// Only `main` calls this, which keeps window tests off the network.
+pub fn check_for_update(state: &AppState, cx: &mut App) {
+    let update = state.update.clone();
+    cx.spawn(async move |cx| {
+        let Ok(release) = latest_release(RELEASES_URL).await else {
+            return;
+        };
+        if release.version > Version::current() {
+            update.update(cx, |update, cx| {
+                *update = Some(release);
+                cx.notify();
+            });
+        }
+    })
+    .detach();
 }
 
 /// Opens the main window. The task resolves once the window is open.

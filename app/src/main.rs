@@ -17,6 +17,7 @@ fn main() {
             })
             .detach();
             let state = app::AppState::new(ConnectionStore::open_default(), cx);
+            app::check_for_update(&state, cx);
             app::open_main_window(state, cx).detach_and_log_err(cx);
         });
 }
