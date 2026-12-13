@@ -429,6 +429,8 @@ fn a_bad_filter_value_shows_the_server_error_inline(cx: &mut TestAppContext) {
             .unwrap_or_default()
             .to_owned();
         assert!(error.contains("abc"), "error: {error}");
+        // Nothing is estimating while the error stands.
+        assert!(window.try_find("row-count").is_none());
         assert_eq!(
             window.find(("filter-chip", 0usize)).label(),
             Some("id = abc")

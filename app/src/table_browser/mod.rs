@@ -436,6 +436,9 @@ impl Browser {
         let delegate = self.grid.read(cx).delegate();
         let count = delegate.count();
         let counting = delegate.counting();
+        // After an error nothing is estimating: the reads stop until the
+        // query changes.
+        let unknown = count == RowCount::Unknown && delegate.error().is_some();
         let rows = row_count_text(count);
         let grid = self.grid.clone();
         h_flex()
@@ -507,30 +510,35 @@ impl Browser {
                 ),
             )
             .child(div().flex_1())
-            .child(
-                div()
-                    .id("row-count")
-                    .test_support()
-                    .aria_label(rows.clone())
-                    .text_size(px(12.))
-                    .text_color(palette.muted)
-                    .child(Label::new(rows)),
-            )
-            .when(!matches!(count, RowCount::Exact(_)), |toolbar| {
-                let grid = grid.clone();
+            .when(!unknown, |toolbar| {
                 toolbar.child(
-                    Button::new("count-rows")
-                        .ghost()
-                        .xsmall()
-                        .icon(lucide("sigma"))
-                        .label(if counting { "Counting…" } else { "Count" })
-                        .tooltip("Count the rows exactly. On a big table this reads every row.")
-                        .disabled(counting || count == RowCount::Unknown)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            grid.update(cx, |grid, cx| grid.delegate_mut().count_rows(cx));
-                        })),
+                    div()
+                        .id("row-count")
+                        .test_support()
+                        .aria_label(rows.clone())
+                        .text_size(px(12.))
+                        .text_color(palette.muted)
+                        .child(Label::new(rows)),
                 )
             })
+            .when(
+                !unknown && !matches!(count, RowCount::Exact(_)),
+                |toolbar| {
+                    let grid = grid.clone();
+                    toolbar.child(
+                        Button::new("count-rows")
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("sigma"))
+                            .label(if counting { "Counting…" } else { "Count" })
+                            .tooltip("Count the rows exactly. On a big table this reads every row.")
+                            .disabled(counting || count == RowCount::Unknown)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                grid.update(cx, |grid, cx| grid.delegate_mut().count_rows(cx));
+                            })),
+                    )
+                },
+            )
             .child(
                 Button::new("reload-rows")
                     .ghost()
