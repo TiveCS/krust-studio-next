@@ -30,6 +30,10 @@ use self::{
 use crate::{
     AppState,
     connections::{ConnectionDialog, DialogEvent, host_key, open_connection_dialog},
+    redis::{
+        ConsoleEvent, NewKeyDialog, NewKeyEvent, RedisKeyEvent, RedisKeyTree, RedisTreeEvent,
+        open_new_key_dialog,
+    },
     sessions::{SessionEvent, SessionState},
     sql_editor::SqlEditor,
     theme::{Palette, connection_color, lucide},
@@ -48,17 +52,40 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+#[derive(Clone)]
+enum SidebarTree {
+    Sql(Entity<ObjectTree>),
+    Redis(Entity<RedisKeyTree>),
+}
+
+impl SidebarTree {
+    fn view(&self) -> AnyView {
+        match self {
+            Self::Sql(tree) => tree.clone().into(),
+            Self::Redis(tree) => tree.clone().into(),
+        }
+    }
+
+    fn reload(&self, cx: &mut App) {
+        match self {
+            Self::Sql(tree) => tree.update(cx, |tree, cx| tree.reload(cx)),
+            Self::Redis(tree) => tree.update(cx, |tree, cx| tree.reload(cx)),
+        }
+    }
+}
+
 pub struct Shell {
     state: AppState,
     /// The connection whose tree the sidebar shows.
     active: Option<ConnectionId>,
-    trees: HashMap<ConnectionId, Entity<ObjectTree>>,
+    trees: HashMap<ConnectionId, SidebarTree>,
     tabs: Vec<Tab>,
     active_tab: Option<usize>,
     last_query_number: HashMap<ConnectionId, u32>,
     /// The last connection dialog opened. Holding it keeps the view alive
     /// after it closes, so its Saved or Deleted event still arrives.
     dialog: Option<(Entity<ConnectionDialog>, Subscription)>,
+    new_key_dialog: Option<(Entity<NewKeyDialog>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -127,6 +154,7 @@ impl Shell {
             active_tab: None,
             last_query_number: HashMap::new(),
             dialog: None,
+            new_key_dialog: None,
             _subscriptions: subscriptions,
         }
     }
@@ -140,33 +168,55 @@ impl Shell {
     ) {
         match event {
             SessionEvent::Opened(id) => {
-                let Some(driver) = sessions.read(cx).sql(id) else {
-                    return;
-                };
-                // Postgres opens `public`. MariaDB opens the connection's
-                // database, which is a schema there.
-                let open = match self.state.connections.read(cx).get(id).map(|c| &c.config) {
-                    Some(ConnectionConfig::MariaDb(sql)) => sql.database.clone(),
-                    _ => Some("public".into()),
-                };
-                let tree = cx.new(|cx| ObjectTree::new(driver, open, window, cx));
-                let connection = id.clone();
-                cx.subscribe_in(
-                    &tree,
-                    window,
-                    move |this, _, event, window, cx| match event {
-                        TreeEvent::OpenTable(table) => this.open_tab(
-                            TabTarget::Table {
-                                connection: connection.clone(),
-                                table: table.clone(),
-                            },
-                            window,
-                            cx,
-                        ),
-                    },
-                )
-                .detach();
-                self.trees.insert(id.clone(), tree);
+                if let Some(driver) = sessions.read(cx).sql(id) {
+                    // Postgres opens `public`. MariaDB opens the connection's
+                    // database, which is a schema there.
+                    let open = match self.state.connections.read(cx).get(id).map(|c| &c.config) {
+                        Some(ConnectionConfig::MariaDb(sql)) => sql.database.clone(),
+                        _ => Some("public".into()),
+                    };
+                    let tree = cx.new(|cx| ObjectTree::new(driver, open, window, cx));
+                    let connection = id.clone();
+                    cx.subscribe_in(
+                        &tree,
+                        window,
+                        move |this, _, event, window, cx| match event {
+                            TreeEvent::OpenTable(table) => this.open_tab(
+                                TabTarget::Table {
+                                    connection: connection.clone(),
+                                    table: table.clone(),
+                                },
+                                window,
+                                cx,
+                            ),
+                        },
+                    )
+                    .detach();
+                    self.trees.insert(id.clone(), SidebarTree::Sql(tree));
+                } else if let Some(driver) = sessions.read(cx).redis(id) {
+                    let tree = cx.new(|cx| RedisKeyTree::new(driver, window, cx));
+                    let connection = id.clone();
+                    cx.subscribe_in(
+                        &tree,
+                        window,
+                        move |this, _, event, window, cx| match event {
+                            RedisTreeEvent::OpenKey { database, key } => this.open_tab(
+                                TabTarget::RedisKey {
+                                    connection: connection.clone(),
+                                    database: *database,
+                                    key: key.clone(),
+                                },
+                                window,
+                                cx,
+                            ),
+                            RedisTreeEvent::DatabaseChanged(db) => {
+                                this.on_redis_db_changed(&connection, *db, cx);
+                            }
+                        },
+                    )
+                    .detach();
+                    self.trees.insert(id.clone(), SidebarTree::Redis(tree));
+                }
             }
             SessionEvent::UnknownHostKey(id, key) => {
                 self.prompt_host_key(id.clone(), key.clone(), window, cx);
@@ -337,12 +387,87 @@ impl Shell {
         );
     }
 
+    /// Opens the Redis command console tab for `id`.
+    pub fn open_redis_console(
+        &mut self,
+        id: &ConnectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.sessions.read(cx).redis(id).is_none() {
+            return;
+        }
+        self.open_tab(
+            TabTarget::RedisConsole {
+                connection: id.clone(),
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the modal dialog to create a new key on Redis connection `id`.
+    pub fn open_new_key_dialog(
+        &mut self,
+        id: &ConnectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(driver) = self.state.sessions.read(cx).redis(id) else {
+            return;
+        };
+        let dialog = open_new_key_dialog(driver, window, cx);
+        let connection = id.clone();
+        let events = cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
+            let NewKeyEvent::Created { database, key } = event;
+            if let Some(SidebarTree::Redis(tree)) = this.trees.get(&connection) {
+                tree.update(cx, |tree, cx| tree.insert_key(*database, key.clone(), cx));
+            }
+            this.open_tab(
+                TabTarget::RedisKey {
+                    connection: connection.clone(),
+                    database: *database,
+                    key: key.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        self.new_key_dialog = Some((dialog, events));
+    }
+
+    fn on_redis_db_changed(&mut self, id: &ConnectionId, new_db: u16, cx: &mut Context<Self>) {
+        if let Some(SidebarTree::Redis(tree)) = self.trees.get(id)
+            && tree.read(cx).database() != new_db
+        {
+            tree.update(cx, |tree, cx| tree.sync_database(new_db, cx));
+        }
+        let active = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.target.clone());
+        self.tabs.retain(|tab| {
+            !matches!(
+                &tab.target,
+                TabTarget::RedisKey {
+                    connection,
+                    database,
+                    ..
+                } if connection == id && *database != new_db
+            )
+        });
+        self.active_tab = active
+            .and_then(|target| self.tabs.iter().position(|tab| tab.target == target))
+            .or((!self.tabs.is_empty()).then_some(0));
+        cx.notify();
+    }
+
     /// The currently active tab's [`SqlEditor`], if the active tab is a query tab.
     pub fn active_sql_editor(&self) -> Option<Entity<SqlEditor>> {
         let tab = self.tabs.get(self.active_tab?)?;
         match &tab.body {
             TabBody::Query(editor) => Some(editor.clone()),
-            TabBody::Table(_) => None,
+            TabBody::Table(_) | TabBody::RedisKey(_) | TabBody::RedisConsole(_) => None,
         }
     }
 
@@ -361,7 +486,40 @@ impl Shell {
                 window,
                 cx,
             );
-            self.tabs.push(Tab { target, body });
+            let subscription = match &body {
+                TabBody::RedisKey(view) => {
+                    let connection = target.connection().clone();
+                    Some(
+                        cx.subscribe(view, move |this, _, event: &RedisKeyEvent, cx| {
+                            let RedisKeyEvent::Deleted { database, key } = event;
+                            let target = TabTarget::RedisKey {
+                                connection: connection.clone(),
+                                database: *database,
+                                key: key.clone(),
+                            };
+                            this.remove_tab(&target, cx);
+                            if let Some(SidebarTree::Redis(tree)) = this.trees.get(&connection) {
+                                tree.update(cx, |tree, cx| tree.remove_key(*database, key, cx));
+                            }
+                        }),
+                    )
+                }
+                TabBody::RedisConsole(console) => {
+                    let connection = target.connection().clone();
+                    Some(
+                        cx.subscribe(console, move |this, _, event: &ConsoleEvent, cx| {
+                            let ConsoleEvent::DatabaseChanged(new_db) = event;
+                            this.on_redis_db_changed(&connection, *new_db, cx);
+                        }),
+                    )
+                }
+                TabBody::Table(_) | TabBody::Query(_) => None,
+            };
+            self.tabs.push(Tab {
+                target,
+                body,
+                _subscription: subscription,
+            });
             self.active_tab = Some(self.tabs.len() - 1);
         }
         cx.notify();
@@ -511,14 +669,16 @@ impl Render for Shell {
                     .items_start()
                     .child(self.render_rail(&palette, cx))
                     .child(
-                        h_resizable("shell-split")
-                            .child(
-                                resizable_panel()
-                                    .size(px(264.))
-                                    .size_range(px(180.)..px(480.))
-                                    .child(self.render_sidebar(&palette, cx)),
-                            )
-                            .child(resizable_panel().child(self.render_main(&palette, cx))),
+                        div().flex_1().min_w_0().h_full().child(
+                            h_resizable("shell-split")
+                                .child(
+                                    resizable_panel()
+                                        .size(px(264.))
+                                        .size_range(px(180.)..px(480.))
+                                        .child(self.render_sidebar(&palette, cx)),
+                                )
+                                .child(resizable_panel().child(self.render_main(&palette, cx))),
+                        ),
                     ),
             )
             .child(self.render_status_bar(&palette, cx))
@@ -731,6 +891,7 @@ impl Shell {
         let state = sessions.state(&id);
         let open = matches!(state, Some(SessionState::Open(_)));
         let open_sql = sessions.sql(&id).is_some();
+        let open_redis = sessions.redis(&id).is_some();
         #[cfg(target_os = "macos")]
         let new_query_tip = "New query (Cmd+N)";
         #[cfg(not(target_os = "macos"))]
@@ -739,7 +900,13 @@ impl Shell {
             ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) => {
                 sql.database.clone().unwrap_or_default()
             }
-            ConnectionConfig::Redis(redis) => format!("db {}", redis.database),
+            ConnectionConfig::Redis(redis) => {
+                let db = match self.trees.get(&id) {
+                    Some(SidebarTree::Redis(tree)) => u32::from(tree.read(cx).database()),
+                    _ => redis.database,
+                };
+                format!("db {db}")
+            }
             ConnectionConfig::S3(s3) => s3.bucket.clone().unwrap_or_default(),
         };
         let header = h_flex()
@@ -775,18 +942,50 @@ impl Shell {
                         ),
                 )
             })
+            .when(open_redis, |header| {
+                let new_key_id = id.clone();
+                let console_id = id.clone();
+                header
+                    .child(
+                        Button::new("redis-new-key")
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("plus"))
+                            .tooltip("Add new key")
+                            .accessibility_label("Add new key")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_new_key_dialog(&new_key_id, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("redis-console")
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("terminal"))
+                            .tooltip("Command console")
+                            .accessibility_label("Command console")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_redis_console(&console_id, window, cx)
+                            })),
+                    )
+            })
             .when(open, |header| {
                 let tree = self.trees.get(&id).cloned();
+                let reload_label = if open_redis {
+                    "Reload keys"
+                } else {
+                    "Reload schemas"
+                };
                 header.child(
                     Button::new("refresh-tree")
                         .ghost()
                         .xsmall()
                         .icon(lucide("refresh-cw"))
-                        .tooltip("Reload schemas")
-                        .accessibility_label("Reload schemas")
+                        .tooltip(reload_label)
+                        .accessibility_label(reload_label)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if let Some(tree) = &tree {
-                                tree.update(cx, |tree, cx| tree.reload(cx));
+                                tree.reload(cx);
                             }
                         })),
                 )
@@ -824,7 +1023,7 @@ impl Shell {
                     Some(tree) => div()
                         .flex_1()
                         .min_h_0()
-                        .child(tree.clone())
+                        .child(tree.view())
                         .into_any_element(),
                     None => div().into_any_element(),
                 },
@@ -930,6 +1129,14 @@ impl Shell {
                 .active
                 .as_ref()
                 .is_some_and(|id| self.state.sessions.read(cx).sql(id).is_some());
+            let active_redis_id = self.active.as_ref().and_then(|id| {
+                self.state
+                    .sessions
+                    .read(cx)
+                    .redis(id)
+                    .is_some()
+                    .then(|| id.clone())
+            });
             return v_flex()
                 .id("welcome")
                 .size_full()
@@ -969,6 +1176,8 @@ impl Shell {
                         .child(
                             Label::new(if active_sql_open {
                                 "Open a table from the tree, or start a new query."
+                            } else if active_redis_id.is_some() {
+                                "Open a key from the tree, or open the command console."
                             } else {
                                 "Open a table from the tree."
                             })
@@ -988,6 +1197,33 @@ impl Shell {
                                 ),
                             )
                         })
+                        .when_some(active_redis_id, |welcome, redis_id| {
+                            let console_id = redis_id.clone();
+                            welcome.child(
+                                h_flex()
+                                    .pt_2()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("welcome-redis-console")
+                                            .label("Open console")
+                                            .primary()
+                                            .small()
+                                            .icon(lucide("terminal"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_redis_console(&console_id, window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("welcome-redis-new-key")
+                                            .label("Add new key")
+                                            .small()
+                                            .icon(lucide("plus"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_new_key_dialog(&redis_id, window, cx)
+                                            })),
+                                    ),
+                            )
+                        })
                 })
                 .into_any_element();
         }
@@ -995,77 +1231,84 @@ impl Shell {
         let connections = self.state.connections.read(cx);
         v_flex()
             .size_full()
+            .min_w_0()
             .child(
-                h_flex()
-                    .id("tab-strip")
+                div()
                     .h(px(34.))
                     .flex_none()
+                    .relative()
                     .bg(palette.panel)
                     .border_b_1()
                     .border_color(palette.border)
-                    .overflow_x_scroll()
-                    .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                        let selected = index == active;
-                        let color = connections
-                            .get(tab.target.connection())
-                            .map_or(palette.muted, |c| connection_color(c.color));
+                    .child(
                         h_flex()
-                            .id(SharedString::from(format!("tab:{}", tab.target.path())))
-                            .test_support()
-                            .role(Role::Tab)
-                            .aria_label(tab.target.title())
-                            .aria_selected(selected)
-                            .h_full()
-                            .pl_3()
-                            .pr_1()
-                            .gap_2()
-                            .flex_none()
-                            .cursor_pointer()
-                            .border_r_1()
-                            .border_color(palette.border)
-                            .text_size(px(12.))
-                            .relative()
-                            .when(selected, |tab| {
-                                tab.bg(palette.background).text_color(palette.text).child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .left_0()
-                                        .right_0()
-                                        .h(px(2.))
-                                        .bg(palette.accent),
-                                )
-                            })
-                            .when(!selected, |tab| tab.text_color(palette.muted))
-                            .child(
-                                lucide(tab.target.icon())
-                                    .size(px(13.))
-                                    .text_color(if selected { color } else { palette.muted }),
-                            )
-                            .child(tab.target.title())
-                            .child({
-                                let target = tab.target.clone();
-                                Button::new(SharedString::from(format!(
-                                    "tab-close:{}",
-                                    tab.target.path()
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .icon(lucide("x"))
-                                .tooltip("Close")
-                                .accessibility_label("Close tab")
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.close(Closing::Tab(target.clone()), window, cx)
-                                    },
-                                ))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.active_tab = Some(index);
-                                cx.notify();
-                            }))
-                    })),
+                            .id("tab-strip")
+                            .absolute()
+                            .inset_0()
+                            .overflow_x_scroll()
+                            .children(self.tabs.iter().enumerate().map(|(index, tab)| {
+                                let selected = index == active;
+                                let color = connections
+                                    .get(tab.target.connection())
+                                    .map_or(palette.muted, |c| connection_color(c.color));
+                                h_flex()
+                                    .id(SharedString::from(format!("tab:{}", tab.target.path())))
+                                    .test_support()
+                                    .role(Role::Tab)
+                                    .aria_label(tab.target.title())
+                                    .aria_selected(selected)
+                                    .h_full()
+                                    .pl_3()
+                                    .pr_1()
+                                    .gap_2()
+                                    .flex_none()
+                                    .cursor_pointer()
+                                    .border_r_1()
+                                    .border_color(palette.border)
+                                    .text_size(px(12.))
+                                    .relative()
+                                    .when(selected, |tab| {
+                                        tab.bg(palette.background).text_color(palette.text).child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .right_0()
+                                                .h(px(2.))
+                                                .bg(palette.accent),
+                                        )
+                                    })
+                                    .when(!selected, |tab| tab.text_color(palette.muted))
+                                    .child(
+                                        lucide(tab.target.icon()).size(px(13.)).text_color(
+                                            if selected { color } else { palette.muted },
+                                        ),
+                                    )
+                                    .child(tab.target.title())
+                                    .child({
+                                        let target = tab.target.clone();
+                                        Button::new(SharedString::from(format!(
+                                            "tab-close:{}",
+                                            tab.target.path()
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(lucide("x"))
+                                        .tooltip("Close")
+                                        .accessibility_label("Close tab")
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.close(Closing::Tab(target.clone()), window, cx)
+                                            }),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_tab = Some(index);
+                                        cx.notify();
+                                    }))
+                            })),
+                    ),
             )
             // The tab fills the space left over, whatever its content's
             // natural width: an absolute child adds nothing to the min-content

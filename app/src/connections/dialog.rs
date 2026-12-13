@@ -708,9 +708,12 @@ impl ConnectionDialog {
                                     .child(subtitle(kind)),
                             ),
                     )
-                    .when(matches!(kind, StoreKind::Redis | StoreKind::S3), |row| {
+                    .when(matches!(kind, StoreKind::S3), |row| {
                         row.child(
                             div()
+                                .id("kind-soon")
+                                .test_support()
+                                .aria_label("Soon")
                                 .px_1()
                                 .rounded(px(3.))
                                 .border_1()
