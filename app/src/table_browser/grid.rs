@@ -332,7 +332,7 @@ impl Grid {
                     grid.counting = false;
                     match result {
                         Ok(rows) => grid.count = RowCount::Exact(rows),
-                        Err(error) => grid.error = Some(error),
+                        Err(error) => grid.fail(error),
                     }
                     Self::changed(table, before, cx);
                 })
@@ -368,12 +368,16 @@ impl Grid {
                     }
                     let before = grid.count.rows();
                     match result {
-                        // A page that pinned the end, or a count, knows better.
-                        Ok(rows) if !matches!(grid.count, RowCount::Exact(_)) => {
+                        // A page that pinned the end, or a count, knows
+                        // better, and a query that failed has no count.
+                        Ok(rows)
+                            if grid.error.is_none()
+                                && !matches!(grid.count, RowCount::Exact(_)) =>
+                        {
                             grid.count = RowCount::Estimate(rows)
                         }
                         Ok(_) => {}
-                        Err(error) => grid.error = Some(error),
+                        Err(error) => grid.fail(error),
                     }
                     Self::changed(table, before, cx);
                 })
@@ -436,10 +440,20 @@ impl Grid {
         {
             grid.count_rows(cx);
         }
-        if error.is_some() {
-            grid.error = error;
+        if let Some(error) = error {
+            grid.fail(error);
         }
         Self::changed(table, before, cx);
+    }
+
+    /// Stops the reads until the query changes. An estimate goes with them:
+    /// MariaDB plans `c_int = 'abc'` without a complaint and fails only on
+    /// the read, so its estimate counts rows of a query that cannot run.
+    fn fail(&mut self, error: SharedString) {
+        self.error = Some(error);
+        if !matches!(self.count, RowCount::Exact(_)) {
+            self.count = RowCount::Unknown;
+        }
     }
 
     /// After the rows or the row count changed: read on, and widen the row

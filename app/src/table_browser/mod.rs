@@ -518,10 +518,9 @@ impl Browser {
         let delegate = self.grid.read(cx).delegate();
         let count = delegate.count();
         let counting = delegate.counting();
-        // After an error the reads stop until the query changes, and a guess
-        // about a query that fails is no count. MariaDB plans `c_int = 'abc'`
-        // without a complaint and fails only on the read.
-        let unknown = delegate.error().is_some() && !matches!(count, RowCount::Exact(_));
+        // After an error nothing is estimating: the reads stop until the
+        // query changes.
+        let unknown = count == RowCount::Unknown && delegate.error().is_some();
         let rows = row_count_text(count);
         let grid = self.grid.clone();
         h_flex()

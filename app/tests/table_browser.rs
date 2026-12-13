@@ -501,8 +501,11 @@ fn bad_filter_value(cx: &mut TestAppContext, store: Store) {
             .unwrap_or_default()
             .to_owned();
         assert!(error.contains("abc"), "error: {error}");
-        // Nothing is estimating while the error stands.
+        // Nothing is estimating while the error stands, and no estimate
+        // counts rows of the query that failed.
         assert!(window.try_find("row-count").is_none());
+        let status = label(window, "grid-status");
+        assert!(!status.contains("Rows"), "status: {status}");
         assert_eq!(
             window.find(("filter-chip", 0usize)).label(),
             Some(format!("{column} = abc").as_str())
