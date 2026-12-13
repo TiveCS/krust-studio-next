@@ -177,7 +177,7 @@ impl Shell {
             let Some(driver) = self.state.sessions.read(cx).sql(target.connection()) else {
                 return;
             };
-            let body = tab_body(&target, driver, window, cx);
+            let body = tab_body(&target, driver, self.state.connections.clone(), window, cx);
             self.tabs.push(Tab { target, body });
             self.active_tab = Some(self.tabs.len() - 1);
         }
@@ -759,7 +759,7 @@ impl Shell {
     }
 }
 
-fn production_tag(palette: &Palette) -> impl IntoElement {
+pub(crate) fn production_tag(palette: &Palette) -> impl IntoElement {
     div()
         .px_1()
         .rounded(px(3.))

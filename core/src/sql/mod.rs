@@ -4,6 +4,7 @@
 
 pub mod browse;
 mod dialect;
+pub mod edit;
 pub mod postgres;
 
 use std::fmt;

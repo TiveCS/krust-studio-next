@@ -14,19 +14,22 @@ use std::{
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     label::Label,
+    menu::ContextMenuExt as _,
     table::{Column as GridColumn, TableDelegate, TableState},
     tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
-    model::{Cell, Column, ColumnKind, Direction, ResultSet, Sort},
+    model::{Cell, Column, ColumnKind, Direction, ResultSet, Sort, Value},
     sql::{
-        ColumnInfo, SqlDriver, SqlError, TableDetails, TableRef,
+        ColumnInfo, Dialect, SqlDriver, SqlError, TableDetails, TableRef,
         browse::{PageCache, Query, RowCount, Ticket},
+        edit::{Draft, Edits},
     },
 };
 
+use super::edit::{self, CellEditor};
 use crate::theme::{Palette, lucide};
 
 /// Pages kept around the viewport: 10,000 rows.
@@ -35,6 +38,11 @@ const CACHE_PAGES: usize = 20;
 /// Text cells longer than this are cut before layout; the cell shows the
 /// rest as an ellipsis.
 const SHOWN_CHARS: usize = 256;
+
+/// The padding of a body cell. Cells draw in a layer over the whole cell,
+/// so a marker fills it; the header keeps the same padding.
+const CELL_PAD_X: Pixels = px(8.);
+const CELL_PAD_Y: Pixels = px(4.);
 
 pub struct Grid {
     driver: Arc<dyn SqlDriver>,
@@ -57,15 +65,56 @@ pub struct Grid {
     error: Option<SharedString>,
     /// Column widths after the user resized them, by table column.
     widths: Vec<Pixels>,
+    /// Pending edits, keyed by primary key. `None` when the table has no
+    /// primary key: it is read-only.
+    pub(super) edits: Option<Edits>,
+    /// The inline editor, while one is open.
+    pub(super) editing: Option<CellEditor>,
+}
+
+/// A table row: new rows sit above the rows of the table.
+pub(super) enum Line<'a> {
+    Draft(&'a Draft),
+    /// A row of the table, by position in the query.
+    Row(u64),
+}
+
+/// What a data cell shows, with its pending edit applied.
+enum Shown<'a> {
+    /// The row's page has not loaded.
+    Loading,
+    /// A column of a new row that the insert leaves out.
+    Default,
+    Null,
+    Text(&'a str),
+    Bytes {
+        len: u64,
+        preview: &'a [u8],
+    },
+}
+
+/// The state of a whole row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowMark {
+    None,
+    Deleted,
+    Draft,
 }
 
 impl Grid {
     pub fn new(driver: Arc<dyn SqlDriver>, table: TableRef, details: TableDetails) -> Self {
-        let read_columns = details
+        let read_columns: Vec<Column> = details
             .columns
             .iter()
             .map(|info| info.column.clone())
             .collect();
+        let edits = Edits::new(
+            read_columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            &details.primary_key,
+        );
         Self {
             driver,
             table,
@@ -80,6 +129,61 @@ impl Grid {
             last_read: None,
             error: None,
             widths: Vec::new(),
+            edits,
+            editing: None,
+        }
+    }
+
+    pub fn table(&self) -> &TableRef {
+        &self.table
+    }
+
+    pub fn driver(&self) -> Arc<dyn SqlDriver> {
+        self.driver.clone()
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        self.driver.dialect()
+    }
+
+    pub fn primary_key(&self) -> &[String] {
+        &self.primary_key
+    }
+
+    /// The pending edits; `None` for a read-only table.
+    pub fn edits(&self) -> Option<&Edits> {
+        self.edits.as_ref()
+    }
+
+    /// How many new rows sit above the table's rows.
+    pub fn drafts(&self) -> usize {
+        self.edits
+            .as_ref()
+            .map_or(0, |edits| edits.drafts().count())
+    }
+
+    /// The rows of the table among table rows `rows`, without new rows.
+    pub fn data_rows(&self, rows: Range<usize>) -> Range<usize> {
+        let drafts = self.drafts();
+        rows.start.saturating_sub(drafts)..rows.end.saturating_sub(drafts)
+    }
+
+    pub(super) fn line(&self, row: usize) -> Line<'_> {
+        match self
+            .edits
+            .as_ref()
+            .and_then(|edits| edits.drafts().nth(row))
+        {
+            Some(draft) => Line::Draft(draft),
+            None => Line::Row((row - self.drafts()) as u64),
+        }
+    }
+
+    /// The cells of table row `row`, when it is a loaded row of the table.
+    pub(super) fn row_cells(&self, row: usize) -> Option<&[Cell]> {
+        match self.line(row) {
+            Line::Row(index) => self.pages.row(index),
+            Line::Draft(_) => None,
         }
     }
 
@@ -107,10 +211,62 @@ impl Grid {
         self.error.as_ref()
     }
 
-    /// The cell at table row `row` and data column `column`, when its page
-    /// is loaded.
+    /// The cell at table row `row` and data column `column`, as the table
+    /// holds it, when its page is loaded.
     pub fn cell(&self, row: usize, column: usize) -> Option<&Cell> {
-        self.pages.row(row as u64)?.get(column)
+        self.row_cells(row)?.get(column)
+    }
+
+    /// What data column `column` of table row `row` shows, and whether it
+    /// holds a pending edit.
+    fn shown(&self, row: usize, column: usize) -> (Shown<'_>, bool) {
+        let cells = match self.line(row) {
+            Line::Draft(draft) => {
+                return match &draft.values[column] {
+                    None => (Shown::Default, false),
+                    Some(value) => (shown_value(value), false),
+                };
+            }
+            Line::Row(index) => match self.pages.row(index) {
+                Some(cells) => cells,
+                None => return (Shown::Loading, false),
+            },
+        };
+        let staged = self
+            .edits
+            .as_ref()
+            .and_then(|edits| edits.row(cells))
+            .and_then(|edit| edit.value(column));
+        match staged {
+            Some(value) => (shown_value(value), true),
+            None => (
+                match &cells[column] {
+                    Cell::Null => Shown::Null,
+                    Cell::Text(text) => Shown::Text(text),
+                    Cell::Bytes { len, preview } => Shown::Bytes { len: *len, preview },
+                },
+                false,
+            ),
+        }
+    }
+
+    fn row_mark(&self, row: usize) -> RowMark {
+        match self.line(row) {
+            Line::Draft(_) => RowMark::Draft,
+            Line::Row(index) => {
+                let deleted = self
+                    .pages
+                    .row(index)
+                    .zip(self.edits.as_ref())
+                    .and_then(|(cells, edits)| edits.row(cells))
+                    .is_some_and(|edit| edit.deleted);
+                if deleted {
+                    RowMark::Deleted
+                } else {
+                    RowMark::None
+                }
+            }
+        }
     }
 
     /// Keeps the widths the user dragged, so a refresh of the columns does
@@ -333,7 +489,7 @@ impl TableDelegate for Grid {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.count.rows() as usize
+        self.drafts() + self.count.rows() as usize
     }
 
     fn column(&self, col: usize, _: &App) -> GridColumn {
@@ -351,7 +507,28 @@ impl TableDelegate for Grid {
             .width(self.width(col).unwrap_or_else(|| default_width(column)))
             .min_width(px(48.))
             .movable(false)
+            .paddings(Edges {
+                top: CELL_PAD_Y,
+                bottom: CELL_PAD_Y,
+                left: CELL_PAD_X,
+                right: CELL_PAD_X,
+            })
             .when(right_aligned(column.kind), GridColumn::text_right)
+    }
+
+    fn render_tr(
+        &mut self,
+        row: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let palette = Palette::of(cx);
+        let tr = div().id(("row", row));
+        match self.row_mark(row) {
+            RowMark::None => tr,
+            RowMark::Deleted => tr.bg(palette.danger.opacity(0.09)),
+            RowMark::Draft => tr.bg(palette.success.opacity(0.08)),
+        }
     }
 
     fn render_th(
@@ -438,67 +615,84 @@ impl TableDelegate for Grid {
         let palette = Palette::of(cx);
         let mono = cx.theme().mono_font_family.clone();
         if col == 0 {
-            return div()
-                .font_family(mono)
-                .text_size(px(11.))
-                .text_color(palette.muted)
-                .child((row + 1).to_string())
-                .into_any_element();
+            return self.render_row_number(row, &palette, mono);
         }
-        let kind = self.columns[col - 1].column.kind;
-        match self.cell(row, col - 1) {
-            None => div()
+        let column = col - 1;
+        if let Some(editor) = &self.editing
+            && self.is_editing(editor, row, column)
+        {
+            return editor.render(&palette, cx);
+        }
+        let kind = self.columns[column].column.kind;
+        let (shown, changed) = self.shown(row, column);
+        let content = match shown {
+            Shown::Loading => div()
                 .text_color(palette.muted)
                 .child("…")
                 .into_any_element(),
             // A muted mono token, so it does not read as the text "NULL".
-            Some(Cell::Null) => div()
-                .id("null")
-                .test_support()
-                .font_family(mono)
-                .text_size(px(11.))
-                .text_color(palette.muted.opacity(0.7))
-                .child("NULL")
-                .into_any_element(),
-            Some(Cell::Bytes { len, preview }) => h_flex()
+            Shown::Null => token("null", "NULL", &palette, mono),
+            Shown::Default => token("default", "DEFAULT", &palette, mono),
+            Shown::Bytes { len, preview } => h_flex()
                 .gap_2()
                 .overflow_hidden()
                 .font_family(mono)
-                .child(div().truncate().child(hex(preview, *len)))
+                .child(div().truncate().child(hex(preview, len)))
                 .child(
                     div()
                         .flex_none()
                         .text_size(px(11.))
                         .text_color(palette.muted)
-                        .child(byte_size(*len)),
+                        .child(byte_size(len)),
                 )
                 .into_any_element(),
-            Some(Cell::Text(text)) => div()
+            Shown::Text(text) => div()
                 .truncate()
                 .when(mono_kind(kind), |cell| cell.font_family(mono))
                 .child(one_line(text))
                 .into_any_element(),
+        };
+        let layer = cell_layer()
+            .id("cell")
+            .when(changed, |cell| {
+                cell.bg(palette.accent.opacity(0.12))
+                    .child(marker("changed", palette.accent))
+            })
+            .child(content);
+        if self.edits.is_none() {
+            return layer.into_any_element();
         }
+        let table = cx.entity().downgrade();
+        layer
+            .context_menu(move |menu, window, cx| {
+                edit::cell_menu(menu, table.clone(), row, column, window, cx)
+            })
+            .into_any_element()
     }
 
     fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
         if col == 0 {
-            return Some((row + 1).to_string().into());
+            return Some(self.row_number(row));
         }
-        Some(match self.cell(row, col - 1)? {
-            Cell::Null => "NULL".into(),
-            Cell::Text(text) => one_line(text),
-            Cell::Bytes { len, preview } => {
-                format!("{} · {}", hex(preview, *len), byte_size(*len)).into()
+        Some(match self.shown(row, col - 1).0 {
+            Shown::Loading => return None,
+            Shown::Null => "NULL".into(),
+            Shown::Default => "DEFAULT".into(),
+            Shown::Text(text) => one_line(text),
+            Shown::Bytes { len, preview } => {
+                format!("{} · {}", hex(preview, len), byte_size(len)).into()
             }
         })
     }
 
     fn cell_text(&self, row: usize, col: usize, _: &App) -> String {
-        match col.checked_sub(1).and_then(|column| self.cell(row, column)) {
-            None | Some(Cell::Null) => String::new(),
-            Some(Cell::Text(text)) => text.clone(),
-            Some(Cell::Bytes { len, preview }) => hex(preview, *len),
+        let Some(column) = col.checked_sub(1) else {
+            return String::new();
+        };
+        match self.shown(row, column).0 {
+            Shown::Loading | Shown::Null | Shown::Default => String::new(),
+            Shown::Text(text) => text.to_owned(),
+            Shown::Bytes { len, preview } => hex(preview, len),
         }
     }
 
@@ -530,13 +724,112 @@ impl TableDelegate for Grid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        self.viewport = rows;
+        self.viewport = self.data_rows(rows);
         self.pump(cx);
         // The table learns its rows while it paints, after the status line
         // has rendered; without a new frame the status names the old rows
         // until the next input.
         cx.notify();
     }
+}
+
+impl Grid {
+    /// `new` for a new row; the row's place in the query for the others.
+    fn row_number(&self, row: usize) -> SharedString {
+        match self.line(row) {
+            Line::Draft(_) => "new".into(),
+            Line::Row(index) => (index + 1).to_string().into(),
+        }
+    }
+
+    fn render_row_number(&self, row: usize, palette: &Palette, mono: SharedString) -> AnyElement {
+        let mark = self.row_mark(row);
+        let number = div()
+            .font_family(mono)
+            .text_size(px(11.))
+            .text_color(match mark {
+                RowMark::Draft => palette.success,
+                RowMark::None | RowMark::Deleted => palette.muted,
+            })
+            .child(self.row_number(row));
+        match mark {
+            RowMark::None => number.into_any_element(),
+            RowMark::Deleted => cell_layer()
+                .child(marker("deleted", palette.danger))
+                .child(number)
+                .into_any_element(),
+            RowMark::Draft => cell_layer()
+                .child(marker("draft", palette.success))
+                .child(number)
+                .into_any_element(),
+        }
+    }
+
+    /// Whether `editor` is open on table row `row`, data column `column`.
+    fn is_editing(&self, editor: &CellEditor, row: usize, column: usize) -> bool {
+        if editor.column != column {
+            return false;
+        }
+        match (self.line(row), &editor.target) {
+            (Line::Draft(draft), edit::Target::Draft(id)) => draft.id == *id,
+            (Line::Row(index), edit::Target::Row(key)) => self
+                .pages
+                .row(index)
+                .zip(self.edits.as_ref())
+                .is_some_and(|(cells, edits)| edits.has_key(cells, key)),
+            _ => false,
+        }
+    }
+}
+
+fn shown_value(value: &Value) -> Shown<'_> {
+    match value {
+        Value::Null => Shown::Null,
+        Value::Text(text) => Shown::Text(text),
+    }
+}
+
+/// A layer over the whole cell, padding included, so a tint fills it.
+fn cell_layer() -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .pl(CELL_PAD_X)
+        .pr(CELL_PAD_X)
+        .pt(CELL_PAD_Y)
+        .pb(CELL_PAD_Y)
+        .overflow_hidden()
+}
+
+/// The 2 px bar on the leading edge of a changed cell, a deleted row, or a
+/// new row.
+fn marker(id: &'static str, color: Hsla) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(px(2.))
+        .bg(color)
+}
+
+/// A muted mono word, such as `NULL`, that cannot be mistaken for text.
+fn token(
+    id: &'static str,
+    word: &'static str,
+    palette: &Palette,
+    mono: SharedString,
+) -> AnyElement {
+    div()
+        .id(id)
+        .test_support()
+        .font_family(mono)
+        .text_size(px(11.))
+        .text_color(palette.muted.opacity(0.7))
+        .child(word)
+        .into_any_element()
 }
 
 /// The outcome of a core call that ran on tokio, with its error as text.

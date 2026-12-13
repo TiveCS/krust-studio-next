@@ -6,13 +6,16 @@
 
 use std::sync::Arc;
 
-use gpui_kit::{AnyView, App, AppContext as _, SharedString, Window};
+use gpui_kit::{AnyView, App, AppContext as _, Entity, SharedString, Window};
 use krust_core::{
     model::ConnectionId,
     sql::{SqlDriver, TableRef},
 };
 
-use crate::table_browser::TableBrowser;
+use crate::{
+    connections::Connections,
+    table_browser::{Owner, TableBrowser},
+};
 
 /// What a tab shows. Opening a target that already has a tab activates that
 /// tab.
@@ -58,16 +61,22 @@ pub struct Tab {
 }
 
 /// Builds the view of a tab on `driver`, the session of the target's
-/// connection.
+/// connection, which `connections` holds.
 pub fn tab_body(
     target: &TabTarget,
     driver: Arc<dyn SqlDriver>,
+    connections: Entity<Connections>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
     match target {
-        TabTarget::Table { table, .. } => cx
-            .new(|cx| TableBrowser::new(driver, table.clone(), window, cx))
-            .into(),
+        TabTarget::Table { connection, table } => {
+            let owner = Owner {
+                connections,
+                id: connection.clone(),
+            };
+            cx.new(|cx| TableBrowser::new(driver, owner, table.clone(), window, cx))
+                .into()
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! A table tab: a toolbar, the grid of rows, and a status line. See "Table
 //! browser" in the UI spec.
 
+mod edit;
 mod filters;
 mod grid;
 
@@ -8,27 +9,30 @@ use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     table::{DataTable, TableDelegate as _, TableEvent, TableSelection, TableState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
-    model::ColumnKind,
+    model::{ColumnKind, ConnectionId},
     sql::{
         SqlDriver, TableDetails, TableRef,
         browse::{OpKind, Query, RowCount, search_filter},
     },
 };
 
+use self::edit::{DeleteRow, EditCell, Review, open_review};
 use self::filters::{Condition, Match, combine};
 pub use self::grid::Grid;
 use crate::{
+    connections::Connections,
     shell::tree::Load,
     theme::{Palette, lucide},
 };
@@ -44,6 +48,26 @@ pub fn init(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", CopyCell, Some("TableBrowser > DataTable")),
     ]);
+    edit::bind_keys(cx);
+}
+
+/// The saved connection a tab belongs to. The tab reads its name and its
+/// Production flag when Review & apply opens, so an edit to the connection
+/// applies at once.
+#[derive(Clone)]
+pub struct Owner {
+    pub connections: Entity<Connections>,
+    pub id: ConnectionId,
+}
+
+impl Owner {
+    fn name_and_production(&self, cx: &App) -> (SharedString, bool) {
+        match self.connections.read(cx).get(&self.id) {
+            Some(connection) => (connection.name.clone().into(), connection.production),
+            // A deleted connection closes its tabs; guard the edge anyway.
+            None => (self.id.as_str().to_owned().into(), true),
+        }
+    }
 }
 
 pub struct TableBrowser {
@@ -54,6 +78,7 @@ pub struct TableBrowser {
 impl TableBrowser {
     pub fn new(
         driver: Arc<dyn SqlDriver>,
+        owner: Owner,
         table: TableRef,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -72,7 +97,9 @@ impl TableBrowser {
                     }
                     Ok(Ok(details)) => {
                         let table = this.table.clone();
-                        Load::Ready(cx.new(|cx| Browser::new(driver, table, details, window, cx)))
+                        Load::Ready(
+                            cx.new(|cx| Browser::new(driver, owner, table, details, window, cx)),
+                        )
                     }
                     Ok(Err(error)) => Load::Failed(error.to_string().into()),
                     Err(error) => Load::Failed(format!("the call stopped: {error}").into()),
@@ -111,7 +138,10 @@ const SEARCH_DELAY: Duration = Duration::from_millis(300);
 /// A table tab once the table's columns are known.
 pub struct Browser {
     title: SharedString,
+    owner: Owner,
     grid: Entity<TableState<Grid>>,
+    /// The last Review & apply; held so its events outlive the close.
+    review: Option<Entity<Review>>,
     search: Entity<InputState>,
     /// The search text the grid shows.
     searched: String,
@@ -138,6 +168,7 @@ struct Draft {
 impl Browser {
     fn new(
         driver: Arc<dyn SqlDriver>,
+        owner: Owner,
         table: TableRef,
         details: TableDetails,
         window: &mut Window,
@@ -167,12 +198,22 @@ impl Browser {
         });
         let subscriptions = vec![
             cx.observe(&grid, |_, _, cx| cx.notify()),
-            cx.subscribe(&grid, |_, grid, event: &TableEvent, cx| {
-                if let TableEvent::ColumnWidthsChanged(widths) = event {
-                    let widths = widths.clone();
-                    grid.update(cx, |grid, _| grid.delegate_mut().set_widths(widths));
-                }
-            }),
+            cx.subscribe_in(
+                &grid,
+                window,
+                |_, grid, event: &TableEvent, window, cx| match event {
+                    TableEvent::ColumnWidthsChanged(widths) => {
+                        let widths = widths.clone();
+                        grid.update(cx, |grid, _| grid.delegate_mut().set_widths(widths));
+                    }
+                    &TableEvent::DoubleClickedCell(row, col) if col > 0 => {
+                        grid.update(cx, |grid, cx| {
+                            Grid::begin_edit(grid, row, col - 1, window, cx)
+                        });
+                    }
+                    _ => {}
+                },
+            ),
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
                     this.search_delay = cx.spawn(async move |this, cx| {
@@ -189,7 +230,9 @@ impl Browser {
         ];
         Self {
             title,
+            owner,
             grid,
+            review: None,
             search,
             searched: String::new(),
             search_delay: Task::ready(()),
@@ -357,6 +400,44 @@ impl Browser {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
+
+    /// Enter or F2: opens the editor on the selected cell.
+    fn edit_cell(&mut self, _: &EditCell, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            if let Some((row, col)) = grid.selected_cell()
+                && col > 0
+            {
+                Grid::begin_edit(grid, row, col - 1, window, cx);
+            }
+        });
+    }
+
+    /// Delete: marks the selected row for delete, or takes the mark back.
+    fn delete_row(&mut self, _: &DeleteRow, _: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            let row = match grid.selection() {
+                TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
+                TableSelection::Column(_) | TableSelection::None => return,
+            };
+            Grid::toggle_delete(grid, row, cx);
+        });
+    }
+
+    fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid
+            .update(cx, |grid, cx| Grid::commit(grid, window, cx));
+        if self
+            .grid
+            .read(cx)
+            .delegate()
+            .edits()
+            .is_none_or(|edits| edits.is_empty())
+        {
+            return;
+        }
+        let (name, production) = self.owner.name_and_production(cx);
+        self.review = Some(open_review(self.grid.clone(), name, production, window, cx));
+    }
 }
 
 impl Render for Browser {
@@ -367,7 +448,7 @@ impl Render for Browser {
         let delegate = state.delegate();
         let error = delegate.error().cloned();
         let status = status_line(
-            state.visible_range().rows().clone(),
+            delegate.data_rows(state.visible_range().rows().clone()),
             delegate.count(),
             delegate.last_read(),
         );
@@ -405,6 +486,8 @@ impl Render for Browser {
                     .min_h_0()
                     .key_context(CONTEXT)
                     .on_action(cx.listener(Self::copy))
+                    .on_action(cx.listener(Self::edit_cell))
+                    .on_action(cx.listener(Self::delete_row))
                     .child(
                         DataTable::new(&grid)
                             .with_size(px(28.))
@@ -550,6 +633,97 @@ impl Browser {
                         grid.update(cx, Grid::reload);
                     })),
             )
+            .child(self.render_edit_controls(palette, cx))
+    }
+
+    /// Add row and Delete row, then "N changes · Discard · Review & apply"
+    /// while edits are pending. A table without a primary key shows that
+    /// it is read-only instead.
+    fn render_edit_controls(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(edits) = self.grid.read(cx).delegate().edits() else {
+            return h_flex()
+                .id("read-only")
+                .test_support()
+                .aria_label("Read-only: this table has no primary key")
+                .gap_1()
+                .text_size(px(12.))
+                .text_color(palette.muted)
+                .child(lucide("lock").size(px(12.)))
+                .child(Label::new("Read-only"))
+                .tooltip(|window, cx| {
+                    Tooltip::new("This table has no primary key, so krust cannot tell its rows apart to edit them.")
+                        .build(window, cx)
+                })
+                .into_any_element();
+        };
+        let pending = edits.len();
+        let grid = self.grid.clone();
+        // Grey at rest, red on hover: see "Destructive actions".
+        let quiet = ButtonCustomVariant::new(cx)
+            .color(transparent_black())
+            .foreground(palette.muted)
+            .hover(palette.hover)
+            .hover_foreground(palette.danger)
+            .active(palette.elevated);
+        h_flex()
+            .gap_1()
+            .child(
+                Button::new("add-row")
+                    .ghost()
+                    .xsmall()
+                    .icon(lucide("plus"))
+                    .tooltip("Add a row")
+                    .accessibility_label("Add row")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.grid
+                            .update(cx, |grid, cx| Grid::add_row(grid, window, cx));
+                    })),
+            )
+            .child(
+                Button::new("delete-row")
+                    .xsmall()
+                    .custom(quiet)
+                    .icon(lucide("trash-2"))
+                    .tooltip("Mark the selected row for delete (Delete)")
+                    .accessibility_label("Delete row")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.delete_row(&DeleteRow, window, cx)),
+                    ),
+            )
+            .when(pending > 0, |controls| {
+                let count = SharedString::from(format!(
+                    "{pending} {}",
+                    if pending == 1 { "change" } else { "changes" }
+                ));
+                controls
+                    .child(
+                        div()
+                            .id("pending-count")
+                            .test_support()
+                            .aria_label(count.clone())
+                            .ml_2()
+                            .text_size(px(12.))
+                            .child(Label::new(count)),
+                    )
+                    .child(
+                        Button::new("discard-edits")
+                            .ghost()
+                            .xsmall()
+                            .label("Discard")
+                            .tooltip("Drop every pending change")
+                            .on_click(move |_, _, cx| grid.update(cx, Grid::discard)),
+                    )
+                    .child(
+                        Button::new("review-open")
+                            .primary()
+                            .xsmall()
+                            .label("Review & apply")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_review(window, cx)),
+                            ),
+                    )
+            })
+            .into_any_element()
     }
 
     fn render_filters(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {

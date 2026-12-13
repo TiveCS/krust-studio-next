@@ -6,16 +6,11 @@ mod common;
 
 use std::time::Duration;
 
+use common::{LIVE_WAIT, cell, cell_id, label};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, ScrollDelta, SharedString, TestAppContext, Window,
-    point, px, test::TestWindowExt as _,
+    AnyWindowHandle, AppContext as _, ScrollDelta, TestAppContext, point, px,
+    test::TestWindowExt as _,
 };
-use krust_core::{
-    connections::PasswordChange,
-    model::{ColorPreset, Connection, ConnectionConfig, ConnectionId, Secret, SqlConfig, TlsMode},
-};
-
-const LIVE_WAIT: Duration = Duration::from_secs(20);
 
 /// Table column of each `type_matrix` column; column 0 is the row number.
 /// The values are the server's text with `TimeZone` UTC, as the `P1`
@@ -48,79 +43,13 @@ const TYPE_MATRIX: [(&str, [Option<&str>; 3]); 24] = [
     ("c_text_array", [Some(r#"{alpha,"beta gamma"}"#), Some(r#"{NULL,"","comma, inside"}"#), None]),
 ];
 
-fn cell_id(row: usize, col: usize) -> ElementId {
-    ElementId::from(("table-cell", ((row as u64) << 32) | col as u64))
-}
-
-/// The text a cell shows, when it is on screen.
-fn cell(window: &Window, row: usize, col: usize) -> Option<String> {
-    window
-        .try_find(cell_id(row, col))
-        .and_then(|cell| cell.label().map(str::to_owned))
-}
-
-fn label(window: &Window, id: &'static str) -> String {
-    window
-        .try_find(id)
-        .and_then(|element| element.label().map(str::to_owned))
-        .unwrap_or_default()
-}
-
-/// Opens the main window with a connection to the dev Postgres, connects,
-/// and opens `table` from the object tree.
-fn open_table(cx: &mut TestAppContext, dir: &std::path::Path, table: &str) -> AnyWindowHandle {
-    let fixture = common::open(cx, dir);
-    let window = fixture.window;
-    let id = ConnectionId::new("c-local-dev");
-    cx.update(|cx| {
-        fixture.state.connections.update(cx, |connections, cx| {
-            connections.save(
-                Connection {
-                    id: id.clone(),
-                    name: "local-dev".into(),
-                    color: ColorPreset::Blue,
-                    icon: "database".into(),
-                    production: false,
-                    config: ConnectionConfig::Postgres(SqlConfig {
-                        host: "127.0.0.1".into(),
-                        port: 15432,
-                        user: "krust".into(),
-                        database: Some("krust".into()),
-                        tls: TlsMode::Prefer,
-                        ssh: None,
-                    }),
-                },
-                PasswordChange::Set(Secret::new("krust-dev")),
-                cx,
-            )
-        })
-    })
-    .unwrap();
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("rail:c-local-dev", cx);
-    })
-    .unwrap();
-    let item = ElementId::from(SharedString::from(format!("table:public.{table}")));
-    common::settle(cx, window, LIVE_WAIT, |window, _| {
-        window.try_find(item.clone()).is_some()
-    });
-    cx.update_window(window, |_, window, cx| window.click(item, cx))
-        .unwrap();
-    // A cell has a label once its page has loaded.
-    common::settle(cx, window, LIVE_WAIT, |window, _| {
-        cell(window, 0, 1).is_some()
-    });
-    window
-}
-
 #[gpui_kit::test]
 fn type_matrix_shows_every_seed_value_and_null_as_a_token(cx: &mut TestAppContext) {
     if !common::live() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = open_table(cx, dir.path(), "type_matrix");
+    let window = common::open_table(cx, dir.path(), "type_matrix");
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "row-count") == "3 rows"
     });
@@ -175,7 +104,7 @@ fn big_table_scrolls_to_row_900_000_without_loading_every_row(cx: &mut TestAppCo
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = open_table(cx, dir.path(), "big_table");
+    let window = common::open_table(cx, dir.path(), "big_table");
     cx.update_window(window, |_, window, _| {
         assert_eq!(label(window, "row-count"), "~1,000,000 rows");
         assert_eq!(cell(window, 0, 1).as_deref(), Some("1"));
@@ -260,7 +189,7 @@ fn sorting_a_column_cycles_ascending_descending_and_off(cx: &mut TestAppContext)
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = open_table(cx, dir.path(), "type_matrix");
+    let window = common::open_table(cx, dir.path(), "type_matrix");
     settle_rows(cx, window, "3 rows");
 
     // Sort by `c_integer`. Postgres sorts NULL as the largest value: last
@@ -297,7 +226,7 @@ fn a_filter_built_from_menus_narrows_the_rows_and_its_chip_clears_it(cx: &mut Te
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = open_table(cx, dir.path(), "type_matrix");
+    let window = common::open_table(cx, dir.path(), "type_matrix");
     settle_rows(cx, window, "3 rows");
 
     // Filter > column c_text > operator "contains" > value "plain".
@@ -360,7 +289,7 @@ fn quick_search_narrows_type_matrix_to_matching_text(cx: &mut TestAppContext) {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = open_table(cx, dir.path(), "type_matrix");
+    let window = common::open_table(cx, dir.path(), "type_matrix");
     settle_rows(cx, window, "3 rows");
 
     // The string "NULL" in row 2 matches; the NULL in row 3 does not.
@@ -408,7 +337,7 @@ fn a_bad_filter_value_shows_the_server_error_inline(cx: &mut TestAppContext) {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = open_table(cx, dir.path(), "type_matrix");
+    let window = common::open_table(cx, dir.path(), "type_matrix");
     settle_rows(cx, window, "3 rows");
 
     // The builder starts on the first column, `id = …`.
@@ -456,7 +385,7 @@ fn ctrl_c_copies_the_selected_cell(cx: &mut TestAppContext) {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = open_table(cx, dir.path(), "type_matrix");
+    let window = common::open_table(cx, dir.path(), "type_matrix");
     settle_rows(cx, window, "3 rows");
 
     cx.update_window(window, |_, window, cx| {

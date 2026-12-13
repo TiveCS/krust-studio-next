@@ -697,6 +697,32 @@ mod tests {
     }
 
     #[test]
+    fn edit_values_that_read_as_sql_stay_bound_text() {
+        let table = TableRef::new("public", "items");
+        let changes = [RowChange::Update {
+            key: key(&[("id", "1' OR '1'='1")]),
+            changes: vec![
+                ("note".into(), text("NULL")),
+                ("tag".into(), text("'); DROP TABLE items; --")),
+            ],
+        }];
+        assert_eq!(
+            Postgres.changes(&table, &changes),
+            [statement(
+                r#"UPDATE "public"."items" SET "note" = $1, "tag" = $2 WHERE "id" = $3"#,
+                &["NULL", "'); DROP TABLE items; --", "1' OR '1'='1"],
+            )]
+        );
+        assert_eq!(
+            MariaDb.changes(&table, &changes),
+            [statement(
+                "UPDATE `public`.`items` SET `note` = ?, `tag` = ? WHERE `id` = ?",
+                &["NULL", "'); DROP TABLE items; --", "1' OR '1'='1"],
+            )]
+        );
+    }
+
+    #[test]
     fn changes_quote_injected_identifiers() {
         let table = TableRef::new("public", r#"t"; DROP TABLE users; --"#);
         let changes = [RowChange::Delete {
