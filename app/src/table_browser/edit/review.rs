@@ -313,11 +313,10 @@ impl Render for Review {
                                 h_flex()
                                     .gap_2()
                                     .text_size(px(12.))
-                                    .text_color(palette.muted)
-                                    .child(Label::new(format!(
-                                        "{table_name}  ·  {}",
-                                        self.connection
-                                    )))
+                                    .child(
+                                        Label::new(format!("{table_name}  ·  {}", self.connection))
+                                            .text_color(palette.muted),
+                                    )
                                     .when(self.production, |row| {
                                         row.child(production_tag(&palette))
                                     }),
@@ -336,20 +335,25 @@ impl Render for Review {
             )
             .child(
                 v_flex()
-                    .id("review-body")
-                    .max_h(px(480.))
-                    .overflow_y_scroll()
                     .px_5()
                     .py_4()
                     .gap_3()
-                    .when(cards.is_empty(), |body| {
-                        body.child(
-                            div()
-                                .text_color(palette.muted)
-                                .child(Label::new("Every change was undone.")),
-                        )
-                    })
-                    .children(cards)
+                    // Only the changes scroll: the SQL, the transaction
+                    // switch and the Production tick stay in view.
+                    .child(
+                        v_flex()
+                            .id("review-changes")
+                            .max_h(px(280.))
+                            .overflow_y_scroll()
+                            .gap_3()
+                            .when(cards.is_empty(), |list| {
+                                list.child(
+                                    Label::new("Every change was undone.")
+                                        .text_color(palette.muted),
+                                )
+                            })
+                            .children(cards),
+                    )
                     .child(self.render_sql(&sql, lines, sql_open, &palette, cx))
                     .child(self.render_transaction(&palette, cx))
                     .when(self.production && deletes > 0, |body| {
@@ -371,7 +375,12 @@ impl Render for Review {
                                 .text_size(px(12.))
                                 .text_color(palette.danger)
                                 .child(lucide("circle-alert").size(px(14.)).flex_none())
-                                .child(div().flex_1().min_w_0().child(Label::new(error))),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Label::new(error).text_color(palette.danger)),
+                                ),
                         )
                     }),
             )
@@ -383,11 +392,10 @@ impl Render for Review {
                     .border_t_1()
                     .border_color(palette.border)
                     .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.))
-                            .text_color(palette.muted)
-                            .child(Label::new("Rows are matched by their primary key.")),
+                        div().flex_1().text_size(px(12.)).child(
+                            Label::new("Rows are matched by their primary key.")
+                                .text_color(palette.muted),
+                        ),
                     )
                     .child(
                         Button::new("review-cancel")
@@ -453,7 +461,10 @@ impl Review {
                                 })
                                 .size(px(14.)),
                             )
-                            .child(Label::new(format!("SQL that will run · {lines} lines")))
+                            // Plain text, so the row's hover color reaches it.
+                            .child(SharedString::from(format!(
+                                "SQL that will run · {lines} lines"
+                            )))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.set_global(SqlPreviewOpen(!open));
                                 cx.notify();
@@ -476,7 +487,7 @@ impl Review {
                         .id("review-sql")
                         .test_support()
                         .aria_label(SharedString::from(sql.to_string()))
-                        .max_h(px(200.))
+                        .max_h(px(180.))
                         .overflow_scroll()
                         .p_3()
                         .rounded(px(6.))
@@ -511,14 +522,13 @@ impl Review {
                     }),
             )
             .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(palette.muted)
-                    .child(Label::new(if self.one_transaction {
-                        "If any statement fails, nothing is changed."
-                    } else {
-                        "Each change applies on its own. A failure stops there; the changes before it stay."
-                    })),
+                Label::new(if self.one_transaction {
+                    "If any statement fails, nothing is changed."
+                } else {
+                    "Each change applies on its own. A failure stops there; the changes before it stay."
+                })
+                .text_size(px(12.))
+                .text_color(palette.muted),
             )
     }
 
@@ -557,13 +567,13 @@ impl Review {
                     }),
             )
             .child(
-                div()
-                    .pl_6()
-                    .text_size(px(12.))
-                    .text_color(palette.muted)
-                    .child(Label::new(
+                div().pl_6().child(
+                    Label::new(
                         "This is a Production connection. Apply stays off until you tick this.",
-                    )),
+                    )
+                    .text_size(px(12.))
+                    .text_color(palette.muted),
+                ),
             )
     }
 }

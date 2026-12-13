@@ -477,7 +477,7 @@ impl Render for Browser {
                         .text_size(px(12.))
                         .text_color(palette.danger)
                         .child(lucide("circle-alert").size(px(14.)))
-                        .child(Label::new(error)),
+                        .child(Label::new(error).text_color(palette.danger)),
                 )
             })
             .child(
@@ -508,8 +508,7 @@ impl Render for Browser {
                     .border_color(palette.border)
                     .bg(palette.panel)
                     .text_size(px(11.))
-                    .text_color(palette.muted)
-                    .child(Label::new(status)),
+                    .child(Label::new(status).text_color(palette.muted)),
             )
     }
 }
@@ -600,8 +599,7 @@ impl Browser {
                         .test_support()
                         .aria_label(rows.clone())
                         .text_size(px(12.))
-                        .text_color(palette.muted)
-                        .child(Label::new(rows)),
+                        .child(Label::new(rows).text_color(palette.muted)),
                 )
             })
             .when(
@@ -649,7 +647,7 @@ impl Browser {
                 .text_size(px(12.))
                 .text_color(palette.muted)
                 .child(lucide("lock").size(px(12.)))
-                .child(Label::new("Read-only"))
+                .child(Label::new("Read-only").text_color(palette.muted))
                 .tooltip(|window, cx| {
                     Tooltip::new("This table has no primary key, so krust cannot tell its rows apart to edit them.")
                         .build(window, cx)
@@ -683,7 +681,7 @@ impl Browser {
                 Button::new("delete-row")
                     .xsmall()
                     .custom(quiet)
-                    .icon(lucide("trash-2"))
+                    .icon(lucide("trash"))
                     .tooltip("Mark the selected row for delete (Delete)")
                     .accessibility_label("Delete row")
                     .on_click(
@@ -952,8 +950,7 @@ fn note(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
         .px_4()
         .py_3()
         .text_size(px(12.))
-        .text_color(color)
-        .child(Label::new(text.into()))
+        .child(Label::new(text.into()).text_color(color))
 }
 
 #[cfg(test)]
