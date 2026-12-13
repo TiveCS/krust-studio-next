@@ -8,7 +8,10 @@ mod theme;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
-use krust_core::connections::{ConnectionStore, StoreError};
+use krust_core::{
+    connections::{ConnectionStore, StoreError},
+    ssh::KnownHosts,
+};
 
 use crate::{connections::Connections, sessions::Sessions, shell::Shell};
 
@@ -19,12 +22,13 @@ pub fn init(cx: &mut App) {
     table_browser::init(cx);
 }
 
-/// State that every window shares: the saved connections and the open
-/// sessions.
+/// State that every window shares: the saved connections, open sessions, and
+/// the `known_hosts` file used for SSH host-key verification.
 #[derive(Clone)]
 pub struct AppState {
     pub connections: Entity<Connections>,
     pub sessions: Entity<Sessions>,
+    pub known_hosts: Option<KnownHosts>,
 }
 
 impl AppState {
@@ -34,6 +38,21 @@ impl AppState {
         Self {
             connections: cx.new(|_| Connections::new(store)),
             sessions: cx.new(|_| Sessions::default()),
+            known_hosts: KnownHosts::default_path(),
+        }
+    }
+
+    /// Creates shared state backed by a specific `known_hosts` file, so tests
+    /// stay isolated from `~/.ssh/known_hosts`.
+    pub fn with_known_hosts(
+        store: Result<ConnectionStore, StoreError>,
+        known_hosts: KnownHosts,
+        cx: &mut App,
+    ) -> Self {
+        Self {
+            connections: cx.new(|_| Connections::new(store)),
+            sessions: cx.new(|_| Sessions::default()),
+            known_hosts: Some(known_hosts),
         }
     }
 }

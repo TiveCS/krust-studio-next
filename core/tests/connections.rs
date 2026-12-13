@@ -36,41 +36,63 @@ fn dev_postgres() -> SqlConfig {
 
 #[tokio::test]
 async fn stores_krust_cannot_open_yet_say_so_instead_of_connecting() {
-    let redis = ConnectionConfig::Redis(RedisConfig {
-        host: "127.0.0.1".into(),
-        port: 16379,
-        username: None,
-        database: 0,
-        tls: false,
-        ssh: None,
-    });
-    let s3 = ConnectionConfig::S3(S3Config {
-        endpoint: "http://127.0.0.1:19000".into(),
-        region: "us-east-1".into(),
-        access_key_id: "krust".into(),
-        bucket: None,
-        path_style: true,
-        ssh: None,
-    });
-    for (config, kind) in [(redis, StoreKind::Redis), (s3, StoreKind::S3)] {
-        let error = connect(&config, None).await.err().unwrap();
-        assert_eq!(error, ConnectError::ComingSoon(kind));
-        assert!(error.to_string().starts_with("Coming soon"), "{error}");
-    }
-
-    // A tunnel that is not built yet must not turn into a direct connection.
-    let mut tunneled = dev_postgres();
-    tunneled.ssh = Some(SshTunnel {
+    let tunnel = SshTunnel {
         host: "127.0.0.1".into(),
         port: 12222,
         user: "krust".into(),
         auth: SshAuth::Password,
-    });
-    let error = connect(&ConnectionConfig::Postgres(tunneled), None)
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(error, ConnectError::SshComingSoon);
+    };
+    let cases = [
+        (
+            ConnectionConfig::Redis(RedisConfig {
+                host: "127.0.0.1".into(),
+                port: 16379,
+                username: None,
+                database: 0,
+                tls: false,
+                ssh: None,
+            }),
+            StoreKind::Redis,
+        ),
+        (
+            ConnectionConfig::Redis(RedisConfig {
+                host: "127.0.0.1".into(),
+                port: 16379,
+                username: None,
+                database: 0,
+                tls: false,
+                ssh: Some(tunnel.clone()),
+            }),
+            StoreKind::Redis,
+        ),
+        (
+            ConnectionConfig::S3(S3Config {
+                endpoint: "http://127.0.0.1:19000".into(),
+                region: "us-east-1".into(),
+                access_key_id: "krust".into(),
+                bucket: None,
+                path_style: true,
+                ssh: None,
+            }),
+            StoreKind::S3,
+        ),
+        (
+            ConnectionConfig::S3(S3Config {
+                endpoint: "http://127.0.0.1:19000".into(),
+                region: "us-east-1".into(),
+                access_key_id: "krust".into(),
+                bucket: None,
+                path_style: true,
+                ssh: Some(tunnel),
+            }),
+            StoreKind::S3,
+        ),
+    ];
+    for (config, kind) in cases {
+        let error = connect(&config, None, None, None).await.err().unwrap();
+        assert_eq!(error, ConnectError::ComingSoon(kind));
+        assert!(error.to_string().starts_with("Coming soon"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -93,6 +115,7 @@ async fn a_saved_postgres_connection_reopens_from_disk_and_lists_its_tables() {
                 config: ConnectionConfig::Postgres(dev_postgres()),
             },
             PasswordChange::Set(Secret::new("krust-dev")),
+            PasswordChange::Keep,
         )
         .unwrap();
     drop(store);
@@ -100,7 +123,7 @@ async fn a_saved_postgres_connection_reopens_from_disk_and_lists_its_tables() {
     let store = ConnectionStore::open(dir.path(), secrets).unwrap();
     let saved = store.get(&id).expect("the connection reloads");
     let password = store.password(&id).unwrap();
-    let connected = connect(&saved.config, password.as_ref())
+    let connected = connect(&saved.config, password.as_ref(), None, None)
         .await
         .expect("connect with the saved password");
     assert!(
@@ -131,7 +154,7 @@ async fn a_mariadb_connection_opens_and_names_the_server() {
         port: 13306,
         ..dev_postgres()
     });
-    let connected = connect(&config, Some(&Secret::new("krust-dev")))
+    let connected = connect(&config, Some(&Secret::new("krust-dev")), None, None)
         .await
         .expect("connect to the dev MariaDB");
     assert!(

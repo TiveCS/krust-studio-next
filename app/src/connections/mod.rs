@@ -3,6 +3,8 @@
 
 mod dialog;
 pub mod form;
+pub(crate) mod host_key;
+pub mod ssh_form;
 
 use std::path::Path;
 
@@ -50,13 +52,18 @@ impl Connections {
         self.store()?.password(id)
     }
 
+    pub fn ssh_secret(&self, id: &ConnectionId) -> Result<Option<Secret>, StoreError> {
+        self.store()?.ssh_secret(id)
+    }
+
     pub fn save(
         &mut self,
         connection: Connection,
         password: PasswordChange,
+        ssh_secret: PasswordChange,
         cx: &mut Context<Self>,
     ) -> Result<(), StoreError> {
-        self.store_mut()?.save(connection, password)?;
+        self.store_mut()?.save(connection, password, ssh_secret)?;
         cx.notify();
         Ok(())
     }

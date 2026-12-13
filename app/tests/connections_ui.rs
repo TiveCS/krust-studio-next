@@ -306,7 +306,8 @@ async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &m
         dialog_label(window, "footer-status").starts_with("Coming soon")
     });
 
-    // An SSH tunnel is refused before anything connects.
+    // Enabling SSH reveals the tunnel fields and auth methods, and validates
+    // required SSH inputs before connecting.
     cx.update_window(window, |_, window, cx| {
         window.within("dialog").click("kind-postgresql", cx);
         window.render_frame(cx);
@@ -314,14 +315,93 @@ async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &m
             window.within("dialog").find("field-port").value(),
             Some("5432")
         );
+        assert!(window.within("dialog").try_find("field-ssh-host").is_none());
+
         window.within("dialog").click("ssh-switch", cx);
+        window.render_frame(cx);
+        let down = ScrollDelta::Pixels(point(px(0.), px(-600.)));
+        window.within("dialog").scroll("connection-form", down, cx);
+        window.render_frame(cx);
+
+        assert!(window.within("dialog").try_find("field-ssh-host").is_some());
+        assert_eq!(
+            window.within("dialog").find("field-ssh-port").value(),
+            Some("22")
+        );
+        assert!(window.within("dialog").try_find("field-ssh-user").is_some());
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-password")
+                .is_some()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("ssh-auth-password")
+                .is_some()
+        );
+        assert!(window.within("dialog").try_find("ssh-auth-key").is_some());
+        assert!(window.within("dialog").try_find("ssh-auth-agent").is_some());
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-key-path")
+                .is_none()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-passphrase")
+                .is_none()
+        );
+
+        window.within("dialog").click("ssh-auth-key", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-key-path")
+                .is_some()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-passphrase")
+                .is_some()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-password")
+                .is_none()
+        );
+
+        window.within("dialog").click("ssh-auth-agent", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-password")
+                .is_none()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-key-path")
+                .is_none()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-passphrase")
+                .is_none()
+        );
+
         window.within("dialog").click("test", cx);
         window.render_frame(cx);
         let footer = dialog_label(window, "footer-status");
-        assert!(
-            footer.starts_with("Coming in a later version: SSH tunnels"),
-            "footer: {footer}"
-        );
+        assert_eq!(footer, "SSH host is required", "footer: {footer}");
     })
     .unwrap();
 }
@@ -352,6 +432,7 @@ async fn deleting_a_connection_asks_first_and_removes_its_password(cx: &mut Test
                     }),
                 },
                 PasswordChange::Set(Secret::new("scratch-password")),
+                PasswordChange::Keep,
                 cx,
             )
         })
@@ -459,6 +540,7 @@ fn a_production_connection_carries_a_red_tag_beside_its_name(cx: &mut TestAppCon
                     }),
                 },
                 PasswordChange::Clear,
+                PasswordChange::Keep,
                 cx,
             )
         })

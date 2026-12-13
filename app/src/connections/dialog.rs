@@ -5,7 +5,7 @@
 use std::{collections::HashMap, time::Instant};
 
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -16,11 +16,16 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
-    connections::{PasswordChange, connect},
+    connections::{ConnectError, PasswordChange, connect},
     model::{ColorPreset, Connection, ConnectionConfig, ConnectionId, Secret, StoreKind, TlsMode},
+    ssh::{HostKey, KNOWN_HOSTS_ENV, KnownHosts, SshError},
 };
 
-use super::form::{self, Draft, Field};
+use super::{
+    form::{self, Draft, Field},
+    host_key,
+    ssh_form::{self, SshAuthKind, SshDraft, SshField},
+};
 use crate::{
     AppState,
     theme::{Palette, connection_color, lucide},
@@ -49,6 +54,12 @@ pub enum DialogEvent {
     Deleted(ConnectionId),
 }
 
+struct CheckedConfig {
+    config: ConnectionConfig,
+    password: Option<Secret>,
+    ssh_secret: Option<Secret>,
+}
+
 /// The footer's left side: the result of the last action.
 enum Footer {
     Idle,
@@ -58,6 +69,7 @@ enum Footer {
     },
     Passed(SharedString),
     Problem(SharedString),
+    TrustHostKey(HostKey),
     ConfirmDelete,
 }
 
@@ -66,6 +78,8 @@ pub struct ConnectionDialog {
     /// The connection being edited; `None` for a new one.
     editing: Option<ConnectionId>,
     has_saved_password: bool,
+    has_saved_ssh_secret: bool,
+    saved_ssh_auth: Option<SshAuthKind>,
     kind: StoreKind,
     color: ColorPreset,
     icon: SharedString,
@@ -74,8 +88,10 @@ pub struct ConnectionDialog {
     redis_tls: bool,
     path_style: bool,
     ssh: bool,
+    ssh_auth: SshAuthKind,
     name: Entity<InputState>,
     fields: HashMap<Field, Entity<InputState>>,
+    ssh_fields: HashMap<SshField, Entity<InputState>>,
     footer: Footer,
     _subscriptions: Vec<Subscription>,
 }
@@ -126,12 +142,20 @@ impl ConnectionDialog {
                 .password(id)
                 .is_ok_and(|password| password.is_some())
         });
+        let has_saved_ssh_secret = editing.as_ref().is_some_and(|id| {
+            state
+                .connections
+                .read(cx)
+                .ssh_secret(id)
+                .is_ok_and(|secret| secret.is_some())
+        });
         let kind = saved
             .as_ref()
             .map_or(StoreKind::Postgres, |saved| saved.config.kind());
         let draft = saved
             .as_ref()
             .map_or_else(Draft::default, |saved| Draft::from_config(&saved.config));
+        let saved_ssh_auth = draft.ssh.enabled.then_some(draft.ssh.auth);
 
         let name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -166,11 +190,33 @@ impl ConnectionDialog {
             fields.insert(field, input);
         }
 
+        let mut ssh_fields = HashMap::new();
+        for field in SshField::ALL {
+            let value = match field {
+                SshField::Host => draft.ssh.host.clone(),
+                SshField::Port => draft.ssh.port.clone(),
+                SshField::User => draft.ssh.user.clone(),
+                SshField::KeyPath => draft.ssh.key_path.clone(),
+                SshField::Password | SshField::Passphrase => String::new(),
+            };
+            let placeholder = ssh_field_placeholder(field, has_saved_ssh_secret, saved_ssh_auth);
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .masked(field.is_secret())
+                    .default_value(value)
+            });
+            ssh_fields.insert(field, input);
+        }
+
         let mut subscriptions = Vec::new();
-        for input in fields.values().chain([&name]) {
+        for input in fields.values().chain(ssh_fields.values()).chain([&name]) {
             subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change)
-                    && matches!(this.footer, Footer::Passed(_) | Footer::Problem(_))
+                    && matches!(
+                        this.footer,
+                        Footer::Passed(_) | Footer::Problem(_) | Footer::TrustHostKey(_)
+                    )
                 {
                     this.footer = Footer::Idle;
                     cx.notify();
@@ -181,6 +227,8 @@ impl ConnectionDialog {
         Self {
             editing,
             has_saved_password,
+            has_saved_ssh_secret,
+            saved_ssh_auth,
             kind,
             color: saved
                 .as_ref()
@@ -192,12 +240,12 @@ impl ConnectionDialog {
             tls: draft.tls,
             redis_tls: draft.redis_tls,
             path_style: draft.path_style,
-            ssh: saved
-                .as_ref()
-                .is_some_and(|saved| saved.config.ssh().is_some()),
+            ssh: draft.ssh.enabled,
+            ssh_auth: draft.ssh.auth,
             state,
             name,
             fields,
+            ssh_fields,
             footer: Footer::Idle,
             _subscriptions: subscriptions,
         }
@@ -205,6 +253,31 @@ impl ConnectionDialog {
 
     fn value(&self, field: Field, cx: &App) -> String {
         self.fields[&field].read(cx).value().to_string()
+    }
+
+    fn ssh_value(&self, field: SshField, cx: &App) -> String {
+        self.ssh_fields[&field].read(cx).value().to_string()
+    }
+
+    fn set_ssh_auth(&mut self, auth: SshAuthKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ssh_auth == auth {
+            return;
+        }
+        self.ssh_auth = auth;
+        for field in [SshField::Password, SshField::Passphrase] {
+            let placeholder =
+                ssh_field_placeholder(field, self.has_saved_ssh_secret, self.saved_ssh_auth);
+            self.ssh_fields[&field].update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
+        }
+        if matches!(
+            self.footer,
+            Footer::Passed(_) | Footer::Problem(_) | Footer::TrustHostKey(_)
+        ) {
+            self.footer = Footer::Idle;
+        }
+        cx.notify();
     }
 
     /// Switches the store type. The port, icon and color follow the new type
@@ -244,10 +317,19 @@ impl ConnectionDialog {
     }
 
     fn draft(&self, cx: &App) -> Draft {
+        let ssh = SshDraft {
+            enabled: self.ssh,
+            host: self.ssh_value(SshField::Host, cx),
+            port: self.ssh_value(SshField::Port, cx),
+            user: self.ssh_value(SshField::User, cx),
+            auth: self.ssh_auth,
+            key_path: self.ssh_value(SshField::KeyPath, cx),
+        };
         let mut draft = Draft {
             tls: self.tls,
             redis_tls: self.redis_tls,
             path_style: self.path_style,
+            ssh,
             ..Draft::default()
         };
         for field in Field::ALL {
@@ -256,11 +338,7 @@ impl ConnectionDialog {
         draft
     }
 
-    /// The config and the password to use, or a footer problem.
-    fn checked_config(&self, cx: &App) -> Result<(ConnectionConfig, Option<Secret>), String> {
-        if self.ssh {
-            return Err("Coming in a later version: SSH tunnels. Turn SSH off to continue.".into());
-        }
+    fn checked_config(&self, cx: &App) -> Result<CheckedConfig, String> {
         let config = self.draft(cx).config(self.kind)?;
         let typed = self.value(Field::Password, cx);
         let password = if !typed.is_empty() {
@@ -274,19 +352,61 @@ impl ConnectionDialog {
         } else {
             None
         };
-        Ok((config, password))
+        let ssh_secret_field = if self.ssh {
+            match self.ssh_auth {
+                SshAuthKind::Password => Some(SshField::Password),
+                SshAuthKind::KeyFile => Some(SshField::Passphrase),
+                SshAuthKind::Agent => None,
+            }
+        } else {
+            None
+        };
+        let ssh_secret = match ssh_secret_field {
+            None => None,
+            Some(field) => {
+                let typed = self.ssh_value(field, cx);
+                if !typed.is_empty() {
+                    Some(Secret::new(typed))
+                } else if let Some(id) = &self.editing
+                    && self.saved_ssh_auth == Some(self.ssh_auth)
+                {
+                    self.state
+                        .connections
+                        .read(cx)
+                        .ssh_secret(id)
+                        .map_err(|error| error.to_string())?
+                } else {
+                    None
+                }
+            }
+        };
+        Ok(CheckedConfig {
+            config,
+            password,
+            ssh_secret,
+        })
     }
 
     fn test(&mut self, cx: &mut Context<Self>) {
-        let (config, password) = match self.checked_config(cx) {
+        let CheckedConfig {
+            config,
+            password,
+            ssh_secret,
+        } = match self.checked_config(cx) {
             Ok(checked) => checked,
             Err(problem) => return self.problem(problem, cx),
         };
+        let known_hosts = self.state.known_hosts.clone();
         let started = Instant::now();
         let opening = krust_core::spawn(async move {
-            connect(&config, password.as_ref())
-                .await
-                .map(|connected| connected.server)
+            connect(
+                &config,
+                password.as_ref(),
+                ssh_secret.as_ref(),
+                known_hosts.as_ref(),
+            )
+            .await
+            .map(|connected| connected.server)
         });
         let task = cx.spawn(async move |this, cx| {
             let result = opening.await;
@@ -295,6 +415,9 @@ impl ConnectionDialog {
                 this.footer = match result {
                     Ok(Ok(server)) => {
                         Footer::Passed(format!("Connected · {server} · {elapsed} ms").into())
+                    }
+                    Ok(Err(ConnectError::Ssh(SshError::UnknownHostKey(key)))) => {
+                        Footer::TrustHostKey(key)
                     }
                     Ok(Err(error)) => Footer::Problem(error.to_string().into()),
                     Err(error) => Footer::Problem(format!("The test stopped: {error}").into()),
@@ -307,13 +430,31 @@ impl ConnectionDialog {
         cx.notify();
     }
 
+    fn trust_host_key(&mut self, key: HostKey, cx: &mut Context<Self>) {
+        let Some(known_hosts) = self
+            .state
+            .known_hosts
+            .clone()
+            .or_else(KnownHosts::default_path)
+        else {
+            return self.problem(
+                format!("no home folder: set {KNOWN_HOSTS_ENV} to the path of a known_hosts file"),
+                cx,
+            );
+        };
+        match known_hosts.trust(&key) {
+            Ok(()) => self.test(cx),
+            Err(error) => self.problem(error.to_string(), cx),
+        }
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = match form::name(&self.name.read(cx).value()) {
             Ok(name) => name,
             Err(problem) => return self.problem(problem, cx),
         };
         let config = match self.checked_config(cx) {
-            Ok((config, _)) => config,
+            Ok(checked) => checked.config,
             Err(problem) => return self.problem(problem, cx),
         };
         let connections = self.state.connections.clone();
@@ -330,6 +471,28 @@ impl ConnectionDialog {
             (true, true) => PasswordChange::Keep,
             (true, false) => PasswordChange::Clear,
         };
+        let ssh_secret_field = if self.ssh {
+            match self.ssh_auth {
+                SshAuthKind::Password => Some(SshField::Password),
+                SshAuthKind::KeyFile => Some(SshField::Passphrase),
+                SshAuthKind::Agent => None,
+            }
+        } else {
+            None
+        };
+        let ssh_secret = match ssh_secret_field {
+            None => PasswordChange::Clear,
+            Some(field) => {
+                let typed = self.ssh_value(field, cx);
+                if !typed.is_empty() {
+                    PasswordChange::Set(Secret::new(typed))
+                } else if self.editing.is_some() && self.saved_ssh_auth == Some(self.ssh_auth) {
+                    PasswordChange::Keep
+                } else {
+                    PasswordChange::Clear
+                }
+            }
+        };
         let connection = Connection {
             id: id.clone(),
             name,
@@ -339,7 +502,7 @@ impl ConnectionDialog {
             config,
         };
         match connections.update(cx, |connections, cx| {
-            connections.save(connection, password, cx)
+            connections.save(connection, password, ssh_secret, cx)
         }) {
             Ok(()) => {
                 window.close_dialog(cx);
@@ -378,11 +541,26 @@ impl ConnectionDialog {
 impl Render for ConnectionDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
+        let mono = cx.theme().mono_font_family.clone();
         let title = if self.editing.is_some() {
             "Edit connection"
         } else {
             "New connection"
         };
+        let trust_key = match &self.footer {
+            Footer::TrustHostKey(key) => Some(key.clone()),
+            _ => None,
+        };
+        let body_height = if trust_key.is_some() {
+            px(450.)
+        } else {
+            px(560.)
+        };
+        let known_hosts_path = self
+            .state
+            .known_hosts
+            .as_ref()
+            .map(|known_hosts| known_hosts.path().to_path_buf());
         v_flex()
             .id("connection-dialog")
             .w_full()
@@ -418,11 +596,25 @@ impl Render for ConnectionDialog {
             )
             .child(
                 h_flex()
-                    .h(px(560.))
+                    .h(body_height)
                     .items_start()
                     .child(self.render_kinds(&palette, cx))
                     .child(self.render_form(&palette, cx)),
             )
+            .when_some(trust_key, |dialog, key| {
+                let trust_key = key.clone();
+                dialog.child(host_key::render_inline_prompt(
+                    &key,
+                    known_hosts_path.as_deref(),
+                    &palette,
+                    mono,
+                    cx.listener(|this, _, _, cx| {
+                        this.footer = Footer::Idle;
+                        cx.notify();
+                    }),
+                    cx.listener(move |this, _, _, cx| this.trust_host_key(trust_key.clone(), cx)),
+                ))
+            })
             .child(self.render_footer(&palette, cx))
     }
 }
@@ -692,6 +884,7 @@ impl ConnectionDialog {
     }
 
     fn render_ssh(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
         card(
             "ssh",
             lucide("lock").text_color(palette.muted),
@@ -709,21 +902,15 @@ impl ConnectionDialog {
             palette,
         )
         .when(self.ssh, |card| {
-            card.child(
-                h_flex()
-                    .id("ssh-coming")
-                    .gap_2()
-                    .pt_3()
-                    .text_size(px(12.))
-                    .text_color(palette.warning)
-                    .child(lucide("clock").size(px(14.)))
-                    .child(
-                        Label::new(
-                            "Coming in a later version: SSH tunnels. Turn this off to save.",
-                        )
-                        .text_color(palette.warning),
-                    ),
-            )
+            card.child(ssh_form::render_fields(
+                self.ssh_auth,
+                &self.ssh_fields,
+                palette,
+                move |auth, window, cx| {
+                    this.update(cx, |this, cx| this.set_ssh_auth(auth, window, cx))
+                        .ok();
+                },
+            ))
         })
     }
 
@@ -832,6 +1019,11 @@ impl ConnectionDialog {
             Footer::Testing { .. } => ("Testing…".into(), palette.muted, Some("loader")),
             Footer::Passed(text) => (text.clone(), palette.success, Some("check")),
             Footer::Problem(text) => (text.clone(), palette.danger, Some("circle-alert")),
+            Footer::TrustHostKey(_) => (
+                "Trust the SSH host key above to continue.".into(),
+                palette.warning,
+                Some("shield-alert"),
+            ),
             Footer::ConfirmDelete => (
                 "Delete this connection and its saved password?".into(),
                 palette.danger,
@@ -942,7 +1134,27 @@ fn section_heading(text: &'static str, palette: &Palette) -> Div {
         .child(text)
 }
 
-fn field_block(label: &'static str, input: impl IntoElement, palette: &Palette) -> Div {
+fn ssh_field_placeholder(
+    field: SshField,
+    has_saved_ssh_secret: bool,
+    saved_ssh_auth: Option<SshAuthKind>,
+) -> &'static str {
+    match field {
+        SshField::Password
+            if has_saved_ssh_secret && saved_ssh_auth == Some(SshAuthKind::Password) =>
+        {
+            "Saved in the OS keychain. Type to replace it."
+        }
+        SshField::Passphrase
+            if has_saved_ssh_secret && saved_ssh_auth == Some(SshAuthKind::KeyFile) =>
+        {
+            "Saved in the OS keychain. Type to replace it."
+        }
+        _ => field.placeholder(),
+    }
+}
+
+pub(super) fn field_block(label: &'static str, input: impl IntoElement, palette: &Palette) -> Div {
     v_flex()
         .flex_1()
         .min_w_0()
@@ -994,7 +1206,7 @@ fn card(
 }
 
 /// A row of mutually exclusive options.
-fn segmented(
+pub(super) fn segmented(
     options: impl Iterator<
         Item = (
             &'static str,

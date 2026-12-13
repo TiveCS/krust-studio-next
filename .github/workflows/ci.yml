@@ -27,12 +27,12 @@ jobs:
           sudo apt-get install -y gcc g++ clang libfontconfig-dev libwayland-dev \
             libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libvulkan1
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # The SQL conformance suite needs the compose Postgres and MariaDB.
-      # Windows runners cannot run Linux containers, so the suite skips itself
-      # there.
-      - name: Start Postgres and MariaDB
+      # The live suites need Postgres, MariaDB, the SSH bastion, and pg_private.
+      # Windows runners cannot run Linux containers, so the live suites skip
+      # themselves there.
+      - name: Start Postgres, MariaDB, and SSH bastion
         if: runner.os == 'Linux'
-        run: docker compose -f dev/compose.yaml up -d --wait postgres mariadb
+        run: docker compose -f dev/compose.yaml up -d --build --wait postgres mariadb bastion pg_private
       # Window tests run on GPUI's headless test platform; no display needed.
       - run: cargo test --workspace --locked
         env:
