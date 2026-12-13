@@ -3,6 +3,7 @@
 pub mod connections;
 pub mod sessions;
 pub mod shell;
+pub mod sql_editor;
 pub mod table_browser;
 mod theme;
 
@@ -20,7 +21,9 @@ use crate::{connections::Connections, sessions::Sessions, shell::Shell};
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     theme::install(cx);
+    shell::init(cx);
     table_browser::init(cx);
+    sql_editor::init(cx);
 }
 
 /// State that every window shares: the saved connections, open sessions, the

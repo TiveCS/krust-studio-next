@@ -38,6 +38,17 @@ impl Sessions {
         self.states.get(id)
     }
 
+    /// The open connection handle, used by SQL editor tabs to open an
+    /// isolated query driver over the same SSH tunnel.
+    pub fn connected(&self, id: &ConnectionId) -> Option<Connected> {
+        match self.states.get(id)? {
+            SessionState::Open(connected) => Some(connected.clone()),
+            SessionState::Connecting { .. }
+            | SessionState::TrustHostKey(_)
+            | SessionState::Failed(_) => None,
+        }
+    }
+
     /// The SQL driver of an open SQL session.
     pub fn sql(&self, id: &ConnectionId) -> Option<Arc<dyn SqlDriver>> {
         match self.states.get(id)? {

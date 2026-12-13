@@ -12,6 +12,20 @@ pub enum Session {
     Sql(Arc<dyn SqlDriver>),
 }
 
+/// A dedicated SQL session for a SQL editor tab, isolated from the shared
+/// browser session while keeping any backing SSH tunnel alive.
+#[derive(Clone)]
+pub struct QuerySession {
+    driver: Arc<dyn SqlDriver>,
+    _tunnel: Option<Arc<Tunnel>>,
+}
+
+impl QuerySession {
+    pub fn driver(&self) -> Arc<dyn SqlDriver> {
+        self.driver.clone()
+    }
+}
+
 /// A session and the server it reached, such as `PostgreSQL 17.12` or
 /// `MariaDB 11.8.10`.
 #[derive(Clone)]
@@ -26,6 +40,33 @@ impl Connected {
     /// any.
     pub fn tunnel_addr(&self) -> Option<SocketAddr> {
         self.tunnel.as_deref().map(Tunnel::local_addr)
+    }
+
+    /// Opens an isolated SQL driver for a SQL editor tab, reusing this
+    /// connection's SSH tunnel without a second SSH handshake.
+    pub async fn open_sql_driver(
+        &self,
+        config: &ConnectionConfig,
+        password: Option<&Secret>,
+    ) -> Result<QuerySession, ConnectError> {
+        let tunnel_addr = self.tunnel_addr();
+        let driver: Arc<dyn SqlDriver> = match config {
+            ConnectionConfig::Postgres(sql) => Arc::new(
+                PgDriver::connect_via(sql, password, tunnel_addr)
+                    .await
+                    .map_err(ConnectError::Sql)?,
+            ),
+            ConnectionConfig::MariaDb(sql) => Arc::new(
+                MariaDbDriver::connect_via(sql, password, tunnel_addr)
+                    .await
+                    .map_err(ConnectError::Sql)?,
+            ),
+            other => return Err(ConnectError::ComingSoon(other.kind())),
+        };
+        Ok(QuerySession {
+            driver,
+            _tunnel: self.tunnel.clone(),
+        })
     }
 }
 
@@ -173,7 +214,54 @@ fn mariadb_server(version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::mariadb_server;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+
+    use super::{ConnectError, Connected, Session, mariadb_server};
+    use crate::{
+        model::{ConnectionConfig, Filter, RedisConfig, ResultSet, S3Config, StoreKind},
+        sql::{
+            Browse, Dialect, Outcome, SqlDriver, SqlError, Statement, TableDetails, TableInfo,
+            TableRef,
+        },
+    };
+
+    struct DummyDriver;
+
+    #[async_trait]
+    impl SqlDriver for DummyDriver {
+        fn dialect(&self) -> Dialect {
+            Dialect::Postgres
+        }
+        async fn schemas(&self) -> Result<Vec<String>, SqlError> {
+            unimplemented!()
+        }
+        async fn tables(&self, _: &str) -> Result<Vec<TableInfo>, SqlError> {
+            unimplemented!()
+        }
+        async fn describe(&self, _: &TableRef) -> Result<TableDetails, SqlError> {
+            unimplemented!()
+        }
+        async fn execute(&self, _: &str) -> Result<Vec<Outcome>, SqlError> {
+            unimplemented!()
+        }
+        async fn browse(&self, _: &Browse) -> Result<ResultSet, SqlError> {
+            unimplemented!()
+        }
+        async fn count(&self, _: &TableRef, _: Option<&Filter>) -> Result<u64, SqlError> {
+            unimplemented!()
+        }
+        async fn estimate(&self, _: &TableRef, _: Option<&Filter>) -> Result<u64, SqlError> {
+            unimplemented!()
+        }
+        async fn apply(&self, _: &[Statement]) -> Result<Vec<u64>, SqlError> {
+            unimplemented!()
+        }
+        async fn cancel(&self) -> Result<(), SqlError> {
+            unimplemented!()
+        }
+    }
 
     #[test]
     fn the_server_label_names_mariadb_or_mysql() {
@@ -181,5 +269,39 @@ mod tests {
         assert_eq!(mariadb_server("10.5.27-MariaDB-log"), "MariaDB 10.5.27");
         assert_eq!(mariadb_server("8.0.36"), "MySQL 8.0.36");
         assert_eq!(mariadb_server("8.4.3-commercial"), "MySQL 8.4.3");
+    }
+
+    #[tokio::test]
+    async fn open_sql_driver_rejects_non_sql_configs() {
+        let connected = Connected {
+            session: Session::Sql(Arc::new(DummyDriver)),
+            server: "PostgreSQL 17.12".into(),
+            tunnel: None,
+        };
+        let redis = ConnectionConfig::Redis(RedisConfig {
+            host: "127.0.0.1".into(),
+            port: 6379,
+            username: None,
+            database: 0,
+            tls: false,
+            ssh: None,
+        });
+        assert_eq!(
+            connected.open_sql_driver(&redis, None).await.err(),
+            Some(ConnectError::ComingSoon(StoreKind::Redis))
+        );
+
+        let s3 = ConnectionConfig::S3(S3Config {
+            endpoint: "http://127.0.0.1:19000".into(),
+            region: "us-east-1".into(),
+            access_key_id: "krust".into(),
+            bucket: None,
+            path_style: true,
+            ssh: None,
+        });
+        assert_eq!(
+            connected.open_sql_driver(&s3, None).await.err(),
+            Some(ConnectError::ComingSoon(StoreKind::S3))
+        );
     }
 }

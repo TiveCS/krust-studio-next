@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`.
+MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`.
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -197,9 +197,9 @@ MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Scroll a million rows, sort, filter per column type, search text columns, and count rows.
   - Edit cells (`NULL` apart from empty text), add rows with defaults, and mark rows for delete.
   - Review the changes and their SQL, then apply them in one transaction. A Production delete needs its tick first. A failure rolls back and keeps the edits.
+  - Open SQL editor tabs on Postgres and MariaDB with SQL syntax highlighting, schema-backed completions, statement/selection/script execution, multi-statement result tabs, error line diagnostics, query cancellation, and per-connection query history.
 - Deferred:
   - `P3c` splits, pop-out windows and the activity tray.
-  - `P5` SQL editor.
   - `P7` dump and restore.
   - `P8` Redis.
   - `P9` S3.
@@ -473,12 +473,24 @@ P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
 ### P5: SQL editor
 
-- [ ] Depends on: `P3`.
-- [ ] UI: "SQL editor" in the UI spec.
-- [ ] Files: `core/src/sql/query/`, `app/src/sql_editor/`.
-- [ ] Change: the gpui-kit `Editor` with SQL highlighting and a `CompletionProvider` for keywords, schemas, tables, and columns. Run the current statement, the selection, or the whole script. Show one result tab per statement, with affected row counts and errors at the right line. Cancel a running query. Keep a query history per connection.
-- [ ] Result: the user runs and cancels queries on both SQL stores.
-- [ ] Live: definition of done step 4.
+- [x] Depends on: `P3`.
+- [x] UI: "SQL editor" in the UI spec.
+- [x] Files: `core/src/sql/query/`, `app/src/sql_editor/`. Also `core/src/connections/{mod,session}.rs` (`Connected::open_sql_driver` and `QuerySession`), `core/tests/sql_query.rs`, `app/Cargo.toml` (`tree-sitter-sql`, `lsp-types`), `app/src/{lib,sessions,theme}.rs`, `app/src/shell/{mod,tabs}.rs`, and `app/tests/window/{main,sql_editor}.rs`.
+- [x] Change: the gpui-kit `Editor` with SQL highlighting and a `CompletionProvider` for keywords, schemas, tables, and columns. Run the current statement, the selection, or the whole script. Show one result tab per statement, with affected row counts and errors at the right line. Cancel a running query. Keep a query history per connection.
+- [x] Result: the user runs and cancels queries on both SQL stores.
+- [x] Live: definition of done step 4.
+
+P5 findings, 2026-12-14 (Windows 11, Postgres 17.12 and MariaDB 11.8.10 in Podman):
+
+- Isolated sessions: each SQL editor tab opens its own `QuerySession` via `Connected::open_sql_driver`, cloning `Option<Arc<Tunnel>>` and dialing `Connected::tunnel_addr()` so SSH tunnels stay alive without a second handshake. Transactions, `SET`, temporary tables, and long queries stay isolated from the table browser and object tree. Closing a tab, disconnecting, or closing the window cancels any running query.
+- Statement splitting and error lines: `core/src/sql/query/split.rs` splits scripts on top-level semicolons (handling Postgres dollar-quoting, nested block comments, `E'...'`, MariaDB `\'`, backticks, and `#` comments) and runs statements sequentially on the tab's dedicated session. Running one statement at a time keeps Postgres prepared column types on every `SELECT` in a multi-statement script and preserves prior result tabs if a later statement fails. `locate_error` maps Postgres `ServerError.position` and MariaDB `"at line N"` syntax errors onto 1-based editor lines and columns and places an editor `Diagnostic` on the failing line with a "Go to line" jump button.
+- Completions: `SchemaCatalog::load` loads schemas, tables, and columns on the shared catalog driver (prioritizing `public` first, capping full `describe` calls at 200 tables) so completions stay responsive while a query executes. `SqlCompletionProvider` bridges `krust_core::sql::query::suggest` onto gpui-kit's `CompletionProvider`, showing `schema.table.column` labels with `type · nullable/not null · comment` in `detail` (popover widened to 520 px with `highlight_contains`).
+- History: `QueryHistory` stores up to 200 recent runs per connection under `<config_dir>/history/<connection_id>.json` with atomic temp-file renames. Recording reloads from disk first so multiple open query tabs on one connection do not overwrite each other's history.
+- Gotchas: `icons/history.svg` is not in `gpui-kit-assets` 0.13.0, so the history button uses `clock` (all 16 shell and SQL-editor icons are asserted in `theme::tests`). `gpui-base` binds `ctrl-enter`/`cmd-enter` inside `"Input"`, so `RunQuery` and `RunScript` bind in both `"SqlEditor"` and `"SqlEditor > Input"` to execute without inserting a newline. `RopeExt::offset_to_position` matches `EditorState::insert_completion`'s `position_to_offset` on multibyte UTF-8 text.
+- Verification (measured): `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `KRUST_LIVE=1 cargo test --workspace --locked -j 2` pass (**211 passed, 0 failed**, including 6 live core tests in `core/tests/sql_query.rs` and 4 window tests in `app/tests/window/sql_editor.rs`). Live DoD step 4 cancel timings in the GPUI window test: Postgres `SELECT pg_sleep(30)` stopped in 113 ms (98 ms on a second run) and MariaDB `SELECT SLEEP(30)` stopped in 97 ms (99 ms on a second run), both well under the 2 s limit.
+- Open items:
+  - The release binary was not launched separately for `P5` screenshots; all DoD step 4 steps ran in headless GPUI window tests against the dev Postgres and MariaDB containers.
+  - `SchemaCatalog` loads once when a query tab opens and does not refresh automatically after DDL until a new query tab opens.
 
 ### P6: row editing
 
