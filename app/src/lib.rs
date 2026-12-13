@@ -3,6 +3,7 @@
 pub mod connections;
 pub mod sessions;
 pub mod shell;
+pub mod table_browser;
 mod theme;
 
 use gpui_kit::component::TitleBar;
@@ -15,6 +16,7 @@ use crate::{connections::Connections, sessions::Sessions, shell::Shell};
 pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     theme::install(cx);
+    table_browser::init(cx);
 }
 
 /// State that every window shares: the saved connections and the open

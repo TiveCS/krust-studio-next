@@ -139,15 +139,10 @@ async fn a_postgres_connection_made_in_the_dialog_reloads_from_disk_without_its_
     })
     .unwrap();
     common::settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "columns-summary").contains("columns")
+        label(window, "row-count") == "3 rows"
     });
     cx.update_window(window, |_, window, _| {
         assert!(window.find("tab:public.type_matrix").visible());
-        let summary = label(window, "columns-summary");
-        assert!(
-            summary.starts_with("24 columns") && summary.contains("primary key (id)"),
-            "columns summary: {summary}"
-        );
     })
     .unwrap();
 }

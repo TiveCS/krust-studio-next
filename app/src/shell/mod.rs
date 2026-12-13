@@ -2,7 +2,6 @@
 //! of the active connection, a tab strip, and a status bar. See "Shell" in
 //! the UI spec. Splits, pop-out windows and the activity tray come in `P3c`.
 
-mod columns_tab;
 pub mod tabs;
 pub mod tree;
 

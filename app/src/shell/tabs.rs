@@ -2,8 +2,7 @@
 //! keys it; [`tab_body`] builds its view.
 //!
 //! To add a kind of tab, add a [`TabTarget`] variant and its arm in
-//! [`tab_body`]. `P4` swaps the `Table` arm's [`ColumnsTab`] for the table
-//! browser.
+//! [`tab_body`].
 
 use std::sync::Arc;
 
@@ -13,7 +12,7 @@ use krust_core::{
     sql::{SqlDriver, TableRef},
 };
 
-use super::columns_tab::ColumnsTab;
+use crate::table_browser::TableBrowser;
 
 /// What a tab shows. Opening a target that already has a tab activates that
 /// tab.
@@ -63,12 +62,12 @@ pub struct Tab {
 pub fn tab_body(
     target: &TabTarget,
     driver: Arc<dyn SqlDriver>,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
     match target {
         TabTarget::Table { table, .. } => cx
-            .new(|cx| ColumnsTab::new(driver, table.clone(), cx))
+            .new(|cx| TableBrowser::new(driver, table.clone(), window, cx))
             .into(),
     }
 }

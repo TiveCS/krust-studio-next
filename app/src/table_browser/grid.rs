@@ -1,0 +1,708 @@
+//! The grid of a table tab: a virtual `DataTable` over the pages of one
+//! query. Rows that have not loaded show `…`; the grid reads them a page at
+//! a time as they come near the viewport.
+//!
+//! Table column 0 is the row number. Data column `i` is table column `i + 1`.
+
+use std::{
+    fmt::Display,
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::component::{
+    ActiveTheme as _, h_flex,
+    label::Label,
+    table::{Column as GridColumn, TableDelegate, TableState},
+    tooltip::Tooltip,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use krust_core::{
+    model::{Cell, Column, ColumnKind, Direction, ResultSet, Sort},
+    sql::{
+        ColumnInfo, SqlDriver, SqlError, TableDetails, TableRef,
+        browse::{PageCache, Query, RowCount, Ticket},
+    },
+};
+
+use crate::theme::{Palette, lucide};
+
+/// Pages kept around the viewport: 10,000 rows.
+const CACHE_PAGES: usize = 20;
+
+/// Text cells longer than this are cut before layout; the cell shows the
+/// rest as an ellipsis.
+const SHOWN_CHARS: usize = 256;
+
+pub struct Grid {
+    driver: Arc<dyn SqlDriver>,
+    table: TableRef,
+    columns: Vec<ColumnInfo>,
+    /// `columns` as a page read asks for them.
+    read_columns: Vec<Column>,
+    primary_key: Vec<String>,
+    query: Query,
+    pages: PageCache,
+    count: RowCount,
+    /// An exact count is running.
+    counting: bool,
+    /// The rows on screen, as the table last reported them.
+    viewport: Range<usize>,
+    /// How long the last page read took.
+    last_read: Option<Duration>,
+    /// The last driver error. Reads stop until the query changes or the
+    /// user reloads.
+    error: Option<SharedString>,
+    /// Column widths after the user resized them, by table column.
+    widths: Vec<Pixels>,
+}
+
+impl Grid {
+    pub fn new(driver: Arc<dyn SqlDriver>, table: TableRef, details: TableDetails) -> Self {
+        let read_columns = details
+            .columns
+            .iter()
+            .map(|info| info.column.clone())
+            .collect();
+        Self {
+            driver,
+            table,
+            columns: details.columns,
+            read_columns,
+            primary_key: details.primary_key,
+            query: Query::default(),
+            pages: PageCache::new(CACHE_PAGES),
+            count: RowCount::Unknown,
+            counting: false,
+            viewport: 0..0,
+            last_read: None,
+            error: None,
+            widths: Vec::new(),
+        }
+    }
+
+    pub fn columns(&self) -> &[ColumnInfo] {
+        &self.columns
+    }
+
+    pub fn query(&self) -> &Query {
+        &self.query
+    }
+
+    pub fn count(&self) -> RowCount {
+        self.count
+    }
+
+    pub fn counting(&self) -> bool {
+        self.counting
+    }
+
+    pub fn last_read(&self) -> Option<Duration> {
+        self.last_read
+    }
+
+    pub fn error(&self) -> Option<&SharedString> {
+        self.error.as_ref()
+    }
+
+    /// The cell at table row `row` and data column `column`, when its page
+    /// is loaded.
+    pub fn cell(&self, row: usize, column: usize) -> Option<&Cell> {
+        self.pages.row(row as u64)?.get(column)
+    }
+
+    /// Keeps the widths the user dragged, so a refresh of the columns does
+    /// not undo them.
+    pub fn set_widths(&mut self, widths: Vec<Pixels>) {
+        self.widths = widths;
+    }
+
+    /// Shows the rows of `query`: drops every page, scrolls to the top, and
+    /// asks for a new estimate when the filter changed.
+    pub fn set_query(
+        table: &mut TableState<Self>,
+        query: Query,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = table.delegate_mut();
+        let before = grid.count.rows();
+        let refilter = grid.query.filter != query.filter || grid.count == RowCount::Unknown;
+        grid.query = query;
+        grid.restart();
+        if refilter {
+            grid.count = RowCount::Unknown;
+            grid.estimate(cx);
+        }
+        table.clear_selection(cx);
+        table.scroll_to_row(0, cx);
+        Self::changed(table, before, cx);
+    }
+
+    /// Reads the visible rows again. Keeps the scroll position, and a count
+    /// the user asked for.
+    pub fn reload(table: &mut TableState<Self>, cx: &mut Context<TableState<Self>>) {
+        let grid = table.delegate_mut();
+        let before = grid.count.rows();
+        grid.restart();
+        if !matches!(grid.count, RowCount::Exact(_)) {
+            grid.estimate(cx);
+        }
+        Self::changed(table, before, cx);
+    }
+
+    /// Asks the server for the exact number of rows.
+    pub fn count_rows(&mut self, cx: &mut Context<TableState<Self>>) {
+        if self.counting {
+            return;
+        }
+        self.counting = true;
+        let generation = self.pages.generation();
+        let driver = self.driver.clone();
+        let table = self.table.clone();
+        let filter = self.query.filter.clone();
+        let counting =
+            krust_core::spawn(async move { driver.count(&table, filter.as_ref()).await });
+        cx.spawn(async move |table, cx| {
+            let result = joined(counting.await);
+            table
+                .update(cx, |table, cx| {
+                    let grid = table.delegate_mut();
+                    if grid.pages.generation() != generation {
+                        return;
+                    }
+                    let before = grid.count.rows();
+                    grid.counting = false;
+                    match result {
+                        Ok(rows) => grid.count = RowCount::Exact(rows),
+                        Err(error) => grid.error = Some(error),
+                    }
+                    Self::changed(table, before, cx);
+                })
+                .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Drops the pages and every call in flight.
+    fn restart(&mut self) {
+        self.pages.clear();
+        self.counting = false;
+        self.error = None;
+        self.last_read = None;
+    }
+
+    /// Asks the planner how many rows the query has.
+    fn estimate(&mut self, cx: &mut Context<TableState<Self>>) {
+        let generation = self.pages.generation();
+        let driver = self.driver.clone();
+        let table = self.table.clone();
+        let filter = self.query.filter.clone();
+        let estimating =
+            krust_core::spawn(async move { driver.estimate(&table, filter.as_ref()).await });
+        cx.spawn(async move |table, cx| {
+            let result = joined(estimating.await);
+            table
+                .update(cx, |table, cx| {
+                    let grid = table.delegate_mut();
+                    if grid.pages.generation() != generation {
+                        return;
+                    }
+                    let before = grid.count.rows();
+                    match result {
+                        // A page that pinned the end, or a count, knows better.
+                        Ok(rows) if !matches!(grid.count, RowCount::Exact(_)) => {
+                            grid.count = RowCount::Estimate(rows)
+                        }
+                        Ok(_) => {}
+                        Err(error) => grid.error = Some(error),
+                    }
+                    Self::changed(table, before, cx);
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Starts the next page read, if the viewport needs one.
+    fn pump(&mut self, cx: &mut Context<TableState<Self>>) {
+        if self.error.is_some() || self.count == RowCount::Unknown {
+            return;
+        }
+        let Some(ticket) = self.pages.next(self.viewport_rows(), self.count.rows()) else {
+            return;
+        };
+        let browse = self.query.page(
+            &self.table,
+            &self.read_columns,
+            &self.primary_key,
+            ticket.page,
+        );
+        let driver = self.driver.clone();
+        let reading = krust_core::spawn(async move {
+            let started = Instant::now();
+            let rows = driver.browse(&browse).await;
+            rows.map(|rows| (rows, started.elapsed()))
+        });
+        cx.spawn(async move |table, cx| {
+            let outcome = joined(reading.await);
+            table
+                .update(cx, |table, cx| Self::page_read(table, ticket, outcome, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn page_read(
+        table: &mut TableState<Self>,
+        ticket: Ticket,
+        outcome: Result<(ResultSet, Duration), SharedString>,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = table.delegate_mut();
+        let before = grid.count.rows();
+        let viewport = grid.viewport_rows();
+        let (rows, error) = match outcome {
+            Ok((rows, took)) => {
+                grid.last_read = Some(took);
+                (Some(rows), None)
+            }
+            Err(error) => (None, Some(error)),
+        };
+        let len = rows.as_ref().map(|rows| rows.len() as u64);
+        if !grid.pages.finish(ticket, rows, viewport) {
+            return;
+        }
+        if let Some(len) = len
+            && grid.count.page_read(ticket.page, len)
+        {
+            grid.count_rows(cx);
+        }
+        if error.is_some() {
+            grid.error = error;
+        }
+        Self::changed(table, before, cx);
+    }
+
+    /// After the rows or the row count changed: read on, and widen the row
+    /// number column when the count gains a digit.
+    fn changed(table: &mut TableState<Self>, rows_before: u64, cx: &mut Context<TableState<Self>>) {
+        let grid = table.delegate_mut();
+        grid.pump(cx);
+        if digits(rows_before) != digits(grid.count.rows()) {
+            table.refresh(cx);
+        }
+        cx.notify();
+    }
+
+    fn viewport_rows(&self) -> Range<u64> {
+        self.viewport.start as u64..self.viewport.end as u64
+    }
+
+    /// Cycles the sort on data column `column`: ascending, descending, none.
+    fn cycle_sort(table: &mut TableState<Self>, column: usize, cx: &mut Context<TableState<Self>>) {
+        let grid = table.delegate();
+        let name = grid.columns[column].column.name.clone();
+        let direction = match &grid.query.sort {
+            Some(sort) if sort.column == name => match sort.direction {
+                Direction::Asc => Some(Direction::Desc),
+                Direction::Desc => None,
+            },
+            _ => Some(Direction::Asc),
+        };
+        let query = Query {
+            filter: grid.query.filter.clone(),
+            sort: direction.map(|direction| Sort {
+                column: name,
+                direction,
+            }),
+        };
+        Self::set_query(table, query, cx);
+    }
+
+    fn width(&self, col: usize) -> Option<Pixels> {
+        self.widths.get(col).copied()
+    }
+}
+
+impl TableDelegate for Grid {
+    fn columns_count(&self, _: &App) -> usize {
+        self.columns.len() + 1
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.count.rows() as usize
+    }
+
+    fn column(&self, col: usize, _: &App) -> GridColumn {
+        if col == 0 {
+            return GridColumn::new("#", "")
+                .width(px(16. + 8. * digits(self.count.rows()).max(2) as f32))
+                .fixed_left()
+                .resizable(false)
+                .movable(false)
+                .selectable(false)
+                .text_right();
+        }
+        let column = &self.columns[col - 1].column;
+        GridColumn::new(SharedString::from(column.name.clone()), column.name.clone())
+            .width(self.width(col).unwrap_or_else(|| default_width(column)))
+            .min_width(px(48.))
+            .movable(false)
+            .when(right_aligned(column.kind), GridColumn::text_right)
+    }
+
+    fn render_th(
+        &mut self,
+        col: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        if col == 0 {
+            return div().into_any_element();
+        }
+        let info = &self.columns[col - 1];
+        let name = info.column.name.clone();
+        let key = self.primary_key.contains(&name);
+        let sorted = self
+            .query
+            .sort
+            .as_ref()
+            .filter(|sort| sort.column == name)
+            .map(|sort| sort.direction);
+        // `json` has no ordering; `jsonb` does.
+        let sortable = info.column.db_type != "json";
+        let hint = column_hint(info, key);
+        h_flex()
+            .id(("th", col))
+            .test_support()
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!("Sort by {name}")))
+            .w_full()
+            .h_full()
+            .gap_1()
+            .text_size(px(12.))
+            .child(
+                Label::new(name)
+                    .text_color(palette.text)
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate(),
+            )
+            .when(key, |th| {
+                th.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(palette.warning)
+                        .child("PK"),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.))
+                    .text_color(palette.muted)
+                    .child(short_type(&info.column.db_type)),
+            )
+            .when_some(sorted, |th, direction| {
+                th.child(
+                    lucide(match direction {
+                        Direction::Asc => "arrow-up",
+                        Direction::Desc => "arrow-down",
+                    })
+                    .size(px(12.))
+                    .text_color(palette.accent),
+                )
+            })
+            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+            .when(sortable, |th| {
+                th.cursor_pointer().on_click(
+                    cx.listener(move |table, _, _, cx| Self::cycle_sort(table, col - 1, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_td(
+        &mut self,
+        row: usize,
+        col: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        if col == 0 {
+            return div()
+                .font_family(mono)
+                .text_size(px(11.))
+                .text_color(palette.muted)
+                .child((row + 1).to_string())
+                .into_any_element();
+        }
+        let kind = self.columns[col - 1].column.kind;
+        match self.cell(row, col - 1) {
+            None => div()
+                .text_color(palette.muted)
+                .child("…")
+                .into_any_element(),
+            // A muted mono token, so it does not read as the text "NULL".
+            Some(Cell::Null) => div()
+                .id("null")
+                .test_support()
+                .font_family(mono)
+                .text_size(px(11.))
+                .text_color(palette.muted.opacity(0.7))
+                .child("NULL")
+                .into_any_element(),
+            Some(Cell::Bytes { len, preview }) => h_flex()
+                .gap_2()
+                .overflow_hidden()
+                .font_family(mono)
+                .child(div().truncate().child(hex(preview, *len)))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(palette.muted)
+                        .child(byte_size(*len)),
+                )
+                .into_any_element(),
+            Some(Cell::Text(text)) => div()
+                .truncate()
+                .when(mono_kind(kind), |cell| cell.font_family(mono))
+                .child(one_line(text))
+                .into_any_element(),
+        }
+    }
+
+    fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
+        if col == 0 {
+            return Some((row + 1).to_string().into());
+        }
+        Some(match self.cell(row, col - 1)? {
+            Cell::Null => "NULL".into(),
+            Cell::Text(text) => one_line(text),
+            Cell::Bytes { len, preview } => {
+                format!("{} · {}", hex(preview, *len), byte_size(*len)).into()
+            }
+        })
+    }
+
+    fn cell_text(&self, row: usize, col: usize, _: &App) -> String {
+        match col.checked_sub(1).and_then(|column| self.cell(row, column)) {
+            None | Some(Cell::Null) => String::new(),
+            Some(Cell::Text(text)) => text.clone(),
+            Some(Cell::Bytes { len, preview }) => hex(preview, *len),
+        }
+    }
+
+    fn loading(&self, _: &App) -> bool {
+        self.count == RowCount::Unknown && self.error.is_none()
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let text = match (&self.error, &self.query.filter) {
+            (Some(_), _) => "",
+            (None, Some(_)) => "No rows match the filter.",
+            (None, None) => "This table has no rows.",
+        };
+        h_flex()
+            .size_full()
+            .justify_center()
+            .text_color(palette.muted)
+            .child(text)
+    }
+
+    fn visible_rows_changed(
+        &mut self,
+        rows: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        self.viewport = rows;
+        self.pump(cx);
+    }
+}
+
+/// The outcome of a core call that ran on tokio, with its error as text.
+fn joined<T>(result: Result<Result<T, SqlError>, impl Display>) -> Result<T, SharedString> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error.to_string().into()),
+        Err(error) => Err(format!("the call stopped: {error}").into()),
+    }
+}
+
+fn digits(rows: u64) -> u32 {
+    rows.checked_ilog10().map_or(1, |log| log + 1)
+}
+
+fn right_aligned(kind: ColumnKind) -> bool {
+    matches!(
+        kind,
+        ColumnKind::Integer | ColumnKind::Decimal | ColumnKind::Float
+    )
+}
+
+/// Numbers, ids, dates, UUIDs and code-like values use the mono font.
+fn mono_kind(kind: ColumnKind) -> bool {
+    !matches!(kind, ColumnKind::Text)
+}
+
+fn default_width(column: &Column) -> Pixels {
+    let by_kind: f32 = match column.kind {
+        ColumnKind::Bool => 72.,
+        ColumnKind::Integer => 110.,
+        ColumnKind::Decimal | ColumnKind::Float => 140.,
+        ColumnKind::Temporal => 200.,
+        ColumnKind::Uuid => 300.,
+        ColumnKind::Text => 200.,
+        ColumnKind::Json => 280.,
+        ColumnKind::Binary | ColumnKind::Array => 180.,
+        ColumnKind::Other => 150.,
+    };
+    // Room for the header: name, type, and a sort arrow.
+    let header = 40.
+        + 7.5 * column.name.chars().count() as f32
+        + 6.5 * short_type(&column.db_type).chars().count() as f32;
+    px(by_kind.max(header).min(420.))
+}
+
+/// The type as the header shows it; the tooltip has the full name.
+fn short_type(db_type: &str) -> SharedString {
+    const SHORT: [(&str, &str); 5] = [
+        ("timestamp with time zone", "timestamptz"),
+        ("timestamp without time zone", "timestamp"),
+        ("time with time zone", "timetz"),
+        ("time without time zone", "time"),
+        ("double precision", "float8"),
+    ];
+    if let Some((_, short)) = SHORT.iter().find(|(long, _)| *long == db_type) {
+        return (*short).into();
+    }
+    db_type
+        .replace("character varying", "varchar")
+        .replace("character", "char")
+        .into()
+}
+
+/// The header's hover hint: full type, nullability, default and comment.
+fn column_hint(info: &ColumnInfo, key: bool) -> SharedString {
+    let mut parts = vec![info.column.db_type.clone()];
+    if key {
+        parts.push("primary key".into());
+    }
+    parts.push(
+        if info.nullable {
+            "nullable"
+        } else {
+            "not null"
+        }
+        .into(),
+    );
+    if let Some(default) = &info.default {
+        parts.push(format!("default {default}"));
+    }
+    if let Some(comment) = &info.comment {
+        parts.push(comment.clone());
+    }
+    parts.join(" · ").into()
+}
+
+/// Text on one line: line breaks become `↵`, and long text is cut.
+fn one_line(text: &str) -> SharedString {
+    if text.len() <= SHOWN_CHARS && !text.contains(['\n', '\r', '\t']) {
+        return SharedString::from(text.to_owned());
+    }
+    let mut shown: String = text
+        .chars()
+        .take(SHOWN_CHARS)
+        .filter(|ch| *ch != '\r')
+        .map(|ch| match ch {
+            '\n' => '↵',
+            '\t' => ' ',
+            ch => ch,
+        })
+        .collect();
+    if text.chars().nth(SHOWN_CHARS).is_some() {
+        shown.push('…');
+    }
+    shown.into()
+}
+
+/// Bytes the way Postgres prints `bytea`, with `…` when the preview is not
+/// the whole value.
+fn hex(preview: &[u8], len: u64) -> String {
+    let mut hex = String::with_capacity(2 + preview.len() * 2 + 3);
+    hex.push_str(r"\x");
+    for byte in preview {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    if (preview.len() as u64) < len {
+        hex.push('…');
+    }
+    hex
+}
+
+fn byte_size(len: u64) -> String {
+    match len {
+        1 => "1 byte".into(),
+        0..1024 => format!("{len} bytes"),
+        1024..1_048_576 => format!("{:.1} KB", len as f64 / 1024.),
+        _ => format!("{:.1} MB", len as f64 / 1_048_576.),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
+    use super::{SHOWN_CHARS, byte_size, digits, hex, one_line, short_type};
+
+    #[test]
+    fn long_and_multi_line_text_fits_one_line() {
+        assert_eq!(one_line("plain"), "plain");
+        assert_eq!(one_line("a\r\nb\tc"), "a↵b c");
+        let long = "x".repeat(SHOWN_CHARS + 10);
+        let shown = one_line(&long);
+        assert_eq!(shown.chars().count(), SHOWN_CHARS + 1);
+        assert!(shown.ends_with('…'));
+        assert_eq!(one_line(&"y".repeat(SHOWN_CHARS)), "y".repeat(SHOWN_CHARS));
+    }
+
+    #[test]
+    fn bytes_show_hex_and_their_size() {
+        assert_eq!(hex(&[0xde, 0xad], 2), r"\xdead");
+        assert_eq!(hex(&[0xde, 0xad], 2_000), r"\xdead…");
+        assert_eq!(byte_size(1), "1 byte");
+        assert_eq!(byte_size(4), "4 bytes");
+        assert_eq!(byte_size(2_048), "2.0 KB");
+        assert_eq!(byte_size(3 * 1_048_576), "3.0 MB");
+    }
+
+    #[test]
+    fn long_type_names_are_shortened_in_the_header() {
+        assert_eq!(short_type("timestamp with time zone"), "timestamptz");
+        assert_eq!(short_type("character varying(64)"), "varchar(64)");
+        assert_eq!(short_type("character(8)"), "char(8)");
+        assert_eq!(short_type("integer[]"), "integer[]");
+    }
+
+    #[test]
+    fn digits_count_the_row_number_width() {
+        assert_eq!(digits(0), 1);
+        assert_eq!(digits(9), 1);
+        assert_eq!(digits(10), 2);
+        assert_eq!(digits(1_000_000), 7);
+    }
+}
