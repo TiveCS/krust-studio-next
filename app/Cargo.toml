@@ -40,3 +40,7 @@ installerIcon = "packaging/icons/krust.ico"
 # Ad-hoc signature: unsigned builds still open on Apple Silicon.
 [package.metadata.packager.macos]
 signingIdentity = "-"
+
+# From `ldd` on the CI build, plus Vulkan, which GPUI loads at run time.
+[package.metadata.packager.deb]
+depends = ["libxcb1", "libxkbcommon0", "libxkbcommon-x11-0", "libvulkan1"]
