@@ -1,8 +1,3 @@
-# Draws the krust app icon, a lowercase Geist Bold "k" in rust on a
-# near-black rounded square, at every size the installers and the exe need:
-# krust.ico (16 to 256 px) and krust-<size>.png (32 to 1024 px).
-#
-#   powershell -ExecutionPolicy Bypass -File app/packaging/icons/make-icons.ps1
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
@@ -16,7 +11,6 @@ function New-Icon([int]$size) {
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
 
-    # The square, with a hairline border so it stays visible on a black taskbar.
     $border = [math]::Max(1.0, $size / 64.0)
     $inset = $border / 2
     $side = $size - $border
@@ -30,7 +24,6 @@ function New-Icon([int]$size) {
     $g.FillPath((New-Object System.Drawing.SolidBrush ([System.Drawing.ColorTranslator]::FromHtml('#07080A'))), $square)
     $g.DrawPath((New-Object System.Drawing.Pen ([System.Drawing.ColorTranslator]::FromHtml('#2A2D33')), $border), $square)
 
-    # The letter, centred on its ink box rather than on the font's line box.
     $letter = New-Object System.Drawing.Drawing2D.GraphicsPath
     $letter.AddString('k', $geist, [int][System.Drawing.FontStyle]::Bold, 100, (New-Object System.Drawing.PointF 0, 0), [System.Drawing.StringFormat]::GenericTypographic)
     $ink = $letter.GetBounds()

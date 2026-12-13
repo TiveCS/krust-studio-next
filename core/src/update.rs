@@ -1,6 +1,3 @@
-//! The update check: the newest published krust release on GitHub and the
-//! version it carries.
-
 use std::{fmt, sync::Arc, time::Duration};
 
 use serde::Deserialize;
@@ -13,7 +10,6 @@ use crate::VERSION;
 pub const RELEASES_URL: &str =
     "https://api.github.com/repos/TiveCS/krust-studio-next/releases/latest";
 
-/// How long the check waits for GitHub, from connecting to the last byte.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A release version, `major.minor.patch`. Versions compare by number, so
@@ -55,7 +51,6 @@ impl fmt::Display for Version {
     }
 }
 
-/// A published release.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: Version,
@@ -98,13 +93,11 @@ pub async fn latest_release(url: &str) -> Result<Release, UpdateError> {
     parse_release(&body)
 }
 
-/// The body of a GET of `url`, or an error for any status but 2xx.
 #[expect(
     deprecated,
     reason = "ring lacks post-quantum key exchange, but the workspace already builds it and aws-lc-rs needs CMake and NASM on Windows"
 )]
 fn get(url: &str) -> Result<String, UpdateError> {
-    // The system's trusted roots, so a corporate CA is trusted too.
     let roots: Vec<_> = rustls_native_certs::load_native_certs()
         .certs
         .iter()
@@ -119,7 +112,6 @@ fn get(url: &str) -> Result<String, UpdateError> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_global(Some(TIMEOUT))
-        // GitHub rejects a request without a User-Agent.
         .user_agent(format!("krust/{VERSION}"))
         .build()
         .into();
@@ -134,7 +126,6 @@ fn get(url: &str) -> Result<String, UpdateError> {
         .map_err(failed)
 }
 
-/// The fields of GitHub's release JSON that the check reads.
 #[derive(Deserialize)]
 struct LatestRelease {
     tag_name: String,
@@ -150,7 +141,6 @@ fn parse_release(body: &str) -> Result<Release, UpdateError> {
             release.tag_name
         ))
     })?;
-    // The app opens the page in the browser, so it must be a web page.
     if !release.html_url.starts_with("https://") {
         return Err(UpdateError::Response(format!(
             "the release page {:?} is not an https URL",
@@ -175,7 +165,6 @@ mod tests {
         }
     }
 
-    /// A `releases/latest` answer from the GitHub API, cut to one asset.
     const GITHUB_RELEASE: &str = r#"{
       "url": "https://api.github.com/repos/TiveCS/krust-studio-next/releases/190000001",
       "assets_url": "https://api.github.com/repos/TiveCS/krust-studio-next/releases/190000001/assets",
@@ -294,7 +283,6 @@ mod tests {
         let no_page = r#"{"tag_name": "v1.0.0"}"#;
         let null_tag =
             r#"{"tag_name": null, "html_url": "https://github.com/o/r/releases/tag/v1.0.0"}"#;
-        // What GitHub answers, with status 404, when a repo has no release.
         let not_found = r#"{"message": "Not Found", "documentation_url": "https://docs.github.com/rest/releases/releases#get-the-latest-release", "status": "404"}"#;
         for body in [no_tag, no_page, null_tag, not_found, "", "<html></html>"] {
             assert!(

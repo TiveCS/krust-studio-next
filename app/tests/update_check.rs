@@ -7,7 +7,6 @@ use krust_core::update::{Release, Version};
 
 const PAGE: &str = "https://github.com/TiveCS/krust-studio-next/releases/tag/v0.99.0";
 
-/// Whether `text` is painted and visible.
 fn shows(window: &Window, text: &str) -> bool {
     texts(window)
         .iter()
@@ -26,7 +25,6 @@ fn the_status_bar_offers_a_newer_release_and_opens_its_page(cx: &mut gpui_kit::T
     })
     .unwrap();
 
-    // A newer release must redraw the window by itself, without any input.
     let redraws = Rc::new(Cell::new(0));
     let _redrawn = cx.update(|cx| {
         let redraws = redraws.clone();

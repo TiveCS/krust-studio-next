@@ -1,6 +1,3 @@
-//! The update check against the real GitHub API: TLS with the system's
-//! roots, the headers GitHub requires, and the JSON it sends.
-
 use std::env;
 
 use krust_core::update::{UpdateError, Version, latest_release};

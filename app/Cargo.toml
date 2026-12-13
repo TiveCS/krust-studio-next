@@ -20,10 +20,6 @@ embed-resource = "3.0.12"
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile = "3.27.0"
 
-# cargo-packager reads this table to build the installers: an MSI and a
-# per-user setup.exe on Windows, a DMG on macOS, a deb and an AppImage on
-# Linux. Paths are relative to this folder. See .github/workflows/release.yml.
-#   cargo packager --release --formats wix,nsis
 [package.metadata.packager]
 productName = "krust"
 identifier = "io.github.tivecs.krust"
@@ -37,7 +33,6 @@ beforePackagingCommand = "cargo build --release -p app"
 icons = ["packaging/icons/krust.ico", "packaging/icons/krust-*.png"]
 resources = [{ src = "assets/fonts/*-OFL.txt", target = "licenses" }]
 
-# Installs into the user's profile, so it needs no admin rights.
 [package.metadata.packager.nsis]
 installMode = "currentUser"
 installerIcon = "packaging/icons/krust.ico"

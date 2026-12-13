@@ -11,7 +11,7 @@ use gpui_kit::*;
 use krust_core::{
     connections::{ConnectionStore, StoreError},
     ssh::KnownHosts,
-    update::{RELEASES_URL, Release, Version, latest_release},
+    update::{Release, Version, latest_release},
 };
 
 use crate::{connections::Connections, sessions::Sessions, shell::Shell};
@@ -63,14 +63,14 @@ impl AppState {
     }
 }
 
-/// Asks GitHub once for the newest krust release and keeps it in
-/// `state.update` when it is newer than this build. Offline, no release yet,
-/// a rate limit or any other failure leaves `update` empty, so nothing shows.
-/// Only `main` calls this, which keeps window tests off the network.
-pub fn check_for_update(state: &AppState, cx: &mut App) {
+/// Asks `url`, a GitHub `releases/latest` API URL, once for the newest krust
+/// release and keeps it in `state.update` when it is newer than this build.
+/// Offline, no release yet, a rate limit or any other failure leaves `update`
+/// empty, so nothing shows.
+pub fn check_for_update(state: &AppState, url: &'static str, cx: &mut App) {
     let update = state.update.clone();
     cx.spawn(async move |cx| {
-        let Ok(release) = latest_release(RELEASES_URL).await else {
+        let Ok(release) = latest_release(url).await else {
             return;
         };
         if release.version > Version::current() {

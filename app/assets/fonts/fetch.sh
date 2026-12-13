@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Downloads the fonts that krust bundles from their upstream releases and
-# checks them against SHA256SUMS. Both families are under the SIL Open Font
-# License 1.1, whose text sits next to the fonts.
-#
-#   bash app/assets/fonts/fetch.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)

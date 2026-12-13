@@ -13,8 +13,6 @@ const THEME: &str = include_str!("krust-theme.json");
 const UI_FONT: &str = "Geist";
 const MONO_FONT: &str = "JetBrains Mono";
 
-/// The design's fonts, built into the binary so every machine draws them.
-/// `app/assets/fonts/fetch.sh` downloads them.
 const FONTS: [&[u8]; 6] = [
     include_bytes!("../assets/fonts/Geist-Regular.ttf"),
     include_bytes!("../assets/fonts/Geist-Medium.ttf"),
