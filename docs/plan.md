@@ -188,16 +188,16 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). Nothing is merged or pushed.
+MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. Nothing is merged or pushed.
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
+  - Tunnel any Postgres or MariaDB connection through an SSH bastion (password, key file with passphrase, or SSH agent), check host keys against `known_hosts`, and trust unknown host keys before connecting.
   - Connect, browse schemas and tables, and open a table in a tab.
   - Scroll a million rows, sort, filter per column type, search text columns, and count rows.
   - Edit cells (`NULL` apart from empty text), add rows with defaults, and mark rows for delete.
   - Review the changes and their SQL, then apply them in one transaction. A Production delete needs its tick first. A failure rolls back and keeps the edits.
 - Deferred:
-  - `P3b` SSH tunnels.
   - `P3c` splits, pop-out windows and the activity tray.
   - `P5` SQL editor.
   - `P7` dump and restore.
@@ -221,6 +221,9 @@ MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Quitting from the macOS app menu may go around the window's close prompt. Not built or run (`mvp-fixes`).
   - The CA certificate field sits below the fold of the connection dialog until the form scrolls (`mvp-fixes`).
   - Posted, background input to the window lost keys on the first edit after launch. Real input was not tried (`P6`).
+  - SSH agent authentication compiles for Windows (`SSH_AUTH_SOCK`, OpenSSH named pipe, Pageant) and Unix (`SSH_AUTH_SOCK`) but has not run against a live agent (`P3b`).
+  - On MariaDB, `TlsMode::VerifyFull` over an SSH tunnel verifies the certificate against `127.0.0.1` because `mysql_async` 0.37 has no separate TLS server-name override. Postgres verifies against the real remote host name (`P3b`).
+  - The live SSH suite was added to Linux CI (`bastion` and `pg_private`) and has not run in CI yet. The release binary was not launched separately for `P3b` (`P3b`).
 
 MVP fixes, 2026-12-13 (`mvp-fixes` branch, Windows 11, Postgres 17.12 and MariaDB 11.8.10 in Podman):
 
@@ -395,12 +398,26 @@ P3 findings, 2026-12-12 (Windows 11, Postgres 17.12 in Podman):
 
 ### P3b: SSH tunnels
 
-- [ ] Depends on: `P3`.
-- [ ] Files: `core/src/ssh/`, `app/src/connections/ssh_form.rs`.
-- [ ] Change: an optional tunnel on every connection. Auth by password, key file with passphrase, or SSH agent. The app checks the host key against `known_hosts` and asks the user to trust an unknown key. One tunnel per open connection, closed with the session.
-- [ ] Result: the user connects to `pg_private` through the bastion.
-- [ ] Unit: the host key check rejects a changed key.
-- [ ] Live: definition of done step 8.
+- [x] Depends on: `P3`.
+- [x] Files: `core/src/ssh/`, `app/src/connections/ssh_form.rs`. Also `app/src/connections/host_key.rs`, `app/src/connections/dialog.rs`, `app/src/connections/form.rs`, `app/src/sessions.rs`, `app/src/shell/mod.rs`, `core/src/connections/`, `core/src/sql/{postgres,mariadb}/`, `core/tests/ssh_tunnel.rs`, `app/tests/ssh_tunnels.rs`, and `.github/workflows/ci.yml`.
+- [x] Change: an optional tunnel on every connection. Auth by password, key file with passphrase, or SSH agent. The app checks the host key against `known_hosts` and asks the user to trust an unknown key. One tunnel per open connection, closed with the session.
+- [x] Result: the user connects to `pg_private` through the bastion.
+- [x] Unit: the host key check rejects a changed key.
+- [x] Live: definition of done step 8.
+
+P3b findings, 2026-12-13 (Windows 11, Alpine `sshd` bastion on port 12222, Postgres 17.12 `pg_private` and MariaDB 11.8.10 in Podman):
+
+- SSH library: `russh` 0.66.1 with `default-features = false` and the `ring` feature (plus AES/DH/ECDH/ML-KEM/RSA/ECDSA/ML-DSA/key-encryption/hash-sha1/flate2), keeping `aws-lc-rs` out so Windows builds need no CMake or NASM. All `russh` types stay inside `core/src/ssh/`.
+- Host key verification: `core/src/ssh/known_hosts.rs` parses OpenSSH `known_hosts` files (plain `host`, `[host]:port`, comma-separated patterns, negated patterns, wildcards, hashed `|1|...` HMAC-SHA1 entries, `@revoked`, CRLF, and tabs). `Tunnel::open` orders `Preferred::key` with algorithms already recorded for `(host, port)` first, so multi-key servers like Alpine's `sshd` negotiate the recorded key type. Host key checks run during key exchange before any credentials are sent.
+- Unknown host key flow: instead of blocking inside the SSH handshake while waiting for UI input (where `sshd` `LoginGraceTime` can drop the socket), `connect` returns `ConnectError::Ssh(SshError::UnknownHostKey(HostKey))`. In `ConnectionDialog` ("Test connection") an inline warning panel shows the algorithm, SHA-256 fingerprint, and `known_hosts` path with Cancel and "Trust and test". In `Shell` ("Connect" / "Save and connect") a modal dialog (`host_key::confirm`) offers Cancel and "Trust and connect", while `SessionState::TrustHostKey` keeps a "Review host key" fallback in the sidebar. Trust appends the entry to `known_hosts` and retries `connect`. Changed and revoked host keys fail immediately with no trust option. `KRUST_KNOWN_HOSTS` overrides `~/.ssh/known_hosts`, and window tests isolate `known_hosts` per temp folder through `AppState::with_known_hosts`.
+- Secrets and lifetime: SSH passwords and key passphrases live in `{id}:ssh_secret` in the `SecretStore`, never in `connections.json` or `SshDraft`. Saving a connection with SSH turned off or set to `SshAuth::Agent` automatically clears `{id}:ssh_secret`, and deleting a connection removes both `{id}:password` and `{id}:ssh_secret`. Switching between Password and Key file in the edit dialog clears the saved secret unless replaced, instead of reusing a password as a key passphrase. `Connected` holds `Option<Arc<Tunnel>>`; dropping `Connected` (on disconnect or after Test) signals the accept loop to close the loopback listener, abort active forwarding tasks, and disconnect SSH.
+- TLS over SSH: `PgDriver::connect_via` wraps `WebPkiServerVerifier` in `TargetHostVerifier` when `TlsMode::VerifyFull` runs over a tunnel so the server certificate is verified against `config.host` instead of `127.0.0.1`. `MariaDbDriver::connect_via` dials the local tunnel port directly; `mysql_async` 0.37 has no separate TLS server-name override, so MariaDB `VerifyFull` over SSH still checks `127.0.0.1`.
+- Verification: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and the full workspace test suite (`cargo test --workspace -j 2` both non-live and with `KRUST_LIVE=1`: 158 tests, 0 failures) pass. Unit tests cover `known_hosts` (unknown, trusted, changed, revoked, hashed, CRLF, trust append), encrypted key passphrase detection, SSH secret keychain lifecycle, `SshDraft` validation, bundled icon presence (`shield-alert`), and an in-process `russh::server` test covering unknown host key -> trust -> password auth -> TCP forwarding -> drop teardown -> encrypted key-file auth -> changed host key rejection. Live tests (`core/tests/ssh_tunnel.rs` and `app/tests/ssh_tunnels.rs`) prove DoD step 8 against `bastion` -> `pg_private` (browsing `type_matrix` in the real GPUI window) plus `bastion` -> `mariadb` and changed-key rejection in the shell.
+- Open items:
+  - SSH agent auth (`SshAuth::Agent`) is implemented for Windows (`SSH_AUTH_SOCK`, `\\.\pipe\openssh-ssh-agent`, Pageant) and Unix (`SSH_AUTH_SOCK`) but has not run against a live agent.
+  - MariaDB `TlsMode::VerifyFull` over an SSH tunnel verifies against `127.0.0.1` instead of the remote host name.
+  - CI now starts `bastion` and `pg_private` on Linux, but that workflow run has not executed yet.
+  - The release binary was not launched separately for screenshots on `P3b`.
 
 ### P3c: splits, pop-out windows and activity tray
 
