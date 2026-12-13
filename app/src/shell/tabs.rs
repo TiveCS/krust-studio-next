@@ -111,7 +111,9 @@ pub fn tab_body(
 ) -> TabBody {
     match target {
         TabTarget::Table { connection, table } => {
-            let Session::Sql(driver) = connected.session;
+            let Session::Sql(driver) = connected.session else {
+                unreachable!("table tab requires a SQL session");
+            };
             let owner = Owner {
                 connections,
                 id: connection.clone(),

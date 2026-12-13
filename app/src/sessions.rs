@@ -56,7 +56,11 @@ impl Sessions {
                 session: Session::Sql(driver),
                 ..
             }) => Some(driver.clone()),
-            SessionState::Connecting { .. }
+            SessionState::Open(Connected {
+                session: Session::Redis(_),
+                ..
+            })
+            | SessionState::Connecting { .. }
             | SessionState::TrustHostKey(_)
             | SessionState::Failed(_) => None,
         }
