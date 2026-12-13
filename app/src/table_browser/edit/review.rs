@@ -532,6 +532,7 @@ impl Review {
         let rows = if deletes == 1 { "row" } else { "rows" };
         v_flex()
             .id("review-confirm")
+            .test_support()
             .gap_1()
             .p_3()
             .rounded(px(6.))
