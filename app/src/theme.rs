@@ -81,3 +81,19 @@ pub fn lucide(name: &str) -> Icon {
 pub fn connection_color(color: ColorPreset) -> Hsla {
     rgb(color.rgb()).into()
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AssetSource as _, assets::AllAssets};
+
+    #[test]
+    fn bundled_icons_used_by_ssh_prompts_exist() {
+        for name in ["lock", "shield", "shield-alert", "circle-alert"] {
+            let path = format!("icons/{name}.svg");
+            assert!(
+                AllAssets.load(&path).unwrap().is_some(),
+                "missing bundled icon {path}"
+            );
+        }
+    }
+}

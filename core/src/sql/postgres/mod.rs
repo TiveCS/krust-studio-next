@@ -3,7 +3,7 @@
 mod text;
 mod tls;
 
-use std::{pin::pin, time::Duration};
+use std::{net::SocketAddr, pin::pin, time::Duration};
 
 use async_trait::async_trait;
 use futures_util::TryStreamExt as _;
@@ -35,16 +35,30 @@ pub struct PgDriver {
 }
 
 impl PgDriver {
-    /// Connects to `config.host` on `config.port`. For an SSH tunnel, open the
-    /// tunnel first and pass a config that points at its local end.
+    /// Connects to `config.host` on `config.port`.
     ///
     /// Run this on the core tokio runtime ([`crate::spawn`]): the connection's
     /// I/O task stays on the runtime that connects.
     pub async fn connect(config: &SqlConfig, password: Option<&Secret>) -> Result<Self> {
+        Self::connect_via(config, password, None).await
+    }
+
+    /// Connects to Postgres, dialing `tunnel_addr` when an SSH tunnel is in use
+    /// while still verifying `TlsMode::VerifyFull` certificates against
+    /// `config.host`.
+    pub(crate) async fn connect_via(
+        config: &SqlConfig,
+        password: Option<&Secret>,
+        tunnel_addr: Option<SocketAddr>,
+    ) -> Result<Self> {
         let mut options = tokio_postgres::Config::new();
+        let (dial_host, dial_port) = match tunnel_addr {
+            Some(addr) => (addr.ip().to_string(), addr.port()),
+            None => (config.host.clone(), config.port),
+        };
         options
-            .host(&config.host)
-            .port(config.port)
+            .host(&dial_host)
+            .port(dial_port)
             .user(&config.user)
             .application_name("krust")
             .ssl_mode(tls::ssl_mode(config.tls))
@@ -55,7 +69,8 @@ impl PgDriver {
         if let Some(password) = password {
             options.password(password.expose());
         }
-        let tls = tls::connector(config)?;
+        let tls_host_override = tunnel_addr.is_some().then_some(config.host.as_str());
+        let tls = tls::connector(config, tls_host_override)?;
         let (client, connection) = options.connect(tls.clone()).await.map_err(sql_error)?;
         tokio::spawn(connection);
         Ok(Self {

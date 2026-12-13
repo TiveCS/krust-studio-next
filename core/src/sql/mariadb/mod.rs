@@ -8,7 +8,7 @@
 
 mod text;
 
-use std::{io, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 
 use async_trait::async_trait;
 use mysql_async::{
@@ -44,14 +44,27 @@ pub struct MariaDbDriver {
 }
 
 impl MariaDbDriver {
-    /// Connects to `config.host` on `config.port`. For an SSH tunnel, open the
-    /// tunnel first and pass a config that points at its local end.
+    /// Connects to `config.host` on `config.port`.
     ///
     /// Run this on the core tokio runtime ([`crate::spawn`]).
     pub async fn connect(config: &SqlConfig, password: Option<&Secret>) -> Result<Self> {
+        Self::connect_via(config, password, None).await
+    }
+
+    /// Connects to MariaDB or MySQL, dialing `tunnel_addr` when an SSH tunnel
+    /// is in use.
+    pub(crate) async fn connect_via(
+        config: &SqlConfig,
+        password: Option<&Secret>,
+        tunnel_addr: Option<SocketAddr>,
+    ) -> Result<Self> {
+        let (dial_host, dial_port) = match tunnel_addr {
+            Some(addr) => (addr.ip().to_string(), addr.port()),
+            None => (config.host.clone(), config.port),
+        };
         let plain = OptsBuilder::default()
-            .ip_or_hostname(config.host.clone())
-            .tcp_port(config.port)
+            .ip_or_hostname(dial_host)
+            .tcp_port(dial_port)
             .user(Some(config.user.clone()))
             .pass(password.map(|password| password.expose().to_owned()))
             .db_name(config.database.clone())

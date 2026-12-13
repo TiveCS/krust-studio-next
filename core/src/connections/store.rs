@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::secrets::{Keychain, SecretError, SecretStore};
-use crate::model::{Connection, ConnectionId, Secret};
+use crate::model::{Connection, ConnectionId, Secret, SshAuth, SshTunnel};
 
 /// The file in the config folder that holds every saved connection.
 pub const FILE_NAME: &str = "connections.json";
@@ -32,14 +32,14 @@ pub fn config_dir() -> Option<PathBuf> {
 }
 
 /// Saved connections: every field but the secrets goes to `connections.json`,
-/// and each password goes to a [`SecretStore`].
+/// and each secret (password and optional SSH secret) goes to a [`SecretStore`].
 pub struct ConnectionStore {
     file: PathBuf,
     secrets: Arc<dyn SecretStore>,
     connections: Vec<Connection>,
 }
 
-/// What a save does with the connection's saved password.
+/// What a save does with a connection's saved secret (password or SSH secret).
 #[derive(Clone, Debug)]
 pub enum PasswordChange {
     Keep,
@@ -167,19 +167,42 @@ impl ConnectionStore {
         Ok(self.secrets.get(&password_account(id))?)
     }
 
+    /// The saved SSH password or key passphrase of a connection, from the
+    /// secret store.
+    pub fn ssh_secret(&self, id: &ConnectionId) -> Result<Option<Secret>, StoreError> {
+        Ok(self.secrets.get(&ssh_secret_account(id))?)
+    }
+
     /// Adds `connection`, or replaces the saved connection with the same id
     /// in its place.
+    ///
+    /// When SSH is disabled or uses the SSH agent, any saved SSH secret for
+    /// this connection is automatically removed so stale credentials never
+    /// linger in the secret store.
     pub fn save(
         &mut self,
         connection: Connection,
         password: PasswordChange,
+        ssh_secret: PasswordChange,
     ) -> Result<(), StoreError> {
-        let account = password_account(&connection.id);
-        match &password {
-            PasswordChange::Keep => {}
-            PasswordChange::Set(secret) => self.secrets.set(&account, secret)?,
-            PasswordChange::Clear => self.secrets.delete(&account)?,
-        }
+        let effective_ssh_secret = match connection.config.ssh() {
+            None
+            | Some(SshTunnel {
+                auth: SshAuth::Agent,
+                ..
+            }) => &PasswordChange::Clear,
+            Some(_) => &ssh_secret,
+        };
+        apply_secret(
+            self.secrets.as_ref(),
+            &password_account(&connection.id),
+            &password,
+        )?;
+        apply_secret(
+            self.secrets.as_ref(),
+            &ssh_secret_account(&connection.id),
+            effective_ssh_secret,
+        )?;
         let mut connections = self.connections.clone();
         match connections
             .iter_mut()
@@ -191,8 +214,8 @@ impl ConnectionStore {
         self.write(connections)
     }
 
-    /// Removes the connection from the file, then its password from the
-    /// secret store.
+    /// Removes the connection from the file, then its secrets from the secret
+    /// store.
     pub fn delete(&mut self, id: &ConnectionId) -> Result<(), StoreError> {
         if self.get(id).is_none() {
             return Err(StoreError::UnknownConnection(id.clone()));
@@ -204,7 +227,11 @@ impl ConnectionStore {
             .cloned()
             .collect();
         self.write(connections)?;
-        Ok(self.secrets.delete(&password_account(id))?)
+        let password = self.secrets.delete(&password_account(id));
+        let ssh_secret = self.secrets.delete(&ssh_secret_account(id));
+        password?;
+        ssh_secret?;
+        Ok(())
     }
 
     fn write(&mut self, connections: Vec<Connection>) -> Result<(), StoreError> {
@@ -224,6 +251,22 @@ impl ConnectionStore {
 
 fn password_account(id: &ConnectionId) -> String {
     format!("{}:password", id.as_str())
+}
+
+fn ssh_secret_account(id: &ConnectionId) -> String {
+    format!("{}:ssh_secret", id.as_str())
+}
+
+fn apply_secret(
+    secrets: &dyn SecretStore,
+    account: &str,
+    change: &PasswordChange,
+) -> Result<(), SecretError> {
+    match change {
+        PasswordChange::Keep => Ok(()),
+        PasswordChange::Set(secret) => secrets.set(account, secret),
+        PasswordChange::Clear => secrets.delete(account),
+    }
 }
 
 fn parse(text: &str) -> Result<Vec<Connection>, String> {
@@ -306,6 +349,7 @@ mod tests {
             .save(
                 connection.clone(),
                 PasswordChange::Set(Secret::new("krust-dev")),
+                PasswordChange::Keep,
             )
             .unwrap();
 
@@ -329,13 +373,22 @@ mod tests {
             .save(
                 postgres("a", "first"),
                 PasswordChange::Set(Secret::new("one")),
+                PasswordChange::Keep,
             )
             .unwrap();
         store
-            .save(postgres("b", "second"), PasswordChange::Clear)
+            .save(
+                postgres("b", "second"),
+                PasswordChange::Clear,
+                PasswordChange::Keep,
+            )
             .unwrap();
         store
-            .save(postgres("a", "renamed"), PasswordChange::Keep)
+            .save(
+                postgres("a", "renamed"),
+                PasswordChange::Keep,
+                PasswordChange::Keep,
+            )
             .unwrap();
 
         let names: Vec<_> = store.list().iter().map(|c| c.name.as_str()).collect();
@@ -343,7 +396,11 @@ mod tests {
         let id = ConnectionId::new("a");
         assert_eq!(store.password(&id).unwrap().unwrap().expose(), "one");
         store
-            .save(postgres("a", "renamed"), PasswordChange::Clear)
+            .save(
+                postgres("a", "renamed"),
+                PasswordChange::Clear,
+                PasswordChange::Keep,
+            )
             .unwrap();
         assert_eq!(store.password(&id).unwrap(), None);
     }
@@ -354,15 +411,150 @@ mod tests {
         let secrets = Arc::new(MemorySecrets::default());
         let mut store = store(dir.path(), &secrets);
         let id = ConnectionId::new("a");
+        let mut connection = postgres("a", "dev");
+        if let ConnectionConfig::Postgres(sql) = &mut connection.config {
+            sql.ssh = Some(SshTunnel {
+                host: "bastion.example.com".into(),
+                port: 22,
+                user: "ops".into(),
+                auth: SshAuth::Password,
+            });
+        }
         store
-            .save(postgres("a", "dev"), PasswordChange::Set(Secret::new("pw")))
+            .save(
+                connection,
+                PasswordChange::Set(Secret::new("pw")),
+                PasswordChange::Set(Secret::new("ssh-pw")),
+            )
             .unwrap();
+        assert_eq!(secrets.get("a:password").unwrap().unwrap().expose(), "pw");
+        assert_eq!(
+            secrets.get("a:ssh_secret").unwrap().unwrap().expose(),
+            "ssh-pw"
+        );
         store.delete(&id).unwrap();
 
         assert!(store.list().is_empty());
         assert_eq!(secrets.get("a:password").unwrap(), None);
+        assert_eq!(secrets.get("a:ssh_secret").unwrap(), None);
         assert!(self::store(dir.path(), &secrets).list().is_empty());
         assert_eq!(store.delete(&id), Err(StoreError::UnknownConnection(id)));
+    }
+
+    #[test]
+    fn ssh_secret_stays_out_of_file_and_clears_when_ssh_disabled_or_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MemorySecrets::default());
+        let mut store = store(dir.path(), &secrets);
+        let id = ConnectionId::new("ssh-conn");
+
+        let with_auth = |auth: Option<SshAuth>| {
+            let mut connection = postgres(id.as_str(), "private-db");
+            if let ConnectionConfig::Postgres(sql) = &mut connection.config {
+                sql.ssh = auth.map(|auth| SshTunnel {
+                    host: "bastion.example.com".into(),
+                    port: 2222,
+                    user: "ops".into(),
+                    auth,
+                });
+            }
+            connection
+        };
+
+        store
+            .save(
+                with_auth(Some(SshAuth::Password)),
+                PasswordChange::Set(Secret::new("db-secret")),
+                PasswordChange::Set(Secret::new("ssh-pass-secret")),
+            )
+            .unwrap();
+        assert_eq!(
+            store.ssh_secret(&id).unwrap().unwrap().expose(),
+            "ssh-pass-secret"
+        );
+        assert_eq!(
+            secrets
+                .get("ssh-conn:ssh_secret")
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "ssh-pass-secret"
+        );
+        let text = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert!(
+            !text.contains("ssh-pass-secret"),
+            "the SSH secret reached the file: {text}"
+        );
+
+        store
+            .save(
+                with_auth(Some(SshAuth::Password)),
+                PasswordChange::Keep,
+                PasswordChange::Keep,
+            )
+            .unwrap();
+        assert_eq!(
+            store.ssh_secret(&id).unwrap().unwrap().expose(),
+            "ssh-pass-secret"
+        );
+        store
+            .save(
+                with_auth(Some(SshAuth::Password)),
+                PasswordChange::Keep,
+                PasswordChange::Clear,
+            )
+            .unwrap();
+        assert_eq!(store.ssh_secret(&id).unwrap(), None);
+
+        store
+            .save(
+                with_auth(Some(SshAuth::KeyFile {
+                    path: PathBuf::from("~/.ssh/id_ed25519"),
+                })),
+                PasswordChange::Keep,
+                PasswordChange::Set(Secret::new("key-passphrase")),
+            )
+            .unwrap();
+        assert_eq!(
+            store.ssh_secret(&id).unwrap().unwrap().expose(),
+            "key-passphrase"
+        );
+        store
+            .save(
+                with_auth(Some(SshAuth::Agent)),
+                PasswordChange::Keep,
+                PasswordChange::Keep,
+            )
+            .unwrap();
+        assert_eq!(store.ssh_secret(&id).unwrap(), None);
+        assert_eq!(secrets.get("ssh-conn:ssh_secret").unwrap(), None);
+
+        store
+            .save(
+                with_auth(Some(SshAuth::Password)),
+                PasswordChange::Keep,
+                PasswordChange::Set(Secret::new("ssh-again")),
+            )
+            .unwrap();
+        assert_eq!(
+            store.ssh_secret(&id).unwrap().unwrap().expose(),
+            "ssh-again"
+        );
+        store
+            .save(with_auth(None), PasswordChange::Keep, PasswordChange::Keep)
+            .unwrap();
+        assert_eq!(store.ssh_secret(&id).unwrap(), None);
+        assert_eq!(secrets.get("ssh-conn:ssh_secret").unwrap(), None);
+
+        store
+            .save(
+                with_auth(None),
+                PasswordChange::Keep,
+                PasswordChange::Set(Secret::new("should-not-store")),
+            )
+            .unwrap();
+        assert_eq!(store.ssh_secret(&id).unwrap(), None);
+        assert_eq!(secrets.get("ssh-conn:ssh_secret").unwrap(), None);
     }
 
     #[test]
@@ -372,7 +564,11 @@ mod tests {
         let secrets = Arc::new(MemorySecrets::default());
         let mut store = store(dir.path(), &secrets);
         store
-            .save(postgres("a", "dev"), PasswordChange::Keep)
+            .save(
+                postgres("a", "dev"),
+                PasswordChange::Keep,
+                PasswordChange::Keep,
+            )
             .unwrap();
         assert_eq!(self::store(dir.path(), &secrets).list().len(), 1);
     }
@@ -451,7 +647,11 @@ mod tests {
         for name in ["a", "b", "c"] {
             let id = store.new_id();
             store
-                .save(postgres(id.as_str(), name), PasswordChange::Keep)
+                .save(
+                    postgres(id.as_str(), name),
+                    PasswordChange::Keep,
+                    PasswordChange::Keep,
+                )
                 .unwrap();
         }
         let ids: HashSet<_> = store.list().iter().map(|c| c.id.clone()).collect();

@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use krust_core::model::{ConnectionConfig, RedisConfig, S3Config, SqlConfig, StoreKind, TlsMode};
 
+use super::ssh_form::SshDraft;
+
 /// One text field of the dialog. Which fields show, and in which rows,
 /// depends on the store kind ([`rows`]). The CA file shows in the TLS card
 /// when the mode is Verify.
@@ -128,6 +130,7 @@ pub struct Draft {
     pub ca_file: String,
     pub redis_tls: bool,
     pub path_style: bool,
+    pub ssh: SshDraft,
 }
 
 impl Draft {
@@ -150,10 +153,9 @@ impl Draft {
     }
 
     /// The config for `kind`, or the first problem, written for the dialog
-    /// footer. The dialog cannot set up SSH tunnels yet (`P3b`), so the
-    /// config has none.
+    /// footer.
     pub fn config(&self, kind: StoreKind) -> Result<ConnectionConfig, String> {
-        let ssh = None;
+        let ssh = self.ssh.tunnel()?;
         Ok(match kind {
             StoreKind::Postgres | StoreKind::MariaDb => {
                 let sql = SqlConfig {
@@ -235,6 +237,7 @@ impl Draft {
                 draft.path_style = s3.path_style;
             }
         }
+        draft.ssh = SshDraft::from_tunnel(config.ssh());
         draft
     }
 
@@ -410,5 +413,40 @@ mod tests {
         let mut draft = Draft::default();
         draft.set(Field::Password, "secret".into());
         assert!(!format!("{draft:?}").contains("secret"));
+    }
+
+    #[test]
+    fn ssh_tunnel_round_trips_through_draft() {
+        use krust_core::model::{SshAuth, SshTunnel};
+
+        use super::super::ssh_form::SshAuthKind;
+
+        let draft = Draft {
+            ssh: SshDraft {
+                enabled: true,
+                host: "bastion.example.com".into(),
+                port: "12222".into(),
+                user: "ops".into(),
+                auth: SshAuthKind::KeyFile,
+                key_path: "~/.ssh/id_ed25519".into(),
+            },
+            ..postgres_draft()
+        };
+        let config = draft.config(StoreKind::Postgres).unwrap();
+        assert_eq!(
+            config.ssh(),
+            Some(&SshTunnel {
+                host: "bastion.example.com".into(),
+                port: 12222,
+                user: "ops".into(),
+                auth: SshAuth::KeyFile {
+                    path: PathBuf::from("~/.ssh/id_ed25519"),
+                },
+            })
+        );
+        assert_eq!(
+            Draft::from_config(&config).config(StoreKind::Postgres),
+            Ok(config)
+        );
     }
 }

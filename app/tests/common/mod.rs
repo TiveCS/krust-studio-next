@@ -22,6 +22,7 @@ use krust_core::{
         Cell, ColorPreset, Connection, ConnectionConfig, ConnectionId, Secret, SqlConfig, TlsMode,
     },
     sql::{Outcome, SqlDriver, SqlError, TableRef, mariadb::MariaDbDriver, postgres::PgDriver},
+    ssh::KnownHosts,
 };
 
 /// A SQL store in `dev/compose.yaml`.
@@ -73,6 +74,7 @@ pub struct Fixture {
     pub shell: Entity<app::shell::Shell>,
     pub state: app::AppState,
     pub secrets: Arc<MemorySecrets>,
+    pub known_hosts: KnownHosts,
 }
 
 /// Opens the main window on the store in `dir`.
@@ -86,7 +88,8 @@ pub fn open(cx: &mut TestAppContext, dir: &Path) -> Fixture {
     });
     let secrets = Arc::new(MemorySecrets::default());
     let store = ConnectionStore::open(dir, secrets.clone());
-    let state = cx.update(|cx| app::AppState::new(store, cx));
+    let known_hosts = KnownHosts::new(dir.join("known_hosts"));
+    let state = cx.update(|cx| app::AppState::with_known_hosts(store, known_hosts.clone(), cx));
     let opening = cx.update({
         let state = state.clone();
         |cx| app::open_main_window(state, cx)
@@ -98,6 +101,7 @@ pub fn open(cx: &mut TestAppContext, dir: &Path) -> Fixture {
         shell,
         state,
         secrets,
+        known_hosts,
     }
 }
 
@@ -206,6 +210,7 @@ pub fn open_table_in(
                     config: store.config(),
                 },
                 PasswordChange::Set(Secret::new("krust-dev")),
+                PasswordChange::Keep,
                 cx,
             )
         })

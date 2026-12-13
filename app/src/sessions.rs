@@ -5,20 +5,23 @@ use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::{Context, EventEmitter};
 use krust_core::{
-    connections::{Connected, Session},
+    connections::{ConnectError, Connected, Session},
     model::{Connection, ConnectionId, Secret},
     sql::SqlDriver,
+    ssh::{HostKey, KnownHosts, SshError},
 };
 
 pub enum SessionState {
     Connecting { attempt: u64 },
     Open(Connected),
+    TrustHostKey(HostKey),
     Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEvent {
     Opened(ConnectionId),
+    UnknownHostKey(ConnectionId, HostKey),
     Closed(ConnectionId),
 }
 
@@ -42,16 +45,20 @@ impl Sessions {
                 session: Session::Sql(driver),
                 ..
             }) => Some(driver.clone()),
-            SessionState::Connecting { .. } | SessionState::Failed(_) => None,
+            SessionState::Connecting { .. }
+            | SessionState::TrustHostKey(_)
+            | SessionState::Failed(_) => None,
         }
     }
 
     /// Opens a session for `connection`. Does nothing while one is open or
-    /// connecting; after a failure it tries again.
+    /// connecting; after a failure or an untrusted host key it tries again.
     pub fn connect(
         &mut self,
         connection: &Connection,
         password: Option<Secret>,
+        ssh_secret: Option<Secret>,
+        known_hosts: Option<KnownHosts>,
         cx: &mut Context<Self>,
     ) {
         if matches!(
@@ -69,7 +76,13 @@ impl Sessions {
 
         let config = connection.config.clone();
         let opening = krust_core::spawn(async move {
-            krust_core::connections::connect(&config, password.as_ref()).await
+            krust_core::connections::connect(
+                &config,
+                password.as_ref(),
+                ssh_secret.as_ref(),
+                known_hosts.as_ref(),
+            )
+            .await
         });
         cx.spawn(async move |this, cx| {
             let result = opening.await;
@@ -81,17 +94,24 @@ impl Sessions {
                 ) {
                     return;
                 }
-                let state = match result {
-                    Ok(Ok(connected)) => SessionState::Open(connected),
-                    Ok(Err(error)) => SessionState::Failed(error.to_string()),
-                    Err(error) => {
-                        SessionState::Failed(format!("the connect task stopped: {error}"))
-                    }
+                let (state, event) = match result {
+                    Ok(Ok(connected)) => (
+                        SessionState::Open(connected),
+                        Some(SessionEvent::Opened(id.clone())),
+                    ),
+                    Ok(Err(ConnectError::Ssh(SshError::UnknownHostKey(key)))) => (
+                        SessionState::TrustHostKey(key.clone()),
+                        Some(SessionEvent::UnknownHostKey(id.clone(), key)),
+                    ),
+                    Ok(Err(error)) => (SessionState::Failed(error.to_string()), None),
+                    Err(error) => (
+                        SessionState::Failed(format!("the connect task stopped: {error}")),
+                        None,
+                    ),
                 };
-                let opened = matches!(state, SessionState::Open(_));
-                this.states.insert(id.clone(), state);
-                if opened {
-                    cx.emit(SessionEvent::Opened(id));
+                this.states.insert(id, state);
+                if let Some(event) = event {
+                    cx.emit(event);
                 }
                 cx.notify();
             })
