@@ -1,5 +1,3 @@
-//! Redis driver, `:`-delimited key tree, and command console helpers.
-
 pub mod command;
 mod driver;
 pub mod tree;
@@ -7,7 +5,7 @@ pub mod tree;
 use std::fmt;
 
 pub use command::{format_value, tokenize};
-pub use driver::RedisDriver;
+pub use driver::{RedisDb, RedisDriver};
 pub use tree::{KeyTree, KeyTreeRow};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

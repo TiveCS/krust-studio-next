@@ -1,7 +1,3 @@
-//! Redis browser views: `:`-delimited key tree sidebar, type-specific key
-//! viewer/editor with TTL and Production delete guard, new-key dialog, and
-//! command console.
-
 pub mod console;
 pub mod key_view;
 pub mod new_key;
@@ -11,10 +7,7 @@ use gpui_kit::component::button::ButtonCustomVariant;
 use gpui_kit::*;
 use krust_core::{model::ColorPreset, redis::KeyType};
 
-use crate::{
-    table_browser::Owner,
-    theme::{Palette, connection_color},
-};
+use crate::theme::{Palette, connection_color};
 
 pub use self::{
     console::{ConsoleEvent, RedisConsole},
@@ -23,8 +16,6 @@ pub use self::{
     tree::{RedisKeyTree, RedisTreeEvent},
 };
 
-/// Muted grey at rest, red on hover/focus: see "Destructive actions" in the UI
-/// spec.
 pub(crate) fn quiet_danger_variant(palette: &Palette, cx: &App) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
         .color(transparent_black())
@@ -32,13 +23,6 @@ pub(crate) fn quiet_danger_variant(palette: &Palette, cx: &App) -> ButtonCustomV
         .hover(palette.hover)
         .hover_foreground(palette.danger)
         .active(palette.elevated)
-}
-
-pub(crate) fn owner_info(owner: &Owner, cx: &App) -> (SharedString, bool) {
-    match owner.connections.read(cx).get(&owner.id) {
-        Some(connection) => (connection.name.clone().into(), connection.production),
-        None => (owner.id.as_str().to_owned().into(), true),
-    }
 }
 
 pub(crate) fn key_type_color(kind: &KeyType, palette: &Palette) -> Hsla {

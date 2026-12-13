@@ -1,5 +1,3 @@
-//! Pure tokenization and RESP value formatting for the Redis command console.
-
 use std::fmt::Write as _;
 
 use super::RedisError;
@@ -143,7 +141,6 @@ fn format_bulk_bytes(bytes: &[u8]) -> String {
             .chars()
             .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'));
         if !has_control {
-            // Multi-line server replies such as INFO read cleanly without outer quotes.
             if text.contains('\n') {
                 return text.replace("\r\n", "\n").trim_end_matches('\n').to_owned();
             }

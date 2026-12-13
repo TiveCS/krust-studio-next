@@ -61,7 +61,7 @@ pub struct Owner {
 }
 
 impl Owner {
-    fn name_and_production(&self, cx: &App) -> (SharedString, bool) {
+    pub(crate) fn name_and_production(&self, cx: &App) -> (SharedString, bool) {
         match self.connections.read(cx).get(&self.id) {
             Some(connection) => (connection.name.clone().into(), connection.production),
             // A deleted connection closes its tabs; guard the edge anyway.

@@ -1,5 +1,3 @@
-//! Modal dialog to create a new Redis key of any of the 6 core types.
-
 use std::sync::Arc;
 
 use gpui_kit::component::{
@@ -193,18 +191,19 @@ impl NewKeyDialog {
         let database = driver.current_db();
         let key_out = key.clone();
         let writing = krust_core::spawn(async move {
+            let db = driver.on_db(database);
             match kind {
-                NewKeyKind::String => driver.set_string(&key, &value, false).await?,
-                NewKeyKind::Hash => driver.hash_set(&key, &field, &value).await?,
-                NewKeyKind::List => driver.list_push(&key, &value, false).await?,
-                NewKeyKind::Set => driver.set_add(&key, &value).await?,
-                NewKeyKind::ZSet => driver.zset_add(&key, &value, score).await?,
+                NewKeyKind::String => db.set_string(&key, &value, false).await?,
+                NewKeyKind::Hash => db.hash_set(&key, &field, &value).await?,
+                NewKeyKind::List => db.list_push(&key, &value, false).await?,
+                NewKeyKind::Set => db.set_add(&key, &value).await?,
+                NewKeyKind::ZSet => db.zset_add(&key, &value, score).await?,
                 NewKeyKind::Stream => {
-                    driver.stream_add(&key, "*", &[(field, value)]).await?;
+                    db.stream_add(&key, "*", &[(field, value)]).await?;
                 }
             }
             if let Some(secs) = ttl {
-                driver.set_ttl(&key, Some(secs)).await?;
+                db.set_ttl(&key, Some(secs)).await?;
             }
             Ok::<(), krust_core::redis::RedisError>(())
         });

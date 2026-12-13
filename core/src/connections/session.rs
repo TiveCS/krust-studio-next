@@ -7,7 +7,6 @@ use crate::{
     ssh::{KNOWN_HOSTS_ENV, KnownHosts, SshError, Tunnel},
 };
 
-/// An open connection to one store. S3 adds its own variant later.
 #[derive(Clone)]
 pub enum Session {
     Sql(Arc<dyn SqlDriver>),

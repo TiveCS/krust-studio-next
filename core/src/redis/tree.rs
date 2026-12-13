@@ -1,5 +1,3 @@
-//! Pure `:`-delimited key tree for browsing loaded Redis keys.
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,11 +16,21 @@ pub enum KeyTreeRow {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LeafKey {
+    name: String,
+    full_key: String,
+}
+
+struct KeyPath<'a> {
+    folders: Vec<&'a str>,
+    leaf: &'a str,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Node {
     folders: BTreeMap<String, Node>,
-    /// `(display_name, full_key)` pairs kept unique and alphabetically sorted.
-    keys: BTreeSet<(String, String)>,
+    keys: BTreeSet<LeafKey>,
     count: usize,
 }
 
@@ -36,7 +44,10 @@ impl Node {
             }
             inserted
         } else {
-            let inserted = self.keys.insert((leaf.to_owned(), full_key.to_owned()));
+            let inserted = self.keys.insert(LeafKey {
+                name: leaf.to_owned(),
+                full_key: full_key.to_owned(),
+            });
             if inserted {
                 self.count += 1;
             }
@@ -69,10 +80,10 @@ impl Node {
                 child.flatten(&prefix, depth + 1, expanded, out);
             }
         }
-        for (name, full_key) in &self.keys {
+        for key in &self.keys {
             out.push(KeyTreeRow::Key {
-                full_key: full_key.clone(),
-                name: name.clone(),
+                full_key: key.full_key.clone(),
+                name: key.name.clone(),
                 depth,
             });
         }
@@ -86,11 +97,18 @@ pub struct KeyTree {
 }
 
 impl KeyTree {
+    /// Builds a tree by splitting each key on `:` into folder prefixes and a
+    /// leaf segment.
+    ///
+    /// Leading, trailing, and consecutive colons stay attached to their
+    /// adjacent non-colon text (and colon-only keys stay a single root leaf) so
+    /// folder names are never empty and distinct keys never collide. An empty
+    /// key `""` stays a single root leaf with an empty name.
     pub fn build(keys: &[String]) -> Self {
         let mut root = Node::default();
         for key in keys {
-            let (folders, leaf) = split_key_path(key);
-            root.insert(&folders, leaf, key);
+            let path = split_key_path(key);
+            root.insert(&path.folders, path.leaf, key);
         }
         Self { root }
     }
@@ -112,15 +130,13 @@ impl KeyTree {
     }
 }
 
-/// Splits a Redis key into folder segments and a leaf segment on `:`.
-///
-/// Leading, trailing, and consecutive colons stay attached to their adjacent
-/// non-colon text so the tree never creates invisible empty folder or leaf
-/// labels, while keeping every distinct key path lossless and collision-free.
-fn split_key_path(key: &str) -> (Vec<&str>, &str) {
+fn split_key_path(key: &str) -> KeyPath<'_> {
     let bytes = key.as_bytes();
     let Some(last_non_colon) = bytes.iter().rposition(|&b| b != b':') else {
-        return (Vec::new(), key);
+        return KeyPath {
+            folders: Vec::new(),
+            leaf: key,
+        };
     };
 
     let mut folders = Vec::new();
@@ -139,7 +155,10 @@ fn split_key_path(key: &str) -> (Vec<&str>, &str) {
         }
     }
 
-    (folders, &key[start..])
+    KeyPath {
+        folders,
+        leaf: &key[start..],
+    }
 }
 
 #[cfg(test)]

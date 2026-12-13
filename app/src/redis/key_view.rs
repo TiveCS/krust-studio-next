@@ -1,7 +1,3 @@
-//! Key viewer and editor tab for Redis: String, Hash, List, Set, Sorted set,
-//! and Stream editors, TTL editing, in-place delete, and Production Review &
-//! apply delete confirmation.
-
 use std::{future::Future, sync::Arc};
 
 use gpui_kit::component::{
@@ -19,7 +15,7 @@ use krust_core::redis::{
     KeyDetails, KeyType, RedisDriver, RedisError, RedisValue, StreamEntry, Ttl,
 };
 
-use super::{key_type_color, owner_info, quiet_danger_variant};
+use super::{key_type_color, quiet_danger_variant};
 use crate::{
     shell::{production_tag, tree::Load},
     table_browser::Owner,
@@ -88,10 +84,8 @@ impl ProdDeleteDialog {
         let driver = self.driver.clone();
         let database = self.database;
         let key = self.key.clone();
-        let deleting = krust_core::spawn(async move {
-            ensure_db(&driver, database)?;
-            driver.delete_key(&key).await
-        });
+        let deleting =
+            krust_core::spawn(async move { driver.on_db(database).delete_key(&key).await });
 
         cx.spawn_in(window, async move |this, cx| {
             let result = deleting.await;
@@ -409,10 +403,7 @@ impl RedisKeyView {
         let driver = self.driver.clone();
         let database = self.database;
         let key = self.key.clone();
-        let loading = krust_core::spawn(async move {
-            ensure_db(&driver, database)?;
-            driver.inspect(&key).await
-        });
+        let loading = krust_core::spawn(async move { driver.on_db(database).inspect(&key).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = match loading.await {
                 Ok(Ok(details)) => Ok(details),
@@ -456,12 +447,10 @@ impl RedisKeyView {
         cx.notify();
     }
 
-    /// Runs a Redis mutation on tokio, then reloads the key details and sets
-    /// `ok_status` on success.
     fn run_mutation<Fut>(
         &mut self,
         ok_status: impl Into<SharedString>,
-        op: impl FnOnce(Arc<RedisDriver>, String) -> Fut + Send + 'static,
+        op: impl FnOnce(Arc<RedisDriver>, u16, String) -> Fut + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) where
@@ -480,9 +469,8 @@ impl RedisKeyView {
         let key = self.key.clone();
         let ok_status: SharedString = ok_status.into();
         let running = krust_core::spawn(async move {
-            ensure_db(&driver, database)?;
-            op(driver.clone(), key.clone()).await?;
-            driver.inspect(&key).await
+            op(driver.clone(), database, key.clone()).await?;
+            driver.on_db(database).inspect(&key).await
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -512,7 +500,9 @@ impl RedisKeyView {
         let value = self.string_input.read(cx).value().to_string();
         self.run_mutation(
             "Saved value",
-            move |driver, key| async move { driver.set_string(&key, &value, true).await },
+            move |driver, db, key| async move {
+                driver.on_db(db).set_string(&key, &value, true).await
+            },
             window,
             cx,
         );
@@ -536,7 +526,7 @@ impl RedisKeyView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.run_mutation(
             format!("Expiry set to {secs} s"),
-            move |driver, key| async move { driver.set_ttl(&key, Some(secs)).await },
+            move |driver, db, key| async move { driver.on_db(db).set_ttl(&key, Some(secs)).await },
             window,
             cx,
         );
@@ -547,7 +537,7 @@ impl RedisKeyView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.run_mutation(
             "Removed expiry",
-            move |driver, key| async move { driver.set_ttl(&key, None).await },
+            move |driver, db, key| async move { driver.on_db(db).set_ttl(&key, None).await },
             window,
             cx,
         );
@@ -568,7 +558,9 @@ impl RedisKeyView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.run_mutation(
             "Saved field",
-            move |driver, key| async move { driver.hash_set(&key, &field, &value).await },
+            move |driver, db, key| async move {
+                driver.on_db(db).hash_set(&key, &field, &value).await
+            },
             window,
             cx,
         );
@@ -598,7 +590,9 @@ impl RedisKeyView {
         let value = input.read(cx).value().to_string();
         self.run_mutation(
             "Saved field",
-            move |driver, key| async move { driver.hash_set(&key, &field, &value).await },
+            move |driver, db, key| async move {
+                driver.on_db(db).hash_set(&key, &field, &value).await
+            },
             window,
             cx,
         );
@@ -607,7 +601,7 @@ impl RedisKeyView {
     fn remove_hash_field(&mut self, field: String, window: &mut Window, cx: &mut Context<Self>) {
         self.run_mutation(
             "Removed field",
-            move |driver, key| async move { driver.hash_del(&key, &field).await },
+            move |driver, db, key| async move { driver.on_db(db).hash_del(&key, &field).await },
             window,
             cx,
         );
@@ -619,7 +613,9 @@ impl RedisKeyView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.run_mutation(
             "Added item",
-            move |driver, key| async move { driver.list_push(&key, &value, head).await },
+            move |driver, db, key| async move {
+                driver.on_db(db).list_push(&key, &value, head).await
+            },
             window,
             cx,
         );
@@ -649,7 +645,9 @@ impl RedisKeyView {
         let value = input.read(cx).value().to_string();
         self.run_mutation(
             "Saved item",
-            move |driver, key| async move { driver.list_set(&key, index, &value).await },
+            move |driver, db, key| async move {
+                driver.on_db(db).list_set(&key, index, &value).await
+            },
             window,
             cx,
         );
@@ -658,7 +656,7 @@ impl RedisKeyView {
     fn remove_list_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.run_mutation(
             "Removed item",
-            move |driver, key| async move { driver.list_remove_at(&key, index).await },
+            move |driver, db, key| async move { driver.on_db(db).list_remove_at(&key, index).await },
             window,
             cx,
         );
@@ -676,7 +674,7 @@ impl RedisKeyView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.run_mutation(
             "Added member",
-            move |driver, key| async move { driver.set_add(&key, &member).await },
+            move |driver, db, key| async move { driver.on_db(db).set_add(&key, &member).await },
             window,
             cx,
         );
@@ -685,7 +683,7 @@ impl RedisKeyView {
     fn remove_set_member(&mut self, member: String, window: &mut Window, cx: &mut Context<Self>) {
         self.run_mutation(
             "Removed member",
-            move |driver, key| async move { driver.set_remove(&key, &member).await },
+            move |driver, db, key| async move { driver.on_db(db).set_remove(&key, &member).await },
             window,
             cx,
         );
@@ -717,7 +715,9 @@ impl RedisKeyView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.run_mutation(
             "Saved member",
-            move |driver, key| async move { driver.zset_add(&key, &member, score).await },
+            move |driver, db, key| async move {
+                driver.on_db(db).zset_add(&key, &member, score).await
+            },
             window,
             cx,
         );
@@ -759,7 +759,9 @@ impl RedisKeyView {
         }
         self.run_mutation(
             "Updated score",
-            move |driver, key| async move { driver.zset_add(&key, &member, score).await },
+            move |driver, db, key| async move {
+                driver.on_db(db).zset_add(&key, &member, score).await
+            },
             window,
             cx,
         );
@@ -768,7 +770,7 @@ impl RedisKeyView {
     fn remove_zset_member(&mut self, member: String, window: &mut Window, cx: &mut Context<Self>) {
         self.run_mutation(
             "Removed member",
-            move |driver, key| async move { driver.zset_remove(&key, &member).await },
+            move |driver, db, key| async move { driver.on_db(db).zset_remove(&key, &member).await },
             window,
             cx,
         );
@@ -789,8 +791,11 @@ impl RedisKeyView {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.run_mutation(
             "Added entry",
-            move |driver, key| async move {
-                driver.stream_add(&key, "*", &[(field, value)]).await?;
+            move |driver, db, key| async move {
+                driver
+                    .on_db(db)
+                    .stream_add(&key, "*", &[(field, value)])
+                    .await?;
                 Ok(())
             },
             window,
@@ -801,14 +806,14 @@ impl RedisKeyView {
     fn remove_stream_entry(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.run_mutation(
             "Removed entry",
-            move |driver, key| async move { driver.stream_del(&key, &id).await },
+            move |driver, db, key| async move { driver.on_db(db).stream_del(&key, &id).await },
             window,
             cx,
         );
     }
 
     fn request_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (connection, production) = owner_info(&self.owner, cx);
+        let (connection, production) = self.owner.name_and_production(cx);
         if production {
             self.confirm_delete = false;
             let dialog = ProdDeleteDialog::open(
@@ -846,10 +851,8 @@ impl RedisKeyView {
         let driver = self.driver.clone();
         let database = self.database;
         let key = self.key.clone();
-        let deleting = krust_core::spawn(async move {
-            ensure_db(&driver, database)?;
-            driver.delete_key(&key).await
-        });
+        let deleting =
+            krust_core::spawn(async move { driver.on_db(database).delete_key(&key).await });
 
         cx.spawn(async move |this, cx| {
             let result = deleting.await;
@@ -882,7 +885,7 @@ impl Render for RedisKeyView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let (_, production) = owner_info(&self.owner, cx);
+        let (_, production) = self.owner.name_and_production(cx);
         let quiet_danger = quiet_danger_variant(&palette, cx);
 
         let (kind_badge, len_text, ttl_opt) = match &self.details {
@@ -2000,16 +2003,6 @@ impl RedisKeyView {
             })
             .into_any_element()
     }
-}
-
-fn ensure_db(driver: &RedisDriver, database: u16) -> Result<(), RedisError> {
-    let current = driver.current_db();
-    if current != database {
-        return Err(RedisError::InvalidInput(format!(
-            "active database changed to DB {current} (this tab is for DB {database})"
-        )));
-    }
-    Ok(())
 }
 
 fn length_summary(kind: &KeyType, len: u64) -> String {

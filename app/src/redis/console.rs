@@ -1,5 +1,3 @@
-//! Redis command console tab: command input and formatted output transcript.
-
 use std::{sync::Arc, time::Instant};
 
 use gpui_kit::component::{
@@ -14,7 +12,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::redis::RedisDriver;
 
-use super::owner_info;
 use crate::{
     shell::production_tag,
     table_browser::Owner,
@@ -131,7 +128,7 @@ impl Render for RedisConsole {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let (connection_name, production) = owner_info(&self.owner, cx);
+        let (connection_name, production) = self.owner.name_and_production(cx);
         let db = self.driver.current_db();
         let transcript = self.transcript_text();
 

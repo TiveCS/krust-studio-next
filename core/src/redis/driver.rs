@@ -7,9 +7,9 @@ use std::{
 
 use redis::{
     AsyncConnectionConfig, ConnectionAddr, IntoConnectionInfo as _, RedisConnectionInfo,
-    aio::MultiplexedConnection,
+    RedisFuture, aio::MultiplexedConnection, io::AsyncDNSResolver,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use super::{
     CommandReply, KeyDetails, KeyType, RedisError, RedisValue, ScanPage, StreamEntry, Ttl, command,
@@ -25,6 +25,21 @@ const MAX_SCAN_STEPS: usize = 500;
 
 static SENTINEL_SEQ: AtomicU64 = AtomicU64::new(0);
 
+struct FixedAddrResolver(SocketAddr);
+
+impl AsyncDNSResolver for FixedAddrResolver {
+    fn resolve<'a, 'b: 'a>(
+        &'a self,
+        _host: &'b str,
+        _port: u16,
+    ) -> RedisFuture<'a, Box<dyn Iterator<Item = SocketAddr> + Send + 'a>> {
+        let addr = self.0;
+        Box::pin(async move {
+            Ok(Box::new(std::iter::once(addr)) as Box<dyn Iterator<Item = SocketAddr> + Send>)
+        })
+    }
+}
+
 struct RedisConn {
     conn: MultiplexedConnection,
     db: u16,
@@ -38,6 +53,12 @@ pub struct RedisDriver {
     current_db: AtomicU16,
 }
 
+#[derive(Clone, Copy)]
+pub struct RedisDb<'a> {
+    driver: &'a RedisDriver,
+    db: u16,
+}
+
 impl RedisDriver {
     /// Connects directly to `config.host` on `config.port`.
     ///
@@ -49,7 +70,6 @@ impl RedisDriver {
         Self::connect_via(config, password, None).await
     }
 
-    /// Connects to Redis, dialing `tunnel_addr` when an SSH tunnel is active.
     pub(crate) async fn connect_via(
         config: &RedisConfig,
         password: Option<&Secret>,
@@ -61,20 +81,16 @@ impl RedisDriver {
                 config.database
             ))
         })?;
-        let (dial_host, dial_port) = match tunnel_addr {
-            Some(addr) => (addr.ip().to_string(), addr.port()),
-            None => (config.host.clone(), config.port),
-        };
         let addr = if config.tls {
             ensure_rustls_provider();
             ConnectionAddr::TcpTls {
-                host: dial_host,
-                port: dial_port,
+                host: config.host.clone(),
+                port: config.port,
                 insecure: false,
                 tls_params: None,
             }
         } else {
-            ConnectionAddr::Tcp(dial_host, dial_port)
+            ConnectionAddr::Tcp(config.host.clone(), config.port)
         };
 
         let mut redis_settings = RedisConnectionInfo::default().set_db(i64::from(db));
@@ -98,9 +114,12 @@ impl RedisDriver {
             .map_err(map_error)?
             .set_redis_settings(redis_settings);
         let client = redis::Client::open(info).map_err(map_error)?;
-        let async_cfg = AsyncConnectionConfig::new()
+        let mut async_cfg = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(CONNECT_TIMEOUT))
             .set_response_timeout(Some(RESPONSE_TIMEOUT));
+        if let Some(tunnel_addr) = tunnel_addr {
+            async_cfg = async_cfg.set_dns_resolver(FixedAddrResolver(tunnel_addr));
+        }
         let conn = client
             .get_multiplexed_async_connection_with_config(&async_cfg)
             .await
@@ -110,6 +129,26 @@ impl RedisDriver {
             inner: Mutex::new(RedisConn { conn, db }),
             current_db: AtomicU16::new(db),
         })
+    }
+
+    pub fn on_db(&self, db: u16) -> RedisDb<'_> {
+        RedisDb { driver: self, db }
+    }
+
+    async fn lock_db(
+        &self,
+        expected: Option<u16>,
+    ) -> Result<MutexGuard<'_, RedisConn>, RedisError> {
+        let guard = self.inner.lock().await;
+        if let Some(db) = expected
+            && guard.db != db
+        {
+            return Err(RedisError::InvalidInput(format!(
+                "active database changed to DB {} (this tab is for DB {db})",
+                guard.db
+            )));
+        }
+        Ok(guard)
     }
 
     pub async fn server_version(&self) -> Result<String, RedisError> {
@@ -153,11 +192,7 @@ impl RedisDriver {
     }
 
     pub async fn dbsize(&self) -> Result<u64, RedisError> {
-        let mut guard = self.inner.lock().await;
-        redis::cmd("DBSIZE")
-            .query_async(&mut guard.conn)
-            .await
-            .map_err(map_error)
+        self.dbsize_in(None).await
     }
 
     /// Pages through keys using `SCAN <cursor> MATCH <pattern> COUNT <hint>`.
@@ -168,7 +203,99 @@ impl RedisDriver {
         cursor: u64,
         target_count: usize,
     ) -> Result<ScanPage, RedisError> {
+        self.scan_page_in(None, pattern, cursor, target_count).await
+    }
+
+    pub async fn inspect(&self, key: &str) -> Result<Option<KeyDetails>, RedisError> {
+        self.inspect_in(None, key).await
+    }
+
+    pub async fn set_string(
+        &self,
+        key: &str,
+        value: &str,
+        keep_ttl: bool,
+    ) -> Result<(), RedisError> {
+        self.set_string_in(None, key, value, keep_ttl).await
+    }
+
+    pub async fn hash_set(&self, key: &str, field: &str, value: &str) -> Result<(), RedisError> {
+        self.hash_set_in(None, key, field, value).await
+    }
+
+    pub async fn hash_del(&self, key: &str, field: &str) -> Result<(), RedisError> {
+        self.hash_del_in(None, key, field).await
+    }
+
+    pub async fn list_set(&self, key: &str, index: i64, value: &str) -> Result<(), RedisError> {
+        self.list_set_in(None, key, index, value).await
+    }
+
+    pub async fn list_push(&self, key: &str, value: &str, head: bool) -> Result<(), RedisError> {
+        self.list_push_in(None, key, value, head).await
+    }
+
+    /// Removes the list item at exact `index` atomically (`MULTI`: `LSET` to a
+    /// unique sentinel, `LREM 1` on the sentinel, `EXEC`), so duplicate values
+    /// never delete the wrong slot.
+    pub async fn list_remove_at(&self, key: &str, index: usize) -> Result<(), RedisError> {
+        self.list_remove_at_in(None, key, index).await
+    }
+
+    pub async fn set_add(&self, key: &str, member: &str) -> Result<(), RedisError> {
+        self.set_add_in(None, key, member).await
+    }
+
+    pub async fn set_remove(&self, key: &str, member: &str) -> Result<(), RedisError> {
+        self.set_remove_in(None, key, member).await
+    }
+
+    pub async fn zset_add(&self, key: &str, member: &str, score: f64) -> Result<(), RedisError> {
+        self.zset_add_in(None, key, member, score).await
+    }
+
+    pub async fn zset_remove(&self, key: &str, member: &str) -> Result<(), RedisError> {
+        self.zset_remove_in(None, key, member).await
+    }
+
+    pub async fn stream_add(
+        &self,
+        key: &str,
+        id: &str,
+        fields: &[(String, String)],
+    ) -> Result<String, RedisError> {
+        self.stream_add_in(None, key, id, fields).await
+    }
+
+    pub async fn stream_del(&self, key: &str, id: &str) -> Result<(), RedisError> {
+        self.stream_del_in(None, key, id).await
+    }
+
+    pub async fn set_ttl(&self, key: &str, seconds: Option<u64>) -> Result<(), RedisError> {
+        self.set_ttl_in(None, key, seconds).await
+    }
+
+    pub async fn delete_key(&self, key: &str) -> Result<u64, RedisError> {
+        self.delete_key_in(None, key).await
+    }
+
+    async fn dbsize_in(&self, expected: Option<u16>) -> Result<u64, RedisError> {
+        let mut guard = self.lock_db(expected).await?;
+        redis::cmd("DBSIZE")
+            .query_async(&mut guard.conn)
+            .await
+            .map_err(map_error)
+    }
+
+    async fn scan_page_in(
+        &self,
+        expected: Option<u16>,
+        pattern: &str,
+        cursor: u64,
+        target_count: usize,
+    ) -> Result<ScanPage, RedisError> {
         if target_count == 0 {
+            let _ = self.lock_db(expected).await?;
             return Ok(ScanPage {
                 keys: Vec::new(),
                 next_cursor: cursor,
@@ -181,7 +308,7 @@ impl RedisDriver {
         };
         let hint = target_count.clamp(100, 2000);
 
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.lock_db(expected).await?;
         let mut keys = Vec::with_capacity(target_count);
         let mut seen = HashSet::with_capacity(target_count);
         let mut cur = cursor;
@@ -216,8 +343,12 @@ impl RedisDriver {
         })
     }
 
-    pub async fn inspect(&self, key: &str) -> Result<Option<KeyDetails>, RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn inspect_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+    ) -> Result<Option<KeyDetails>, RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         let (raw_type, raw_ttl): (String, i64) = redis::pipe()
             .cmd("TYPE")
             .arg(key)
@@ -331,13 +462,14 @@ impl RedisDriver {
         }))
     }
 
-    pub async fn set_string(
+    async fn set_string_in(
         &self,
+        expected: Option<u16>,
         key: &str,
         value: &str,
         keep_ttl: bool,
     ) -> Result<(), RedisError> {
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.lock_db(expected).await?;
         let mut cmd = redis::cmd("SET");
         cmd.arg(key).arg(value);
         if keep_ttl {
@@ -348,8 +480,14 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    pub async fn hash_set(&self, key: &str, field: &str, value: &str) -> Result<(), RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn hash_set_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        field: &str,
+        value: &str,
+    ) -> Result<(), RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         redis::cmd("HSET")
             .arg(key)
             .arg(field)
@@ -359,8 +497,13 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    pub async fn hash_del(&self, key: &str, field: &str) -> Result<(), RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn hash_del_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        field: &str,
+    ) -> Result<(), RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         redis::cmd("HDEL")
             .arg(key)
             .arg(field)
@@ -369,8 +512,14 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    pub async fn list_set(&self, key: &str, index: i64, value: &str) -> Result<(), RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn list_set_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        index: i64,
+        value: &str,
+    ) -> Result<(), RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         redis::cmd("LSET")
             .arg(key)
             .arg(index)
@@ -380,8 +529,14 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    pub async fn list_push(&self, key: &str, value: &str, head: bool) -> Result<(), RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn list_push_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        value: &str,
+        head: bool,
+    ) -> Result<(), RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         let op = if head { "LPUSH" } else { "RPUSH" };
         redis::cmd(op)
             .arg(key)
@@ -391,10 +546,12 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    /// Removes the list item at exact `index` atomically (`MULTI`: `LSET` to a
-    /// unique sentinel, `LREM 1` on the sentinel, `EXEC`), so duplicate values
-    /// never delete the wrong slot.
-    pub async fn list_remove_at(&self, key: &str, index: usize) -> Result<(), RedisError> {
+    async fn list_remove_at_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        index: usize,
+    ) -> Result<(), RedisError> {
         let idx = i64::try_from(index)
             .map_err(|_| RedisError::InvalidInput(format!("list index {index} is out of range")))?;
         let nanos = SystemTime::now()
@@ -404,7 +561,7 @@ impl RedisDriver {
         let seq = SENTINEL_SEQ.fetch_add(1, Ordering::Relaxed);
         let sentinel = format!("__krust_lrem_{}_{}_{}__", std::process::id(), nanos, seq);
 
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.lock_db(expected).await?;
         redis::pipe()
             .atomic()
             .cmd("LSET")
@@ -420,8 +577,13 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    pub async fn set_add(&self, key: &str, member: &str) -> Result<(), RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn set_add_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        member: &str,
+    ) -> Result<(), RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         redis::cmd("SADD")
             .arg(key)
             .arg(member)
@@ -430,8 +592,13 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    pub async fn set_remove(&self, key: &str, member: &str) -> Result<(), RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn set_remove_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        member: &str,
+    ) -> Result<(), RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         redis::cmd("SREM")
             .arg(key)
             .arg(member)
@@ -440,11 +607,17 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    pub async fn zset_add(&self, key: &str, member: &str, score: f64) -> Result<(), RedisError> {
+    async fn zset_add_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        member: &str,
+        score: f64,
+    ) -> Result<(), RedisError> {
         if score.is_nan() {
             return Err(RedisError::InvalidInput("score cannot be NaN".into()));
         }
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.lock_db(expected).await?;
         redis::cmd("ZADD")
             .arg(key)
             .arg(score)
@@ -454,8 +627,13 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    pub async fn zset_remove(&self, key: &str, member: &str) -> Result<(), RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn zset_remove_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        member: &str,
+    ) -> Result<(), RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         redis::cmd("ZREM")
             .arg(key)
             .arg(member)
@@ -464,8 +642,9 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    pub async fn stream_add(
+    async fn stream_add_in(
         &self,
+        expected: Option<u16>,
         key: &str,
         id: &str,
         fields: &[(String, String)],
@@ -476,7 +655,7 @@ impl RedisDriver {
             ));
         }
         let entry_id = if id.trim().is_empty() { "*" } else { id.trim() };
-        let mut guard = self.inner.lock().await;
+        let mut guard = self.lock_db(expected).await?;
         let mut cmd = redis::cmd("XADD");
         cmd.arg(key).arg(entry_id);
         for (field, value) in fields {
@@ -485,8 +664,13 @@ impl RedisDriver {
         cmd.query_async(&mut guard.conn).await.map_err(map_error)
     }
 
-    pub async fn stream_del(&self, key: &str, id: &str) -> Result<(), RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn stream_del_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        id: &str,
+    ) -> Result<(), RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         redis::cmd("XDEL")
             .arg(key)
             .arg(id)
@@ -495,8 +679,13 @@ impl RedisDriver {
             .map_err(map_error)
     }
 
-    pub async fn set_ttl(&self, key: &str, seconds: Option<u64>) -> Result<(), RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn set_ttl_in(
+        &self,
+        expected: Option<u16>,
+        key: &str,
+        seconds: Option<u64>,
+    ) -> Result<(), RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         match seconds {
             Some(secs) => redis::cmd("EXPIRE")
                 .arg(key)
@@ -512,8 +701,8 @@ impl RedisDriver {
         }
     }
 
-    pub async fn delete_key(&self, key: &str) -> Result<u64, RedisError> {
-        let mut guard = self.inner.lock().await;
+    async fn delete_key_in(&self, expected: Option<u16>, key: &str) -> Result<u64, RedisError> {
+        let mut guard = self.lock_db(expected).await?;
         redis::cmd("DEL")
             .arg(key)
             .query_async(&mut guard.conn)
@@ -557,6 +746,107 @@ impl RedisDriver {
             }),
             Err(err) => Err(map_error(err)),
         }
+    }
+}
+
+impl RedisDb<'_> {
+    pub async fn dbsize(&self) -> Result<u64, RedisError> {
+        self.driver.dbsize_in(Some(self.db)).await
+    }
+
+    pub async fn scan_page(
+        &self,
+        pattern: &str,
+        cursor: u64,
+        target_count: usize,
+    ) -> Result<ScanPage, RedisError> {
+        self.driver
+            .scan_page_in(Some(self.db), pattern, cursor, target_count)
+            .await
+    }
+
+    pub async fn inspect(&self, key: &str) -> Result<Option<KeyDetails>, RedisError> {
+        self.driver.inspect_in(Some(self.db), key).await
+    }
+
+    pub async fn set_string(
+        &self,
+        key: &str,
+        value: &str,
+        keep_ttl: bool,
+    ) -> Result<(), RedisError> {
+        self.driver
+            .set_string_in(Some(self.db), key, value, keep_ttl)
+            .await
+    }
+
+    pub async fn hash_set(&self, key: &str, field: &str, value: &str) -> Result<(), RedisError> {
+        self.driver
+            .hash_set_in(Some(self.db), key, field, value)
+            .await
+    }
+
+    pub async fn hash_del(&self, key: &str, field: &str) -> Result<(), RedisError> {
+        self.driver.hash_del_in(Some(self.db), key, field).await
+    }
+
+    pub async fn list_set(&self, key: &str, index: i64, value: &str) -> Result<(), RedisError> {
+        self.driver
+            .list_set_in(Some(self.db), key, index, value)
+            .await
+    }
+
+    pub async fn list_push(&self, key: &str, value: &str, head: bool) -> Result<(), RedisError> {
+        self.driver
+            .list_push_in(Some(self.db), key, value, head)
+            .await
+    }
+
+    pub async fn list_remove_at(&self, key: &str, index: usize) -> Result<(), RedisError> {
+        self.driver
+            .list_remove_at_in(Some(self.db), key, index)
+            .await
+    }
+
+    pub async fn set_add(&self, key: &str, member: &str) -> Result<(), RedisError> {
+        self.driver.set_add_in(Some(self.db), key, member).await
+    }
+
+    pub async fn set_remove(&self, key: &str, member: &str) -> Result<(), RedisError> {
+        self.driver.set_remove_in(Some(self.db), key, member).await
+    }
+
+    pub async fn zset_add(&self, key: &str, member: &str, score: f64) -> Result<(), RedisError> {
+        self.driver
+            .zset_add_in(Some(self.db), key, member, score)
+            .await
+    }
+
+    pub async fn zset_remove(&self, key: &str, member: &str) -> Result<(), RedisError> {
+        self.driver.zset_remove_in(Some(self.db), key, member).await
+    }
+
+    pub async fn stream_add(
+        &self,
+        key: &str,
+        id: &str,
+        fields: &[(String, String)],
+    ) -> Result<String, RedisError> {
+        self.driver
+            .stream_add_in(Some(self.db), key, id, fields)
+            .await
+    }
+
+    pub async fn stream_del(&self, key: &str, id: &str) -> Result<(), RedisError> {
+        self.driver.stream_del_in(Some(self.db), key, id).await
+    }
+
+    pub async fn set_ttl(&self, key: &str, seconds: Option<u64>) -> Result<(), RedisError> {
+        self.driver.set_ttl_in(Some(self.db), key, seconds).await
+    }
+
+    pub async fn delete_key(&self, key: &str) -> Result<u64, RedisError> {
+        self.driver.delete_key_in(Some(self.db), key).await
     }
 }
 
