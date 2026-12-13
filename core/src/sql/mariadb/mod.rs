@@ -210,7 +210,7 @@ impl SqlDriver for MariaDbDriver {
         let columns = self
             .catalog(
                 "SELECT column_name, column_type, data_type, is_nullable = 'YES',
-                        column_default, column_comment
+                        column_default, column_comment, extra LIKE '%auto_increment%'
                  FROM information_schema.columns
                  WHERE table_schema = ? AND table_name = ?
                  ORDER BY ordinal_position",
@@ -221,8 +221,15 @@ impl SqlDriver for MariaDbDriver {
             .map(|row| {
                 let data_type: String = get(row, 2)?;
                 // A nullable column without a default reports the default
-                // `NULL`; a string default comes quoted, as `'new'`.
+                // `NULL`; a string default comes quoted, as `'new'`. The
+                // server fills an `AUTO_INCREMENT` column, as a sequence
+                // default does on Postgres.
                 let default: Option<String> = get(row, 4)?;
+                let default = if get(row, 6)? {
+                    Some("auto_increment".to_owned())
+                } else {
+                    default.filter(|default| default != "NULL")
+                };
                 let comment: String = get(row, 5)?;
                 Ok(ColumnInfo {
                     column: Column {
@@ -231,7 +238,7 @@ impl SqlDriver for MariaDbDriver {
                         kind: text::catalog_kind(&data_type),
                     },
                     nullable: get(row, 3)?,
-                    default: default.filter(|default| default != "NULL"),
+                    default,
                     comment: (!comment.is_empty()).then_some(comment),
                 })
             })

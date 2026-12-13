@@ -502,20 +502,22 @@ async fn counts_and_estimates_rows(store: Store) {
     }
 }
 
+/// Name, type, nullable, default, and comment of a column.
+type ExpectedColumn = (
+    &'static str,
+    &'static str,
+    bool,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
 /// What a store's catalog test creates, and what describing it must return.
 struct Catalog {
     schema: &'static str,
     setup: &'static [&'static str],
     teardown: &'static str,
     tables: [(&'static str, TableKind); 2],
-    /// Name, type, nullable, default, and comment of each column.
-    columns: [(
-        &'static str,
-        &'static str,
-        bool,
-        Option<&'static str>,
-        Option<&'static str>,
-    ); 4],
+    columns: [ExpectedColumn; 4],
     indexes: [(&'static str, [&'static str; 2], bool); 2],
 }
 
@@ -791,8 +793,12 @@ async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
         std::process::id()
     );
     let name_column = "na\"m`e";
+    let id = match store {
+        Store::Postgres => "id serial PRIMARY KEY",
+        Store::MariaDb => "id int AUTO_INCREMENT PRIMARY KEY",
+    };
     let columns = format!(
-        "(id int PRIMARY KEY, {} text, note text DEFAULT 'none')",
+        "({id}, {} text, note text DEFAULT 'none')",
         quote(name_column)
     );
     let table = match store {
@@ -826,6 +832,13 @@ async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
     };
     let details = db.describe(&table).await.unwrap();
     assert_eq!(details.primary_key, ["id"]);
+    // The server fills `id`, so a new row may leave it out.
+    let id_default = match store {
+        Store::Postgres => "nextval(",
+        Store::MariaDb => "auto_increment",
+    };
+    let shown = details.columns[0].default.as_deref().unwrap_or_default();
+    assert!(shown.starts_with(id_default), "{shown}");
     let read_all = async || {
         let page = db
             .browse(&Browse {
