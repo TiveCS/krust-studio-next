@@ -1,23 +1,35 @@
-//! Row editing and Review & apply against the dev Postgres in
+//! Row editing and Review & apply against the dev Postgres and MariaDB in
 //! `dev/compose.yaml`, driven through the real window. Every test here is
 //! live: it runs when `KRUST_LIVE=1`. Each test works on a scratch table of
-//! its own and drops it, so the seed tables stay as seeded.
+//! its own and drops it, so the seed tables stay as seeded. The `mariadb_`
+//! tests run a check on MariaDB.
 
 mod common;
 
-use common::{LIVE_WAIT, Scratch, cell, cell_id, label};
+use std::path::Path;
+
+use common::{LIVE_WAIT, Scratch, Store, cell, cell_id, label};
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext, test::TestWindowExt as _};
 
-/// `id serial`, `name text NOT NULL`, `note text`, `qty integer NOT NULL
-/// DEFAULT 0`, with the rows (1, alpha, first, 1), (2, beta, NULL, 2) and
-/// (3, gamma, third, 3).
-fn items(prefix: &str) -> Scratch {
-    Scratch::create(
+/// `id` that the server fills, `name text NOT NULL`, `note text`, `qty
+/// integer NOT NULL DEFAULT 0`, with the rows (1, alpha, first, 1), (2,
+/// beta, NULL, 2) and (3, gamma, third, 3).
+fn items(store: Store, prefix: &str) -> Scratch {
+    let id = match store {
+        Store::Postgres => "id serial PRIMARY KEY",
+        Store::MariaDb => "id int AUTO_INCREMENT PRIMARY KEY",
+    };
+    Scratch::create_in(
+        store,
         prefix,
-        "id serial PRIMARY KEY, name text NOT NULL, note text, qty integer NOT NULL DEFAULT 0",
+        &format!("{id}, name text NOT NULL, note text, qty integer NOT NULL DEFAULT 0"),
         "INSERT INTO {table} (name, note, qty) VALUES \
          ('alpha', 'first', 1), ('beta', NULL, 2), ('gamma', 'third', 3)",
     )
+}
+
+fn open(cx: &mut TestAppContext, dir: &Path, store: Store, table: &str) -> AnyWindowHandle {
+    common::open_table_in(cx, dir, store, table, false)
 }
 
 /// Table columns of `items`; column 0 is the row number.
@@ -95,12 +107,21 @@ fn review_and_apply(cx: &mut TestAppContext, window: AnyWindowHandle) {
 
 #[gpui_kit::test]
 fn cell_edits_stage_null_and_empty_text_apart_then_apply(cx: &mut TestAppContext) {
+    null_and_empty_text(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_cell_edits_stage_null_and_empty_text_apart_then_apply(cx: &mut TestAppContext) {
+    null_and_empty_text(cx, Store::MariaDb);
+}
+
+fn null_and_empty_text(cx: &mut TestAppContext, store: Store) {
     if !common::live() {
         return;
     }
-    let scratch = items("p6_cells");
+    let scratch = items(store, "p6_cells");
     let dir = tempfile::tempdir().unwrap();
-    let window = common::open_table(cx, dir.path(), &scratch.name);
+    let window = open(cx, dir.path(), store, &scratch.name);
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "row-count") == "3 rows"
     });
@@ -188,12 +209,21 @@ fn menu_click(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) {
 /// row, then apply; a direct query shows the three changes.
 #[gpui_kit::test]
 fn an_insert_an_update_and_a_delete_apply_together(cx: &mut TestAppContext) {
+    insert_update_delete(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_an_insert_an_update_and_a_delete_apply_together(cx: &mut TestAppContext) {
+    insert_update_delete(cx, Store::MariaDb);
+}
+
+fn insert_update_delete(cx: &mut TestAppContext, store: Store) {
     if !common::live() {
         return;
     }
-    let scratch = items("p6_rows");
+    let scratch = items(store, "p6_rows");
     let dir = tempfile::tempdir().unwrap();
-    let window = common::open_table(cx, dir.path(), &scratch.name);
+    let window = open(cx, dir.path(), store, &scratch.name);
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "row-count") == "3 rows"
     });
@@ -307,12 +337,31 @@ fn an_insert_an_update_and_a_delete_apply_together(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_failing_apply_rolls_back_and_keeps_the_pending_edits(cx: &mut TestAppContext) {
+    failing_apply(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_failing_apply_rolls_back_and_keeps_the_pending_edits(cx: &mut TestAppContext) {
+    failing_apply(cx, Store::MariaDb);
+}
+
+fn failing_apply(cx: &mut TestAppContext, store: Store) {
     if !common::live() {
         return;
     }
-    let scratch = items("p6_fail");
+    let scratch = items(store, "p6_fail");
     let dir = tempfile::tempdir().unwrap();
-    let window = common::open_table(cx, dir.path(), &scratch.name);
+    let window = open(cx, dir.path(), store, &scratch.name);
+    let (update, rejected) = match store {
+        Store::Postgres => (
+            r#"SET "qty" = $1 WHERE "id" = $2;  -- values: 'abc', '2'"#,
+            "invalid input syntax for type integer",
+        ),
+        Store::MariaDb => (
+            "SET `qty` = ? WHERE `id` = ?;  -- values: 'abc', '2'",
+            "Incorrect integer value: 'abc'",
+        ),
+    };
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "row-count") == "3 rows"
     });
@@ -328,10 +377,7 @@ fn a_failing_apply_rolls_back_and_keeps_the_pending_edits(cx: &mut TestAppContex
         let sql = label(window, "review-sql");
         assert!(sql.starts_with("BEGIN;\nUPDATE "), "sql: {sql}");
         // The SQL binds the values; only the comment shows them.
-        assert!(
-            sql.contains(r#"SET "qty" = $1 WHERE "id" = $2;  -- values: 'abc', '2'"#),
-            "sql: {sql}"
-        );
+        assert!(sql.contains(update), "sql: {sql}");
     })
     .unwrap();
     step(cx, window, |window, cx| window.click("review-apply", cx));
@@ -341,10 +387,7 @@ fn a_failing_apply_rolls_back_and_keeps_the_pending_edits(cx: &mut TestAppContex
     cx.update_window(window, |_, window, _| {
         let error = label(window, "review-error");
         assert!(error.starts_with("Nothing was changed"), "error: {error}");
-        assert!(
-            error.contains("invalid input syntax for type integer"),
-            "error: {error}"
-        );
+        assert!(error.contains(rejected), "error: {error}");
         assert_eq!(label(window, "pending-count"), "2 changes");
     })
     .unwrap();
@@ -414,11 +457,180 @@ fn a_failing_apply_rolls_back_and_keeps_the_pending_edits(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn a_change_whose_row_is_gone_stops_the_apply(cx: &mut TestAppContext) {
+    row_gone(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_change_whose_row_is_gone_stops_the_apply(cx: &mut TestAppContext) {
+    row_gone(cx, Store::MariaDb);
+}
+
+/// Another session deletes a row after the grid read it. The apply that
+/// deletes it again matches no row, so it rolls back and names the row. An
+/// update that writes the value the row already holds still counts its row.
+fn row_gone(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(store, "fix_gone");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), store, &scratch.name);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "row-count") == "3 rows"
+    });
+    type_into(cx, window, 0, NOTE, "changed");
+    step(cx, window, |window, cx| window.click(cell_id(1, NAME), cx));
+    step(cx, window, |window, cx| window.press("delete", cx));
+    type_into(cx, window, 2, NAME, "gamma 2");
+    scratch.run("DELETE FROM {table} WHERE id = 2");
+    scratch.run("UPDATE {table} SET name = 'gamma 2' WHERE id = 3");
+
+    step(cx, window, |window, cx| window.click("review-open", cx));
+    step(cx, window, |window, cx| window.click("review-apply", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("review-error").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            label(window, "review-error"),
+            "Nothing was changed: the transaction rolled back. \
+             Row id = 2 no longer exists or was changed."
+        );
+        assert_eq!(label(window, ("review-change", 1usize)), "Delete id = 2");
+        assert!(
+            window
+                .within(("review-change", 1usize))
+                .try_find("review-missing")
+                .is_some(),
+            "the change that matched no row is marked"
+        );
+        assert!(
+            window
+                .within(("review-change", 0usize))
+                .try_find("review-missing")
+                .is_none()
+        );
+        assert_eq!(label(window, "pending-count"), "3 changes");
+    })
+    .unwrap();
+    assert_eq!(
+        scratch.rows("id, name, note", "id"),
+        [
+            [text("1"), text("alpha"), text("first")],
+            [text("3"), text("gamma 2"), text("third")],
+        ],
+        "the update of id 1 rolled back"
+    );
+
+    // Without the delete, the rest applies. The update of id 3 writes the
+    // name the row already has, and still counts as the row it matched.
+    step(cx, window, |window, cx| {
+        window.click(("review-undo", 1usize), cx)
+    });
+    step(cx, window, |window, cx| window.click("review-apply", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("review-dialog").is_none() && window.try_find("pending-count").is_none()
+    });
+    assert_eq!(
+        scratch.rows("id, name, note", "id"),
+        [
+            [text("1"), text("alpha"), text("changed")],
+            [text("3"), text("gamma 2"), text("third")],
+        ]
+    );
+}
+
+/// Closing a tab, disconnecting, or closing the window asks before it drops
+/// edits that wait for Review & apply.
+#[gpui_kit::test]
+fn closing_with_pending_edits_asks_first(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "fix_close");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch.name);
+    let tab = format!("tab:public.{}", scratch.name);
+    let close_tab = format!("tab-close:public.{}", scratch.name);
+    let tree_item = format!("table:public.{}", scratch.name);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "row-count") == "3 rows"
+    });
+    let asks = |cx: &mut TestAppContext, title: &str| {
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(label(window, "discard-dialog"), title);
+        })
+        .unwrap();
+        step(cx, window, |window, cx| window.click("discard-cancel", cx));
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("discard-dialog").is_none());
+            assert_eq!(label(window, "pending-count"), "1 change", "the edit stays");
+        })
+        .unwrap();
+    };
+
+    // Without edits, a tab closes at once.
+    step(cx, window, |window, cx| window.click(close_tab.clone(), cx));
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("discard-dialog").is_none());
+        assert!(window.try_find(tab.clone()).is_none());
+    })
+    .unwrap();
+    step(cx, window, |window, cx| window.click(tree_item.clone(), cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, 0, NAME).as_deref() == Some("alpha")
+    });
+
+    type_into(cx, window, 0, NAME, "alpha 2");
+    step(cx, window, |window, cx| window.click(close_tab.clone(), cx));
+    asks(cx, &format!("Discard 1 change to {}?", scratch.name));
+    step(cx, window, |window, cx| window.click("disconnect", cx));
+    asks(cx, "Discard 1 change on local-dev?");
+    let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
+    assert!(!visual.simulate_close(), "the window stays open");
+    step(cx, window, |_, _| {});
+    asks(cx, "Discard 1 change?");
+
+    // "Discard and close" closes the tab and drops the edit.
+    step(cx, window, |window, cx| window.click(close_tab.clone(), cx));
+    step(cx, window, |window, cx| window.click("discard-confirm", cx));
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("discard-dialog").is_none());
+        assert!(window.try_find(tab.clone()).is_none());
+    })
+    .unwrap();
+    assert_eq!(scratch.rows("name", "id")[0], [text("alpha")]);
+
+    // With nothing pending, the window may close at once.
+    let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
+    assert!(visual.simulate_close());
+
+    // With an edit, "Discard and close" closes the window.
+    step(cx, window, |window, cx| window.click(tree_item.clone(), cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, 0, NAME).as_deref() == Some("alpha")
+    });
+    type_into(cx, window, 0, NAME, "alpha 3");
+    let mut visual = gpui_kit::VisualTestContext::from_window(window, cx);
+    assert!(!visual.simulate_close());
+    step(cx, window, |_, _| {});
+    cx.update_window(window, |_, window, cx| window.click("discard-confirm", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !cx.windows().contains(&window),
+        "Discard and close closes the window"
+    );
+    assert_eq!(scratch.rows("name", "id")[0], [text("alpha")]);
+}
+
+#[gpui_kit::test]
 fn a_delete_on_a_production_connection_needs_the_tick(cx: &mut TestAppContext) {
     if !common::live() {
         return;
     }
-    let scratch = items("p6_prod");
+    let scratch = items(Store::Postgres, "p6_prod");
     let dir = tempfile::tempdir().unwrap();
     let window = common::open_table_on(cx, dir.path(), &scratch.name, true);
     common::settle(cx, window, LIVE_WAIT, |window, _| {

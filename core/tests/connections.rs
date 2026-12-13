@@ -9,10 +9,18 @@ use std::{env, sync::Arc};
 use krust_core::{
     connections::{ConnectError, ConnectionStore, MemorySecrets, PasswordChange, Session, connect},
     model::{
-        ColorPreset, Connection, ConnectionConfig, RedisConfig, Secret, SqlConfig, SshAuth,
-        SshTunnel, StoreKind, TlsMode,
+        ColorPreset, Connection, ConnectionConfig, RedisConfig, S3Config, Secret, SqlConfig,
+        SshAuth, SshTunnel, StoreKind, TlsMode,
     },
 };
+
+fn live() -> bool {
+    let live = env::var("KRUST_LIVE").is_ok_and(|value| value == "1");
+    if !live {
+        eprintln!("skipped: set KRUST_LIVE=1 to run against dev/compose.yaml");
+    }
+    live
+}
 
 fn dev_postgres() -> SqlConfig {
     SqlConfig {
@@ -21,46 +29,75 @@ fn dev_postgres() -> SqlConfig {
         user: "krust".into(),
         database: Some("krust".into()),
         tls: TlsMode::Prefer,
+        ca_file: None,
         ssh: None,
     }
 }
 
 #[tokio::test]
 async fn stores_krust_cannot_open_yet_say_so_instead_of_connecting() {
-    let mariadb = ConnectionConfig::MariaDb(dev_postgres());
-    let redis = ConnectionConfig::Redis(RedisConfig {
-        host: "127.0.0.1".into(),
-        port: 16379,
-        username: None,
-        database: 0,
-        tls: false,
-        ssh: None,
-    });
-    for (config, kind) in [(mariadb, StoreKind::MariaDb), (redis, StoreKind::Redis)] {
-        let error = connect(&config, None).await.err().unwrap();
-        assert_eq!(error, ConnectError::ComingSoon(kind));
-        assert!(error.to_string().starts_with("Coming soon"), "{error}");
-    }
-
-    // A tunnel that is not built yet must not turn into a direct connection.
-    let mut tunneled = dev_postgres();
-    tunneled.ssh = Some(SshTunnel {
+    let tunnel = SshTunnel {
         host: "127.0.0.1".into(),
         port: 12222,
         user: "krust".into(),
         auth: SshAuth::Password,
-    });
-    let error = connect(&ConnectionConfig::Postgres(tunneled), None)
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(error, ConnectError::SshComingSoon);
+    };
+    let cases = [
+        (
+            ConnectionConfig::Redis(RedisConfig {
+                host: "127.0.0.1".into(),
+                port: 16379,
+                username: None,
+                database: 0,
+                tls: false,
+                ssh: None,
+            }),
+            StoreKind::Redis,
+        ),
+        (
+            ConnectionConfig::Redis(RedisConfig {
+                host: "127.0.0.1".into(),
+                port: 16379,
+                username: None,
+                database: 0,
+                tls: false,
+                ssh: Some(tunnel.clone()),
+            }),
+            StoreKind::Redis,
+        ),
+        (
+            ConnectionConfig::S3(S3Config {
+                endpoint: "http://127.0.0.1:19000".into(),
+                region: "us-east-1".into(),
+                access_key_id: "krust".into(),
+                bucket: None,
+                path_style: true,
+                ssh: None,
+            }),
+            StoreKind::S3,
+        ),
+        (
+            ConnectionConfig::S3(S3Config {
+                endpoint: "http://127.0.0.1:19000".into(),
+                region: "us-east-1".into(),
+                access_key_id: "krust".into(),
+                bucket: None,
+                path_style: true,
+                ssh: Some(tunnel),
+            }),
+            StoreKind::S3,
+        ),
+    ];
+    for (config, kind) in cases {
+        let error = connect(&config, None, None, None).await.err().unwrap();
+        assert_eq!(error, ConnectError::ComingSoon(kind));
+        assert!(error.to_string().starts_with("Coming soon"), "{error}");
+    }
 }
 
 #[tokio::test]
 async fn a_saved_postgres_connection_reopens_from_disk_and_lists_its_tables() {
-    if !env::var("KRUST_LIVE").is_ok_and(|value| value == "1") {
-        eprintln!("skipped: set KRUST_LIVE=1 to run against dev/compose.yaml");
+    if !live() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -78,6 +115,7 @@ async fn a_saved_postgres_connection_reopens_from_disk_and_lists_its_tables() {
                 config: ConnectionConfig::Postgres(dev_postgres()),
             },
             PasswordChange::Set(Secret::new("krust-dev")),
+            PasswordChange::Keep,
         )
         .unwrap();
     drop(store);
@@ -85,7 +123,7 @@ async fn a_saved_postgres_connection_reopens_from_disk_and_lists_its_tables() {
     let store = ConnectionStore::open(dir.path(), secrets).unwrap();
     let saved = store.get(&id).expect("the connection reloads");
     let password = store.password(&id).unwrap();
-    let connected = connect(&saved.config, password.as_ref())
+    let connected = connect(&saved.config, password.as_ref(), None, None)
         .await
         .expect("connect with the saved password");
     assert!(
@@ -105,4 +143,25 @@ async fn a_saved_postgres_connection_reopens_from_disk_and_lists_its_tables() {
     for expected in ["big_table", "type_matrix"] {
         assert!(tables.iter().any(|name| name == expected), "{tables:?}");
     }
+}
+
+#[tokio::test]
+async fn a_mariadb_connection_opens_and_names_the_server() {
+    if !live() {
+        return;
+    }
+    let config = ConnectionConfig::MariaDb(SqlConfig {
+        port: 13306,
+        ..dev_postgres()
+    });
+    let connected = connect(&config, Some(&Secret::new("krust-dev")), None, None)
+        .await
+        .expect("connect to the dev MariaDB");
+    assert!(
+        connected.server.starts_with("MariaDB 11."),
+        "{}",
+        connected.server
+    );
+    let Session::Sql(driver) = connected.session;
+    assert_eq!(driver.schemas().await.unwrap(), ["krust"]);
 }

@@ -188,35 +188,51 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. Nothing is merged or pushed.
+MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #4 are merged, but each into the branch below it in the stack, so `main` holds only `P0`, `P1`, `P3`, `P4` and `P6`; `P2`, `mvp-fixes` and `P3b` sit on `mvp-fixes` and have not reached `main`.
 
 - End to end, the operator can:
-  - Create, edit, test and delete Postgres connections, with the password in the OS keychain, and flag one as Production.
+  - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
+  - Tunnel any Postgres or MariaDB connection through an SSH bastion (password, key file with passphrase, or SSH agent), check host keys against `known_hosts`, and trust unknown host keys before connecting.
   - Connect, browse schemas and tables, and open a table in a tab.
   - Scroll a million rows, sort, filter per column type, search text columns, and count rows.
   - Edit cells (`NULL` apart from empty text), add rows with defaults, and mark rows for delete.
   - Review the changes and their SQL, then apply them in one transaction. A Production delete needs its tick first. A failure rolls back and keeps the edits.
 - Deferred:
-  - `P2` MariaDB.
-  - `P3b` SSH tunnels.
   - `P3c` splits, pop-out windows and the activity tray.
   - `P5` SQL editor.
   - `P7` dump and restore.
   - `P8` Redis.
   - `P9` S3.
-  - `P10` packaging, including the Geist and JetBrains Mono fonts.
+  - Signed installers (`P10`). The installers, the bundled fonts and the update check are built; the builds are unsigned until the operator has certificates.
   - The `Ctrl K` palette and side inspectors (`P3` findings).
 - Open items from the findings:
   - CI first ran on PR #1 (2026-12-13): clippy and tests pass on `ubuntu-latest` and `windows-latest`, including the live Postgres suite on Linux.
   - Only Windows has run. The macOS and Linux keychains are untested (`P3`).
-  - No TLS mode checks the server certificate. `verify-full` is not built (`P1`).
-  - Page reads fail the 150 ms target deep in a sort on a column without an index, and for quick search on `big_table`. Keyset reads and search indexes are left for later (`P4`).
+  - Fixed in `mvp-fixes`: no TLS mode checked the server certificate. Verify (`verify-full`) now does. It has not connected to MariaDB with a trusted certificate (`P1`).
+  - Page reads fail the 150 ms target deep in a sort on a column without an index, and for quick search on `big_table`. Keyset reads and search indexes are left for later (`P4`). On MariaDB they also fail in key order past about row 350,000; a deferred join is left for later (`P2`).
+  - The live MariaDB suite has not run in CI yet (`P2`). MySQL 8 has not run at all.
   - Memory grows slowly past the page cache on long scrolls. Not investigated (`P4`).
   - Column widths last only as long as the tab (`P4`).
   - Windows UI Automation sometimes finds no accessibility tree on a fresh window. Once, the window shrank to its size before DPI scaling (`P4`).
-  - An `UPDATE` or `DELETE` that matches no row applies without a word. Closing a tab drops its pending edits without asking. Multi-line text is edited in a single-line input (`P6`).
-  - `Label` overrides a parent's text color, which may leave muted or red text white outside the table browser (`P6`).
+  - Fixed in `mvp-fixes`: an `UPDATE` or `DELETE` that matched no row applied without a word, and closing a tab dropped its pending edits without asking (`P6`).
+  - Multi-line text is edited in a single-line input (`P6`).
+  - Fixed in `mvp-fixes`: `Label` overrode a parent's text color, which left muted, amber and red text white outside the table browser (`P6`).
+  - Saving an edited connection reconnects it and closes its tabs without asking about their pending edits. Deleting a connection asks its own question and then drops them (`mvp-fixes`).
+  - Quitting from the macOS app menu may go around the window's close prompt. Not built or run (`mvp-fixes`).
+  - The CA certificate field sits below the fold of the connection dialog until the form scrolls (`mvp-fixes`).
   - Posted, background input to the window lost keys on the first edit after launch. Real input was not tried (`P6`).
+  - SSH agent authentication compiles for Windows (`SSH_AUTH_SOCK`, OpenSSH named pipe, Pageant) and Unix (`SSH_AUTH_SOCK`) but has not run against a live agent (`P3b`).
+  - On MariaDB, `TlsMode::VerifyFull` over an SSH tunnel verifies the certificate against `127.0.0.1` because `mysql_async` 0.37 has no separate TLS server-name override. Postgres verifies against the real remote host name (`P3b`).
+  - The live SSH suite was added to Linux CI (`bastion` and `pg_private`) and has not run in CI yet. The release binary was not launched separately for `P3b` (`P3b`).
+
+MVP fixes, 2026-12-13 (`mvp-fixes` branch, Windows 11, Postgres 17.12 and MariaDB 11.8.10 in Podman):
+
+- No row matched: `SqlDriver::apply` fails with `SqlError::NoRow { statement }` when an `UPDATE` or `DELETE` changes no row, and rolls back every statement. MariaDB counts matched rows (`CLIENT_FOUND_ROWS`), so an update that sets a value the row already has still counts. Review & apply says "Nothing was changed: the transaction rolled back. Row id = 3 no longer exists or was changed.", draws that change's card red with "No row matched: it no longer exists or was changed.", and keeps every edit. With "Run as one transaction" off, the message starts "Applied k of n changes, then stopped." The conformance suite and a window test on each store cover it; with the driver change reverted, both window tests fail.
+- Pending edits on close: closing a tab, disconnecting, or closing the window with pending edits asks first ("Discard 1 change to fixes_demo?", Cancel and "Discard and close" or "Discard and disconnect"). With nothing pending each closes at once. The window uses GPUI's `on_window_should_close`. A Postgres window test covers the tab, the disconnect and the window.
+- TLS: `TlsMode::VerifyFull` (`verify-full` in the file, "Verify" in the dialog) checks the certificate chain and the host name. It trusts the system's roots (`rustls-native-certs`), or only the PEM file in the optional `ca_file`, like `sslrootcert`. Postgres sends `sslmode=require` and verifies with rustls' WebPKI verifier. MariaDB passes the roots to `mysql_async` with its built-in roots off. A failed check reads "the server's certificate is not signed by a trusted authority". The live suite checks, on both stores, that Verify fails against the dev self-signed certificate, Required still connects, and a missing CA file gives a clear error. On Postgres it also reads the server certificate through `pg_read_file`: as the CA file it connects by `localhost` and fails by `127.0.0.1`, the name the certificate lacks. The MariaDB certificate lives only in the server's memory, so Verify with a trusted CA has not connected there.
+- Labels: five outside the table browser took the foreground color: the store-error heading, the status bar's connection text and version, the dialog's SSH warning and its test result. Each now sets its own color.
+- Real app: the release build on a temporary `KRUST_CONFIG_DIR`, with the password written by `cmdkey`, against a scratch table `fixes_demo`. It asked before closing a tab and before closing the window with an edit pending. After `psql` deleted the edited row, Apply failed with the row named and the edit kept. Verify failed with the certificate message, and Required connected. A broken `connections.json` showed the red heading. The table, the keychain entry and the config folders were removed afterward. Screenshots: `docs/screens/fixes-close-tab.png`, `fixes-close-window.png`, `fixes-row-gone.png`, `fixes-verify.png`, `fixes-verify-required.png`, `fixes-label-colors.png`, `fixes-store-error.png`.
+- Automation: posted messages and `PrintWindow`, as in `P6`. `PrintWindow` from a PowerShell that has not yet called UI Automation runs without DPI awareness and crops the window; a UI Automation call first avoids it. Plain `cargo test --workspace` once failed to link with `LNK1102: out of memory`, linking many GPUI test binaries at once; `-j 2` passed.
 
 ## Pull requests
 
@@ -313,7 +329,7 @@ P1 findings, 2026-12-12 (Windows 11, 12 logical cores, Postgres 17.12 in Podman,
 - Postgres runs the select list for every row that `OFFSET` skips. At `OFFSET 900000` the `format` calls took the page from 0.14 s to 1.16 s of server time. The browse query cuts the page in a subquery first, then formats only its 500 rows.
 - A failed prepare aborts an open transaction. SQL with a `;` before its end skips the prepare step, and its columns get `ColumnKind::Other`. A single statement that fails to prepare returns the prepare error, which is the server's own error for that statement.
 - Perf (release build, warm cache, each number the median of 21 runs, three test runs): opening `big_table` (`describe`, then the first `browse` page of 500 rows) takes 7.7 ms, with run medians from 6.8 to 9.3 ms. The `browse` call alone takes 2.4 ms (2.1–2.8 ms). Server execution of the page query is 0.8 ms (`EXPLAIN ANALYZE`), and a `SELECT 1` through `execute` (two round trips) takes 0.7–1.5 ms, so round trips through the Podman port forward bound both calls. `describe` sends four catalog queries, which is eight round trips. A page at `OFFSET 900000` takes 81–84 ms, bound by the server walking 900,500 index entries. Rerun with `KRUST_LIVE=1 cargo test -p krust-core --release --test sql_conformance first_page -- --nocapture`.
-- TLS: rustls with the ring provider, which the workspace already builds. The aws-lc-rs provider needs CMake and NASM on Windows. `Disable`, `Prefer`, and `Require` behave as in `libpq`, and no mode checks the server certificate. A `verify-full` mode is not built. The dev Postgres now runs with `ssl=on` and the image's self-signed certificate, and the suite checks `pg_stat_ssl` for each mode.
+- TLS: rustls with the ring provider, which the workspace already builds. The aws-lc-rs provider needs CMake and NASM on Windows. `Disable`, `Prefer`, and `Require` behave as in `libpq`, and no mode checks the server certificate. A `verify-full` mode is not built (built later in `mvp-fixes`). The dev Postgres now runs with `ssl=on` and the image's self-signed certificate, and the suite checks `pg_stat_ssl` for each mode.
 - Secrets: `ConnectionConfig` has no secret fields, so serializing a connection cannot write a password. A password travels as a `Secret`, which has no `Serialize` impl and hides its value in `Debug`, and `PgDriver::connect` takes it as a separate argument.
 - Sessions: one `PgDriver` holds one connection. Calls run one at a time behind a mutex, and `apply` holds it for its whole transaction. Session state such as `SET` or a `BEGIN` sent through `execute` applies to every later call, so `P5` should open its own driver for the SQL editor. `cancel` stops whatever runs on the session. A cancelled `SELECT pg_sleep(30)` returns `SqlError::Canceled`, and the suite checks that it ends within 2 seconds.
 - `SqlDriver` uses `async-trait`, so `P3` can hold an `Arc<dyn SqlDriver>`. `Dialect::MariaDb` has quoting, placeholders, filters, browse, and change sets with unit tests, but nothing has run against MariaDB yet.
@@ -321,12 +337,35 @@ P1 findings, 2026-12-12 (Windows 11, 12 logical cores, Postgres 17.12 in Podman,
 
 ### P2: MariaDB driver
 
-- [ ] Depends on: `P1`.
-- [ ] Files: `core/src/sql/mariadb/`, `core/tests/sql_conformance.rs` (adds the MariaDB case).
-- [ ] Change: a `SqlDriver` for MariaDB. The conformance suite runs one set of tests against both drivers.
-- [ ] Result: the shared suite passes on both databases.
-- [ ] Unit and live: the conformance suite against the compose MariaDB.
-- [ ] Perf: the same first-page metric as `P1`.
+- [x] Depends on: `P1`.
+- [x] Files: `core/src/sql/mariadb/`, `core/tests/sql_conformance.rs` (adds the MariaDB case). Also `core/src/sql/dialect.rs` (the MariaDB select list and `LIKE`), `core/src/connections/session.rs` (MariaDB sessions), `app/src/connections/dialog.rs`, `app/src/shell/` (the tree opens the connection's database), `app/src/table_browser/grid.rs`, the window tests with their store-aware helpers in `app/tests/common/mod.rs`, and `.github/workflows/ci.yml` (the compose MariaDB in the live job).
+- [x] Change: a `SqlDriver` for MariaDB. The conformance suite runs one set of tests against both drivers.
+- [x] Result: the shared suite passes on both databases.
+- [ ] Unit and live: the conformance suite against the compose MariaDB. Passes locally with `KRUST_LIVE=1`; CI now starts the compose MariaDB, and that job has not run yet.
+- [x] Perf: the same first-page metric as `P1`.
+
+P2 findings, 2026-12-13 (Windows 11, 12 logical cores, MariaDB 11.8.10 and Postgres 17.12 in Podman):
+
+- Text cells: `execute` runs the statement through the text protocol (`query_iter`), so every value arrives as the server's own text. `browse` binds parameters, which needs the binary protocol, so it selects each column as `CAST(col AS CHAR)` and gets text there too. A `BINARY`, `VARBINARY` or `BLOB` column is selected raw and becomes `Cell::Bytes`. The cast has no alias, so `ORDER BY` still sorts by the column. All 75 `type_matrix` cells read back as the `mariadb` client prints them, with `time_zone` set to UTC, and the suite checks that both paths return the same cells. Rejected: decoding binary values in Rust, because `FLOAT` text and the fraction digits of `TIME` and `DATETIME` would have to copy the server's own formatting; and SQL-level `PREPARE` with user variables, which costs extra round trips. A `browse` without parameters goes through the text protocol in one round trip.
+- Warnings: MariaDB answers a bad value such as `c_int = 'abc'` with warning 1292 ("Truncated incorrect DECIMAL value") and runs on. `browse`, `count` and `estimate` with parameters, and each `apply` statement, read the statement's warning count and fail on the first warning or error from `SHOW WARNINGS`; notes pass. The failed `apply` rolls back. One gap: `id = 'abc'` on a primary key gives no warning at all ("Impossible WHERE noticed after reading const tables"), only no rows. 11.8 compares an integer column with a string parameter as `DECIMAL`, so `c_bigint = 9223372036854775806` finds no row. MySQL 8 may compare such values as doubles; not tested.
+- `EXPLAIN` plans `c_int = 'abc'` without a warning, so the estimate came back while the page read failed. The release app then showed "Rows 1–3 of about 3" with three loading rows under the error. The grid now drops an estimate when a read fails, on both stores.
+- Errors: `ServerError.code` holds the MariaDB error number (`1062`, `1054`, `1045`, `1292`), not the SQLSTATE. MariaDB sends no error position.
+- `LIKE`: the filter compiles to `CAST(col AS CHAR) LIKE ?`. The connection collation `utf8mb4_uca1400_ai_ci` ignores case, but `JSON` columns are `utf8mb4_bin`, where a plain `LIKE` is case-sensitive; the cast puts them in the connection collation.
+- Cancel: `KILL QUERY <id>` on a second connection, opened with the session's options and closed after. The killed statement returns error 1317, which becomes `SqlError::Canceled`. A `SELECT SLEEP(30)` ends within 2 seconds.
+- Connection: `mysql_async` 0.37 with rustls and the ring provider, and pure-Rust compression, so no CMake or NASM. `Disable`, `Prefer` and `Require` behave as on Postgres; `Prefer` falls back to plain when the server offers no TLS. No mode checks the server certificate (Verify came later in `mvp-fixes`). The dev MariaDB has TLS on with its generated certificate, and the suite checks `Ssl_cipher` for each mode. `CLIENT_FOUND_ROWS` is set, so an `UPDATE` that sets a value it already had counts the row, as Postgres does.
+- Catalog: `information_schema`, without the system schemas. `COLUMN_TYPE` is the type the grid shows (`bigint(20)`, `varchar(40)`). A nullable column without a default reports the text `NULL`, which becomes no default. `AUTO_INCREMENT` has no default in the catalog, so `describe` reports the default `auto_increment`; without it the add-row editor opened on `id`. `JSON` is `LONGTEXT` with a check, so its kind is Text. `BOOLEAN` is `tinyint(1)`, kind Integer. `uuid` and `inet6` arrive as text on the wire.
+- Estimates: `rows` from `EXPLAIN`. MariaDB keeps no histograms by default, so a filtered estimate equals the full scan: `status = paid` estimates 993,685 rows where Postgres estimates about 250,000. The unfiltered estimate is 993,685 for 1,000,000 rows.
+- Sort: MariaDB puts `NULL` first in ascending order, Postgres last. The grid shows each server's order.
+- Perf (release build, warm cache, medians, one test run): opening `big_table` (`describe`, then the first `browse` page of 500 rows) takes 5.1 ms over 21 runs (3.8–7.9 ms); Postgres took 12.9 ms in the same run. `describe` sends three catalog queries (3.3 ms) and `browse` takes 1.9 ms. A `SELECT 1` takes 0.55 ms, one round trip. Deep pages are slower than on Postgres: a key-order page at row 100,000 takes 42 ms, at 500,000 203 ms, and at 900,000 359 ms (Postgres 103 ms), over 11 runs each. The cost is InnoDB reading full rows as `OFFSET` skips them, not the casts: the same page without `CAST` takes as long, and selecting only `id` at that offset takes about 0.12 s. A deferred join (cut the page on the key in a subquery, then join for the columns) should bring it near that; not built. Sorted by `total` at row 900,000: 1.28 s (Postgres 0.77 s). Search for `user99999@`: 1.28 s. Exact count: 109 ms. Rerun with `KRUST_LIVE=1 cargo test -p krust-core --release --test sql_conformance -- --nocapture first_page table_browser_reads`.
+- Window tests (`KRUST_LIVE=1`): most `table_browser` and `row_editing` checks now run on both stores, 13 and 8 tests in all: `type_matrix` values, scroll to row 900,000, sort, filter from the menus, quick search, a bad filter value, `NULL` apart from empty text, insert, update and delete in one apply (DoD step 3) and a failing apply. Each MariaDB edit test creates its own table in `krust` and drops it. The Production and read-only tests and Ctrl C stay on Postgres. A window test creates, tests, saves and opens a MariaDB connection from the dialog.
+- Real app: the release build on a temporary `KRUST_CONFIG_DIR`, with the password written to Credential Manager by `cmdkey`, against the dev MariaDB. It connected ("MariaDB 11.8.10 · local-maria"), opened `big_table`, jumped to row 934,551 from the scroll bar (page 470 ms), and counted 1,000,000 rows. In `type_matrix` it filtered `c_int > 0` to 2 rows, sorted by `c_bigint` descending, and showed the server's error for `c_int = abc`. On a scratch table `p2_demo` it changed a status, set a note to `NULL` from the cell menu, added a row with only a name (the editor opened on `name`, `id` showed `DEFAULT`), marked a row for delete, and applied the four changes in one transaction. The `mariadb` client showed all four, with the note a real `NULL` and the new row's `id` 5 from `AUTO_INCREMENT`. The table, the keychain entry and the config folder were removed afterward. Not repeated in the real app: quick search and creating the connection in the dialog (both pass in window tests). Screenshots: `docs/screens/p2-big-table.png`, `p2-type-matrix-filtered-sorted.png`, `p2-error.png`, `p2-pending-edits.png`, `p2-review-apply.png`.
+- Automation: posted messages and `PrintWindow` again, as in `P6`. A posted `WM_LBUTTONDBLCLK` did not open the cell editor; a click and a posted Enter did.
+- Open items:
+  - Deep pages in key order pass 150 ms only to about row 350,000 (see Perf).
+  - A filter value is checked by the server only where the server warns. `id = 'abc'` on a key reads as a key no row has.
+  - Filters escape `%` and `_` with a backslash, the default `LIKE` escape. With `NO_BACKSLASH_ESCAPES` in the server's `sql_mode` that may not hold. Not tested.
+  - A `BLOB` edit stores the typed text's bytes, as `bytea` edits do on Postgres.
+  - MySQL 8 has not run. The driver names a MySQL server "MySQL 8.0.36", and `EXPLAIN`'s `filtered` column is used when present.
 
 ### P3: connections and app shell
 
@@ -359,12 +398,26 @@ P3 findings, 2026-12-12 (Windows 11, Postgres 17.12 in Podman):
 
 ### P3b: SSH tunnels
 
-- [ ] Depends on: `P3`.
-- [ ] Files: `core/src/ssh/`, `app/src/connections/ssh_form.rs`.
-- [ ] Change: an optional tunnel on every connection. Auth by password, key file with passphrase, or SSH agent. The app checks the host key against `known_hosts` and asks the user to trust an unknown key. One tunnel per open connection, closed with the session.
-- [ ] Result: the user connects to `pg_private` through the bastion.
-- [ ] Unit: the host key check rejects a changed key.
-- [ ] Live: definition of done step 8.
+- [x] Depends on: `P3`.
+- [x] Files: `core/src/ssh/`, `app/src/connections/ssh_form.rs`. Also `app/src/connections/host_key.rs`, `app/src/connections/dialog.rs`, `app/src/connections/form.rs`, `app/src/sessions.rs`, `app/src/shell/mod.rs`, `core/src/connections/`, `core/src/sql/{postgres,mariadb}/`, `core/tests/ssh_tunnel.rs`, `app/tests/ssh_tunnels.rs`, and `.github/workflows/ci.yml`.
+- [x] Change: an optional tunnel on every connection. Auth by password, key file with passphrase, or SSH agent. The app checks the host key against `known_hosts` and asks the user to trust an unknown key. One tunnel per open connection, closed with the session.
+- [x] Result: the user connects to `pg_private` through the bastion.
+- [x] Unit: the host key check rejects a changed key.
+- [x] Live: definition of done step 8.
+
+P3b findings, 2026-12-13 (Windows 11, Alpine `sshd` bastion on port 12222, Postgres 17.12 `pg_private` and MariaDB 11.8.10 in Podman):
+
+- SSH library: `russh` 0.66.1 with `default-features = false` and the `ring` feature (plus AES/DH/ECDH/ML-KEM/RSA/ECDSA/ML-DSA/key-encryption/hash-sha1/flate2), keeping `aws-lc-rs` out so Windows builds need no CMake or NASM. All `russh` types stay inside `core/src/ssh/`.
+- Host key verification: `core/src/ssh/known_hosts.rs` parses OpenSSH `known_hosts` files (plain `host`, `[host]:port`, comma-separated patterns, negated patterns, wildcards, hashed `|1|...` HMAC-SHA1 entries, `@revoked`, CRLF, and tabs). `Tunnel::open` orders `Preferred::key` with algorithms already recorded for `(host, port)` first, so multi-key servers like Alpine's `sshd` negotiate the recorded key type. Host key checks run during key exchange before any credentials are sent.
+- Unknown host key flow: instead of blocking inside the SSH handshake while waiting for UI input (where `sshd` `LoginGraceTime` can drop the socket), `connect` returns `ConnectError::Ssh(SshError::UnknownHostKey(HostKey))`. In `ConnectionDialog` ("Test connection") an inline warning panel shows the algorithm, SHA-256 fingerprint, and `known_hosts` path with Cancel and "Trust and test". In `Shell` ("Connect" / "Save and connect") a modal dialog (`host_key::confirm`) offers Cancel and "Trust and connect", while `SessionState::TrustHostKey` keeps a "Review host key" fallback in the sidebar. Trust appends the entry to `known_hosts` and retries `connect`. Changed and revoked host keys fail immediately with no trust option. `KRUST_KNOWN_HOSTS` overrides `~/.ssh/known_hosts`, and window tests isolate `known_hosts` per temp folder through `AppState::with_known_hosts`.
+- Secrets and lifetime: SSH passwords and key passphrases live in `{id}:ssh_secret` in the `SecretStore`, never in `connections.json` or `SshDraft`. Saving a connection with SSH turned off or set to `SshAuth::Agent` automatically clears `{id}:ssh_secret`, and deleting a connection removes both `{id}:password` and `{id}:ssh_secret`. Switching between Password and Key file in the edit dialog clears the saved secret unless replaced, instead of reusing a password as a key passphrase. `Connected` holds `Option<Arc<Tunnel>>`; dropping `Connected` (on disconnect or after Test) signals the accept loop to close the loopback listener, abort active forwarding tasks, and disconnect SSH.
+- TLS over SSH: `PgDriver::connect_via` wraps `WebPkiServerVerifier` in `TargetHostVerifier` when `TlsMode::VerifyFull` runs over a tunnel so the server certificate is verified against `config.host` instead of `127.0.0.1`. `MariaDbDriver::connect_via` dials the local tunnel port directly; `mysql_async` 0.37 has no separate TLS server-name override, so MariaDB `VerifyFull` over SSH still checks `127.0.0.1`.
+- Verification: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and the full workspace test suite (`cargo test --workspace -j 2` both non-live and with `KRUST_LIVE=1`: 158 tests, 0 failures) pass. Unit tests cover `known_hosts` (unknown, trusted, changed, revoked, hashed, CRLF, trust append), encrypted key passphrase detection, SSH secret keychain lifecycle, `SshDraft` validation, bundled icon presence (`shield-alert`), and an in-process `russh::server` test covering unknown host key -> trust -> password auth -> TCP forwarding -> drop teardown -> encrypted key-file auth -> changed host key rejection. Live tests (`core/tests/ssh_tunnel.rs` and `app/tests/ssh_tunnels.rs`) prove DoD step 8 against `bastion` -> `pg_private` (browsing `type_matrix` in the real GPUI window) plus `bastion` -> `mariadb` and changed-key rejection in the shell.
+- Open items:
+  - SSH agent auth (`SshAuth::Agent`) is implemented for Windows (`SSH_AUTH_SOCK`, `\\.\pipe\openssh-ssh-agent`, Pageant) and Unix (`SSH_AUTH_SOCK`) but has not run against a live agent.
+  - MariaDB `TlsMode::VerifyFull` over an SSH tunnel verifies against `127.0.0.1` instead of the remote host name.
+  - CI now starts `bastion` and `pg_private` on Linux, but that workflow run has not executed yet.
+  - The release binary was not launched separately for screenshots on `P3b`.
 
 ### P3c: splits, pop-out windows and activity tray
 
@@ -380,8 +433,8 @@ P3 findings, 2026-12-12 (Windows 11, Postgres 17.12 in Podman):
 - [x] Files: `core/src/sql/browse/`, `app/src/table_browser/`. Also `SqlDriver::count` and `SqlDriver::estimate` with their `Dialect` statements, and `dev/perf-browse.ps1`.
 - [x] Change: an object tree, a table tab with server-side paging, sort by column, a filter builder per column type, and quick search over text columns. Row counts use an estimate from the catalog, with an exact count on request.
 - [x] Result: the user filters `type_matrix` and scrolls `big_table`.
-- [ ] Live: definition of done step 2 on both SQL stores. Postgres passes in window tests and in the release build. MariaDB waits for `P2`.
-- [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores. Memory passes. Page time passes in key order, filtered on the first pages, and on every page the scroll test read. It fails for pages deep in a sort on a column without an index, and for quick search on `big_table` (see the findings). MariaDB waits for `P2`.
+- [ ] Live: definition of done step 2 on both SQL stores. Postgres passes in window tests and in the release build. MariaDB passes in window tests; the release build repeated all of it except quick search (`P2` findings).
+- [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores. Memory passes. Page time passes in key order, filtered on the first pages, and on every page the scroll test read. It fails for pages deep in a sort on a column without an index, and for quick search on `big_table` (see the findings). On MariaDB page time also fails in key order past about row 350,000, and memory was not measured (`P2` findings).
 
 P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
@@ -416,7 +469,7 @@ P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
   - Windows UI Automation sometimes finds no accessibility tree on a fresh window (2 of 8 starts in one probe). `dev/perf-browse.ps1` starts another run when that happens. Not investigated.
   - Once, during screenshots, the window shrank to its size before DPI scaling (1294 × 807) while GPUI kept the 1618 × 1009 layout, which cut off the right side. It did not happen again after a restart. Not investigated.
 - Real app: the release build on a temporary `KRUST_CONFIG_DIR`, with the password written to Credential Manager by `cmdkey` (target `{id}:password.krust`). The run connected, opened `big_table`, scrolled to row 900,229, and counted 1,000,000 rows. It filtered `status is one of paid, shipped` and `total > 900` to about 49,914 rows, and sorted by `total` descending. In `type_matrix` it showed the `NULL` tokens, searched for `null` (1 row), and showed the error for `id = abc`. Screenshots: `docs/screens/p4-big-table.png`, `p4-filter-builder.png`, `p4-filtered-sorted.png`, `p4-type-matrix.png`, `p4-search.png`, `p4-error.png`.
-- Not checked: MariaDB (`P2`), the CI run, macOS and Linux. Column widths last only as long as the tab.
+- Not checked: macOS and Linux. Column widths last only as long as the tab. MariaDB is covered in the `P2` findings.
 
 ### P5: SQL editor
 
@@ -434,7 +487,7 @@ P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 - [x] Files: `core/src/sql/edit/`, `app/src/table_browser/edit/`. Also `app/src/table_browser/grid.rs` and `mod.rs`, `app/src/shell/tabs.rs` (the tab gets its connection's name and Production flag), and `app/tests/row_editing.rs` with shared helpers in `app/tests/common/mod.rs`.
 - [x] Change: edit cells in the grid, add rows, and mark rows for delete. Changed cells show a marker. The user reviews the generated statements, then applies or discards them. One transaction applies the whole change set. A failure rolls back and keeps the pending edits.
 - [x] Unit: the change-set compiler has table tests per dialect, including `NULL` and empty-string edits. `P1`'s `changes_compile_to_one_statement_each` covers `NULL` and `''` on both dialects. `P6` adds the text `NULL` and injection strings as bound values on both dialects, plus 11 tests of the pending-edit state in `core/src/sql/edit/tests.rs`.
-- [x] Live: definition of done step 3, on Postgres, in window tests and in the release build. MariaDB waits for `P2`.
+- [x] Live: definition of done step 3, on Postgres and on MariaDB (`P2`), in window tests and in the release build.
 
 P6 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
@@ -446,15 +499,15 @@ P6 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 - Production: any delete adds the red "Yes, delete N rows on <connection>" box, and Apply stays off until it is ticked. The tick holds the delete count it was given, so a change to the deletes clears it.
 - Live tests (`app/tests/row_editing.rs`, `KRUST_LIVE=1`, 5 tests in about 5 s): each one creates its own table `p6_<name>_<pid>_<nanos>` and drops it when it ends, so `type_matrix` and `big_table` stay as seeded. They cover `NULL` and empty text applied apart, DoD step 3 (insert, update and delete in one apply, then a read through a separate connection), a failing apply that rolls back and keeps the edits (plus the one-at-a-time mode and Undo), the Production tick, and the read-only hint.
 - Real app: the release build on a temporary `KRUST_CONFIG_DIR`, with the password written to Credential Manager by `cmdkey`, against a scratch table `p6_demo`. On a plain connection it changed a status, set a note to `NULL` from the cell menu, added a row with two values and the rest `DEFAULT`, marked a row for delete, and applied the four changes in one transaction. `psql` showed all four, with the note a real `NULL`. On a connection flagged Production, Apply stayed off with a delete pending, turned on after the tick, and `psql` showed the edit and the delete. The table, the keychain entries and the config folders were removed afterward. Screenshots: `docs/screens/p6-pending-edits.png`, `p6-review-apply.png`, `p6-production-delete.png`.
-- The real app found three faults the window tests missed, all fixed: the trash icon was blank (lucide `trash-2` is not in gpui-kit's bundle; `trash` is), the open SQL preview pushed the transaction switch and the Production tick below the fold, and muted and red text came out white. gpui-kit's `Label` sets its own foreground, so a color on its parent does not reach it. The table browser's labels now carry their color; other modules may have the same fault.
+- The real app found three faults the window tests missed, all fixed: the trash icon was blank (lucide `trash-2` is not in gpui-kit's bundle; `trash` is), the open SQL preview pushed the transaction switch and the Production tick below the fold, and muted and red text came out white. gpui-kit's `Label` sets its own foreground, so a color on its parent does not reach it. The table browser's labels now carry their color; other modules had the same fault, fixed in `mvp-fixes`.
 - Automation: the Troupe computer-use session was not available, and the operator was using the desktop, so the run posted mouse and key messages to the krust window and captured it with `PrintWindow`, without touching the real cursor or focus. With posted input, the first edit after launch twice lost keys or left the editor open when the keys came within about half a second of the editor appearing. With waits of 1.5 s it worked, and later edits worked at once. Once a posted click on Review & apply did nothing until another click. Real mouse and keyboard input was not tried, so whether a person can hit either is not known.
 - Open items:
-  - An `UPDATE` or `DELETE` that matches no row (the row changed its key or went away after the read) applies without a word. `SqlDriver::apply` returns the counts, and nothing reads them yet.
-  - Closing a tab drops its pending edits without asking.
+  - Fixed in `mvp-fixes`: an `UPDATE` or `DELETE` that matches no row (the row changed its key or went away after the read) applied without a word.
+  - Fixed in `mvp-fixes`: closing a tab dropped its pending edits without asking.
   - Multi-line text is edited in a single-line input. Not checked.
   - After an apply, no notice says how many rows changed.
   - Once, the first plain `cargo test` printed a rustc proc-macro panic (`RunningSameThreadGuard`) and no results. A rerun built and passed.
-- Not checked: MariaDB (`P2`), the CI run, macOS and Linux.
+- Not checked: macOS and Linux. MariaDB is covered in the `P2` findings; the Production and read-only tests run on Postgres only.
 
 ### P7: dump and restore
 
@@ -494,15 +547,35 @@ P6 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
 ### P10: packaging and release
 
-- [ ] Depends on: every PR above.
-- [ ] Files: `.github/workflows/release.yml`, `app/packaging/`.
-- [ ] Change: signed builds for Windows (MSI), macOS (DMG), and Linux (AppImage and deb), plus an update check.
-- [ ] Live: install the Windows build on a clean machine and run the manual steps of the definition of done.
-- [ ] Perf: binary size, cold start, and idle memory against the `P0` baseline.
+- [ ] Depends on: every PR above. Built early, after `P3b`, at the operator's request; `P3c`, `P5`, `P7`, `P8` and `P9` are not built.
+- [x] Files: `.github/workflows/release.yml`, `app/packaging/`. Also `app/Cargo.toml` (`[package.metadata.packager]`), `app/build.rs`, `app/assets/fonts/`, `app/src/{theme,lib,main}.rs`, `app/src/shell/mod.rs`, `core/src/update.rs`, `core/tests/update.rs`, `app/tests/update_check.rs`.
+- [ ] Change: signed builds for Windows (MSI), macOS (DMG), and Linux (AppImage and deb), plus an update check. Built unsigned: the operator has no certificates yet. Windows also gets a per-user setup.exe.
+- [ ] Live: install the Windows build on a clean machine and run the manual steps of the definition of done. Not a clean machine: the setup.exe was installed, run and uninstalled on the dev machine.
+- [x] Perf: binary size, cold start, and idle memory against the `P0` baseline.
+
+P10 findings, 2026-12-13 (Windows 11, cargo-packager 0.11.8, Postgres 17.12 in Podman):
+
+- Packaging: cargo-packager reads `[package.metadata.packager]` in `app/Cargo.toml`, so the version, product and binary come from Cargo, and paths are relative to `app/`. `cargo packager --release --formats wix,nsis` builds the release binary, then `target/packages/krust_0.1.0_x64_en-US.msi` (14.7 MB) and `krust_0.1.0_x64-setup.exe` (10.9 MB). On first use it downloads WiX 3 and NSIS. The MSI installs per machine (`ALLUSERS=1`) with Start Menu and desktop shortcuts; its UpgradeCode comes from the identifier `io.github.tivecs.krust`, so later versions replace it. The setup.exe installs into `%LOCALAPPDATA%\krust` with no admin prompt, for work laptops without admin rights (operator's choice). Both ship `licenses/Geist-OFL.txt` and `licenses/JetBrainsMono-OFL.txt`.
+- Release workflow: `.github/workflows/release.yml` builds the Windows MSI and setup.exe on `windows-latest`, the DMG on `macos-latest` (Apple Silicon only), and the deb and AppImage on `ubuntu-22.04`, the oldest runner, for older glibc. It runs on pull requests that touch packaging and keeps the installers as run artifacts. On a `v*` tag it also attaches them to a draft release; a person publishes it. On PR #5 all three jobs build: `krust_0.1.0_aarch64.dmg`, `krust_0.1.0_amd64.deb` and `krust_0.1.0_x86_64.AppImage` next to the Windows pair. The first run failed twice. The DMG stopped at "No matching IconType", because an `.icns` file has no 1024 px slot at 1x; the largest PNG is now `krust-512@2x.png`. The AppImage stopped because cargo-packager 0.11.8 downloads `AppRun` with mode 764 and the current appimagetool refuses an `AppRun` that other users cannot run; the workflow now caches `AppRun` with mode 755 first. The deb depends on `libxcb1`, `libxkbcommon0`, `libxkbcommon-x11-0` (from `ldd` on the CI build) and `libvulkan1`, which GPUI loads at run time; the Linux job prints `ldd` and the deb's control file.
+- Signing: none. Windows SmartScreen warns about an unknown publisher. The macOS app gets an ad-hoc signature (`signingIdentity = "-"`), so it opens after right-click Open instead of reading as damaged. Signing needs a Windows code-signing certificate or Azure Trusted Signing, and an Apple Developer ID with notarization; cargo-packager takes both through `windows.signCommand` or `certificateThumbprint` and `macos.signingIdentity` with notarization credentials.
+- Fonts: Geist 1.10.0 (Regular, Medium, SemiBold, Bold) and JetBrains Mono 2.304 (Regular, Bold), static TTFs, 1.04 MB, are built into the binary and registered at startup; the theme always uses them. Static faces, not the variable ones, because every GPUI text backend handles static faces. `app/assets/fonts/fetch.sh` downloads them and checks `SHA256SUMS`; `.gitattributes` keeps the files byte-exact. A unit test loads them into the real platform text system; the GPUI test platform's text system ignores fonts, and the headless Windows platform has no real one, so the test uses `current_platform(false)`. Without the registration the test fails with "Geist is not among [...]".
+- Icon and exe: `app/packaging/icons/make-icons.ps1` draws the icon, a Geist Bold "k" in rust on a `#07080A` rounded square, into `krust.ico` (16 to 256 px) and PNGs from 32 to 1024 px. The canvas was closed, so the icon is not on the canvas yet. `app/build.rs` embeds the ICO as icon resource 1, which GPUI loads for the window and taskbar. A release build uses the Windows GUI subsystem (PE subsystem 2), so it opens no console.
+- Update check: `krust_core::update::latest_release` asks `api.github.com/repos/TiveCS/krust-studio-next/releases/latest` once per start, through `ureq` 3.6 with ring (no aws-lc-rs), the system's trusted roots, a 10 s timeout, and the proxy from the environment or the Windows setting. Only `main` starts it, so tests stay offline. A newer `x.y.z` tag shows "Update available: v0.2.0" in the status bar in the accent color; a click opens the release page. Failures, 404 (no release yet) and rate limits show nothing. The live test reads ripgrep's latest release (16.0.0) through the same function. Drafts and pre-releases never count as latest.
+- Real app: the setup.exe installed silently with `/S`, with no admin prompt. The installed krust, on a temporary `KRUST_CONFIG_DIR` and a password written by `cmdkey`, connected to Postgres and opened `type_matrix`: UI text in Geist, numbers and `NULL` in JetBrains Mono. Screenshot: `docs/screens/p10-installed-type-matrix.png` (compare `p3-shell.png`, in the system font). `uninstall.exe /S` removed the folder, the Start Menu entry and the uninstall key. The MSI was read through the Windows Installer API, not installed, since it needs admin rights. The test credential and the config folders were removed afterward.
+- Perf (release, 11 runs of `dev/perf.ps1`, CPU about 50 % busy from other apps, as in `P0`): binary 40.3 MB (`P0`: 20.5 MB). The fonts add 1.04 MB and the update check about 0.7 MB (`ureq` with the system roots); the rest came with `P1` to `P3b` and is not broken down. Time to window median 349 ms, range 323 to 808 ms (`P0`: 758 ms). Not profiled, so the faster start is not explained and is not a claim. Idle working set median 50.4 MB, private 30.2 MB (`P0`: 51.2 MB and 26.2 MB). The build before the update check measured 46.9 MB and 29.6 MB, so the check's TLS request costs about 3.5 MB of working set.
+- Disk: `target/debug/build/app` grew to 38.8 GB of old GPUI test binaries and filled drive D: mid-build. `cargo clean -p app -p krust-core` freed 53.8 GiB and kept the dependency caches.
+- Open items:
+  - Signing on Windows and macOS.
+  - A clean-machine install and the definition-of-done steps on the operator's work laptop.
+  - The macOS DMG and the Linux deb and AppImage are built by CI only; none has been installed or run. The DMG is Apple Silicon only.
+  - The `ring` crypto provider carries a rustls deprecation warning (no post-quantum key exchange), silenced with `#[expect(deprecated)]` in `core/src/update.rs` as in `core/src/sql/postgres/tls.rs`. Moving off it means aws-lc-rs, which needs CMake and NASM on Windows.
+  - The icon belongs on the canvas for the operator's review.
+  - `Version::current()` panics if the workspace version becomes a pre-release such as `0.2.0-rc.1`; a unit test fails first.
+  - No setting turns the update check off; Settings (`P3c` and later) is where it belongs.
 
 ## What stays unproven
 
 - GPUI fit. `S0` runs first and names the fallback.
-- The text cell method passed on Postgres in `P1`. How MariaDB returns text is open until `P2`.
+- The text cell method passed on Postgres in `P1` and on MariaDB 11.8 in `P2`. MySQL 8 has not run.
 - The perf limits in `P4` are targets, not measurements. `P0` measures the baseline first.
 - CI has not run yet. The Linux job installs the packages from gpui-kit's own CI script, and nobody has checked that list against this workspace.

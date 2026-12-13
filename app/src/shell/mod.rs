@@ -2,10 +2,11 @@
 //! of the active connection, a tab strip, and a status bar. See "Shell" in
 //! the UI spec. Splits, pop-out windows and the activity tray come in `P3c`.
 
+mod discard;
 pub mod tabs;
 pub mod tree;
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 use gpui_kit::component::{
     Disableable as _, Sizable as _, TitleBar,
@@ -16,15 +17,19 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use krust_core::model::{Connection, ConnectionConfig, ConnectionId};
+use krust_core::{
+    model::{Connection, ConnectionConfig, ConnectionId},
+    ssh::{HostKey, KNOWN_HOSTS_ENV, KnownHosts},
+};
 
 use self::{
+    discard::Discard,
     tabs::{Tab, TabTarget, tab_body},
     tree::{ObjectTree, TreeEvent},
 };
 use crate::{
     AppState,
-    connections::{ConnectionDialog, DialogEvent, open_connection_dialog},
+    connections::{ConnectionDialog, DialogEvent, host_key, open_connection_dialog},
     sessions::{SessionEvent, SessionState},
     theme::{Palette, connection_color, lucide},
 };
@@ -42,8 +47,36 @@ pub struct Shell {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Something the user closes that may hold edits waiting for Review &
+/// apply.
+#[derive(Clone)]
+enum Closing {
+    Tab(TabTarget),
+    /// A disconnect closes the connection's tabs.
+    Connection(ConnectionId),
+    Window,
+}
+
+impl Closing {
+    fn closes(&self, tab: &TabTarget) -> bool {
+        match self {
+            Self::Tab(target) => target == tab,
+            Self::Connection(id) => tab.connection() == id,
+            Self::Window => true,
+        }
+    }
+}
+
 impl Shell {
     pub fn new(state: AppState, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let shell = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| {
+                    shell.may_close(&Closing::Window, window, cx)
+                })
+                .unwrap_or(true)
+        });
         let subscriptions = vec![
             cx.observe(&state.connections, |this, connections, cx| {
                 // Keep the active connection when it still exists.
@@ -59,6 +92,7 @@ impl Shell {
             }),
             cx.observe(&state.sessions, |_, _, cx| cx.notify()),
             cx.subscribe_in(&state.sessions, window, Self::on_session_event),
+            cx.observe(&state.update, |_, _, cx| cx.notify()),
         ];
         let active = state
             .connections
@@ -89,7 +123,13 @@ impl Shell {
                 let Some(driver) = sessions.read(cx).sql(id) else {
                     return;
                 };
-                let tree = cx.new(|cx| ObjectTree::new(driver, window, cx));
+                // Postgres opens `public`. MariaDB opens the connection's
+                // database, which is a schema there.
+                let open = match self.state.connections.read(cx).get(id).map(|c| &c.config) {
+                    Some(ConnectionConfig::MariaDb(sql)) => sql.database.clone(),
+                    _ => Some("public".into()),
+                };
+                let tree = cx.new(|cx| ObjectTree::new(driver, open, window, cx));
                 let connection = id.clone();
                 cx.subscribe_in(
                     &tree,
@@ -108,12 +148,83 @@ impl Shell {
                 .detach();
                 self.trees.insert(id.clone(), tree);
             }
+            SessionEvent::UnknownHostKey(id, key) => {
+                self.prompt_host_key(id.clone(), key.clone(), window, cx);
+            }
             SessionEvent::Closed(id) => {
                 self.trees.remove(id);
                 self.close_tabs_of(id);
             }
         }
         cx.notify();
+    }
+
+    fn prompt_host_key(
+        &mut self,
+        id: ConnectionId,
+        key: HostKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let known_hosts = self
+            .state
+            .known_hosts
+            .clone()
+            .or_else(KnownHosts::default_path);
+        let path = known_hosts.as_ref().map_or_else(
+            || PathBuf::from("~/.ssh/known_hosts"),
+            |kh| kh.path().to_path_buf(),
+        );
+        let shell = cx.entity().downgrade();
+        let trust_id = id.clone();
+        let trust_key = key.clone();
+        let cancel_shell = shell.clone();
+        let cancel_id = id;
+        host_key::confirm(
+            key,
+            path,
+            window,
+            cx,
+            move |_, cx| {
+                shell
+                    .update(cx, |shell, cx| {
+                        let Some(kh) = &known_hosts else {
+                            shell.state.sessions.update(cx, |sessions, cx| {
+                                sessions.fail(
+                                    trust_id.clone(),
+                                    format!(
+                                        "no home folder: set {KNOWN_HOSTS_ENV} to the path of a known_hosts file"
+                                    ),
+                                    cx,
+                                );
+                            });
+                            return;
+                        };
+                        match kh.trust(&trust_key) {
+                            Ok(()) => shell.connect(&trust_id, cx),
+                            Err(error) => {
+                                shell.state.sessions.update(cx, |sessions, cx| {
+                                    sessions.fail(trust_id.clone(), error.to_string(), cx);
+                                });
+                            }
+                        }
+                    })
+                    .ok();
+            },
+            move |_, cx| {
+                cancel_shell
+                    .update(cx, |shell, cx| {
+                        shell.state.sessions.update(cx, |sessions, cx| {
+                            sessions.fail(
+                                cancel_id.clone(),
+                                "SSH host key was not trusted".into(),
+                                cx,
+                            );
+                        });
+                    })
+                    .ok();
+            },
+        );
     }
 
     /// Makes `id` the active connection and connects it unless it is open
@@ -130,11 +241,21 @@ impl Shell {
             return;
         };
         let password = connections.password(id);
+        let ssh_secret = if connection.config.ssh().is_some() {
+            connections.ssh_secret(id)
+        } else {
+            Ok(None)
+        };
+        let known_hosts = self.state.known_hosts.clone();
         self.state
             .sessions
-            .update(cx, |sessions, cx| match password {
-                Ok(password) => sessions.connect(&connection, password, cx),
-                Err(error) => sessions.fail(connection.id.clone(), error.to_string(), cx),
+            .update(cx, |sessions, cx| match (password, ssh_secret) {
+                (Ok(password), Ok(ssh_secret)) => {
+                    sessions.connect(&connection, password, ssh_secret, known_hosts, cx)
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    sessions.fail(connection.id.clone(), error.to_string(), cx)
+                }
             });
     }
 
@@ -184,10 +305,88 @@ impl Shell {
         cx.notify();
     }
 
-    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
-            return;
+    /// Closes `closing` unless it would drop pending edits; then asks first.
+    fn close(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
+        if self.may_close(&closing, window, cx) {
+            self.close_now(closing, window, cx);
         }
+    }
+
+    /// Whether `closing` drops no pending edits. When it would, this asks,
+    /// and "Discard and …" closes it.
+    fn may_close(
+        &mut self,
+        closing: &Closing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pending: Vec<(SharedString, usize)> = self
+            .tabs
+            .iter()
+            .filter(|tab| closing.closes(&tab.target))
+            .map(|tab| (tab.target.title(), tab.body.pending_edits(cx)))
+            .filter(|(_, edits)| *edits > 0)
+            .collect();
+        if pending.is_empty() {
+            return true;
+        }
+        let edits: usize = pending.iter().map(|(_, edits)| edits).sum();
+        let changes = format!("{edits} {}", if edits == 1 { "change" } else { "changes" });
+        let tabs = and_list(pending.iter().map(|(title, _)| title.as_ref()));
+        let text = match closing {
+            Closing::Tab(target) => Discard {
+                title: format!("Discard {changes} to {}?", target.title()).into(),
+                detail: "They wait for Review & apply. Closing the tab drops them.".into(),
+                action: "Discard and close",
+            },
+            Closing::Connection(id) => {
+                let name = self
+                    .state
+                    .connections
+                    .read(cx)
+                    .get(id)
+                    .map_or_else(|| id.as_str().to_owned(), |c| c.name.clone());
+                Discard {
+                    title: format!("Discard {changes} on {name}?").into(),
+                    detail: format!(
+                        "Changes in {tabs} wait for Review & apply. \
+                         Disconnecting closes the tabs and drops them."
+                    )
+                    .into(),
+                    action: "Discard and disconnect",
+                }
+            }
+            Closing::Window => Discard {
+                title: format!("Discard {changes}?").into(),
+                detail: format!(
+                    "Changes in {tabs} wait for Review & apply. Closing krust drops them."
+                )
+                .into(),
+                action: "Discard and close",
+            },
+        };
+        let shell = cx.entity().downgrade();
+        let closing = closing.clone();
+        discard::confirm(text, window, cx, move |window, cx| {
+            shell
+                .update(cx, |shell, cx| shell.close_now(closing.clone(), window, cx))
+                .ok();
+        });
+        false
+    }
+
+    fn close_now(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
+        match closing {
+            Closing::Tab(target) => self.remove_tab(&target, cx),
+            Closing::Connection(id) => self.disconnect(&id, cx),
+            Closing::Window => window.remove_window(),
+        }
+    }
+
+    fn remove_tab(&mut self, target: &TabTarget, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| &tab.target == target) else {
+            return;
+        };
         self.tabs.remove(index);
         self.active_tab = match self.active_tab {
             _ if self.tabs.is_empty() => None,
@@ -298,7 +497,9 @@ impl Shell {
                 let active = self.active.as_ref() == Some(&connection.id);
                 let dot = match sessions.state(&connection.id) {
                     Some(SessionState::Open(_)) => Some(palette.success),
-                    Some(SessionState::Connecting { .. }) => Some(palette.warning),
+                    Some(SessionState::Connecting { .. } | SessionState::TrustHostKey(_)) => {
+                        Some(palette.warning)
+                    }
                     Some(SessionState::Failed(_)) => Some(palette.danger),
                     None => None,
                 };
@@ -406,9 +607,8 @@ impl Shell {
                 .p_3()
                 .gap_2()
                 .child(
-                    div()
-                        .text_color(palette.danger)
-                        .child(Label::new("krust could not read your saved connections")),
+                    Label::new("krust could not read your saved connections")
+                        .text_color(palette.danger),
                 )
                 .child(
                     div()
@@ -512,7 +712,9 @@ impl Shell {
                         .icon(lucide("unplug"))
                         .tooltip("Disconnect")
                         .accessibility_label("Disconnect")
-                        .on_click(cx.listener(move |this, _, _, cx| this.disconnect(&id, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.close(Closing::Connection(id.clone()), window, cx)
+                        })),
                 )
             });
 
@@ -528,6 +730,59 @@ impl Shell {
                 },
                 Some(SessionState::Connecting { .. }) => {
                     sidebar_note("Connecting…", palette.muted).into_any_element()
+                }
+                Some(SessionState::TrustHostKey(key)) => {
+                    let key = key.clone();
+                    let review_id = id.clone();
+                    let cancel_id = id;
+                    let message = format!("Unknown SSH host key for {}:{}", key.host, key.port);
+                    v_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("host-key-waiting")
+                                .test_support()
+                                .aria_label(message.clone())
+                                .text_size(px(12.))
+                                .text_color(palette.warning)
+                                .child(message),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("review-host-key")
+                                        .label("Review host key")
+                                        .small()
+                                        .primary()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.prompt_host_key(
+                                                review_id.clone(),
+                                                key.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cancel-host-key")
+                                        .label("Cancel")
+                                        .small()
+                                        .ghost()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.sessions.update(cx, |sessions, cx| {
+                                                sessions.fail(
+                                                    cancel_id.clone(),
+                                                    "SSH host key was not trusted".into(),
+                                                    cx,
+                                                );
+                                            });
+                                        })),
+                                ),
+                        )
+                        .into_any_element()
                 }
                 Some(SessionState::Failed(error)) => {
                     v_flex()
@@ -666,7 +921,8 @@ impl Shell {
                                     .text_color(if selected { color } else { palette.muted }),
                             )
                             .child(tab.target.title())
-                            .child(
+                            .child({
+                                let target = tab.target.clone();
                                 Button::new(SharedString::from(format!(
                                     "tab-close:{}",
                                     tab.target.path()
@@ -677,12 +933,12 @@ impl Shell {
                                 .tooltip("Close")
                                 .accessibility_label("Close tab")
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                    move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.close_tab(index, cx)
+                                        this.close(Closing::Tab(target.clone()), window, cx)
                                     },
-                                )),
-                            )
+                                ))
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.active_tab = Some(index);
                                 cx.notify();
@@ -697,7 +953,7 @@ impl Shell {
                     div()
                         .absolute()
                         .inset_0()
-                        .child(self.tabs[active].body.clone()),
+                        .child(self.tabs[active].body.view()),
                 ),
             )
             .into_any_element()
@@ -720,6 +976,10 @@ impl Shell {
                     Some(SessionState::Connecting { .. }) => (
                         palette.warning,
                         format!("Connecting to {}…", connection.name),
+                    ),
+                    Some(SessionState::TrustHostKey(_)) => (
+                        palette.warning,
+                        format!("{}  ·  waiting to trust SSH host key", connection.name),
                     ),
                     Some(SessionState::Failed(_)) => (
                         palette.danger,
@@ -751,11 +1011,28 @@ impl Shell {
                     .test_support()
                     .role(Role::Status)
                     .aria_label(text.clone())
-                    .child(Label::new(text)),
+                    .child(Label::new(text).text_color(palette.muted)),
             )
             .when(production, |bar| bar.child(production_tag(palette)))
             .child(div().flex_1())
-            .child(Label::new(format!("krust v{}", krust_core::VERSION)))
+            .when_some(self.state.update.read(cx).clone(), |bar, release| {
+                let text: SharedString = format!("Update available: v{}", release.version).into();
+                bar.child(
+                    div()
+                        .id("status-update")
+                        .test_support()
+                        .role(Role::Link)
+                        .aria_label(text.clone())
+                        .cursor_pointer()
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new("Open the release page")
+                                .build(window, cx)
+                        })
+                        .child(Label::new(text).text_color(palette.accent))
+                        .on_click(move |_, _, cx| cx.open_url(&release.page)),
+                )
+            })
+            .child(Label::new(format!("krust v{}", krust_core::VERSION)).text_color(palette.muted))
     }
 }
 
@@ -770,6 +1047,16 @@ pub(crate) fn production_tag(palette: &Palette) -> impl IntoElement {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.danger),
         )
+}
+
+/// `a`, `a and b`, or `a, b and c`.
+fn and_list<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    let items: Vec<&str> = items.collect();
+    match items.split_last() {
+        None => String::new(),
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 fn sidebar_note(text: &'static str, color: Hsla) -> impl IntoElement {

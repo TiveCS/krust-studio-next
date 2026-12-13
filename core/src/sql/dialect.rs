@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use super::{Browse, Statement, TableRef};
-use crate::model::{Direction, Filter, Op, RowChange, RowKey, Sort, Value};
+use crate::model::{Column, ColumnKind, Direction, Filter, Op, RowChange, RowKey, Sort, Value};
 
 /// The SQL flavor of a store. Every builder here is a pure function, and
 /// every user value becomes a bound parameter.
@@ -56,7 +56,7 @@ impl Dialect {
             if index > 0 {
                 b.push(", ");
             }
-            b.select_as_text(&column.name);
+            b.select_as_text(column);
         }
         match self {
             // Postgres computes the select list for every row that OFFSET
@@ -206,22 +206,26 @@ impl Builder {
         }
     }
 
-    fn select_as_text(&mut self, column: &str) {
+    fn select_as_text(&mut self, column: &Column) {
+        let name = self.dialect.quote_ident(&column.name);
         match self.dialect {
             // tokio-postgres reads results in binary, so the server prints
             // each value first. `format('%s', x)` uses the type's output
             // function, the same text the simple query protocol returns. A
             // cast to text differs: `true::text` is `true`, not `t`, and
             // `char(n)` loses its padding.
-            Dialect::Postgres => {
-                let column = self.dialect.quote_ident(column);
-                write!(
-                    self.sql,
-                    "CASE WHEN {column} IS NULL THEN NULL ELSE format('%s', {column}) END"
-                )
-                .unwrap();
-            }
-            Dialect::MariaDb => self.ident(column),
+            Dialect::Postgres => write!(
+                self.sql,
+                "CASE WHEN {name} IS NULL THEN NULL ELSE format('%s', {name}) END"
+            )
+            .unwrap(),
+            // A statement with parameters returns binary values, and a
+            // string arrives as text in either protocol. `CAST(x AS CHAR)`
+            // prints a value as the text protocol does; binary columns stay
+            // bytes. Without an alias, `ORDER BY` still sorts by the column,
+            // not by its text.
+            Dialect::MariaDb if column.kind == ColumnKind::Binary => self.sql.push_str(&name),
+            Dialect::MariaDb => write!(self.sql, "CAST({name} AS CHAR)").unwrap(),
         }
     }
 
@@ -331,12 +335,20 @@ impl Builder {
     }
 
     fn like(&mut self, column: &str, pattern: &str) {
-        self.ident(column);
-        self.push(match self.dialect {
-            Dialect::Postgres => "::text ILIKE ",
-            // MariaDB's default collations already ignore case.
-            Dialect::MariaDb => " LIKE ",
-        });
+        match self.dialect {
+            Dialect::Postgres => {
+                self.ident(column);
+                self.push("::text ILIKE ");
+            }
+            // MariaDB has no ILIKE. The cast gives the text the connection's
+            // collation, which ignores case, where the column's own collation
+            // may not: `json` columns are `utf8mb4_bin`.
+            Dialect::MariaDb => {
+                self.push("CAST(");
+                self.ident(column);
+                self.push(" AS CHAR) LIKE ");
+            }
+        }
         self.bind(pattern);
     }
 }
@@ -357,7 +369,6 @@ fn escape_like(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Column, ColumnKind};
 
     use Dialect::{MariaDb, Postgres};
 
@@ -480,17 +491,17 @@ mod tests {
             (
                 cond("s", Op::Contains(r"50%_off\".into())),
                 statement(r#""s"::text ILIKE $1"#, &[r"%50\%\_off\\%"]),
-                statement("`s` LIKE ?", &[r"%50\%\_off\\%"]),
+                statement("CAST(`s` AS CHAR) LIKE ?", &[r"%50\%\_off\\%"]),
             ),
             (
                 cond("s", Op::StartsWith("ab".into())),
                 statement(r#""s"::text ILIKE $1"#, &["ab%"]),
-                statement("`s` LIKE ?", &["ab%"]),
+                statement("CAST(`s` AS CHAR) LIKE ?", &["ab%"]),
             ),
             (
                 cond("s", Op::EndsWith("ab".into())),
                 statement(r#""s"::text ILIKE $1"#, &["%ab"]),
-                statement("`s` LIKE ?", &["%ab"]),
+                statement("CAST(`s` AS CHAR) LIKE ?", &["%ab"]),
             ),
             (
                 Filter::And(Vec::new()),
@@ -526,14 +537,18 @@ mod tests {
 
     #[test]
     fn browse_selects_a_page_with_filter_and_sort() {
-        let column = |name: &str| Column {
+        let column = |name: &str, kind| Column {
             name: name.into(),
-            db_type: "text".into(),
-            kind: ColumnKind::Text,
+            db_type: String::new(),
+            kind,
         };
         let browse = Browse {
             table: TableRef::new("public", "big_table"),
-            columns: vec![column("id"), column("note")],
+            columns: vec![
+                column("id", ColumnKind::Integer),
+                column("note", ColumnKind::Text),
+                column("raw", ColumnKind::Binary),
+            ],
             filter: Some(Filter::And(vec![
                 cond("note", Op::Contains("x".into())),
                 cond("id", Op::Gt("10".into())),
@@ -556,7 +571,8 @@ mod tests {
             statement(
                 concat!(
                     r#"SELECT CASE WHEN "id" IS NULL THEN NULL ELSE format('%s', "id") END, "#,
-                    r#"CASE WHEN "note" IS NULL THEN NULL ELSE format('%s', "note") END "#,
+                    r#"CASE WHEN "note" IS NULL THEN NULL ELSE format('%s', "note") END, "#,
+                    r#"CASE WHEN "raw" IS NULL THEN NULL ELSE format('%s', "raw") END "#,
                     r#"FROM (SELECT * FROM "public"."big_table" "#,
                     r#"WHERE "note"::text ILIKE $1 AND "id" > $2 "#,
                     r#"ORDER BY "note" DESC, "id" ASC LIMIT 500 OFFSET 1000) AS page "#,
@@ -569,8 +585,9 @@ mod tests {
             MariaDb.browse(&browse),
             statement(
                 concat!(
-                    "SELECT `id`, `note` FROM `public`.`big_table` ",
-                    "WHERE `note` LIKE ? AND `id` > ? ",
+                    "SELECT CAST(`id` AS CHAR), CAST(`note` AS CHAR), `raw` ",
+                    "FROM `public`.`big_table` ",
+                    "WHERE CAST(`note` AS CHAR) LIKE ? AND `id` > ? ",
                     "ORDER BY `note` DESC, `id` ASC LIMIT 500 OFFSET 1000",
                 ),
                 &["%x%", "10"],

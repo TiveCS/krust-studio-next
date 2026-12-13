@@ -1,16 +1,17 @@
 //! The connection dialog and the shell, driven through the real views with
 //! pointer and keyboard input.
 //!
-//! The live parts run when `KRUST_LIVE=1`, against the dev Postgres in
-//! `dev/compose.yaml`.
+//! The live parts run when `KRUST_LIVE=1`, against the dev Postgres and
+//! MariaDB in `dev/compose.yaml`.
 
 mod common;
 
-use std::{fs, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, TestAppContext, Window,
+    AnyWindowHandle, App, AppContext as _, ScrollDelta, TestAppContext, Window,
     base::test_support::texts,
+    point, px,
     test::{TestAppContextExt as _, TestWindowExt as _},
 };
 use krust_core::{
@@ -102,6 +103,7 @@ async fn a_postgres_connection_made_in_the_dialog_reloads_from_disk_without_its_
             user: "krust".into(),
             database: Some("krust".into()),
             tls: TlsMode::Prefer,
+            ca_file: None,
             ssh: None,
         })
     );
@@ -148,7 +150,10 @@ async fn a_postgres_connection_made_in_the_dialog_reloads_from_disk_without_its_
 }
 
 #[gpui_kit::test]
-async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &mut TestAppContext) {
+async fn a_mariadb_connection_tests_saves_and_opens_from_the_dialog(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let fixture = common::open(cx, dir.path());
     let window = fixture.window;
@@ -162,8 +167,138 @@ async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &m
             Some("3306"),
             "the port follows the store type"
         );
+        fill(window, "field-name", "local-maria", cx);
         fill(window, "field-host", "127.0.0.1", cx);
-        fill(window, "field-user", "root", cx);
+        fill(window, "field-port", "13306", cx);
+        fill(window, "field-database", "krust", cx);
+        fill(window, "field-user", "krust", cx);
+        fill(window, "field-password", "krust-dev", cx);
+        window.within("dialog").click("test", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        dialog_label(window, "footer-status").starts_with("Connected · MariaDB 11.")
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("save", cx)
+    })
+    .unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("dialog").is_none()
+            && window.try_find("table:krust.type_matrix").is_some()
+            && window.try_find("table:krust.big_table").is_some()
+    });
+    let saved = cx.update(|cx| fixture.state.connections.read(cx).list().to_vec());
+    assert!(matches!(saved[0].config, ConnectionConfig::MariaDb(_)));
+    cx.update_window(window, |_, window, _| {
+        let status = label(window, "status-connection");
+        assert!(
+            status.starts_with("MariaDB 11.") && status.contains("local-maria"),
+            "status bar: {status}"
+        );
+    })
+    .unwrap();
+}
+
+/// Verify checks the server's certificate. The dev Postgres presents a
+/// self-signed one, so Verify fails where Required connects.
+#[gpui_kit::test]
+async fn verify_checks_the_certificate_and_takes_a_ca_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    open_new_connection_dialog(cx, window).await;
+    let live = common::live();
+    let test_says = |cx: &mut TestAppContext, start: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.within("dialog").click("test", cx)
+        })
+        .unwrap();
+        common::settle(cx, window, LIVE_WAIT, |window, _| {
+            dialog_label(window, "footer-status").starts_with(start)
+        });
+    };
+
+    cx.update_window(window, |_, window, cx| {
+        fill(window, "field-name", "verified", cx);
+        fill(window, "field-host", "127.0.0.1", cx);
+        fill(window, "field-port", "15432", cx);
+        fill(window, "field-database", "krust", cx);
+        fill(window, "field-user", "krust", cx);
+        fill(window, "field-password", "krust-dev", cx);
+        assert!(window.within("dialog").try_find("field-ca-file").is_none());
+        window.within("dialog").click("tls-verify", cx);
+        window.render_frame(cx);
+        // The field shows below the Encryption card, under the fold.
+        let down = ScrollDelta::Pixels(point(px(0.), px(-600.)));
+        window.within("dialog").scroll("connection-form", down, cx);
+        window.render_frame(cx);
+        assert!(window.within("dialog").find("field-ca-file").visible());
+    })
+    .unwrap();
+    if live {
+        test_says(
+            cx,
+            "the server's certificate is not signed by a trusted authority",
+        );
+    }
+    cx.update_window(window, |_, window, cx| {
+        fill(window, "field-ca-file", "no-such-ca.pem", cx)
+    })
+    .unwrap();
+    if live {
+        test_says(cx, "could not read the CA file no-such-ca.pem");
+    }
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("tls-require", cx);
+        window.render_frame(cx);
+        assert!(window.within("dialog").try_find("field-ca-file").is_none());
+    })
+    .unwrap();
+    if live {
+        test_says(cx, "Connected · PostgreSQL 17");
+    }
+
+    // The CA file stays while the dialog is open, and saves with Verify.
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("tls-verify", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("dialog").find("field-ca-file").value(),
+            Some("no-such-ca.pem")
+        );
+        window.within("dialog").click("save", cx);
+    })
+    .unwrap();
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("dialog").is_none()
+    })
+    .await;
+    let saved = cx.update(|cx| fixture.state.connections.read(cx).list().to_vec());
+    let ConnectionConfig::Postgres(sql) = &saved[0].config else {
+        panic!("a Postgres connection");
+    };
+    assert_eq!(sql.tls, TlsMode::VerifyFull);
+    assert_eq!(sql.ca_file.as_deref(), Some(Path::new("no-such-ca.pem")));
+}
+
+#[gpui_kit::test]
+async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    open_new_connection_dialog(cx, window).await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("kind-redis", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("dialog").find("field-port").value(),
+            Some("6379"),
+            "the port follows the store type"
+        );
+        fill(window, "field-host", "127.0.0.1", cx);
         window.within("dialog").click("test", cx);
     })
     .unwrap();
@@ -171,7 +306,8 @@ async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &m
         dialog_label(window, "footer-status").starts_with("Coming soon")
     });
 
-    // An SSH tunnel is refused before anything connects.
+    // Enabling SSH reveals the tunnel fields and auth methods, and validates
+    // required SSH inputs before connecting.
     cx.update_window(window, |_, window, cx| {
         window.within("dialog").click("kind-postgresql", cx);
         window.render_frame(cx);
@@ -179,14 +315,93 @@ async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &m
             window.within("dialog").find("field-port").value(),
             Some("5432")
         );
+        assert!(window.within("dialog").try_find("field-ssh-host").is_none());
+
         window.within("dialog").click("ssh-switch", cx);
+        window.render_frame(cx);
+        let down = ScrollDelta::Pixels(point(px(0.), px(-600.)));
+        window.within("dialog").scroll("connection-form", down, cx);
+        window.render_frame(cx);
+
+        assert!(window.within("dialog").try_find("field-ssh-host").is_some());
+        assert_eq!(
+            window.within("dialog").find("field-ssh-port").value(),
+            Some("22")
+        );
+        assert!(window.within("dialog").try_find("field-ssh-user").is_some());
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-password")
+                .is_some()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("ssh-auth-password")
+                .is_some()
+        );
+        assert!(window.within("dialog").try_find("ssh-auth-key").is_some());
+        assert!(window.within("dialog").try_find("ssh-auth-agent").is_some());
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-key-path")
+                .is_none()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-passphrase")
+                .is_none()
+        );
+
+        window.within("dialog").click("ssh-auth-key", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-key-path")
+                .is_some()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-passphrase")
+                .is_some()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-password")
+                .is_none()
+        );
+
+        window.within("dialog").click("ssh-auth-agent", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-password")
+                .is_none()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-key-path")
+                .is_none()
+        );
+        assert!(
+            window
+                .within("dialog")
+                .try_find("field-ssh-passphrase")
+                .is_none()
+        );
+
         window.within("dialog").click("test", cx);
         window.render_frame(cx);
         let footer = dialog_label(window, "footer-status");
-        assert!(
-            footer.starts_with("Coming in a later version: SSH tunnels"),
-            "footer: {footer}"
-        );
+        assert_eq!(footer, "SSH host is required", "footer: {footer}");
     })
     .unwrap();
 }
@@ -212,10 +427,12 @@ async fn deleting_a_connection_asks_first_and_removes_its_password(cx: &mut Test
                         user: "krust".into(),
                         database: None,
                         tls: TlsMode::Prefer,
+                        ca_file: None,
                         ssh: None,
                     }),
                 },
                 PasswordChange::Set(Secret::new("scratch-password")),
+                PasswordChange::Keep,
                 cx,
             )
         })
@@ -318,10 +535,12 @@ fn a_production_connection_carries_a_red_tag_beside_its_name(cx: &mut TestAppCon
                         user: "shop".into(),
                         database: None,
                         tls: TlsMode::Require,
+                        ca_file: None,
                         ssh: None,
                     }),
                 },
                 PasswordChange::Clear,
+                PasswordChange::Keep,
                 cx,
             )
         })

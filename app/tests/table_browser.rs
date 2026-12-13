@@ -1,22 +1,27 @@
-//! The table browser against the dev Postgres in `dev/compose.yaml`, driven
-//! through the real window with pointer and keyboard input. Every test here
-//! is live: it runs when `KRUST_LIVE=1`.
+//! The table browser against the dev Postgres and MariaDB in
+//! `dev/compose.yaml`, driven through the real window with pointer and
+//! keyboard input. Every test here is live: it runs when `KRUST_LIVE=1`.
+//! Each check runs on Postgres, and the `mariadb_` tests run it on MariaDB.
 
 mod common;
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
-use common::{LIVE_WAIT, cell, cell_id, label};
+use common::{LIVE_WAIT, Store, cell, cell_id, label};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, ScrollDelta, TestAppContext, point, px,
     test::TestWindowExt as _,
 };
 
+fn open(cx: &mut TestAppContext, dir: &Path, store: Store, table: &str) -> AnyWindowHandle {
+    common::open_table_in(cx, dir, store, table, false)
+}
+
 /// Table column of each `type_matrix` column; column 0 is the row number.
 /// The values are the server's text with `TimeZone` UTC, as the `P1`
 /// conformance suite expects them, for rows 1, 2 and 3.
 #[rustfmt::skip]
-const TYPE_MATRIX: [(&str, [Option<&str>; 3]); 24] = [
+const POSTGRES_TYPE_MATRIX: [(&str, [Option<&str>; 3]); 24] = [
     ("id", [Some("1"), Some("2"), Some("3")]),
     ("c_bool", [Some("t"), Some("f"), None]),
     ("c_smallint", [Some("12"), Some("-32768"), None]),
@@ -43,20 +48,64 @@ const TYPE_MATRIX: [(&str, [Option<&str>; 3]); 24] = [
     ("c_text_array", [Some(r#"{alpha,"beta gamma"}"#), Some(r#"{NULL,"","comma, inside"}"#), None]),
 ];
 
+/// The MariaDB `type_matrix` as the `P2` conformance suite expects it, with
+/// bytes as the grid shows them.
+#[rustfmt::skip]
+const MARIADB_TYPE_MATRIX: [(&str, [Option<&str>; 3]); 25] = [
+    ("id", [Some("1"), Some("2"), Some("3")]),
+    ("c_bool", [Some("1"), Some("0"), None]),
+    ("c_tinyint", [Some("12"), Some("-128"), None]),
+    ("c_smallint", [Some("1234"), Some("-32768"), None]),
+    ("c_int", [Some("42"), Some("2147483647"), None]),
+    ("c_bigint", [Some("1234567890123"), Some("9223372036854775807"), None]),
+    ("c_bigint_u", [Some("1234567890123"), Some("18446744073709551615"), None]),
+    ("c_decimal", [Some("12345.6789000000"), Some("9999999999999999999999999999.9999999999"), None]),
+    ("c_float", [Some("3.25"), Some("-1.5e-30"), None]),
+    ("c_double", [Some("2.718281828459045"), Some("1.7976931348623157e308"), None]),
+    ("c_varchar", [Some("varchar value"), Some(""), None]),
+    ("c_char", [Some("char"), Some("x"), None]),
+    ("c_text", [Some("plain text"), Some("NULL"), None]),
+    ("c_date", [Some("2026-12-12"), Some("1000-01-01"), None]),
+    ("c_time", [Some("08:30:00.000000"), Some("-838:59:59.000000"), None]),
+    ("c_datetime", [Some("2026-12-12 08:30:00.000000"), Some("9999-12-31 23:59:59.999999"), None]),
+    ("c_timestamp", [Some("2026-12-12 01:30:00.000000"), Some("2038-01-19 03:14:07.999999"), None]),
+    ("c_year", [Some("2026"), Some("1901"), None]),
+    ("c_json", [Some(r#"{"name": "krust", "tags": ["a", "b"]}"#), Some(r#"{"emoji": "🦀", "quote": "a \"b\" c", "nested": {"n": null}}"#), None]),
+    ("c_blob", [Some(r"\xdeadbeef · 4 bytes"), Some(r"\x00ff00 · 3 bytes"), None]),
+    ("c_varbinary", [Some(r"\x0102 · 2 bytes"), Some(r"\x · 0 bytes"), None]),
+    ("c_enum", [Some("paid"), Some("new"), None]),
+    ("c_set", [Some("red,blue"), Some(""), None]),
+    ("c_uuid", [Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), Some("00000000-0000-0000-0000-000000000000"), None]),
+    ("c_inet6", [Some("::ffff:192.168.1.10"), Some("2001:db8::1"), None]),
+];
+
 #[gpui_kit::test]
 fn type_matrix_shows_every_seed_value_and_null_as_a_token(cx: &mut TestAppContext) {
+    type_matrix_values(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_type_matrix_shows_every_seed_value_and_null_as_a_token(cx: &mut TestAppContext) {
+    type_matrix_values(cx, Store::MariaDb);
+}
+
+fn type_matrix_values(cx: &mut TestAppContext, store: Store) {
     if !common::live() {
         return;
     }
+    let expected: &[(&str, [Option<&str>; 3])] = match store {
+        Store::Postgres => &POSTGRES_TYPE_MATRIX,
+        Store::MariaDb => &MARIADB_TYPE_MATRIX,
+    };
     let dir = tempfile::tempdir().unwrap();
-    let window = common::open_table(cx, dir.path(), "type_matrix");
+    let window = open(cx, dir.path(), store, "type_matrix");
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "row-count") == "3 rows"
     });
 
-    // Scroll right across the 24 columns, reading the cells on screen.
-    let mut seen = vec![[const { None::<String> }; 3]; TYPE_MATRIX.len()];
-    let mut nulls = vec![[false; 3]; TYPE_MATRIX.len()];
+    // Scroll right across the columns, reading the cells on screen.
+    let mut seen = vec![[const { None::<String> }; 3]; expected.len()];
+    let mut nulls = vec![[false; 3]; expected.len()];
     for _ in 0..40 {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -77,7 +126,7 @@ fn type_matrix_shows_every_seed_value_and_null_as_a_token(cx: &mut TestAppContex
         cx.run_until_parked();
     }
 
-    for (col, (name, values)) in TYPE_MATRIX.iter().enumerate() {
+    for (col, (name, values)) in expected.iter().enumerate() {
         for (row, expected) in values.iter().enumerate() {
             let shown = seen[col][row].as_deref();
             match expected {
@@ -100,13 +149,34 @@ fn type_matrix_shows_every_seed_value_and_null_as_a_token(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn big_table_scrolls_to_row_900_000_without_loading_every_row(cx: &mut TestAppContext) {
+    big_table_scroll(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_big_table_scrolls_to_row_900_000_without_loading_every_row(cx: &mut TestAppContext) {
+    big_table_scroll(cx, Store::MariaDb);
+}
+
+fn big_table_scroll(cx: &mut TestAppContext, store: Store) {
     if !common::live() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = common::open_table(cx, dir.path(), "big_table");
+    let window = open(cx, dir.path(), store, "big_table");
     cx.update_window(window, |_, window, _| {
-        assert_eq!(label(window, "row-count"), "~1,000,000 rows");
+        let count = label(window, "row-count");
+        match store {
+            Store::Postgres => assert_eq!(count, "~1,000,000 rows"),
+            // InnoDB samples pages for its guess, so it is near, not exact.
+            Store::MariaDb => {
+                let rows: u64 = count
+                    .strip_prefix('~')
+                    .and_then(|count| count.strip_suffix(" rows"))
+                    .and_then(|rows| rows.replace(',', "").parse().ok())
+                    .unwrap_or_else(|| panic!("row count: {count}"));
+                assert!((900_000..=1_100_000).contains(&rows), "row count: {count}");
+            }
+        }
         assert_eq!(cell(window, 0, 1).as_deref(), Some("1"));
     })
     .unwrap();
@@ -152,7 +222,12 @@ fn big_table_scrolls_to_row_900_000_without_loading_every_row(cx: &mut TestAppCo
 }
 
 /// Table column of `c_text` in `type_matrix`.
-const C_TEXT: usize = 9;
+fn c_text(store: Store) -> usize {
+    match store {
+        Store::Postgres => 9,
+        Store::MariaDb => 13,
+    }
+}
 
 /// The text of a cell, scrolling the grid right until its column is on
 /// screen: the grid renders only the columns in view.
@@ -185,56 +260,86 @@ fn settle_rows(cx: &mut TestAppContext, window: AnyWindowHandle, rows: &str) {
 
 #[gpui_kit::test]
 fn sorting_a_column_cycles_ascending_descending_and_off(cx: &mut TestAppContext) {
+    sort_cycle(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_sorting_a_column_cycles_ascending_descending_and_off(cx: &mut TestAppContext) {
+    sort_cycle(cx, Store::MariaDb);
+}
+
+fn sort_cycle(cx: &mut TestAppContext, store: Store) {
     if !common::live() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = common::open_table(cx, dir.path(), "type_matrix");
+    let window = open(cx, dir.path(), store, "type_matrix");
     settle_rows(cx, window, "3 rows");
 
-    // Sort by `c_integer`. Postgres sorts NULL as the largest value: last
-    // ascending, first descending.
-    let header = ("th", 4usize);
-    let expect = |order: [Option<&str>; 3], cx: &mut TestAppContext| {
+    // Sort by `c_integer` or `c_int`. Postgres sorts NULL as the largest
+    // value: last ascending, first descending. MariaDB sorts it as the
+    // smallest. The NULL is in the row with id 3.
+    let col = match store {
+        Store::Postgres => 4,
+        Store::MariaDb => 5,
+    };
+    let header = ("th", col);
+    // The ids of the rows from the top, after each click.
+    let (ascending, descending) = match store {
+        Store::Postgres => (["1", "2", "3"], ["3", "2", "1"]),
+        Store::MariaDb => (["3", "1", "2"], ["2", "1", "3"]),
+    };
+    let value = |id: &str| match id {
+        "1" => "42",
+        "2" => "2147483647",
+        _ => "NULL",
+    };
+    let expect = |ids: [&str; 3], cx: &mut TestAppContext| {
         common::settle(cx, window, LIVE_WAIT, |window, _| {
-            (0..3).all(|row| cell(window, row, 4).as_deref() == order[row].or(Some("NULL")))
+            (0..3).all(|row| {
+                cell(window, row, 1).as_deref() == Some(ids[row])
+                    && cell(window, row, col).as_deref() == Some(value(ids[row]))
+            })
         });
     };
-    cx.update_window(window, |_, window, cx| window.click(header, cx))
-        .unwrap();
-    expect([Some("42"), Some("2147483647"), None], cx);
-    cx.update_window(window, |_, window, cx| window.click(header, cx))
-        .unwrap();
-    expect([None, Some("2147483647"), Some("42")], cx);
-    cx.update_window(window, |_, window, cx| {
-        assert_eq!(cell(window, 0, 1).as_deref(), Some("3"));
-        window.click(header, cx);
-    })
-    .unwrap();
+    for ids in [ascending, descending] {
+        cx.update_window(window, |_, window, cx| window.click(header, cx))
+            .unwrap();
+        expect(ids, cx);
+    }
     // Off: the primary key orders the rows again.
-    expect([Some("42"), Some("2147483647"), None], cx);
-    cx.update_window(window, |_, window, _| {
-        assert_eq!(cell(window, 0, 1).as_deref(), Some("1"));
-        assert_eq!(cell(window, 2, 1).as_deref(), Some("3"));
-    })
-    .unwrap();
+    cx.update_window(window, |_, window, cx| window.click(header, cx))
+        .unwrap();
+    expect(["1", "2", "3"], cx);
 }
 
 #[gpui_kit::test]
 fn a_filter_built_from_menus_narrows_the_rows_and_its_chip_clears_it(cx: &mut TestAppContext) {
+    filter_from_menus(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_filter_built_from_menus_narrows_the_rows_and_its_chip_clears_it(
+    cx: &mut TestAppContext,
+) {
+    filter_from_menus(cx, Store::MariaDb);
+}
+
+fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
     if !common::live() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = common::open_table(cx, dir.path(), "type_matrix");
+    let window = open(cx, dir.path(), store, "type_matrix");
     settle_rows(cx, window, "3 rows");
+    let c_text = c_text(store);
 
     // Filter > column c_text > operator "contains" > value "plain".
     cx.update_window(window, |_, window, cx| {
         window.click("filter-toggle", cx);
         window.click(("filter-column", 0usize), cx);
         window.within("popup-menu").find_by_label("c_text");
-        window.within("popup-menu").click(C_TEXT - 1, cx);
+        window.within("popup-menu").click(c_text - 1, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -259,7 +364,7 @@ fn a_filter_built_from_menus_narrows_the_rows_and_its_chip_clears_it(cx: &mut Te
     .unwrap();
     settle_rows(cx, window, "1 row");
     assert_eq!(reveal(cx, window, 0, 1), "1");
-    assert_eq!(reveal(cx, window, 0, C_TEXT), "plain text");
+    assert_eq!(reveal(cx, window, 0, c_text), "plain text");
     cx.update_window(window, |_, window, _| {
         assert_eq!(
             window.find(("filter-chip", 0usize)).label(),
@@ -285,12 +390,22 @@ fn a_filter_built_from_menus_narrows_the_rows_and_its_chip_clears_it(cx: &mut Te
 
 #[gpui_kit::test]
 fn quick_search_narrows_type_matrix_to_matching_text(cx: &mut TestAppContext) {
+    quick_search(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_quick_search_narrows_type_matrix_to_matching_text(cx: &mut TestAppContext) {
+    quick_search(cx, Store::MariaDb);
+}
+
+fn quick_search(cx: &mut TestAppContext, store: Store) {
     if !common::live() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = common::open_table(cx, dir.path(), "type_matrix");
+    let window = open(cx, dir.path(), store, "type_matrix");
     settle_rows(cx, window, "3 rows");
+    let c_text = c_text(store);
 
     // The string "NULL" in row 2 matches; the NULL in row 3 does not.
     cx.update_window(window, |_, window, cx| {
@@ -301,10 +416,10 @@ fn quick_search_narrows_type_matrix_to_matching_text(cx: &mut TestAppContext) {
     .unwrap();
     settle_rows(cx, window, "1 row");
     assert_eq!(reveal(cx, window, 0, 1), "2");
-    assert_eq!(reveal(cx, window, 0, C_TEXT), "NULL");
+    assert_eq!(reveal(cx, window, 0, c_text), "NULL");
     cx.update_window(window, |_, window, _| {
         assert!(
-            window.within(cell_id(0, C_TEXT)).try_find("null").is_none(),
+            window.within(cell_id(0, c_text)).try_find("null").is_none(),
             "the string NULL is text, not the token"
         );
     })
@@ -333,16 +448,44 @@ fn quick_search_narrows_type_matrix_to_matching_text(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_bad_filter_value_shows_the_server_error_inline(cx: &mut TestAppContext) {
+    bad_filter_value(cx, Store::Postgres);
+}
+
+/// MariaDB answers a bad value with a warning and goes on; the driver turns
+/// the warning into the error.
+#[gpui_kit::test]
+fn mariadb_a_bad_filter_value_shows_the_server_error_inline(cx: &mut TestAppContext) {
+    bad_filter_value(cx, Store::MariaDb);
+}
+
+fn bad_filter_value(cx: &mut TestAppContext, store: Store) {
     if !common::live() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let window = common::open_table(cx, dir.path(), "type_matrix");
+    let window = open(cx, dir.path(), store, "type_matrix");
     settle_rows(cx, window, "3 rows");
 
-    // The builder starts on the first column, `id = …`.
+    // The builder starts on the first column, `id = …`. MariaDB reads
+    // `id = 'abc'` on a primary key as a key that no row has, with no
+    // warning, so there the filter goes on `c_int`.
+    let column = match store {
+        Store::Postgres => "id",
+        Store::MariaDb => "c_int",
+    };
+    cx.update_window(window, |_, window, cx| window.click("filter-toggle", cx))
+        .unwrap();
+    if store == Store::MariaDb {
+        cx.update_window(window, |_, window, cx| {
+            window.click(("filter-column", 0usize), cx);
+            window.within("popup-menu").find_by_label(column);
+            window.within("popup-menu").click(4usize, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
     cx.update_window(window, |_, window, cx| {
-        window.click("filter-toggle", cx);
+        window.render_frame(cx);
         window.click(("filter-value", 0usize), cx);
         window.input("abc", cx);
         window.click("filter-apply", cx);
@@ -358,11 +501,14 @@ fn a_bad_filter_value_shows_the_server_error_inline(cx: &mut TestAppContext) {
             .unwrap_or_default()
             .to_owned();
         assert!(error.contains("abc"), "error: {error}");
-        // Nothing is estimating while the error stands.
+        // Nothing is estimating while the error stands, and no estimate
+        // counts rows of the query that failed.
         assert!(window.try_find("row-count").is_none());
+        let status = label(window, "grid-status");
+        assert!(!status.contains("Rows"), "status: {status}");
         assert_eq!(
             window.find(("filter-chip", 0usize)).label(),
-            Some("id = abc")
+            Some(format!("{column} = abc").as_str())
         );
     })
     .unwrap();

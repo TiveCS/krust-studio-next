@@ -114,6 +114,17 @@ impl TableBrowser {
             state: Load::Loading,
         }
     }
+
+    /// How many edits wait for Review & apply.
+    pub fn pending_edits(&self, cx: &App) -> usize {
+        match &self.state {
+            Load::Ready(browser) => {
+                let grid = browser.read(cx).grid.read(cx);
+                grid.delegate().edits().map_or(0, |edits| edits.len())
+            }
+            Load::Loading | Load::Failed(_) => 0,
+        }
+    }
 }
 
 impl Render for TableBrowser {

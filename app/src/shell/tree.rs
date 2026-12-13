@@ -81,6 +81,8 @@ pub enum TreeEvent {
 
 pub struct ObjectTree {
     driver: Arc<dyn SqlDriver>,
+    /// The schema to open when the schemas load.
+    open: Option<String>,
     schemas: Load<Vec<Schema>>,
     filter: Entity<InputState>,
     selected: Option<TableRef>,
@@ -91,7 +93,14 @@ pub struct ObjectTree {
 impl EventEmitter<TreeEvent> for ObjectTree {}
 
 impl ObjectTree {
-    pub fn new(driver: Arc<dyn SqlDriver>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// A tree over the schemas of `driver` that opens `open`, or the only
+    /// schema.
+    pub fn new(
+        driver: Arc<dyn SqlDriver>,
+        open: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects"));
         let filter_events = cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -100,6 +109,7 @@ impl ObjectTree {
         });
         let mut tree = Self {
             driver,
+            open,
             schemas: Load::Loading,
             filter,
             selected: None,
@@ -110,7 +120,8 @@ impl ObjectTree {
         tree
     }
 
-    /// Reads the schemas again. Opens `public`, or the only schema.
+    /// Reads the schemas again. Opens the schema the tree was made to open,
+    /// or the only schema.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.schemas = Load::Loading;
         cx.notify();
@@ -123,7 +134,7 @@ impl ObjectTree {
                     Ok(Ok(names)) => {
                         let first = names
                             .iter()
-                            .position(|name| name == "public")
+                            .position(|name| Some(name) == this.open.as_ref())
                             .or((names.len() == 1).then_some(0));
                         let schemas = names
                             .into_iter()

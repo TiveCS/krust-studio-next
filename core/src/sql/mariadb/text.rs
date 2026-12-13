@@ -1,0 +1,163 @@
+//! The text cell model on MariaDB: column kinds from catalog type names and
+//! from result set metadata, and cells from the values the server sends.
+
+use mysql_async::{
+    Column as Meta, Value,
+    consts::{ColumnFlags, ColumnType},
+};
+
+use crate::model::{BYTES_PREVIEW_LEN, Cell, Column, ColumnKind};
+
+/// The kind of a catalog column, from `information_schema.columns.data_type`.
+/// MariaDB's `json` is an alias for `longtext`, so its catalog type is
+/// `longtext` and it reads as text. MySQL's `json` is a type of its own.
+pub(super) fn catalog_kind(data_type: &str) -> ColumnKind {
+    match data_type {
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => ColumnKind::Integer,
+        "decimal" => ColumnKind::Decimal,
+        "float" | "double" => ColumnKind::Float,
+        "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set" => {
+            ColumnKind::Text
+        }
+        "json" => ColumnKind::Json,
+        "date" | "time" | "datetime" | "timestamp" | "year" => ColumnKind::Temporal,
+        "uuid" => ColumnKind::Uuid,
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "bit"
+        | "vector" | "geometry" | "point" | "linestring" | "polygon" | "multipoint"
+        | "multilinestring" | "multipolygon" | "geometrycollection" => ColumnKind::Binary,
+        _ => ColumnKind::Other,
+    }
+}
+
+/// The `binary` character set, which marks byte strings apart from text.
+const BINARY_CHARSET: u16 = 63;
+
+/// A result set column, from the metadata the server sends with it. The
+/// metadata names the wire type, not the column type: a `uuid` column
+/// arrives as a string.
+pub(super) fn statement_column(meta: &Meta) -> Column {
+    use ColumnType::*;
+    let bytes = meta.character_set() == BINARY_CHARSET;
+    let flags = meta.flags();
+    let (name, kind) = match meta.column_type() {
+        MYSQL_TYPE_TINY => ("tinyint", ColumnKind::Integer),
+        MYSQL_TYPE_SHORT => ("smallint", ColumnKind::Integer),
+        MYSQL_TYPE_INT24 => ("mediumint", ColumnKind::Integer),
+        MYSQL_TYPE_LONG => ("int", ColumnKind::Integer),
+        MYSQL_TYPE_LONGLONG => ("bigint", ColumnKind::Integer),
+        MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => ("decimal", ColumnKind::Decimal),
+        MYSQL_TYPE_FLOAT => ("float", ColumnKind::Float),
+        MYSQL_TYPE_DOUBLE => ("double", ColumnKind::Float),
+        MYSQL_TYPE_YEAR => ("year", ColumnKind::Temporal),
+        MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => ("date", ColumnKind::Temporal),
+        MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => ("time", ColumnKind::Temporal),
+        MYSQL_TYPE_DATETIME | MYSQL_TYPE_DATETIME2 => ("datetime", ColumnKind::Temporal),
+        MYSQL_TYPE_TIMESTAMP | MYSQL_TYPE_TIMESTAMP2 => ("timestamp", ColumnKind::Temporal),
+        MYSQL_TYPE_JSON => ("json", ColumnKind::Json),
+        MYSQL_TYPE_BIT => ("bit", ColumnKind::Binary),
+        MYSQL_TYPE_GEOMETRY => ("geometry", ColumnKind::Binary),
+        MYSQL_TYPE_VECTOR => ("vector", ColumnKind::Binary),
+        MYSQL_TYPE_ENUM => ("enum", ColumnKind::Text),
+        MYSQL_TYPE_SET => ("set", ColumnKind::Text),
+        MYSQL_TYPE_STRING if flags.contains(ColumnFlags::ENUM_FLAG) => ("enum", ColumnKind::Text),
+        MYSQL_TYPE_STRING if flags.contains(ColumnFlags::SET_FLAG) => ("set", ColumnKind::Text),
+        MYSQL_TYPE_STRING if bytes => ("binary", ColumnKind::Binary),
+        MYSQL_TYPE_STRING => ("char", ColumnKind::Text),
+        MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING if bytes => ("varbinary", ColumnKind::Binary),
+        MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING => ("varchar", ColumnKind::Text),
+        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB
+            if bytes =>
+        {
+            ("blob", ColumnKind::Binary)
+        }
+        MYSQL_TYPE_TINY_BLOB | MYSQL_TYPE_BLOB | MYSQL_TYPE_MEDIUM_BLOB | MYSQL_TYPE_LONG_BLOB => {
+            ("text", ColumnKind::Text)
+        }
+        _ => ("", ColumnKind::Other),
+    };
+    let unsigned = flags.contains(ColumnFlags::UNSIGNED_FLAG)
+        && matches!(
+            kind,
+            ColumnKind::Integer | ColumnKind::Decimal | ColumnKind::Float
+        );
+    Column {
+        name: meta.name_str().into_owned(),
+        db_type: if unsigned {
+            format!("{name} unsigned")
+        } else {
+            name.to_owned()
+        },
+        kind,
+    }
+}
+
+/// A cell from a value as the server sent it. The text protocol, and every
+/// column that a browse casts to `CHAR`, send strings; a binary column sends
+/// its bytes.
+pub(super) fn cell(kind: ColumnKind, value: Value) -> Cell {
+    match value {
+        Value::NULL => Cell::Null,
+        Value::Bytes(bytes) if kind == ColumnKind::Binary => Cell::Bytes {
+            len: bytes.len() as u64,
+            preview: bytes[..bytes.len().min(BYTES_PREVIEW_LEN)].to_vec(),
+        },
+        Value::Bytes(bytes) => Cell::Text(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+        ),
+        // A binary-protocol value that was not cast. krust's own statements
+        // cast every column they read, so this is a fallback.
+        Value::Int(number) => Cell::Text(number.to_string()),
+        Value::UInt(number) => Cell::Text(number.to_string()),
+        other => Cell::Text(other.as_sql(true).trim_matches('\'').to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_of_a_binary_column_become_a_bytes_cell() {
+        assert_eq!(
+            cell(ColumnKind::Binary, Value::Bytes(vec![0xde, 0xad])),
+            Cell::Bytes {
+                len: 2,
+                preview: vec![0xde, 0xad],
+            }
+        );
+        let Cell::Bytes { len, preview } = cell(ColumnKind::Binary, Value::Bytes(vec![7; 1000]))
+        else {
+            panic!("expected bytes");
+        };
+        assert_eq!((len, preview), (1000, vec![7; BYTES_PREVIEW_LEN]));
+    }
+
+    #[test]
+    fn strings_become_text_and_null_stays_null() {
+        assert_eq!(
+            cell(ColumnKind::Text, Value::Bytes("NULL".into())),
+            Cell::Text("NULL".into())
+        );
+        assert_eq!(
+            cell(ColumnKind::Integer, Value::Bytes("-128".into())),
+            Cell::Text("-128".into())
+        );
+        assert_eq!(cell(ColumnKind::Binary, Value::NULL), Cell::Null);
+        assert_eq!(
+            cell(ColumnKind::Text, Value::Bytes(vec![b'a', 0xff])),
+            Cell::Text("a\u{fffd}".into())
+        );
+    }
+
+    #[test]
+    fn catalog_types_map_to_kinds() {
+        assert_eq!(catalog_kind("bigint"), ColumnKind::Integer);
+        assert_eq!(catalog_kind("longtext"), ColumnKind::Text);
+        assert_eq!(catalog_kind("enum"), ColumnKind::Text);
+        assert_eq!(catalog_kind("year"), ColumnKind::Temporal);
+        assert_eq!(catalog_kind("varbinary"), ColumnKind::Binary);
+        assert_eq!(catalog_kind("uuid"), ColumnKind::Uuid);
+        assert_eq!(catalog_kind("inet6"), ColumnKind::Other);
+    }
+}

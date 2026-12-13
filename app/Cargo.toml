@@ -13,6 +13,34 @@ gpui-kit.workspace = true
 krust-core.workspace = true
 serde_json = "1.0.157"
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile = "3.27.0"
+
+[package.metadata.packager]
+productName = "krust"
+identifier = "io.github.tivecs.krust"
+publisher = "krust"
+description = "A desktop data studio for Postgres, MariaDB, Redis and S3."
+homepage = "https://github.com/TiveCS/krust-studio-next"
+category = "DeveloperTool"
+licenseFile = "../LICENSE"
+outDir = "../target/packages"
+beforePackagingCommand = "cargo build --release -p app"
+icons = ["packaging/icons/krust.ico", "packaging/icons/krust-*.png"]
+resources = [{ src = "assets/fonts/*-OFL.txt", target = "licenses" }]
+
+[package.metadata.packager.nsis]
+installMode = "currentUser"
+installerIcon = "packaging/icons/krust.ico"
+
+# Ad-hoc signature: unsigned builds still open on Apple Silicon.
+[package.metadata.packager.macos]
+signingIdentity = "-"
+
+# From `ldd` on the CI build, plus Vulkan, which GPUI loads at run time.
+[package.metadata.packager.deb]
+depends = ["libxcb1", "libxkbcommon0", "libxkbcommon-x11-0", "libvulkan1"]
