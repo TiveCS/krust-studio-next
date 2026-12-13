@@ -207,7 +207,7 @@ MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - `P10` packaging, including the Geist and JetBrains Mono fonts.
   - The `Ctrl K` palette and side inspectors (`P3` findings).
 - Open items from the findings:
-  - CI has never run (`P1`, `P3`, `P4`, `P6`).
+  - CI first ran on PR #1 (2026-12-13): clippy and tests pass on `ubuntu-latest` and `windows-latest`, including the live Postgres suite on Linux.
   - Only Windows has run. The macOS and Linux keychains are untested (`P3`).
   - No TLS mode checks the server certificate. `verify-full` is not built (`P1`).
   - Page reads fail the 150 ms target deep in a sort on a column without an index, and for quick search on `big_table`. Keyset reads and search indexes are left for later (`P4`).
