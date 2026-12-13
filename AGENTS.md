@@ -17,7 +17,7 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
   - `cargo test --workspace -j 2`. Without `-j 2`, linking the GPUI test binaries in parallel can run out of memory on Windows (LNK1102).
 - Live tests run only with `KRUST_LIVE=1` and need the dev databases. Start them with `podman compose -f dev/compose.yaml up -d --wait`, and check them with `bash dev/check.sh`. The ports and dev passwords are listed in `dev/compose.yaml`.
 - A test that writes to a database creates its own scratch table and drops it. Never change the seeded `type_matrix` or `big_table`.
-- Window tests use gpui-kit's test support (`app/tests/common/mod.rs`). When you need the real app, run it with `KRUST_CONFIG_DIR` set to a temp folder so the operator's connections stay untouched. Drive only the krust window, never the real mouse or keyboard. Save screenshots under `docs/screens/<pr>-*.png`.
+- Window tests use gpui-kit's test support (`app/tests/window/common/mod.rs`). They build into one test binary, `window`, because each test binary links GPUI again and its debug info takes about 600 MB. Add a new window test file as a module in `app/tests/window/main.rs`, not as a file directly under `app/tests/`. Run one file with `cargo test -p app --test window row_editing::`. When you need the real app, run it with `KRUST_CONFIG_DIR` set to a temp folder so the operator's connections stay untouched. Drive only the krust window, never the real mouse or keyboard. Save screenshots under `docs/screens/<pr>-*.png`.
 
 ## Code
 

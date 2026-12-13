@@ -4,7 +4,7 @@
 //! The live parts run when `KRUST_LIVE=1`, against the dev Postgres and
 //! MariaDB in `dev/compose.yaml`.
 
-mod common;
+use crate::common;
 
 use std::{fs, path::Path, time::Duration};
 

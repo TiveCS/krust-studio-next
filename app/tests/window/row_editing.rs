@@ -4,11 +4,11 @@
 //! its own and drops it, so the seed tables stay as seeded. The `mariadb_`
 //! tests run a check on MariaDB.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 
-use common::{LIVE_WAIT, Scratch, Store, cell, cell_id, label};
+use crate::common::{LIVE_WAIT, Scratch, Store, cell, cell_id, label};
 use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext, test::TestWindowExt as _};
 
 /// `id` that the server fills, `name text NOT NULL`, `note text`, `qty

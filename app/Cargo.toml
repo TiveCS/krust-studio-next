@@ -7,6 +7,8 @@ license.workspace = true
 [[bin]]
 name = "krust"
 path = "src/main.rs"
+# No unit tests in main.rs; skipping them saves a GPUI-sized link.
+test = false
 
 [dependencies]
 gpui-kit.workspace = true
