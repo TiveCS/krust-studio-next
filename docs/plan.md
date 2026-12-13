@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. Nothing is merged or pushed.
+MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #4 are merged, but each into the branch below it in the stack, so `main` holds only `P0`, `P1`, `P3`, `P4` and `P6`; `P2`, `mvp-fixes` and `P3b` sit on `mvp-fixes` and have not reached `main`.
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -203,7 +203,7 @@ MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - `P7` dump and restore.
   - `P8` Redis.
   - `P9` S3.
-  - `P10` packaging, including the Geist and JetBrains Mono fonts.
+  - Signed installers (`P10`). The installers, the bundled fonts and the update check are built; the builds are unsigned until the operator has certificates.
   - The `Ctrl K` palette and side inspectors (`P3` findings).
 - Open items from the findings:
   - CI first ran on PR #1 (2026-12-13): clippy and tests pass on `ubuntu-latest` and `windows-latest`, including the live Postgres suite on Linux.
@@ -547,11 +547,31 @@ P6 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
 ### P10: packaging and release
 
-- [ ] Depends on: every PR above.
-- [ ] Files: `.github/workflows/release.yml`, `app/packaging/`.
-- [ ] Change: signed builds for Windows (MSI), macOS (DMG), and Linux (AppImage and deb), plus an update check.
-- [ ] Live: install the Windows build on a clean machine and run the manual steps of the definition of done.
-- [ ] Perf: binary size, cold start, and idle memory against the `P0` baseline.
+- [ ] Depends on: every PR above. Built early, after `P3b`, at the operator's request; `P3c`, `P5`, `P7`, `P8` and `P9` are not built.
+- [x] Files: `.github/workflows/release.yml`, `app/packaging/`. Also `app/Cargo.toml` (`[package.metadata.packager]`), `app/build.rs`, `app/assets/fonts/`, `app/src/{theme,lib,main}.rs`, `app/src/shell/mod.rs`, `core/src/update.rs`, `core/tests/update.rs`, `app/tests/update_check.rs`.
+- [ ] Change: signed builds for Windows (MSI), macOS (DMG), and Linux (AppImage and deb), plus an update check. Built unsigned: the operator has no certificates yet. Windows also gets a per-user setup.exe.
+- [ ] Live: install the Windows build on a clean machine and run the manual steps of the definition of done. Not a clean machine: the setup.exe was installed, run and uninstalled on the dev machine.
+- [x] Perf: binary size, cold start, and idle memory against the `P0` baseline.
+
+P10 findings, 2026-12-13 (Windows 11, cargo-packager 0.11.8, Postgres 17.12 in Podman):
+
+- Packaging: cargo-packager reads `[package.metadata.packager]` in `app/Cargo.toml`, so the version, product and binary come from Cargo, and paths are relative to `app/`. `cargo packager --release --formats wix,nsis` builds the release binary, then `target/packages/krust_0.1.0_x64_en-US.msi` (14.7 MB) and `krust_0.1.0_x64-setup.exe` (10.9 MB). On first use it downloads WiX 3 and NSIS. The MSI installs per machine (`ALLUSERS=1`) with Start Menu and desktop shortcuts; its UpgradeCode comes from the identifier `io.github.tivecs.krust`, so later versions replace it. The setup.exe installs into `%LOCALAPPDATA%\krust` with no admin prompt, for work laptops without admin rights (operator's choice). Both ship `licenses/Geist-OFL.txt` and `licenses/JetBrainsMono-OFL.txt`.
+- Release workflow: `.github/workflows/release.yml` builds the Windows MSI and setup.exe on `windows-latest`, the DMG on `macos-latest` (Apple Silicon only), and the deb and AppImage on `ubuntu-22.04`, the oldest runner, for older glibc. It runs on pull requests that touch packaging and keeps the installers as run artifacts. On a `v*` tag it also attaches them to a draft release; a person publishes it. On PR #5 all three jobs build: `krust_0.1.0_aarch64.dmg`, `krust_0.1.0_amd64.deb` and `krust_0.1.0_x86_64.AppImage` next to the Windows pair. The first run failed twice. The DMG stopped at "No matching IconType", because an `.icns` file has no 1024 px slot at 1x; the largest PNG is now `krust-512@2x.png`. The AppImage stopped because cargo-packager 0.11.8 downloads `AppRun` with mode 764 and the current appimagetool refuses an `AppRun` that other users cannot run; the workflow now caches `AppRun` with mode 755 first. The deb depends on `libxcb1`, `libxkbcommon0`, `libxkbcommon-x11-0` (from `ldd` on the CI build) and `libvulkan1`, which GPUI loads at run time; the Linux job prints `ldd` and the deb's control file.
+- Signing: none. Windows SmartScreen warns about an unknown publisher. The macOS app gets an ad-hoc signature (`signingIdentity = "-"`), so it opens after right-click Open instead of reading as damaged. Signing needs a Windows code-signing certificate or Azure Trusted Signing, and an Apple Developer ID with notarization; cargo-packager takes both through `windows.signCommand` or `certificateThumbprint` and `macos.signingIdentity` with notarization credentials.
+- Fonts: Geist 1.10.0 (Regular, Medium, SemiBold, Bold) and JetBrains Mono 2.304 (Regular, Bold), static TTFs, 1.04 MB, are built into the binary and registered at startup; the theme always uses them. Static faces, not the variable ones, because every GPUI text backend handles static faces. `app/assets/fonts/fetch.sh` downloads them and checks `SHA256SUMS`; `.gitattributes` keeps the files byte-exact. A unit test loads them into the real platform text system; the GPUI test platform's text system ignores fonts, and the headless Windows platform has no real one, so the test uses `current_platform(false)`. Without the registration the test fails with "Geist is not among [...]".
+- Icon and exe: `app/packaging/icons/make-icons.ps1` draws the icon, a Geist Bold "k" in rust on a `#07080A` rounded square, into `krust.ico` (16 to 256 px) and PNGs from 32 to 1024 px. The canvas was closed, so the icon is not on the canvas yet. `app/build.rs` embeds the ICO as icon resource 1, which GPUI loads for the window and taskbar. A release build uses the Windows GUI subsystem (PE subsystem 2), so it opens no console.
+- Update check: `krust_core::update::latest_release` asks `api.github.com/repos/TiveCS/krust-studio-next/releases/latest` once per start, through `ureq` 3.6 with ring (no aws-lc-rs), the system's trusted roots, a 10 s timeout, and the proxy from the environment or the Windows setting. Only `main` starts it, so tests stay offline. A newer `x.y.z` tag shows "Update available: v0.2.0" in the status bar in the accent color; a click opens the release page. Failures, 404 (no release yet) and rate limits show nothing. The live test reads ripgrep's latest release (16.0.0) through the same function. Drafts and pre-releases never count as latest.
+- Real app: the setup.exe installed silently with `/S`, with no admin prompt. The installed krust, on a temporary `KRUST_CONFIG_DIR` and a password written by `cmdkey`, connected to Postgres and opened `type_matrix`: UI text in Geist, numbers and `NULL` in JetBrains Mono. Screenshot: `docs/screens/p10-installed-type-matrix.png` (compare `p3-shell.png`, in the system font). `uninstall.exe /S` removed the folder, the Start Menu entry and the uninstall key. The MSI was read through the Windows Installer API, not installed, since it needs admin rights. The test credential and the config folders were removed afterward.
+- Perf (release, 11 runs of `dev/perf.ps1`, CPU about 50 % busy from other apps, as in `P0`): binary 40.3 MB (`P0`: 20.5 MB). The fonts add 1.04 MB and the update check about 0.7 MB (`ureq` with the system roots); the rest came with `P1` to `P3b` and is not broken down. Time to window median 349 ms, range 323 to 808 ms (`P0`: 758 ms). Not profiled, so the faster start is not explained and is not a claim. Idle working set median 50.4 MB, private 30.2 MB (`P0`: 51.2 MB and 26.2 MB). The build before the update check measured 46.9 MB and 29.6 MB, so the check's TLS request costs about 3.5 MB of working set.
+- Disk: `target/debug/build/app` grew to 38.8 GB of old GPUI test binaries and filled drive D: mid-build. `cargo clean -p app -p krust-core` freed 53.8 GiB and kept the dependency caches.
+- Open items:
+  - Signing on Windows and macOS.
+  - A clean-machine install and the definition-of-done steps on the operator's work laptop.
+  - The macOS DMG and the Linux deb and AppImage are built by CI only; none has been installed or run. The DMG is Apple Silicon only.
+  - The `ring` crypto provider carries a rustls deprecation warning (no post-quantum key exchange), silenced with `#[expect(deprecated)]` in `core/src/update.rs` as in `core/src/sql/postgres/tls.rs`. Moving off it means aws-lc-rs, which needs CMake and NASM on Windows.
+  - The icon belongs on the canvas for the operator's review.
+  - `Version::current()` panics if the workspace version becomes a pre-release such as `0.2.0-rc.1`; a unit test fails first.
+  - No setting turns the update check off; Settings (`P3c` and later) is where it belongs.
 
 ## What stays unproven
 

@@ -92,6 +92,7 @@ impl Shell {
             }),
             cx.observe(&state.sessions, |_, _, cx| cx.notify()),
             cx.subscribe_in(&state.sessions, window, Self::on_session_event),
+            cx.observe(&state.update, |_, _, cx| cx.notify()),
         ];
         let active = state
             .connections
@@ -1014,6 +1015,23 @@ impl Shell {
             )
             .when(production, |bar| bar.child(production_tag(palette)))
             .child(div().flex_1())
+            .when_some(self.state.update.read(cx).clone(), |bar, release| {
+                let text: SharedString = format!("Update available: v{}", release.version).into();
+                bar.child(
+                    div()
+                        .id("status-update")
+                        .test_support()
+                        .role(Role::Link)
+                        .aria_label(text.clone())
+                        .cursor_pointer()
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new("Open the release page")
+                                .build(window, cx)
+                        })
+                        .child(Label::new(text).text_color(palette.accent))
+                        .on_click(move |_, _, cx| cx.open_url(&release.page)),
+                )
+            })
             .child(Label::new(format!("krust v{}", krust_core::VERSION)).text_color(palette.muted))
     }
 }

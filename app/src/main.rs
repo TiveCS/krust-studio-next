@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use gpui_kit::TaskExt as _;
 use krust_core::connections::ConnectionStore;
 
@@ -14,6 +16,7 @@ fn main() {
             })
             .detach();
             let state = app::AppState::new(ConnectionStore::open_default(), cx);
+            app::check_for_update(&state, krust_core::update::RELEASES_URL, cx);
             app::open_main_window(state, cx).detach_and_log_err(cx);
         });
 }

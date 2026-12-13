@@ -2,34 +2,40 @@
 //! `docs/plan.md`, applied through the gpui-kit theme so components pick
 //! them up.
 
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use gpui_kit::component::{ActiveTheme as _, Icon, Theme, ThemeSet};
-use gpui_kit::{App, Hsla, SharedString, rgb};
+use gpui_kit::{App, Hsla, SharedString, TextSystem, rgb};
 use krust_core::model::ColorPreset;
 
 const THEME: &str = include_str!("krust-theme.json");
 
-/// The design's fonts. krust does not bundle them, so each applies only when
-/// the system has it installed; otherwise the system UI font and the
-/// gpui-kit monospace default stay.
 const UI_FONT: &str = "Geist";
 const MONO_FONT: &str = "JetBrains Mono";
+
+const FONTS: [&[u8]; 6] = [
+    include_bytes!("../assets/fonts/Geist-Regular.ttf"),
+    include_bytes!("../assets/fonts/Geist-Medium.ttf"),
+    include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Geist-Bold.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
+];
+
+fn add_fonts(text_system: &TextSystem) {
+    text_system
+        .add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect())
+        .expect("the bundled fonts load");
+}
 
 pub fn install(cx: &mut App) {
     let set: ThemeSet = serde_json::from_str(THEME).expect("krust-theme.json is a valid theme");
     let config = Rc::new(set.themes.into_iter().next().expect("one theme"));
-    let installed = cx.text_system().all_font_names();
-    let has = |family: &str| installed.iter().any(|name| name == family);
-    let (ui_font, mono_font) = (has(UI_FONT), has(MONO_FONT));
+    add_fonts(cx.text_system());
     Theme::update(cx, |theme| {
         theme.apply_config(&config);
-        if ui_font {
-            theme.font_family = UI_FONT.into();
-        }
-        if mono_font {
-            theme.mono_font_family = MONO_FONT.into();
-        }
+        theme.font_family = UI_FONT.into();
+        theme.mono_font_family = MONO_FONT.into();
     });
 }
 
@@ -84,7 +90,25 @@ pub fn connection_color(color: ColorPreset) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AssetSource as _, assets::AllAssets};
+    use gpui_kit::{AssetSource as _, TextSystem, assets::AllAssets};
+
+    use super::{MONO_FONT, UI_FONT, add_fonts};
+
+    /// Loads the fonts into the real platform text system (DirectWrite,
+    /// Core Text or cosmic-text), not the test platform's no-op one.
+    #[test]
+    fn bundled_fonts_load_on_the_platform_text_system() {
+        let text_system =
+            TextSystem::new(gpui_kit::platform::current_platform(false).text_system());
+        add_fonts(&text_system);
+        let names = text_system.all_font_names();
+        for family in [UI_FONT, MONO_FONT] {
+            assert!(
+                names.iter().any(|name| name == family),
+                "{family} is not among {names:?}"
+            );
+        }
+    }
 
     #[test]
     fn bundled_icons_used_by_ssh_prompts_exist() {

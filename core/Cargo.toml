@@ -41,6 +41,9 @@ sha1 = "0.11.0"
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = "0.14.0"
+# `rustls-no-provider` leaves out the default aws-lc-rs provider, which needs
+# CMake and NASM on Windows.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "win-system-proxy"] }
 
 # The OS keychain for saved passwords: Windows Credential Manager, macOS
 # Keychain, and the Linux Secret Service (pure Rust over zbus).
