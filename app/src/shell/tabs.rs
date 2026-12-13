@@ -1,8 +1,8 @@
 //! Tabs in the shell's tab strip. A [`TabTarget`] names what a tab shows and
 //! keys it; [`tab_body`] builds its view.
 //!
-//! To add a kind of tab, add a [`TabTarget`] variant and its arm in
-//! [`tab_body`].
+//! To add a kind of tab, add a [`TabTarget`] variant, a [`TabBody`] variant,
+//! and their arms.
 
 use std::sync::Arc;
 
@@ -57,7 +57,27 @@ impl TabTarget {
 
 pub struct Tab {
     pub target: TabTarget,
-    pub body: AnyView,
+    pub body: TabBody,
+}
+
+/// The view of a tab.
+pub enum TabBody {
+    Table(Entity<TableBrowser>),
+}
+
+impl TabBody {
+    pub fn view(&self) -> AnyView {
+        match self {
+            Self::Table(browser) => browser.clone().into(),
+        }
+    }
+
+    /// How many edits wait for Review & apply. Closing the tab drops them.
+    pub fn pending_edits(&self, cx: &App) -> usize {
+        match self {
+            Self::Table(browser) => browser.read(cx).pending_edits(cx),
+        }
+    }
 }
 
 /// Builds the view of a tab on `driver`, the session of the target's
@@ -68,15 +88,14 @@ pub fn tab_body(
     connections: Entity<Connections>,
     window: &mut Window,
     cx: &mut App,
-) -> AnyView {
+) -> TabBody {
     match target {
         TabTarget::Table { connection, table } => {
             let owner = Owner {
                 connections,
                 id: connection.clone(),
             };
-            cx.new(|cx| TableBrowser::new(driver, owner, table.clone(), window, cx))
-                .into()
+            TabBody::Table(cx.new(|cx| TableBrowser::new(driver, owner, table.clone(), window, cx)))
         }
     }
 }
