@@ -532,6 +532,10 @@ impl TableDelegate for Grid {
     ) {
         self.viewport = rows;
         self.pump(cx);
+        // The table learns its rows while it paints, after the status line
+        // has rendered; without a new frame the status names the old rows
+        // until the next input.
+        cx.notify();
     }
 }
 

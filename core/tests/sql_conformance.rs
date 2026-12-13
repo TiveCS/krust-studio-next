@@ -17,6 +17,7 @@ use krust_core::{
     },
     sql::{
         Browse, Dialect, IndexInfo, Outcome, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
+        browse::{PAGE_ROWS, Query, search_filter},
         postgres::PgDriver,
     },
 };
@@ -806,6 +807,79 @@ async fn postgres_first_page_of_big_table() {
             spread(totals),
             spread(describes),
             spread(browses)
+        );
+    }
+}
+
+/// Time of each read the table browser makes on `big_table`: pages along a
+/// scroll, in key order, sorted, filtered and searched, and the row counts.
+/// Run with `--release --nocapture` to read the numbers.
+#[tokio::test]
+async fn postgres_table_browser_reads_of_big_table() {
+    let Some(db) = postgres().await else { return };
+    let table = TableRef::new("public", "big_table");
+    let details = db.describe(&table).await.unwrap();
+    let columns: Vec<Column> = details
+        .columns
+        .into_iter()
+        .map(|info| info.column)
+        .collect();
+    const RUNS: usize = 11;
+
+    let by_key = Query::default();
+    let by_total = Query {
+        filter: None,
+        sort: Some(Sort {
+            column: "total".into(),
+            direction: Direction::Desc,
+        }),
+    };
+    let paid = Query {
+        filter: Some(cond("status", Op::Eq("paid".into()))),
+        sort: None,
+    };
+    let searched = Query {
+        filter: search_filter(&columns, "user99999@"),
+        sort: None,
+    };
+    for (name, query, rows) in [
+        (
+            "key order",
+            &by_key,
+            [0, 100_000, 500_000, 900_000].as_slice(),
+        ),
+        ("sorted by total desc", &by_total, &[0, 100_000, 900_000]),
+        ("status = paid", &paid, &[0, 200_000]),
+        ("search user99999@", &searched, &[0]),
+    ] {
+        for &row in rows {
+            let page = row / PAGE_ROWS;
+            let read = query.page(&table, &columns, &details.primary_key, page);
+            let mut runs = Vec::new();
+            for _ in 0..RUNS {
+                let started = Instant::now();
+                let set = db.browse(&read).await.unwrap();
+                runs.push(started.elapsed());
+                assert!(set.len() <= PAGE_ROWS as usize);
+            }
+            eprintln!("page at row {row}, {name}, {RUNS} runs: {}", spread(runs));
+        }
+    }
+
+    for (name, filter) in [("no filter", None), ("status = paid", paid.filter.as_ref())] {
+        let (mut estimates, mut counts) = (Vec::new(), Vec::new());
+        for _ in 0..RUNS {
+            let started = Instant::now();
+            db.estimate(&table, filter).await.unwrap();
+            estimates.push(started.elapsed());
+            let started = Instant::now();
+            db.count(&table, filter).await.unwrap();
+            counts.push(started.elapsed());
+        }
+        eprintln!(
+            "{name}, {RUNS} runs: estimate {}; exact count {}",
+            spread(estimates),
+            spread(counts)
         );
     }
 }
