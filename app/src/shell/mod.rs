@@ -89,7 +89,13 @@ impl Shell {
                 let Some(driver) = sessions.read(cx).sql(id) else {
                     return;
                 };
-                let tree = cx.new(|cx| ObjectTree::new(driver, window, cx));
+                // Postgres opens `public`. MariaDB opens the connection's
+                // database, which is a schema there.
+                let open = match self.state.connections.read(cx).get(id).map(|c| &c.config) {
+                    Some(ConnectionConfig::MariaDb(sql)) => sql.database.clone(),
+                    _ => Some("public".into()),
+                };
+                let tree = cx.new(|cx| ObjectTree::new(driver, open, window, cx));
                 let connection = id.clone();
                 cx.subscribe_in(
                     &tree,

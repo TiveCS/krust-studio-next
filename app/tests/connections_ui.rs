@@ -1,8 +1,8 @@
 //! The connection dialog and the shell, driven through the real views with
 //! pointer and keyboard input.
 //!
-//! The live parts run when `KRUST_LIVE=1`, against the dev Postgres in
-//! `dev/compose.yaml`.
+//! The live parts run when `KRUST_LIVE=1`, against the dev Postgres and
+//! MariaDB in `dev/compose.yaml`.
 
 mod common;
 
@@ -148,7 +148,10 @@ async fn a_postgres_connection_made_in_the_dialog_reloads_from_disk_without_its_
 }
 
 #[gpui_kit::test]
-async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &mut TestAppContext) {
+async fn a_mariadb_connection_tests_saves_and_opens_from_the_dialog(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let fixture = common::open(cx, dir.path());
     let window = fixture.window;
@@ -162,8 +165,56 @@ async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &m
             Some("3306"),
             "the port follows the store type"
         );
+        fill(window, "field-name", "local-maria", cx);
         fill(window, "field-host", "127.0.0.1", cx);
-        fill(window, "field-user", "root", cx);
+        fill(window, "field-port", "13306", cx);
+        fill(window, "field-database", "krust", cx);
+        fill(window, "field-user", "krust", cx);
+        fill(window, "field-password", "krust-dev", cx);
+        window.within("dialog").click("test", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        dialog_label(window, "footer-status").starts_with("Connected · MariaDB 11.")
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("save", cx)
+    })
+    .unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("dialog").is_none()
+            && window.try_find("table:krust.type_matrix").is_some()
+            && window.try_find("table:krust.big_table").is_some()
+    });
+    let saved = cx.update(|cx| fixture.state.connections.read(cx).list().to_vec());
+    assert!(matches!(saved[0].config, ConnectionConfig::MariaDb(_)));
+    cx.update_window(window, |_, window, _| {
+        let status = label(window, "status-connection");
+        assert!(
+            status.starts_with("MariaDB 11.") && status.contains("local-maria"),
+            "status bar: {status}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    open_new_connection_dialog(cx, window).await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("kind-redis", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("dialog").find("field-port").value(),
+            Some("6379"),
+            "the port follows the store type"
+        );
+        fill(window, "field-host", "127.0.0.1", cx);
         window.within("dialog").click("test", cx);
     })
     .unwrap();

@@ -9,12 +9,15 @@ async-trait = "0.1.92"
 bytes = "1.12.2"
 dirs = "6.0.0"
 futures-util = { version = "0.3.34", default-features = false }
+# rustls with ring, as for Postgres, and the pure-Rust compression backend, so
+# nothing here needs a C toolchain beyond what the workspace already builds.
+mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 # ring is the crypto provider that the workspace already builds; aws-lc-rs
 # needs CMake and NASM on Windows.
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = "0.14.0"
 
