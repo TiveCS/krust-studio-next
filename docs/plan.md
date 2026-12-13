@@ -188,6 +188,36 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
+MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. Nothing is merged or pushed.
+
+- End to end, the operator can:
+  - Create, edit, test and delete Postgres connections, with the password in the OS keychain, and flag one as Production.
+  - Connect, browse schemas and tables, and open a table in a tab.
+  - Scroll a million rows, sort, filter per column type, search text columns, and count rows.
+  - Edit cells (`NULL` apart from empty text), add rows with defaults, and mark rows for delete.
+  - Review the changes and their SQL, then apply them in one transaction. A Production delete needs its tick first. A failure rolls back and keeps the edits.
+- Deferred:
+  - `P2` MariaDB.
+  - `P3b` SSH tunnels.
+  - `P3c` splits, pop-out windows and the activity tray.
+  - `P5` SQL editor.
+  - `P7` dump and restore.
+  - `P8` Redis.
+  - `P9` S3.
+  - `P10` packaging, including the Geist and JetBrains Mono fonts.
+  - The `Ctrl K` palette and side inspectors (`P3` findings).
+- Open items from the findings:
+  - CI has never run (`P1`, `P3`, `P4`, `P6`).
+  - Only Windows has run. The macOS and Linux keychains are untested (`P3`).
+  - No TLS mode checks the server certificate. `verify-full` is not built (`P1`).
+  - Page reads fail the 150 ms target deep in a sort on a column without an index, and for quick search on `big_table`. Keyset reads and search indexes are left for later (`P4`).
+  - Memory grows slowly past the page cache on long scrolls. Not investigated (`P4`).
+  - Column widths last only as long as the tab (`P4`).
+  - Windows UI Automation sometimes finds no accessibility tree on a fresh window. Once, the window shrank to its size before DPI scaling (`P4`).
+  - An `UPDATE` or `DELETE` that matches no row applies without a word. Closing a tab drops its pending edits without asking. Multi-line text is edited in a single-line input (`P6`).
+  - `Label` overrides a parent's text color, which may leave muted or red text white outside the table browser (`P6`).
+  - Posted, background input to the window lost keys on the first edit after launch. Real input was not tried (`P6`).
+
 ## Pull requests
 
 ### Landing order and dependencies
@@ -399,12 +429,32 @@ P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
 ### P6: row editing
 
-- [ ] Depends on: `P4`.
-- [ ] UI: "Table browser and Review & apply" and "Production connections" in the UI spec.
-- [ ] Files: `core/src/sql/edit/`, `app/src/table_browser/edit/`.
-- [ ] Change: edit cells in the grid, add rows, and mark rows for delete. Changed cells show a marker. The user reviews the generated statements, then applies or discards them. One transaction applies the whole change set. A failure rolls back and keeps the pending edits.
-- [ ] Unit: the change-set compiler has table tests per dialect, including `NULL` and empty-string edits.
-- [ ] Live: definition of done step 3.
+- [x] Depends on: `P4`.
+- [x] UI: "Table browser and Review & apply" and "Production connections" in the UI spec.
+- [x] Files: `core/src/sql/edit/`, `app/src/table_browser/edit/`. Also `app/src/table_browser/grid.rs` and `mod.rs`, `app/src/shell/tabs.rs` (the tab gets its connection's name and Production flag), and `app/tests/row_editing.rs` with shared helpers in `app/tests/common/mod.rs`.
+- [x] Change: edit cells in the grid, add rows, and mark rows for delete. Changed cells show a marker. The user reviews the generated statements, then applies or discards them. One transaction applies the whole change set. A failure rolls back and keeps the pending edits.
+- [x] Unit: the change-set compiler has table tests per dialect, including `NULL` and empty-string edits. `P1`'s `changes_compile_to_one_statement_each` covers `NULL` and `''` on both dialects. `P6` adds the text `NULL` and injection strings as bound values on both dialects, plus 11 tests of the pending-edit state in `core/src/sql/edit/tests.rs`.
+- [x] Live: definition of done step 3, on Postgres, in window tests and in the release build. MariaDB waits for `P2`.
+
+P6 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
+
+- State: `krust_core::sql::edit::Edits` holds the pending edits of one table tab. It keys each row on its primary key cells, never on its position, so edits follow their row through scroll, sort, filter and reload. A row whose key cell is not text (such as `NULL`) cannot be edited. A table without a primary key gets no `Edits`. The toolbar then shows "Read-only" with a lock, and a tooltip says why.
+- Values: `Value::Null` and `Value::Text("")` are separate edits. An edit back to the value the row had removes the edit. Every value travels as a bound text parameter: the text `NULL` and injection strings stay text. A delete mark wins over the row's edits, and Undo on the delete brings them back.
+- New rows: "Add row" puts a draft row above the data rows, with "new" in the row-number column and a green tint (the design has no draft style). Columns left alone show `DEFAULT` and stay out of the `INSERT`. A draft with no values inserts `DEFAULT VALUES`. The editor opens on the first column without a default.
+- Editing: double-click, Enter or F2 opens an inline input on the cell. Enter stages, Escape cancels, and a click elsewhere stages only if the user typed. The editor's "NULL" chip sets `NULL`. A right click on a cell opens Edit cell, Set NULL (off for `NOT NULL` columns), Revert cell, Add row and Delete row or Restore row. A draft row's menu has Use default and Remove new row instead. Delete, the toolbar's trash button and the menu all toggle the mark. The menu hangs on each cell, because gpui-kit stops a cell's right click before a table-level menu sees it. A `bytea` cell's editor starts empty, because the grid holds only a preview; the new text replaces the whole value.
+- Review & apply: statements run in the order the user first touched each row. The SQL preview shows the placeholders, with the bound values in a `-- values:` comment, so Copy SQL copies text to read, not a script to run. Whether the preview is open lasts until the app quits; it is not saved to disk. Only the change list scrolls, so the SQL, "Run as one transaction" and the Production tick stay in view. With the switch off, changes apply one at a time and stop at the first failure. The ones before it leave the pending list, and the error says "Applied k of n changes, then stopped." A failed transaction says "Nothing was changed: the transaction rolled back." with the server's message, code, detail and hint, and keeps every edit. Success clears the applied edits, closes the dialog and reloads the grid.
+- Production: any delete adds the red "Yes, delete N rows on <connection>" box, and Apply stays off until it is ticked. The tick holds the delete count it was given, so a change to the deletes clears it.
+- Live tests (`app/tests/row_editing.rs`, `KRUST_LIVE=1`, 5 tests in about 5 s): each one creates its own table `p6_<name>_<pid>_<nanos>` and drops it when it ends, so `type_matrix` and `big_table` stay as seeded. They cover `NULL` and empty text applied apart, DoD step 3 (insert, update and delete in one apply, then a read through a separate connection), a failing apply that rolls back and keeps the edits (plus the one-at-a-time mode and Undo), the Production tick, and the read-only hint.
+- Real app: the release build on a temporary `KRUST_CONFIG_DIR`, with the password written to Credential Manager by `cmdkey`, against a scratch table `p6_demo`. On a plain connection it changed a status, set a note to `NULL` from the cell menu, added a row with two values and the rest `DEFAULT`, marked a row for delete, and applied the four changes in one transaction. `psql` showed all four, with the note a real `NULL`. On a connection flagged Production, Apply stayed off with a delete pending, turned on after the tick, and `psql` showed the edit and the delete. The table, the keychain entries and the config folders were removed afterward. Screenshots: `docs/screens/p6-pending-edits.png`, `p6-review-apply.png`, `p6-production-delete.png`.
+- The real app found three faults the window tests missed, all fixed: the trash icon was blank (lucide `trash-2` is not in gpui-kit's bundle; `trash` is), the open SQL preview pushed the transaction switch and the Production tick below the fold, and muted and red text came out white. gpui-kit's `Label` sets its own foreground, so a color on its parent does not reach it. The table browser's labels now carry their color; other modules may have the same fault.
+- Automation: the Troupe computer-use session was not available, and the operator was using the desktop, so the run posted mouse and key messages to the krust window and captured it with `PrintWindow`, without touching the real cursor or focus. With posted input, the first edit after launch twice lost keys or left the editor open when the keys came within about half a second of the editor appearing. With waits of 1.5 s it worked, and later edits worked at once. Once a posted click on Review & apply did nothing until another click. Real mouse and keyboard input was not tried, so whether a person can hit either is not known.
+- Open items:
+  - An `UPDATE` or `DELETE` that matches no row (the row changed its key or went away after the read) applies without a word. `SqlDriver::apply` returns the counts, and nothing reads them yet.
+  - Closing a tab drops its pending edits without asking.
+  - Multi-line text is edited in a single-line input. Not checked.
+  - After an apply, no notice says how many rows changed.
+  - Once, the first plain `cargo test` printed a rustc proc-macro panic (`RunningSameThreadGuard`) and no results. A rerun built and passed.
+- Not checked: MariaDB (`P2`), the CI run, macOS and Linux.
 
 ### P7: dump and restore
 
