@@ -66,9 +66,11 @@ function Get-Dib($bitmap) {
     , $stream.ToArray()
 }
 
-foreach ($size in 32, 128, 256, 512, 1024) {
-    $bitmap = New-Icon $size
-    $bitmap.Save("$PSScriptRoot/krust-$size.png", [System.Drawing.Imaging.ImageFormat]::Png)
+# An .icns file has no 1024 px slot at 1x, only 512 px at 2x, which
+# cargo-packager reads from an `@2x` name.
+foreach ($png in @{ 32 = '32'; 128 = '128'; 256 = '256'; 512 = '512'; 1024 = '512@2x' }.GetEnumerator()) {
+    $bitmap = New-Icon $png.Key
+    $bitmap.Save("$PSScriptRoot/krust-$($png.Value).png", [System.Drawing.Imaging.ImageFormat]::Png)
     $bitmap.Dispose()
 }
 
