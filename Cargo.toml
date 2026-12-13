@@ -14,3 +14,8 @@ license = "MIT"
 gpui-kit = "=0.13.0"
 krust-core = { path = "core" }
 tokio = { version = "1.54.2", features = ["rt-multi-thread"] }
+
+# Keep full debug info on workspace crates, but trim dependencies (especially
+# gpui-kit / gpui-pre) to line tables to shrink dev PDBs and link memory.
+[profile.dev.package."*"]
+debug = "line-tables-only"

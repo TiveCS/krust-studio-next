@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #4 are merged, but each into the branch below it in the stack, so `main` holds only `P0`, `P1`, `P3`, `P4` and `P6`; `P2`, `mvp-fixes` and `P3b` sit on `mvp-fixes` and have not reached `main`.
+MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`.
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -206,11 +206,11 @@ MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Signed installers (`P10`). The installers, the bundled fonts and the update check are built; the builds are unsigned until the operator has certificates.
   - The `Ctrl K` palette and side inspectors (`P3` findings).
 - Open items from the findings:
-  - CI first ran on PR #1 (2026-12-13): clippy and tests pass on `ubuntu-latest` and `windows-latest`, including the live Postgres suite on Linux.
+  - CI ran on PR #1 and PR #6: clippy and tests pass on `ubuntu-latest` and `windows-latest`, including the live Postgres, MariaDB, and SSH (`bastion` + `pg_private`) suites on Linux, and Release packaging passes on Windows, macOS, and Ubuntu 22.04.
   - Only Windows has run. The macOS and Linux keychains are untested (`P3`).
   - Fixed in `mvp-fixes`: no TLS mode checked the server certificate. Verify (`verify-full`) now does. It has not connected to MariaDB with a trusted certificate (`P1`).
   - Page reads fail the 150 ms target deep in a sort on a column without an index, and for quick search on `big_table`. Keyset reads and search indexes are left for later (`P4`). On MariaDB they also fail in key order past about row 350,000; a deferred join is left for later (`P2`).
-  - The live MariaDB suite has not run in CI yet (`P2`). MySQL 8 has not run at all.
+  - MySQL 8 has not run at all (`P2`; the live MariaDB suite passed in Linux CI on PR #6).
   - Memory grows slowly past the page cache on long scrolls. Not investigated (`P4`).
   - Column widths last only as long as the tab (`P4`).
   - Windows UI Automation sometimes finds no accessibility tree on a fresh window. Once, the window shrank to its size before DPI scaling (`P4`).
@@ -223,7 +223,7 @@ MVP status, 2026-12-13: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Posted, background input to the window lost keys on the first edit after launch. Real input was not tried (`P6`).
   - SSH agent authentication compiles for Windows (`SSH_AUTH_SOCK`, OpenSSH named pipe, Pageant) and Unix (`SSH_AUTH_SOCK`) but has not run against a live agent (`P3b`).
   - On MariaDB, `TlsMode::VerifyFull` over an SSH tunnel verifies the certificate against `127.0.0.1` because `mysql_async` 0.37 has no separate TLS server-name override. Postgres verifies against the real remote host name (`P3b`).
-  - The live SSH suite was added to Linux CI (`bastion` and `pg_private`) and has not run in CI yet. The release binary was not launched separately for `P3b` (`P3b`).
+  - The release binary was not launched separately for `P3b` (`P3b`; the live SSH suite passed in Linux CI on PR #6).
 
 MVP fixes, 2026-12-13 (`mvp-fixes` branch, Windows 11, Postgres 17.12 and MariaDB 11.8.10 in Podman):
 
@@ -289,7 +289,7 @@ S0 findings, 2026-12-12 (Windows 11, Postgres 17 in Podman on port 55432):
 - [x] Files: `Cargo.toml` (workspace), `rust-toolchain.toml`, `core/`, `app/`, `dev/compose.yaml`, `dev/bastion/`, `dev/seed/`, `dev/check.sh`, `dev/perf.ps1`, `.github/workflows/ci.yml`.
 - [x] Change: a GPUI app that opens a window with the gpui-kit theme and shows the version from `core`. The compose file starts Postgres 17, MariaDB 11, Redis 7, MinIO, an SSH bastion, and `pg_private` on a network that only the bastion can reach. Seed files create `type_matrix` (one column per common type, including `NULL`, max `bigint`, `numeric(38,10)`, `bytea` or `blob`, `json`, arrays on Postgres, time zones) and `big_table` (1,000,000 rows).
 - [x] Result: `cargo run -p app` shows the window. `podman compose -f dev/compose.yaml up` starts every store with seed data.
-- [ ] Unit: `cargo test` and `cargo clippy` pass in CI on Windows and Linux. Not yet seen in CI: both pass locally on Windows, and the workflow has not run.
+- [x] Unit: `cargo test` and `cargo clippy` pass in CI on Windows and Linux (PR #1 and PR #6).
 - [x] Live: a `gpui_kit::test` window test renders the main view and reads the version text.
 - [x] Perf: record the release binary size, cold start time, and idle memory. These numbers are the baseline for later PRs.
 
@@ -318,7 +318,7 @@ P0 findings, 2026-12-12 (Windows 11, 12 logical cores, Podman 5.8.2 machine with
 - [x] First gate: prove the text cell model on Postgres. The planned method prepares the statement to read column type OIDs, then runs it through the simple query protocol to read text values. Multi-statement scripts skip the prepare step and get `ColumnKind::Other`. If this method fails the `type_matrix` round trip, switch to decoding binary values by OID and record the reason in the PR.
 - [x] Result: the conformance suite reads every `type_matrix` value back as the server's text, which differs from the seed literal where Postgres rewrites it (see the `P0` findings).
 - [x] Unit: the filter compiler and identifier quoting have table tests that include injection strings.
-- [ ] Live: the conformance suite runs against the compose Postgres in CI. Not yet seen in CI: the Linux job now starts the compose Postgres and sets `KRUST_LIVE=1`, but the workflow has not run. Locally the suite passes with `KRUST_LIVE=1`.
+- [x] Live: the conformance suite runs against the compose Postgres in CI (passed on PR #1 and PR #6).
 - [x] Perf: time to first page of `big_table` with `LIMIT 500`.
 
 P1 findings, 2026-12-12 (Windows 11, 12 logical cores, Postgres 17.12 in Podman, CPU about 33 % busy with other apps):
@@ -341,7 +341,7 @@ P1 findings, 2026-12-12 (Windows 11, 12 logical cores, Postgres 17.12 in Podman,
 - [x] Files: `core/src/sql/mariadb/`, `core/tests/sql_conformance.rs` (adds the MariaDB case). Also `core/src/sql/dialect.rs` (the MariaDB select list and `LIKE`), `core/src/connections/session.rs` (MariaDB sessions), `app/src/connections/dialog.rs`, `app/src/shell/` (the tree opens the connection's database), `app/src/table_browser/grid.rs`, the window tests with their store-aware helpers in `app/tests/common/mod.rs`, and `.github/workflows/ci.yml` (the compose MariaDB in the live job).
 - [x] Change: a `SqlDriver` for MariaDB. The conformance suite runs one set of tests against both drivers.
 - [x] Result: the shared suite passes on both databases.
-- [ ] Unit and live: the conformance suite against the compose MariaDB. Passes locally with `KRUST_LIVE=1`; CI now starts the compose MariaDB, and that job has not run yet.
+- [x] Unit and live: the conformance suite against the compose MariaDB (passes locally and in Linux CI on PR #6).
 - [x] Perf: the same first-page metric as `P1`.
 
 P2 findings, 2026-12-13 (Windows 11, 12 logical cores, MariaDB 11.8.10 and Postgres 17.12 in Podman):
@@ -563,7 +563,10 @@ P10 findings, 2026-12-13 (Windows 11, cargo-packager 0.11.8, Postgres 17.12 in P
 - Update check: `krust_core::update::latest_release` asks `api.github.com/repos/TiveCS/krust-studio-next/releases/latest` once per start, through `ureq` 3.6 with ring (no aws-lc-rs), the system's trusted roots, a 10 s timeout, and the proxy from the environment or the Windows setting. Only `main` starts it, so tests stay offline. A newer `x.y.z` tag shows "Update available: v0.2.0" in the status bar in the accent color; a click opens the release page. Failures, 404 (no release yet) and rate limits show nothing. The live test reads ripgrep's latest release (16.0.0) through the same function. Drafts and pre-releases never count as latest.
 - Real app: the setup.exe installed silently with `/S`, with no admin prompt. The installed krust, on a temporary `KRUST_CONFIG_DIR` and a password written by `cmdkey`, connected to Postgres and opened `type_matrix`: UI text in Geist, numbers and `NULL` in JetBrains Mono. Screenshot: `docs/screens/p10-installed-type-matrix.png` (compare `p3-shell.png`, in the system font). `uninstall.exe /S` removed the folder, the Start Menu entry and the uninstall key. The MSI was read through the Windows Installer API, not installed, since it needs admin rights. The test credential and the config folders were removed afterward.
 - Perf (release, 11 runs of `dev/perf.ps1`, CPU about 50 % busy from other apps, as in `P0`): binary 40.3 MB (`P0`: 20.5 MB). The fonts add 1.04 MB and the update check about 0.7 MB (`ureq` with the system roots); the rest came with `P1` to `P3b` and is not broken down. Time to window median 349 ms, range 323 to 808 ms (`P0`: 758 ms). Not profiled, so the faster start is not explained and is not a claim. Idle working set median 50.4 MB, private 30.2 MB (`P0`: 51.2 MB and 26.2 MB). The build before the update check measured 46.9 MB and 29.6 MB, so the check's TLS request costs about 3.5 MB of working set.
-- Disk: `target/debug/build/app` grew to 38.8 GB of old GPUI test binaries and filled drive D: mid-build. `cargo clean -p app -p krust-core` freed 53.8 GiB and kept the dependency caches.
+- Disk: `target/debug/build/app` grew to 38.8 GB of old GPUI test binaries and filled drive D: mid-build. `cargo clean -p app -p krust-core` freed 53.8 GiB and kept the dependency caches. Followed up on `dev-build-size` (2026-12-14):
+  - Consolidated all 6 window test files under `app/tests/window/main.rs` and set `test = false` on `[[bin]] name = "krust"`, cutting GPUI test links from 7 down to 1 (`window`).
+  - Added `[profile.dev.package."*"] debug = "line-tables-only"` in `Cargo.toml`, keeping full debug info on workspace crates (`krust-core`, `app`) while trimming dependency debug info.
+  - Measured on Windows 11 (clean `cargo test --workspace -j 2`: 171 passed in 12 m 47 s): `target/debug` dropped from 9.06 GB (already consolidated, before `line-tables-only`) to 5.70 GB (-37%), `target/debug/build/app` from 2.01 GB to 1.13 GB (-44%), `krust.pdb` from 616.2 MB to 310.3 MB (-50%), `window-*.pdb` from 601.1 MB to 300.2 MB (-50%, and 1 binary instead of 6), and `app-*.pdb` from 415.0 MB to 146.9 MB (-65%).
 - Open items:
   - Signing on Windows and macOS.
   - A clean-machine install and the definition-of-done steps on the operator's work laptop.
@@ -578,4 +581,4 @@ P10 findings, 2026-12-13 (Windows 11, cargo-packager 0.11.8, Postgres 17.12 in P
 - GPUI fit. `S0` runs first and names the fallback.
 - The text cell method passed on Postgres in `P1` and on MariaDB 11.8 in `P2`. MySQL 8 has not run.
 - The perf limits in `P4` are targets, not measurements. `P0` measures the baseline first.
-- CI has not run yet. The Linux job installs the packages from gpui-kit's own CI script, and nobody has checked that list against this workspace.
+- CI passed on Windows and Linux (PR #1 and PR #6), including the live Postgres, MariaDB, and SSH suites on Linux, and Release packaging passed on Windows, macOS, and Ubuntu 22.04. The macOS and Linux installers have not been installed or run yet.
