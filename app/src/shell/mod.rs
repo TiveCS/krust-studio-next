@@ -24,15 +24,29 @@ use krust_core::{
 
 use self::{
     discard::Discard,
-    tabs::{Tab, TabTarget, tab_body},
+    tabs::{Tab, TabBody, TabTarget, tab_body},
     tree::{ObjectTree, TreeEvent},
 };
 use crate::{
     AppState,
     connections::{ConnectionDialog, DialogEvent, host_key, open_connection_dialog},
     sessions::{SessionEvent, SessionState},
+    sql_editor::SqlEditor,
     theme::{Palette, connection_color, lucide},
 };
+
+actions!(shell, [NewQuery]);
+
+const CONTEXT: &str = "Shell";
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-n", NewQuery, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-n", NewQuery, Some(CONTEXT)),
+    ]);
+}
 
 pub struct Shell {
     state: AppState,
@@ -41,6 +55,8 @@ pub struct Shell {
     trees: HashMap<ConnectionId, Entity<ObjectTree>>,
     tabs: Vec<Tab>,
     active_tab: Option<usize>,
+    /// Next query tab number per connection (`Query 1`, `Query 2`, …).
+    query_numbers: HashMap<ConnectionId, u32>,
     /// The last connection dialog opened. Holding it keeps the view alive
     /// after it closes, so its Saved or Deleted event still arrives.
     dialog: Option<(Entity<ConnectionDialog>, Subscription)>,
@@ -73,7 +89,11 @@ impl Shell {
         window.on_window_should_close(cx, move |window, cx| {
             shell
                 .update(cx, |shell, cx| {
-                    shell.may_close(&Closing::Window, window, cx)
+                    let close = shell.may_close(&Closing::Window, window, cx);
+                    if close {
+                        shell.cancel_all_tabs(cx);
+                    }
+                    close
                 })
                 .unwrap_or(true)
         });
@@ -106,6 +126,7 @@ impl Shell {
             trees: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
+            query_numbers: HashMap::new(),
             dialog: None,
             _subscriptions: subscriptions,
         }
@@ -153,7 +174,7 @@ impl Shell {
             }
             SessionEvent::Closed(id) => {
                 self.trees.remove(id);
-                self.close_tabs_of(id);
+                self.close_tabs_of(id, cx);
             }
         }
         cx.notify();
@@ -260,6 +281,11 @@ impl Shell {
     }
 
     fn disconnect(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if tab.target.connection() == id {
+                tab.body.cancel_running(cx);
+            }
+        }
         self.state
             .sessions
             .update(cx, |sessions, cx| sessions.close(id, cx));
@@ -284,21 +310,58 @@ impl Shell {
             }
             DialogEvent::Deleted(id) => {
                 this.trees.remove(id);
-                this.close_tabs_of(id);
+                this.close_tabs_of(id, cx);
                 cx.notify();
             }
         });
         self.dialog = Some((dialog, events));
     }
 
+    /// Opens a new SQL query tab for the active connection when its SQL session is open.
+    pub fn open_new_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active.clone() else {
+            return;
+        };
+        if self.state.sessions.read(cx).sql(&id).is_none() {
+            return;
+        }
+        let next = self.query_numbers.entry(id.clone()).or_insert(0);
+        *next += 1;
+        let number = *next;
+        self.open_tab(
+            TabTarget::Query {
+                connection: id,
+                number,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// The currently active tab's [`SqlEditor`], if the active tab is a query tab.
+    pub fn active_sql_editor(&self) -> Option<Entity<SqlEditor>> {
+        let tab = self.tabs.get(self.active_tab?)?;
+        match &tab.body {
+            TabBody::Query(editor) => Some(editor.clone()),
+            TabBody::Table(_) => None,
+        }
+    }
+
     fn open_tab(&mut self, target: TabTarget, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.tabs.iter().position(|tab| tab.target == target) {
             self.active_tab = Some(index);
         } else {
-            let Some(driver) = self.state.sessions.read(cx).sql(target.connection()) else {
+            let Some(connected) = self.state.sessions.read(cx).connected(target.connection())
+            else {
                 return;
             };
-            let body = tab_body(&target, driver, self.state.connections.clone(), window, cx);
+            let body = tab_body(
+                &target,
+                connected,
+                self.state.connections.clone(),
+                window,
+                cx,
+            );
             self.tabs.push(Tab { target, body });
             self.active_tab = Some(self.tabs.len() - 1);
         }
@@ -379,7 +442,16 @@ impl Shell {
         match closing {
             Closing::Tab(target) => self.remove_tab(&target, cx),
             Closing::Connection(id) => self.disconnect(&id, cx),
-            Closing::Window => window.remove_window(),
+            Closing::Window => {
+                self.cancel_all_tabs(cx);
+                window.remove_window();
+            }
+        }
+    }
+
+    fn cancel_all_tabs(&self, cx: &mut App) {
+        for tab in &self.tabs {
+            tab.body.cancel_running(cx);
         }
     }
 
@@ -387,7 +459,8 @@ impl Shell {
         let Some(index) = self.tabs.iter().position(|tab| &tab.target == target) else {
             return;
         };
-        self.tabs.remove(index);
+        let tab = self.tabs.remove(index);
+        tab.body.cancel_running(cx);
         self.active_tab = match self.active_tab {
             _ if self.tabs.is_empty() => None,
             Some(active) if active > index => Some(active - 1),
@@ -397,7 +470,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn close_tabs_of(&mut self, id: &ConnectionId) {
+    fn close_tabs_of(&mut self, id: &ConnectionId, cx: &mut App) {
+        for tab in &self.tabs {
+            if tab.target.connection() == id {
+                tab.body.cancel_running(cx);
+            }
+        }
         let active = self
             .active_tab
             .and_then(|index| self.tabs.get(index))
@@ -418,6 +496,10 @@ impl Render for Shell {
         let palette = Palette::of(cx);
         v_flex()
             .id("shell")
+            .key_context(CONTEXT)
+            .on_action(
+                cx.listener(|this, _: &NewQuery, window, cx| this.open_new_query(window, cx)),
+            )
             .size_full()
             .bg(palette.background)
             .text_color(palette.text)
@@ -646,8 +728,14 @@ impl Shell {
         };
 
         let id = connection.id.clone();
-        let state = self.state.sessions.read(cx).state(&id);
+        let sessions = self.state.sessions.read(cx);
+        let state = sessions.state(&id);
         let open = matches!(state, Some(SessionState::Open(_)));
+        let open_sql = sessions.sql(&id).is_some();
+        #[cfg(target_os = "macos")]
+        let new_query_tip = "New query (Cmd+N)";
+        #[cfg(not(target_os = "macos"))]
+        let new_query_tip = "New query (Ctrl+N)";
         let database = match &connection.config {
             ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) => {
                 sql.database.clone().unwrap_or_default()
@@ -675,6 +763,19 @@ impl Shell {
                     .text_color(palette.muted)
                     .child(database),
             )
+            .when(open_sql, |header| {
+                header.child(
+                    Button::new("new-query")
+                        .ghost()
+                        .xsmall()
+                        .icon(lucide("terminal"))
+                        .tooltip(new_query_tip)
+                        .accessibility_label("New query")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_new_query(window, cx)),
+                        ),
+                )
+            })
             .when(open, |header| {
                 let tree = self.trees.get(&id).cloned();
                 header.child(
@@ -826,6 +927,10 @@ impl Shell {
     fn render_main(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         if self.tabs.is_empty() {
             let empty = self.state.connections.read(cx).list().is_empty();
+            let active_sql_open = self
+                .active
+                .as_ref()
+                .is_some_and(|id| self.state.sessions.read(cx).sql(id).is_some());
             return v_flex()
                 .id("welcome")
                 .size_full()
@@ -861,11 +966,29 @@ impl Shell {
                         )
                 })
                 .when(!empty, |welcome| {
-                    welcome.child(
-                        div()
-                            .text_color(palette.muted)
-                            .child("Open a table from the tree."),
-                    )
+                    welcome
+                        .child(
+                            Label::new(if active_sql_open {
+                                "Open a table from the tree, or start a new query."
+                            } else {
+                                "Open a table from the tree."
+                            })
+                            .text_color(palette.muted),
+                        )
+                        .when(active_sql_open, |welcome| {
+                            welcome.child(
+                                div().pt_2().child(
+                                    Button::new("welcome-new-query")
+                                        .label("New query")
+                                        .primary()
+                                        .small()
+                                        .icon(lucide("terminal"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_query(window, cx)
+                                        })),
+                                ),
+                            )
+                        })
                 })
                 .into_any_element();
         }

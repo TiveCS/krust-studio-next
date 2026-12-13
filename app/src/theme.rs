@@ -120,4 +120,32 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn bundled_icons_used_by_shell_and_sql_editor_exist() {
+        for name in [
+            "plus",
+            "refresh-cw",
+            "pencil",
+            "unplug",
+            "table",
+            "terminal",
+            "x",
+            "play",
+            "fast-forward",
+            "square",
+            "clock",
+            "trash",
+            "circle-check",
+            "circle-alert",
+            "corner-down-right",
+            "ban",
+        ] {
+            let path = format!("icons/{name}.svg");
+            assert!(
+                AllAssets.load(&path).unwrap().is_some(),
+                "missing bundled icon {path}"
+            );
+        }
+    }
 }
