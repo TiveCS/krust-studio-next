@@ -520,9 +520,8 @@ impl Shell {
                 .p_3()
                 .gap_2()
                 .child(
-                    div()
-                        .text_color(palette.danger)
-                        .child(Label::new("krust could not read your saved connections")),
+                    Label::new("krust could not read your saved connections")
+                        .text_color(palette.danger),
                 )
                 .child(
                     div()
@@ -868,11 +867,11 @@ impl Shell {
                     .test_support()
                     .role(Role::Status)
                     .aria_label(text.clone())
-                    .child(Label::new(text)),
+                    .child(Label::new(text).text_color(palette.muted)),
             )
             .when(production, |bar| bar.child(production_tag(palette)))
             .child(div().flex_1())
-            .child(Label::new(format!("krust v{}", krust_core::VERSION)))
+            .child(Label::new(format!("krust v{}", krust_core::VERSION)).text_color(palette.muted))
     }
 }
 

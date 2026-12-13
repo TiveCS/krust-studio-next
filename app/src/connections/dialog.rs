@@ -717,9 +717,12 @@ impl ConnectionDialog {
                     .text_size(px(12.))
                     .text_color(palette.warning)
                     .child(lucide("clock").size(px(14.)))
-                    .child(Label::new(
-                        "Coming in a later version: SSH tunnels. Turn this off to save.",
-                    )),
+                    .child(
+                        Label::new(
+                            "Coming in a later version: SSH tunnels. Turn this off to save.",
+                        )
+                        .text_color(palette.warning),
+                    ),
             )
         })
     }
@@ -860,7 +863,7 @@ impl ConnectionDialog {
                     .text_size(px(12.))
                     .text_color(color)
                     .when_some(icon, |row, icon| row.child(lucide(icon).size(px(14.))))
-                    .child(Label::new(status).truncate()),
+                    .child(Label::new(status).text_color(color).truncate()),
             )
             .when(confirming, |footer| {
                 footer
