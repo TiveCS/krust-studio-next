@@ -173,7 +173,6 @@ mod tests {
             panic!("expected TextEdit");
         };
         assert_eq!(edit.new_text, "email");
-        // Line 1 (0-based): `  o.em` -> `em` sits at cols 4..6.
         assert_eq!(edit.range.start, Position::new(1, 4));
         assert_eq!(edit.range.end, Position::new(1, 6));
         assert_eq!(
@@ -197,7 +196,6 @@ mod tests {
             start..end
         );
 
-        // Same-line after emoji on line 0: `SELECT '🦀', ` is 12 chars before `id`.
         let id_start = sql.find("id").unwrap();
         let id_end = id_start + 2;
         let id_range = byte_range_to_lsp_range(&rope, id_start..id_end);

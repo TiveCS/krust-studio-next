@@ -129,7 +129,6 @@ fn parse_at_line(message: &str) -> Option<usize> {
     None
 }
 
-/// Returns the byte offset of 1-based line `line_num` within `text`.
 fn line_start_byte(text: &str, line_num: usize) -> usize {
     if line_num <= 1 {
         return 0;
@@ -159,11 +158,9 @@ mod tests {
         let text = "SELECT '🦀',\n  bad_col";
         assert_eq!(byte_to_line_col(text, 0), (1, 1));
         let comma = text.find(',').unwrap();
-        // `SELECT '🦀'` is 10 Unicode chars, so `,` is at column 11.
         assert_eq!(byte_to_line_col(text, comma), (1, 11));
         let bad = text.find("bad_col").unwrap();
         assert_eq!(byte_to_line_col(text, bad), (2, 3));
-        // Clamping past end and inside UTF-8 codepoint does not panic.
         assert_eq!(byte_to_line_col(text, 999), (2, 10));
         let mid_crab = text.find('🦀').unwrap() + 2;
         assert_eq!(byte_to_line_col(text, mid_crab), (1, 9));
@@ -176,7 +173,6 @@ mod tests {
         let second = &spans[1];
         assert_eq!(second.sql, "SELECT 'é', nope FROM t");
 
-        // In `SELECT 'é', nope FROM t`: `SELECT 'é', ` is 12 chars, so `nope` starts at 1-based char 13.
         let err = SqlError::Server(ServerError {
             code: "42703".into(),
             message: "column \"nope\" does not exist".into(),

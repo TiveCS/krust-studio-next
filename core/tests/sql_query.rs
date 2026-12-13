@@ -1,8 +1,3 @@
-//! Live SQL editor domain tests against the stores in `dev/compose.yaml`.
-//!
-//! Run with `KRUST_LIVE=1 cargo test -p krust-core --test sql_query`. Without
-//! `KRUST_LIVE=1`, each test prints "skipped" and passes.
-
 use std::{
     env,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -131,7 +126,6 @@ async fn query_session_isolates_transactions_and_runs_select_and_update(store: S
                 .await
                 .unwrap();
 
-            // A transaction and temporary table in the editor session do not affect the main session.
             editor.execute("BEGIN").await.unwrap();
             let create_temp = match store {
                 Store::Postgres => format!("CREATE TEMP TABLE {quoted_temp} (n INT)"),
@@ -148,7 +142,6 @@ async fn query_session_isolates_transactions_and_runs_select_and_update(store: S
                 .unwrap();
             assert_eq!(first_text(&temp_rows), "42");
 
-            // Uncommitted update in the editor session stays invisible to the main session.
             editor
                 .execute(&format!(
                     "UPDATE {quoted_scratch} SET label = 'uncommitted' WHERE id = 1"
@@ -167,7 +160,6 @@ async fn query_session_isolates_transactions_and_runs_select_and_update(store: S
                 .unwrap();
             assert_eq!(first_text(&main_seen), "initial");
 
-            // Main session cannot see the editor's temporary table and stays healthy after that error.
             let main_temp_err = main_driver
                 .execute(&format!("SELECT n FROM {quoted_temp}"))
                 .await
@@ -181,7 +173,6 @@ async fn query_session_isolates_transactions_and_runs_select_and_update(store: S
 
             editor.execute("ROLLBACK").await.unwrap();
 
-            // Committed UPDATE and SELECT on the scratch table through the editor session.
             let updated = editor
                 .execute(&format!(
                     "UPDATE {quoted_scratch} SET label = 'updated' WHERE id = 1"
@@ -205,7 +196,6 @@ async fn query_session_isolates_transactions_and_runs_select_and_update(store: S
     })
     .await;
 
-    // Always clean up the scratch table even if an assertion panicked.
     let _ = main_driver
         .execute(&format!("DROP TABLE IF EXISTS {quoted_scratch}"))
         .await;
@@ -240,7 +230,6 @@ async fn cancel_stops_editor_sleep_while_main_session_stays_responsive(store: St
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Main session remains responsive while the editor query is blocked in sleep.
     let main_check = main_driver.execute("SELECT 1").await.unwrap();
     assert_eq!(first_text(&main_check), "1");
 
@@ -253,7 +242,6 @@ async fn cancel_stops_editor_sleep_while_main_session_stays_responsive(store: St
         started.elapsed()
     );
 
-    // Editor session recovers cleanly after cancel.
     let editor_check = editor.execute("SELECT 1").await.unwrap();
     assert_eq!(first_text(&editor_check), "1");
 }
@@ -313,7 +301,6 @@ async fn schema_catalog_load_returns_type_matrix_and_drives_completions(store: S
     assert_eq!(text_col.column.db_type, "text");
     assert!(text_col.nullable);
 
-    // Feed live catalog into completion engine and check UI spec format.
     let sql = "SELECT tm. FROM type_matrix tm";
     let cursor = sql.find("tm.").unwrap() + 3;
     let completion = suggest(sql, cursor, store.dialect(), &catalog);
@@ -329,7 +316,6 @@ async fn schema_catalog_load_returns_type_matrix_and_drives_completions(store: S
     );
     assert_eq!(text_item.detail, "text · nullable");
 
-    // Verify error location mapping against a real server syntax error.
     let script = "SELECT 1;\nSELECT *\n  FROMM type_matrix";
     let spans = split_statements(script, store.dialect());
     let bad = &spans[1];

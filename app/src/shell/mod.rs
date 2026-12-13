@@ -55,8 +55,7 @@ pub struct Shell {
     trees: HashMap<ConnectionId, Entity<ObjectTree>>,
     tabs: Vec<Tab>,
     active_tab: Option<usize>,
-    /// Next query tab number per connection (`Query 1`, `Query 2`, …).
-    query_numbers: HashMap<ConnectionId, u32>,
+    last_query_number: HashMap<ConnectionId, u32>,
     /// The last connection dialog opened. Holding it keeps the view alive
     /// after it closes, so its Saved or Deleted event still arrives.
     dialog: Option<(Entity<ConnectionDialog>, Subscription)>,
@@ -126,7 +125,7 @@ impl Shell {
             trees: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
-            query_numbers: HashMap::new(),
+            last_query_number: HashMap::new(),
             dialog: None,
             _subscriptions: subscriptions,
         }
@@ -325,9 +324,9 @@ impl Shell {
         if self.state.sessions.read(cx).sql(&id).is_none() {
             return;
         }
-        let next = self.query_numbers.entry(id.clone()).or_insert(0);
-        *next += 1;
-        let number = *next;
+        let last = self.last_query_number.entry(id.clone()).or_insert(0);
+        *last += 1;
+        let number = *last;
         self.open_tab(
             TabTarget::Query {
                 connection: id,

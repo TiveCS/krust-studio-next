@@ -1081,7 +1081,6 @@ mod tests {
     fn resolves_aliases_schema_table_and_schema_qualifiers() {
         let catalog = sample_catalog();
 
-        // Alias with prefix: `o.us` -> `analytics.orders.user_id`
         let sql = "SELECT * FROM analytics.orders AS o JOIN public.users u ON u.id = o.us";
         let cursor = sql.len();
         let res = suggest(sql, cursor, Dialect::Postgres, &catalog);
@@ -1090,7 +1089,6 @@ mod tests {
         assert_eq!(res.items[0].label, "analytics.orders.user_id");
         assert_eq!(res.items[0].insert_text, "user_id");
 
-        // Two-part `schema.table.` qualifier.
         let sql = "SELECT analytics.orders.tot";
         let res = suggest(sql, sql.len(), Dialect::Postgres, &catalog);
         assert_eq!(&sql[res.replace_range.clone()], "tot");
@@ -1098,7 +1096,6 @@ mod tests {
         assert_eq!(res.items[0].label, "analytics.orders.total_cents");
         assert_eq!(res.items[0].insert_text, "total_cents");
 
-        // Schema qualifier `public.` lists tables and views in `public`.
         let sql = "SELECT * FROM public.";
         let res = suggest(sql, sql.len(), Dialect::Postgres, &catalog);
         assert_eq!(res.replace_range, sql.len()..sql.len());
@@ -1150,7 +1147,6 @@ mod tests {
         assert!(schema_pos < kw_pos);
         assert!(res.items.iter().all(|c| c.kind != CandidateKind::Column));
 
-        // Prefix match after FROM.
         let sql = "SELECT * FROM us";
         let res = suggest(sql, sql.len(), Dialect::Postgres, &catalog);
         assert_eq!(&sql[res.replace_range.clone()], "us");
@@ -1179,7 +1175,6 @@ mod tests {
             ]
         );
 
-        // Matching against `schema.table.column` case-insensitively.
         let sql = "SELECT USERS";
         let res = suggest(sql, sql.len(), Dialect::Postgres, &catalog);
         assert!(
@@ -1214,7 +1209,6 @@ mod tests {
         let maria_desc = suggest("DESC", 4, Dialect::MariaDb, &catalog);
         assert!(maria_desc.items.iter().any(|c| c.label == "DESCRIBE"));
 
-        // Alias `u` from statement 1 must not leak into statement 2.
         let multi = "SELECT * FROM public.users u; SELECT u.";
         let res = suggest(multi, multi.len(), Dialect::Postgres, &catalog);
         assert!(
@@ -1228,29 +1222,19 @@ mod tests {
     fn ranks_prefix_before_substring_supports_update_and_caps_at_100() {
         let catalog = sample_catalog();
 
-        // UPDATE alias resolution.
         let sql = "UPDATE public.users u SET u.em";
         let res = suggest(sql, sql.len(), Dialect::Postgres, &catalog);
         assert_eq!(&sql[res.replace_range.clone()], "em");
         assert_eq!(res.items.len(), 1);
         assert_eq!(res.items[0].label, "public.users.email");
 
-        // Prefix match ranks before substring match within the same priority.
-        let sql = "SELECT * FROM analytics.orders WHERE id";
-        let res = suggest(sql, sql.len(), Dialect::Postgres, &catalog);
-        // `analytics.orders` columns have priority 0, both `order_id` and `user_id` match `id` as substring;
-        // add a prefix test directly on `order` vs `o`.
-        assert_eq!(res.items[0].sort_priority, 0);
-
         let sql =
             "SELECT * FROM public.users u JOIN analytics.orders o ON u.id = o.user_id WHERE id";
         let res = suggest(sql, sql.len(), Dialect::Postgres, &catalog);
-        // `public.users.id` (prefix match on `id`, priority 0) precedes `analytics.orders.order_id` (substring match on `id`, priority 0).
         assert_eq!(res.items[0].label, "public.users.id");
         assert_eq!(res.items[1].label, "analytics.orders.order_id");
         assert_eq!(res.items[2].label, "analytics.orders.user_id");
 
-        // Result list is capped at 100 items.
         let big_catalog = SchemaCatalog {
             schemas: vec!["public".into()],
             tables: vec![CatalogTable {
@@ -1336,7 +1320,6 @@ mod tests {
             .filter(|t| !t.columns.is_empty())
             .count();
         assert_eq!(described_count, MAX_DESCRIBED_TABLES);
-        // All 100 `public` tables and all 100 `analytics` tables are described; `zz_archive` stays empty.
         assert!(catalog.tables[..200].iter().all(|t| !t.columns.is_empty()));
         assert!(catalog.tables[200..].iter().all(|t| t.columns.is_empty()));
     }

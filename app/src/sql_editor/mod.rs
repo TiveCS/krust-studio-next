@@ -34,9 +34,9 @@ use gpui_kit::{
     *,
 };
 use krust_core::{
-    connections::{Connected, QuerySession},
+    connections::{Connected, QuerySession, Session},
     sql::{
-        Dialect, Outcome, SqlDriver, SqlError,
+        Dialect, Outcome, SqlError,
         query::{
             HistoryStatus, QueryError, QueryHistory, SchemaCatalog, SourceLocation, locate_error,
             split_statements, statement_at, statements_in_range,
@@ -133,11 +133,11 @@ pub struct SqlEditor {
 impl SqlEditor {
     pub fn new(
         connected: Connected,
-        catalog_driver: Arc<dyn SqlDriver>,
         owner: Owner,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let Session::Sql(catalog_driver) = connected.session.clone();
         let dialect = catalog_driver.dialect();
         let catalog = Arc::new(RwLock::new(SchemaCatalog::default()));
         let editor = cx.new(|cx| {
@@ -167,8 +167,6 @@ impl SqlEditor {
             });
         let history = QueryHistory::load(history_path.clone());
 
-        // Load schema metadata on the shared catalog driver so completions stay
-        // responsive even while a long query executes on the tab's own session.
         let loading_catalog =
             krust_core::spawn(async move { SchemaCatalog::load(catalog_driver.as_ref()).await });
         cx.spawn(async move |this, cx| {
@@ -536,6 +534,7 @@ impl SqlEditor {
                     return;
                 }
                 let total_ms = started.elapsed().as_millis() as u64;
+                this.history = QueryHistory::load(this.history_path.clone());
                 let _ = this.history.record(&executed_sql, total_ms, final_status);
                 this.run = RunState::Idle;
                 if !halted_on_error_or_cancel {
@@ -1153,12 +1152,7 @@ impl SqlEditor {
     }
 }
 
-/// Builds an editor error diagnostic highlighting the offending token on `location.line`.
-pub(crate) fn build_diagnostic(
-    full_sql: &str,
-    location: SourceLocation,
-    error: &QueryError,
-) -> Diagnostic {
+fn build_diagnostic(full_sql: &str, location: SourceLocation, error: &QueryError) -> Diagnostic {
     let line = location.line.saturating_sub(1) as u32;
     let col_start = location.column.saturating_sub(1) as u32;
 

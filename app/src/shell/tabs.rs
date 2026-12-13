@@ -109,9 +109,9 @@ pub fn tab_body(
     window: &mut Window,
     cx: &mut App,
 ) -> TabBody {
-    let Session::Sql(driver) = connected.session.clone();
     match target {
         TabTarget::Table { connection, table } => {
+            let Session::Sql(driver) = connected.session;
             let owner = Owner {
                 connections,
                 id: connection.clone(),
@@ -123,7 +123,7 @@ pub fn tab_body(
                 connections,
                 id: connection.clone(),
             };
-            TabBody::Query(cx.new(|cx| SqlEditor::new(connected, driver, owner, window, cx)))
+            TabBody::Query(cx.new(|cx| SqlEditor::new(connected, owner, window, cx)))
         }
     }
 }

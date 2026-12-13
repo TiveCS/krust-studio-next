@@ -102,8 +102,6 @@ pub fn statements_in_range(
         .collect()
 }
 
-/// Returns the untrimmed top-level semicolon-delimited segment containing
-/// `cursor_byte`.
 pub(crate) fn current_segment_range(
     sql: &str,
     cursor_byte: usize,
@@ -361,21 +359,18 @@ mod tests {
         );
         assert_eq!(spans[1].sql, "SELECT 2");
 
-        // On Postgres, plain single quotes do not escape backslashes.
         let pg_backslash = r"SELECT 'abc\'; SELECT 2";
         let spans = split_statements(pg_backslash, Dialect::Postgres);
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].sql, r"SELECT 'abc\'");
         assert_eq!(spans[1].sql, "SELECT 2");
 
-        // Postgres E'...' strings do support backslash escapes.
         let pg_escape = r"SELECT E'abc\'; still'; SELECT 2";
         let spans = split_statements(pg_escape, Dialect::Postgres);
         assert_eq!(spans.len(), 2);
         assert_eq!(spans[0].sql, r"SELECT E'abc\'; still'");
         assert_eq!(spans[1].sql, "SELECT 2");
 
-        // On MariaDB, backslash escapes quotes in single-quoted strings, and `\\` closes cleanly.
         let maria = r"SELECT 'it\';s', 'end\\', `col;name`, `a``;b`; SELECT 2";
         let spans = split_statements(maria, Dialect::MariaDb);
         assert_eq!(spans.len(), 2);
@@ -415,7 +410,6 @@ mod tests {
         assert_eq!(spans[0].sql, "SELECT 1");
         assert_eq!(spans[1].sql, "SELECT 2");
 
-        // On Postgres `#` is an operator, not a comment.
         let pg_hash = "SELECT 1 # 2; SELECT 3";
         let spans = split_statements(pg_hash, Dialect::Postgres);
         assert_eq!(spans.len(), 2);
@@ -441,12 +435,10 @@ mod tests {
         let spans = split_statements(sql, Dialect::Postgres);
         assert_eq!(spans.len(), 2);
 
-        // Before first statement -> first statement.
         assert_eq!(
             statement_at(sql, 0, Dialect::Postgres).unwrap().sql,
             "SELECT 1"
         );
-        // Inside first statement and at its exact endpoints.
         assert_eq!(
             statement_at(sql, spans[0].range.start, Dialect::Postgres)
                 .unwrap()
@@ -459,25 +451,21 @@ mod tests {
                 .sql,
             "SELECT 1"
         );
-        // Between statements (after semicolon) -> preceding statement.
         assert_eq!(
             statement_at(sql, spans[0].range.end + 2, Dialect::Postgres)
                 .unwrap()
                 .sql,
             "SELECT 1"
         );
-        // Inside multibyte char in second statement -> snaps cleanly to char boundary.
         let crab_byte = sql.find('🦀').unwrap() + 2;
         assert_eq!(
             statement_at(sql, crab_byte, Dialect::Postgres).unwrap().sql,
             "SELECT '🦀'"
         );
-        // Past end -> clamps and returns last statement.
         assert_eq!(
             statement_at(sql, 999, Dialect::Postgres).unwrap().sql,
             "SELECT '🦀'"
         );
-        // Empty or comment-only -> None.
         assert_eq!(statement_at("  -- nothing\n", 0, Dialect::Postgres), None);
     }
 
@@ -494,7 +482,6 @@ mod tests {
             assert_eq!(&sql[span.range.clone()], span.sql);
         }
 
-        // Non-char-boundary and reversed ranges do not panic.
         let mid_crab = sql.find('🦀').unwrap() + 1;
         assert!(statements_in_range(sql, end..start, Dialect::Postgres).is_empty());
         let clipped = statements_in_range(sql, mid_crab..end, Dialect::Postgres);

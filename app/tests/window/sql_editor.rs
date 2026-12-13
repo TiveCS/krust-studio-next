@@ -1,5 +1,3 @@
-//! Window tests for the SQL editor (P5, DoD step 4 on Postgres and MariaDB).
-
 use std::{
     rc::Rc,
     sync::{Arc, RwLock},
@@ -131,7 +129,6 @@ fn non_live_sql_editor_completion_and_result_grid_render(cx: &mut TestAppContext
     cx.run_until_parked();
     let (window, harness) = common::finished(opening).expect("window opens");
 
-    // Verify ResultGrid renders deterministic cell IDs and NULL copies as empty text.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(label(window, result_cell_id(0, 0)), "7");
@@ -144,7 +141,6 @@ fn non_live_sql_editor_completion_and_result_grid_render(cx: &mut TestAppContext
     })
     .unwrap();
 
-    // Trigger completions at `o.em` (byte 11) and verify schema-qualified item + insertion.
     let editor = cx.read(|cx| harness.read(cx).editor.clone());
     cx.update_window(window, |_, window, cx| {
         editor.update(cx, |state, cx| {
@@ -304,7 +300,6 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
     let (fixture, sql_editor) = open_connected_query_tab(cx, dir.path(), store);
     let window = fixture.window;
 
-    // 1. Multi-statement script: UPDATE + SELECT via "Run script".
     let script = format!(
         "UPDATE {table_name} SET note = 'after' WHERE id = 1;\nSELECT id, note FROM {table_name} ORDER BY id;"
     );
@@ -322,9 +317,7 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
         window.render_frame(cx);
         assert!(label(window, "sql-result-tab:0").contains("1 row"));
         assert!(label(window, "sql-result-tab:1").contains("2 rows"));
-        // Tab 0 is active first and shows the affected row count.
         assert!(label(window, "sql-affected").contains("1 row affected"));
-        // Switch to tab 1 and verify the updated value in the result grid.
         window.click("sql-result-tab:1", cx);
         window.render_frame(cx);
         assert_eq!(label(window, result_cell_id(0, 0)), "1");
@@ -334,7 +327,6 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
     })
     .unwrap();
 
-    // Direct DB verification via a separate connection.
     assert_eq!(
         scratch.rows("id, note", "id"),
         vec![
@@ -343,12 +335,10 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
         ]
     );
 
-    // 2. Single-statement execution at cursor AND selection execution via "Run".
     let multi = "SELECT 111 AS val;\nSELECT 222 AS val;\nSELECT 333 AS val;";
     set_editor_sql(cx, window, &sql_editor, multi);
     let editor = cx.read(|cx| sql_editor.read(cx).editor().clone());
 
-    // 2a. Cursor inside statement 3 (no selection) runs only statement 3.
     let third_offset = multi.find("333").unwrap();
     cx.update_window(window, |_, window, cx| {
         editor.update(cx, |state, cx| {
@@ -371,7 +361,6 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
     })
     .unwrap();
 
-    // 2b. Selecting statement 2 runs only the selection.
     let sel_start = multi.find("SELECT 222").unwrap();
     let sel_end = sel_start + "SELECT 222 AS val".len();
     cx.update_window(window, |_, window, cx| {
@@ -395,7 +384,6 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
     })
     .unwrap();
 
-    // 3. Invalid SQL on line 2 -> error panel names line 2 + editor diagnostic at line 1 (0-based).
     let invalid = "SELECT 1;\nSELECT * FROM nonexistent_p5_table_xyz";
     set_editor_sql(cx, window, &sql_editor, invalid);
     cx.update_window(window, |_, window, cx| {
@@ -427,7 +415,6 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
         assert_eq!(diags[0].diagnostic.severity, DiagnosticSeverity::Error);
         assert_eq!(diags[0].diagnostic.range.start.line, 1);
 
-        // Clicking "Go to line 2" moves cursor onto line 2 (0-based line 1).
         window.click("sql-error-goto", cx);
         let cursor_offset = editor.read(cx).cursor();
         assert!(
@@ -437,8 +424,6 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
     })
     .unwrap();
 
-    // 4. DoD step 4 cancel check: pg_sleep(30) / SLEEP(30) stops within 2 seconds,
-    //    and the same tab keeps working afterward.
     let sleep_sql = match store {
         Store::Postgres => "SELECT pg_sleep(30)",
         Store::MariaDb => "SELECT SLEEP(30)",
@@ -474,7 +459,6 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
         "cancel on {store:?} took {cancel_elapsed:?} (limit 2s)"
     );
 
-    // Same tab still runs a fresh query right after cancellation, via keyboard shortcut (Ctrl/Cmd+Enter).
     set_editor_sql(cx, window, &sql_editor, "SELECT 42 AS answer");
     cx.update_window(window, |_, window, cx| {
         editor.update(cx, |state, cx| state.focus(window, cx));
@@ -488,24 +472,41 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
     settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "sql-status") == "Ready" && label(window, result_cell_id(0, 0)) == "42"
     });
-    // Pressing Ctrl/Cmd+Enter must not have inserted a newline into the editor.
     cx.read(|cx| {
         assert_eq!(editor.read(cx).value().as_ref(), "SELECT 42 AS answer");
     });
 
-    // Opening a second query tab increments the tab title to "Query 2".
     cx.update_window(window, |_, window, cx| {
         window.click("new-query", cx);
         window.render_frame(cx);
         assert!(window.try_find("tab:Query 1").is_some());
         assert!(window.try_find("tab:Query 2").is_some());
-        // Switch back to Query 1 for history verification.
+    })
+    .unwrap();
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-status") == "Ready"
+    });
+    let second_editor = cx.read(|cx| {
+        fixture
+            .shell
+            .read(cx)
+            .active_sql_editor()
+            .expect("Query 2 tab should be active")
+    });
+    set_editor_sql(cx, window, &second_editor, "SELECT 99 AS from_tab_two");
+    cx.update_window(window, |_, window, cx| {
+        window.click("sql-run", cx);
+    })
+    .unwrap();
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-status") == "Ready" && label(window, result_cell_id(0, 0)) == "99"
+    });
+    cx.update_window(window, |_, window, cx| {
         window.click("tab:Query 1", cx);
         window.render_frame(cx);
     })
     .unwrap();
 
-    // 5. History persisted to <KRUST_CONFIG_DIR>/history/<id>.json and restores into editor.
     let history_path = QueryHistory::path_for(dir.path(), &ConnectionId::new("c-local-dev"));
     assert!(
         history_path.exists(),
@@ -514,9 +515,16 @@ fn sql_editor_workflow(cx: &mut TestAppContext, store: Store) {
     );
     let persisted = QueryHistory::load(history_path);
     assert!(
-        persisted.entries().len() >= 6,
-        "expected at least 6 recorded runs, found {}",
+        persisted.entries().len() >= 7,
+        "expected at least 7 recorded runs across both tabs, found {}",
         persisted.entries().len()
+    );
+    assert!(
+        persisted
+            .entries()
+            .iter()
+            .any(|entry| entry.sql == "SELECT 99 AS from_tab_two"),
+        "second tab query should be recorded without overwriting tab 1 history"
     );
     let target_idx = persisted
         .entries()

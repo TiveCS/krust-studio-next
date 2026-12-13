@@ -198,12 +198,10 @@ mod tests {
         let sqls: Vec<_> = history.entries().iter().map(|e| e.sql.as_str()).collect();
         assert_eq!(sqls, ["SELECT pg_sleep(30)", "SELECT nope", "SELECT 1;"]);
 
-        // No stray `.tmp` file remains next to the history file.
         let mut tmp_name = path.as_os_str().to_os_string();
         tmp_name.push(".tmp");
         assert!(!PathBuf::from(tmp_name).exists());
 
-        // Reload preserves entries and continues monotonically assigning ids.
         let mut reloaded = QueryHistory::load(path.clone());
         assert_eq!(reloaded.entries(), history.entries());
         let fourth = reloaded
@@ -212,7 +210,6 @@ mod tests {
             .unwrap();
         assert_eq!(fourth.id, 4);
 
-        // Clear persists empty state.
         reloaded.clear().unwrap();
         assert!(reloaded.entries().is_empty());
         assert!(QueryHistory::load(path).entries().is_empty());
@@ -250,7 +247,6 @@ mod tests {
         history.record("SELECT 1", 3, HistoryStatus::Ok).unwrap();
         assert_eq!(QueryHistory::load(path.clone()).entries().len(), 1);
 
-        // Wrong format version also starts empty without panicking.
         fs::write(&path, r#"{"version": 99, "entries": []}"#).unwrap();
         assert!(QueryHistory::load(path).entries().is_empty());
     }
