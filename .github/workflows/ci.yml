@@ -36,3 +36,6 @@ jobs:
       - run: cargo test --workspace --locked
         env:
           KRUST_LIVE: ${{ runner.os == 'Linux' && '1' || '' }}
+          # The update tests ask the GitHub API, which limits anonymous calls
+          # per address; runners share addresses.
+          GITHUB_TOKEN: ${{ github.token }}
