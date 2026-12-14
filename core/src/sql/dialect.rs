@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use super::{Browse, Statement, TableRef};
+use super::{Browse, Seek, Statement, TableRef};
 use crate::model::{Column, ColumnKind, Direction, Filter, Op, RowChange, RowKey, Sort, Value};
 
 /// The SQL flavor of a store. Every builder here is a pure function, and
@@ -58,19 +58,49 @@ impl Dialect {
             }
             b.select_as_text(column);
         }
-        match self {
+        let backward = browse.seek.as_ref().is_some_and(|seek| seek.backward);
+        let deep = browse.seek.is_none() && browse.offset > 0 && !browse.primary_key.is_empty();
+        match (self, backward) {
+            // InnoDB reads every row that OFFSET skips. Reading only their
+            // keys first, then joining the page's rows, cut a read at row
+            // 900,000 of `big_table` from 394 ms to 110 ms on the server.
+            // Postgres gains nothing: its sorted reads got slower.
+            (Self::MariaDb, false) if deep => {
+                b.push(" FROM ");
+                b.table(&browse.table);
+                b.push(" JOIN (SELECT ");
+                for (index, key) in browse.primary_key.iter().enumerate() {
+                    if index > 0 {
+                        b.push(", ");
+                    }
+                    b.ident(key);
+                }
+                b.push(" FROM ");
+                b.page(browse);
+                b.push(") AS page_keys USING (");
+                for (index, key) in browse.primary_key.iter().enumerate() {
+                    if index > 0 {
+                        b.push(", ");
+                    }
+                    b.ident(key);
+                }
+                b.push(")");
+                b.order_by(&browse.sort, "", false);
+            }
+            (Self::MariaDb, false) => {
+                b.push(" FROM ");
+                b.page(browse);
+            }
             // Postgres computes the select list for every row that OFFSET
             // skips, so a subquery cuts the page first. Without it, page
             // 1,800 of `big_table` took 1.16 s on the server instead of 0.14 s.
-            Self::Postgres => {
+            // A backward seek reads in reverse order, and the outer query
+            // puts the page back in order.
+            _ => {
                 b.push(" FROM (SELECT * FROM ");
                 b.page(browse);
                 b.push(") AS page");
-                b.order_by(&browse.sort, "page.");
-            }
-            Self::MariaDb => {
-                b.push(" FROM ");
-                b.page(browse);
+                b.order_by(&browse.sort, "page.", false);
             }
         }
         b.finish()
@@ -238,22 +268,141 @@ impl Builder {
         }
     }
 
-    /// The rows of a page: table, filter, sort, limit, and offset.
+    /// The rows of a page: table, filter, sort, and limit, plus either the
+    /// offset or the seek.
     fn page(&mut self, browse: &Browse) {
-        self.rows(&browse.table, browse.filter.as_ref());
-        self.order_by(&browse.sort, "");
-        write!(self.sql, " LIMIT {} OFFSET {}", browse.limit, browse.offset).unwrap();
+        let Some(seek) = &browse.seek else {
+            self.rows(&browse.table, browse.filter.as_ref());
+            self.order_by(&browse.sort, "", false);
+            write!(self.sql, " LIMIT {} OFFSET {}", browse.limit, browse.offset).unwrap();
+            return;
+        };
+        self.table(&browse.table);
+        self.push(" WHERE ");
+        if let Some(filter) = &browse.filter {
+            self.push("(");
+            self.filter(filter);
+            self.push(") AND ");
+        }
+        self.seek(browse, seek);
+        self.order_by(&browse.sort, "", seek.backward);
+        write!(self.sql, " LIMIT {}", browse.limit).unwrap();
     }
 
-    fn order_by(&mut self, sort: &[Sort], qualifier: &str) {
+    /// `ORDER BY` the sort, or its exact reverse when `reverse`. Each store
+    /// ties the place of `NULL` to the direction, so turning every
+    /// direction around reverses the whole order.
+    fn order_by(&mut self, sort: &[Sort], qualifier: &str, reverse: bool) {
         for (index, sort) in sort.iter().enumerate() {
             self.push(if index == 0 { " ORDER BY " } else { ", " });
             self.push(qualifier);
             self.ident(&sort.column);
-            self.push(match sort.direction {
-                Direction::Asc => " ASC",
-                Direction::Desc => " DESC",
+            self.push(match (sort.direction, reverse) {
+                (Direction::Asc, false) | (Direction::Desc, true) => " ASC",
+                (Direction::Desc, false) | (Direction::Asc, true) => " DESC",
             });
+        }
+    }
+
+    /// The rows past the seek's anchor row in the read's order: for each
+    /// sort column, the rows equal on the columns before it and past it on
+    /// this one. The first column also gets a plain bound, so an index on it
+    /// can serve the read.
+    fn seek(&mut self, browse: &Browse, seek: &Seek) {
+        let steps: Vec<(&Sort, Option<&str>, Past)> = browse
+            .sort
+            .iter()
+            .zip(&seek.values)
+            .zip(&seek.not_null)
+            .map(|((sort, value), not_null)| {
+                let up = (sort.direction == Direction::Asc) != seek.backward;
+                let past = match self.dialect.past(up, value.is_some()) {
+                    Past::Than { op, .. } if *not_null => Past::Than { op, or_null: false },
+                    past => past,
+                };
+                (sort, value.as_deref(), past)
+            })
+            .collect();
+        if let [(first, Some(value), Past::Than { op, or_null }), _, ..] = steps.as_slice() {
+            let bound = if *op == ">" { ">=" } else { "<=" };
+            self.push(if *or_null { "(" } else { "" });
+            self.seek_compare(browse, &first.column, bound, value);
+            if *or_null {
+                self.push(" OR ");
+                self.ident(&first.column);
+                self.push(" IS NULL)");
+            }
+            self.push(" AND ");
+        }
+        self.push("(");
+        let mut branches = 0;
+        for (index, (sort, value, past)) in steps.iter().enumerate() {
+            if *past == Past::Nothing {
+                continue;
+            }
+            if branches > 0 {
+                self.push(" OR ");
+            }
+            branches += 1;
+            self.push("(");
+            for (equal, value, _) in &steps[..index] {
+                match value {
+                    Some(value) => self.seek_compare(browse, &equal.column, "=", value),
+                    None => {
+                        self.ident(&equal.column);
+                        self.push(" IS NULL");
+                    }
+                }
+                self.push(" AND ");
+            }
+            match (past, value) {
+                (Past::NotNull, _) => {
+                    self.ident(&sort.column);
+                    self.push(" IS NOT NULL");
+                }
+                (Past::Than { op, or_null }, Some(value)) => {
+                    self.push(if *or_null { "(" } else { "" });
+                    self.seek_compare(browse, &sort.column, op, value);
+                    if *or_null {
+                        self.push(" OR ");
+                        self.ident(&sort.column);
+                        self.push(" IS NULL)");
+                    }
+                }
+                _ => unreachable!("a value past NULL is NULL or not, never a comparison"),
+            }
+            self.push(")");
+        }
+        if branches == 0 {
+            self.push("FALSE");
+        }
+        self.push(")");
+    }
+
+    /// `column op value`, with the value cast where MariaDB would otherwise
+    /// compare a number with text as a double, which rounds past 2^53.
+    fn seek_compare(&mut self, browse: &Browse, column: &str, op: &str, value: &str) {
+        self.ident(column);
+        write!(self.sql, " {op} ").unwrap();
+        let cast = match self.dialect {
+            Dialect::Postgres => None,
+            Dialect::MariaDb => browse
+                .columns
+                .iter()
+                .find(|candidate| candidate.name == column)
+                .and_then(|column| match column.kind {
+                    ColumnKind::Integer => Some(0),
+                    ColumnKind::Decimal => Some(decimal_scale(&column.db_type)),
+                    _ => None,
+                }),
+        };
+        match cast {
+            Some(scale) => {
+                self.push("CAST(");
+                self.bind(value);
+                write!(self.sql, " AS DECIMAL(65, {scale}))").unwrap();
+            }
+            None => self.bind(value),
         }
     }
 
@@ -351,6 +500,46 @@ impl Builder {
         }
         self.bind(pattern);
     }
+}
+
+/// Which rows of one sort column come past an anchor value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Past {
+    /// None: the anchor is `NULL` at the end the read moves toward.
+    Nothing,
+    /// Every value: the anchor is `NULL` at the end the read leaves.
+    NotNull,
+    /// The values beyond the anchor by `op`, and `NULL` too when `NULL`
+    /// sits at the end the read moves toward.
+    Than { op: &'static str, or_null: bool },
+}
+
+impl Dialect {
+    /// The rows past an anchor value when the read moves `up` (toward
+    /// larger values) or down. Postgres sorts `NULL` as larger than every
+    /// value; MariaDB sorts it as smaller.
+    fn past(self, up: bool, has_value: bool) -> Past {
+        let null_high = self == Self::Postgres;
+        match (has_value, up == null_high) {
+            (false, true) => Past::Nothing,
+            (false, false) => Past::NotNull,
+            (true, toward_null) => Past::Than {
+                op: if up { ">" } else { "<" },
+                or_null: toward_null,
+            },
+        }
+    }
+}
+
+/// The scale of a MariaDB `decimal(p,s)` column type; `decimal` alone has
+/// scale 0. `DECIMAL(65, s)` then holds every value of the column, since
+/// `p` is at most 65.
+fn decimal_scale(db_type: &str) -> u32 {
+    db_type
+        .split_once(',')
+        .and_then(|(_, rest)| rest.split(')').next())
+        .and_then(|scale| scale.trim().parse().ok())
+        .unwrap_or(0)
 }
 
 /// Escapes the `LIKE` wildcards in `text` with backslash, the default escape
@@ -563,8 +752,10 @@ mod tests {
                     direction: Direction::Asc,
                 },
             ],
+            primary_key: Vec::new(),
             limit: 500,
             offset: 1000,
+            seek: None,
         };
         assert_eq!(
             Postgres.browse(&browse),
@@ -596,14 +787,205 @@ mod tests {
     }
 
     #[test]
+    fn a_deep_mariadb_page_finds_its_keys_first() {
+        let browse = Browse {
+            table: TableRef::new("krust", "big_table"),
+            columns: vec![Column {
+                name: "note".into(),
+                db_type: "text".into(),
+                kind: ColumnKind::Text,
+            }],
+            filter: Some(cond("note", Op::Contains("x".into()))),
+            sort: vec![Sort {
+                column: "id".into(),
+                direction: Direction::Asc,
+            }],
+            primary_key: vec!["id".into()],
+            limit: 500,
+            offset: 900_000,
+            seek: None,
+        };
+        assert_eq!(
+            MariaDb.browse(&browse),
+            statement(
+                concat!(
+                    "SELECT CAST(`note` AS CHAR) FROM `krust`.`big_table` ",
+                    "JOIN (SELECT `id` FROM `krust`.`big_table` ",
+                    "WHERE CAST(`note` AS CHAR) LIKE ? ",
+                    "ORDER BY `id` ASC LIMIT 500 OFFSET 900000) AS page_keys USING (`id`) ",
+                    "ORDER BY `id` ASC",
+                ),
+                &["%x%"],
+            )
+        );
+        // The first page, and Postgres, read the rows directly.
+        let first = Browse {
+            offset: 0,
+            ..browse.clone()
+        };
+        assert!(
+            MariaDb
+                .browse(&first)
+                .sql
+                .starts_with("SELECT CAST(`note` AS CHAR) FROM `krust`.`big_table` WHERE")
+        );
+        assert!(!Postgres.browse(&browse).sql.contains("JOIN"));
+    }
+
+    /// `note` may be `NULL` and sorts descending; `id` is the primary key.
+    fn seek_browse(filter: Option<Filter>, values: [Option<&str>; 2], backward: bool) -> Browse {
+        let column = |name: &str, db_type: &str, kind| Column {
+            name: name.into(),
+            db_type: db_type.into(),
+            kind,
+        };
+        Browse {
+            table: TableRef::new("public", "big_table"),
+            columns: vec![
+                column("id", "bigint(20)", ColumnKind::Integer),
+                column("note", "text", ColumnKind::Text),
+            ],
+            filter,
+            sort: vec![
+                Sort {
+                    column: "note".into(),
+                    direction: Direction::Desc,
+                },
+                Sort {
+                    column: "id".into(),
+                    direction: Direction::Asc,
+                },
+            ],
+            primary_key: Vec::new(),
+            limit: 500,
+            offset: 0,
+            seek: Some(Seek {
+                values: values.map(|value| value.map(str::to_owned)).to_vec(),
+                not_null: vec![false, true],
+                backward,
+            }),
+        }
+    }
+
+    #[test]
+    fn browse_seeks_past_the_anchor_row_without_offset() {
+        let browse = seek_browse(
+            Some(cond("id", Op::Gt("10".into()))),
+            [Some("b"), Some("7")],
+            false,
+        );
+        // Postgres sorts NULL first in a descending column, so no NULL note
+        // comes after "b".
+        assert_eq!(
+            Postgres.browse(&browse),
+            statement(
+                concat!(
+                    r#"SELECT CASE WHEN "id" IS NULL THEN NULL ELSE format('%s', "id") END, "#,
+                    r#"CASE WHEN "note" IS NULL THEN NULL ELSE format('%s', "note") END "#,
+                    r#"FROM (SELECT * FROM "public"."big_table" "#,
+                    r#"WHERE ("id" > $1) AND "note" <= $2 "#,
+                    r#"AND (("note" < $3) OR ("note" = $4 AND "id" > $5)) "#,
+                    r#"ORDER BY "note" DESC, "id" ASC LIMIT 500) AS page "#,
+                    r#"ORDER BY page."note" DESC, page."id" ASC"#,
+                ),
+                &["10", "b", "b", "b", "7"],
+            )
+        );
+        // MariaDB sorts NULL last in a descending column, and casts the
+        // integer key so that it does not compare as a double.
+        assert_eq!(
+            MariaDb.browse(&browse),
+            statement(
+                concat!(
+                    "SELECT CAST(`id` AS CHAR), CAST(`note` AS CHAR) ",
+                    "FROM `public`.`big_table` ",
+                    "WHERE (`id` > ?) AND (`note` <= ? OR `note` IS NULL) ",
+                    "AND (((`note` < ? OR `note` IS NULL)) ",
+                    "OR (`note` = ? AND `id` > CAST(? AS DECIMAL(65, 0)))) ",
+                    "ORDER BY `note` DESC, `id` ASC LIMIT 500",
+                ),
+                &["10", "b", "b", "b", "7"],
+            )
+        );
+    }
+
+    #[test]
+    fn browse_seeks_back_from_a_null_anchor_and_restores_the_order() {
+        let browse = seek_browse(None, [None, Some("7")], true);
+        // Before a NULL note in `note DESC` order: on Postgres only NULL notes
+        // with a smaller id; on MariaDB also every note that is not NULL.
+        assert_eq!(
+            Postgres.browse(&browse),
+            statement(
+                concat!(
+                    r#"SELECT CASE WHEN "id" IS NULL THEN NULL ELSE format('%s', "id") END, "#,
+                    r#"CASE WHEN "note" IS NULL THEN NULL ELSE format('%s', "note") END "#,
+                    r#"FROM (SELECT * FROM "public"."big_table" "#,
+                    r#"WHERE (("note" IS NULL AND "id" < $1)) "#,
+                    r#"ORDER BY "note" ASC, "id" DESC LIMIT 500) AS page "#,
+                    r#"ORDER BY page."note" DESC, page."id" ASC"#,
+                ),
+                &["7"],
+            )
+        );
+        assert_eq!(
+            MariaDb.browse(&browse),
+            statement(
+                concat!(
+                    "SELECT CAST(`id` AS CHAR), CAST(`note` AS CHAR) ",
+                    "FROM (SELECT * FROM `public`.`big_table` ",
+                    "WHERE ((`note` IS NOT NULL) ",
+                    "OR (`note` IS NULL AND `id` < CAST(? AS DECIMAL(65, 0)))) ",
+                    "ORDER BY `note` ASC, `id` DESC LIMIT 500) AS page ",
+                    "ORDER BY page.`note` DESC, page.`id` ASC",
+                ),
+                &["7"],
+            )
+        );
+    }
+
+    #[test]
+    fn browse_in_key_order_seeks_on_the_key_alone() {
+        let mut browse = seek_browse(None, [None, None], false);
+        browse.sort.remove(0);
+        browse.seek = Some(Seek {
+            values: vec![Some("1000".into())],
+            not_null: vec![true],
+            backward: false,
+        });
+        assert_eq!(
+            MariaDb.browse(&browse),
+            statement(
+                concat!(
+                    "SELECT CAST(`id` AS CHAR), CAST(`note` AS CHAR) ",
+                    "FROM `public`.`big_table` ",
+                    "WHERE ((`id` > CAST(? AS DECIMAL(65, 0)))) ",
+                    "ORDER BY `id` ASC LIMIT 500",
+                ),
+                &["1000"],
+            )
+        );
+    }
+
+    #[test]
+    fn decimal_scale_reads_the_column_type() {
+        assert_eq!(decimal_scale("decimal(12,2)"), 2);
+        assert_eq!(decimal_scale("decimal(10, 4) unsigned"), 4);
+        assert_eq!(decimal_scale("decimal(10)"), 0);
+        assert_eq!(decimal_scale("decimal"), 0);
+    }
+
+    #[test]
     fn browse_without_filter_or_sort_has_no_where_or_order() {
         let browse = Browse {
             table: TableRef::new("s", "t"),
             columns: Vec::new(),
             filter: None,
             sort: Vec::new(),
+            primary_key: Vec::new(),
             limit: 1,
             offset: 0,
+            seek: None,
         };
         assert_eq!(
             Postgres.browse(&browse),

@@ -22,7 +22,7 @@ use krust_core::{
     },
     sql::{
         Browse, IndexInfo, Outcome, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
-        browse::{PAGE_ROWS, Query, search_filter},
+        browse::{Anchor, PAGE_ROWS, Query, search_filter},
         mariadb::MariaDbDriver,
         postgres::PgDriver,
     },
@@ -359,8 +359,10 @@ async fn type_matrix_reads_back_as_server_text(store: Store) {
                 columns: described.clone(),
                 filter,
                 sort: by_id(),
+                primary_key: Vec::new(),
                 limit: 10,
                 offset: 0,
+                seek: None,
             })
             .await
             .unwrap();
@@ -394,8 +396,10 @@ async fn browse_filters_sorts_and_pages(store: Store) {
                 columns: columns.clone(),
                 filter,
                 sort,
+                primary_key: Vec::new(),
                 limit,
                 offset,
+                seek: None,
             })
             .await?;
         Ok::<_, SqlError>(firsts(&page))
@@ -859,8 +863,10 @@ async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
                     .collect(),
                 filter: None,
                 sort: by_id(),
+                primary_key: Vec::new(),
                 limit: 100,
                 offset: 0,
+                seek: None,
             })
             .await
             .unwrap();
@@ -1186,8 +1192,10 @@ async fn first_page_of_big_table(store: Store) {
                         .collect(),
                     filter: None,
                     sort: by_id(),
+                    primary_key: Vec::new(),
                     limit: 500,
                     offset,
+                    seek: None,
                 })
                 .await
                 .unwrap();
@@ -1252,7 +1260,7 @@ async fn table_browser_reads_of_big_table(store: Store) {
     ] {
         for &row in rows {
             let page = row / PAGE_ROWS;
-            let read = query.page(&table, &columns, &details.primary_key, page);
+            let read = query.page(&table, &columns, &details.primary_key, page, None);
             let mut runs = Vec::new();
             for _ in 0..RUNS {
                 let started = Instant::now();
@@ -1262,6 +1270,30 @@ async fn table_browser_reads_of_big_table(store: Store) {
             }
             eprintln!(
                 "{store:?}: page at row {row}, {name}, {RUNS} runs: {}",
+                spread(runs)
+            );
+            // The same page read by seeking from the last row of the page
+            // before it, as the grid does while it scrolls.
+            if page == 0 {
+                continue;
+            }
+            let before = query.page(&table, &columns, &details.primary_key, page - 1, None);
+            let before = db.browse(&before).await.unwrap();
+            let Some(last) = before.len().checked_sub(1) else {
+                continue;
+            };
+            let anchor = Some(Anchor::After(before.row(last)));
+            let seek = query.page(&table, &columns, &details.primary_key, page, anchor);
+            assert!(seek.seek.is_some(), "{name} seeks");
+            let mut runs = Vec::new();
+            for _ in 0..RUNS {
+                let started = Instant::now();
+                let set = db.browse(&seek).await.unwrap();
+                runs.push(started.elapsed());
+                assert!(set.len() <= PAGE_ROWS as usize);
+            }
+            eprintln!(
+                "{store:?}: page at row {row}, {name}, seeking, {RUNS} runs: {}",
                 spread(runs)
             );
         }
@@ -1282,6 +1314,180 @@ async fn table_browser_reads_of_big_table(store: Store) {
             spread(estimates),
             spread(counts)
         );
+    }
+}
+
+/// Keyset reads return the same pages as `OFFSET` reads, seeking forward
+/// from the page before and backward from the page after. The rows hold
+/// `NULL`s, ties, text that differs only in case, decimals, times, and keys
+/// past 2^53, where neighbors round to the same double.
+async fn keyset_pages_match_offset_pages(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let dialect = db.dialect();
+    let name = format!("keyset_rows_{}", std::process::id());
+    let (create, amount, at, yes, no) = match store {
+        Store::Postgres => (
+            "CREATE TEMP TABLE",
+            "numeric(12, 2)",
+            "timestamp",
+            "true",
+            "false",
+        ),
+        Store::MariaDb => ("CREATE TABLE", "decimal(12, 2)", "datetime", "1", "0"),
+    };
+    db.execute(&format!(
+        "{create} {} (id bigint PRIMARY KEY, grp integer, name varchar(16), \
+         amount {amount}, at {at}, flag boolean)",
+        dialect.quote_ident(&name)
+    ))
+    .await
+    .unwrap();
+    let table = match store {
+        Store::Postgres => {
+            let temp_schema = single_rows(
+                db.execute(
+                    "SELECT nspname::text FROM pg_namespace WHERE oid = pg_my_temp_schema()",
+                )
+                .await
+                .unwrap(),
+            );
+            TableRef::new(firsts(&temp_schema).remove(0), &name)
+        }
+        Store::MariaDb => store.table(&name),
+    };
+    let null_or = |null: bool, value: String| if null { "NULL".to_owned() } else { value };
+    let rows: Vec<String> = (0..40u64)
+        .map(|i| {
+            format!(
+                "({}, {}, {}, {}, {}, {})",
+                9_007_199_254_740_993 + 2 * i,
+                null_or(i % 7 == 0, (i % 4).to_string()),
+                null_or(
+                    i % 5 == 0,
+                    format!("'{}'", ["b", "A", "a", "c", "B"][i as usize % 5])
+                ),
+                null_or(
+                    i % 6 == 0,
+                    format!("{}.{:02}", (i * 37) % 11, (i * 13) % 100)
+                ),
+                null_or(
+                    i % 9 == 0,
+                    format!("'2026-01-{:02} 0{}:00:00'", 1 + i % 5, i % 3)
+                ),
+                null_or(i % 8 == 0, if i % 3 == 0 { yes } else { no }.to_owned()),
+            )
+        })
+        .collect();
+    db.execute(&format!(
+        "INSERT INTO {} VALUES {}",
+        dialect.quote_table(&table),
+        rows.join(", ")
+    ))
+    .await
+    .unwrap();
+    let details = db.describe(&table).await.unwrap();
+    let columns: Vec<Column> = details
+        .columns
+        .iter()
+        .map(|info| info.column.clone())
+        .collect();
+
+    const ROWS: u32 = 3;
+    let sorted = |column: &str, direction| Query {
+        filter: None,
+        sort: Some(Sort {
+            column: column.into(),
+            direction,
+        }),
+    };
+    let mut queries = vec![("key order".to_owned(), Query::default())];
+    for column in ["grp", "name", "amount", "at", "flag"] {
+        for direction in [Direction::Asc, Direction::Desc] {
+            queries.push((format!("{column} {direction:?}"), sorted(column, direction)));
+        }
+    }
+    queries.push((
+        "grp = 1 or no name, by name desc".to_owned(),
+        Query {
+            filter: Some(Filter::Or(vec![
+                cond("grp", Op::Eq("1".into())),
+                cond("name", Op::IsNull),
+            ])),
+            sort: Some(Sort {
+                column: "name".into(),
+                direction: Direction::Desc,
+            }),
+        },
+    ));
+
+    for (label, query) in &queries {
+        let page = |page: u64, anchor: Option<Anchor<'_>>| {
+            let mut read = query.page(&table, &columns, &details.primary_key, page, anchor);
+            read.limit = ROWS;
+            if read.seek.is_none() {
+                read.offset = page * u64::from(ROWS);
+            }
+            read
+        };
+        let mut pages: Vec<ResultSet> = Vec::new();
+        loop {
+            let set = db.browse(&page(pages.len() as u64, None)).await.unwrap();
+            let short = set.len() < ROWS as usize;
+            pages.push(set);
+            if short {
+                break;
+            }
+        }
+        let read = pages.iter().map(ResultSet::len).sum::<usize>() as u64;
+        let matching = db.count(&table, query.filter.as_ref()).await.unwrap();
+        assert_eq!(
+            read, matching,
+            "{store:?}, {label}: OFFSET pages hold every row once"
+        );
+        assert!(
+            read > u64::from(ROWS),
+            "{store:?}, {label}: more than one page"
+        );
+        let ids: std::collections::HashSet<String> = pages.iter().flat_map(firsts).collect();
+        assert_eq!(ids.len() as u64, read, "{store:?}, {label}: no row twice");
+
+        for index in 1..pages.len() {
+            let before = &pages[index - 1];
+            let read = page(
+                index as u64,
+                Some(Anchor::After(before.row(before.len() - 1))),
+            );
+            assert!(read.seek.is_some(), "{store:?}, {label}: the read seeks");
+            let set = db.browse(&read).await.unwrap();
+            assert_eq!(
+                firsts(&set),
+                firsts(&pages[index]),
+                "{store:?}, {label}: page {index} seeking forward"
+            );
+        }
+        for index in 0..pages.len() - 1 {
+            let after = &pages[index + 1];
+            if after.is_empty() {
+                continue;
+            }
+            let set = db
+                .browse(&page(index as u64, Some(Anchor::Before(after.row(0)))))
+                .await
+                .unwrap();
+            assert_eq!(
+                firsts(&set),
+                firsts(&pages[index]),
+                "{store:?}, {label}: page {index} seeking backward"
+            );
+        }
+    }
+
+    if store == Store::MariaDb {
+        db.execute(&format!("DROP TABLE {}", dialect.quote_table(&table)))
+            .await
+            .unwrap();
     }
 }
 
@@ -1321,4 +1527,5 @@ for_each_store!(
     wrong_password_is_a_server_error,
     first_page_of_big_table,
     table_browser_reads_of_big_table,
+    keyset_pages_match_offset_pages,
 );

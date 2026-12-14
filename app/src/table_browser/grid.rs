@@ -394,11 +394,14 @@ impl Grid {
         let Some(ticket) = self.pages.next(self.viewport_rows(), self.count.rows()) else {
             return;
         };
+        // Next to a held page, the read seeks from that page's edge row
+        // instead of making the server skip every row before it.
         let browse = self.query.page(
             &self.table,
             &self.read_columns,
             &self.primary_key,
             ticket.page,
+            self.pages.anchor(ticket.page),
         );
         let driver = self.driver.clone();
         let reading = krust_core::spawn(async move {

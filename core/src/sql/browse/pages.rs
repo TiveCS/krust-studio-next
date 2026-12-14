@@ -1,6 +1,6 @@
 use std::{collections::HashMap, ops::Range};
 
-use super::PAGE_ROWS;
+use super::{Anchor, PAGE_ROWS};
 use crate::model::{Cell, ResultSet};
 
 /// The pages of one query that the grid holds, and the page to read next.
@@ -65,6 +65,23 @@ impl PageCache {
         let page = self.pages.get(&(row / PAGE_ROWS))?;
         let index = (row % PAGE_ROWS) as usize;
         (index < page.len()).then(|| page.row(index))
+    }
+
+    /// A held row to read `page` from: the last row of the page before when
+    /// that page is full, else the first row of the page after.
+    pub fn anchor(&self, page: u64) -> Option<Anchor<'_>> {
+        let before = page
+            .checked_sub(1)
+            .and_then(|before| self.pages.get(&before))
+            .filter(|before| before.len() as u64 == PAGE_ROWS);
+        if let Some(before) = before {
+            return Some(Anchor::After(before.row(before.len() - 1)));
+        }
+        let after = self
+            .pages
+            .get(&(page + 1))
+            .filter(|after| !after.is_empty())?;
+        Some(Anchor::Before(after.row(0)))
     }
 
     /// The next page to read for the rows in `viewport` of a grid that shows
@@ -234,5 +251,32 @@ mod tests {
         assert!(cache.row(999_999).is_some());
         assert!(cache.row(990_000).is_some());
         assert!(cache.row(989_999).is_none());
+    }
+
+    #[test]
+    fn a_page_anchors_on_the_full_page_before_it_or_the_page_after_it() {
+        let mut cache = PageCache::new(20);
+        assert_eq!(cache.anchor(3), None, "nothing held");
+        for (page, len) in [(2, PAGE_ROWS), (5, PAGE_ROWS)] {
+            let ticket = Ticket {
+                generation: cache.generation(),
+                page,
+            };
+            assert!(cache.finish(ticket, Some(self::page(page, len)), 0..30));
+        }
+        let last_of_2 = [Cell::Text((3 * PAGE_ROWS - 1).to_string())];
+        let first_of_5 = [Cell::Text((5 * PAGE_ROWS).to_string())];
+        assert_eq!(cache.anchor(3), Some(Anchor::After(&last_of_2[..])));
+        assert_eq!(cache.anchor(4), Some(Anchor::Before(&first_of_5[..])));
+        assert_eq!(cache.anchor(0), None);
+
+        // A short page is the end of the rows, so nothing follows it.
+        let mut cache = PageCache::new(20);
+        let ticket = Ticket {
+            generation: cache.generation(),
+            page: 0,
+        };
+        assert!(cache.finish(ticket, Some(page(0, 3)), 0..30));
+        assert_eq!(cache.anchor(1), None);
     }
 }
