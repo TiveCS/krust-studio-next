@@ -33,9 +33,10 @@ The first build takes 5 to 9 minutes. Later builds take about 20 seconds.
 ## Test
 
 ```sh
-cargo test                     # unit tests and window tests, no database needed
-KRUST_LIVE=1 cargo test        # also runs the tests against the dev databases
-cargo clippy --all-targets -- -D warnings
+cargo test --workspace -j 2                   # unit tests and window tests, no database needed
+KRUST_LIVE=1 cargo test --workspace -j 2      # also runs the tests against the dev databases
+cargo test -p app --test window row_editing:: # run one window test module
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 `bash dev/check.sh` checks that every dev database is up.

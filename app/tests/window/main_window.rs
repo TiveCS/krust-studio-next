@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use gpui_kit::{AppContext as _, base::test_support::texts, component::ActiveTheme as _};
 

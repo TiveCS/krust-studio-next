@@ -3,11 +3,11 @@
 //! keyboard input. Every test here is live: it runs when `KRUST_LIVE=1`.
 //! Each check runs on Postgres, and the `mariadb_` tests run it on MariaDB.
 
-mod common;
+use crate::common;
 
 use std::{path::Path, time::Duration};
 
-use common::{LIVE_WAIT, Store, cell, cell_id, label};
+use crate::common::{LIVE_WAIT, Store, cell, cell_id, label};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, ScrollDelta, TestAppContext, point, px,
     test::TestWindowExt as _,
