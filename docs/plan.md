@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is released from `main`. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5` and `P11`). `F1` is built on `f1-bug-fixes`, with the small UX items of `F2` and `F4`; take the rest of `F2` next (its Redis "connect anyway" waits for the operator).
+MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. Next, in this order: `F4a` (database filter), `F5`, `F4b`, `F4c`, `F4d`, `F3`, then `P11` after its UI is agreed. See "Handover" under "0.1.0 feedback".
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -259,10 +259,13 @@ MVP fixes, 2026-12-13 (`mvp-fixes` branch, Windows 11, Postgres 17.12 and MariaD
 | `P8` Redis | `P3` |
 | `P9` S3 | `P3` |
 | `P10` packaging | all |
-| `F1` 0.1.0 bug fixes | nothing; land first |
-| `F2` connection dialog and Redis auth | nothing |
+| `F1` 0.1.0 bug fixes (merged, PR #16) | nothing; land first |
+| `F2` connection dialog (done in `F1`) | nothing |
 | `F3` value editor dialog with JSON | `F1` |
-| `F4` navigation: menus, quick open, tab focus, database filter | nothing |
+| `F4a` database filter | nothing |
+| `F4b` right-click menus | nothing |
+| `F4c` quick open | nothing |
+| `F4d` settings dialog | nothing |
 | `F5` key column colors and foreign keys | nothing |
 | `P11` table management | `F5` |
 
@@ -654,6 +657,17 @@ P10 findings, 2026-12-13 (Windows 11, cargo-packager 0.11.8, Postgres 17.12 in P
 
 The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the work laptop against the team's MariaDB and Redis. Their feedback is split into the PRs below, `F1` first. Each PR branches from `main` and targets `main`. The same rules apply as for the `P` PRs: tick the boxes you verified, add a findings block, and take screenshots under `docs/screens/<pr>-*.png`.
 
+### Handover, 2026-12-14
+
+For the next agent picking up this work:
+
+- `main` has everything through PR #16 (`F1`). Branch each PR from `main`, open it against `main`, one PR per section below. Follow `AGENTS.md` for checks, live tests and screenshots.
+- Order: `F4a` (the operator's daily pain: dozens of MariaDB databases in the tree), `F5` (small), `F4b`, `F4c`, `F4d`, `F3`, then `P11`. `P11` needs the operator's UI decision before any code.
+- Decided by the operator: no paid code-signing certificates; slow reads on unindexed sorts and searches are the database's cost, not krust's; Redis "connect anyway" when the server has no password is not wanted (`F2`).
+- Still open with the operator: whether the clipped left edge in one 0.1.0 screenshot ("Expiry" and "Field" cut off in the Redis key view) is real or only a crop. If it is real, it is a bug for the next PR.
+- Not done from `F1`: Redis key names that are not UTF-8 list lossily and cannot be opened (nothing is written, so no data is at risk).
+- Releases: `v0.1.0` is a draft GitHub release from `main` at `e723434`. Publishing it, or tagging `v0.1.1`, waits for the operator. Never push tags or publish without asking.
+
 ### F1: 0.1.0 bug fixes
 
 - [x] Depends on: nothing. Land this first.
@@ -687,12 +701,14 @@ F1 UX findings, 2026-12-14 (the small `F2` and `F4` items, added to the same PR)
 
 ### F2: connection dialog and Redis auth
 
-- [ ] Depends on: nothing.
-- [ ] Files: `app/src/connections/dialog.rs`, `app/src/connections/form.rs`, `core/src/redis/driver.rs`.
+Status: done. The field errors and footer wrap landed in `F1`; the Redis "connect anyway" item was declined by the operator on 2026-12-14 and is not to be built.
+
+- [x] Depends on: nothing.
+- [x] Files: `app/src/connections/dialog.rs`, `app/src/connections/form.rs`.
 - [x] Change (done in `F1`): field errors sit directly under their field. Today `form.rs` (`required(text, "Name")`) returns "Name is required" and the dialog shows it in the footer next to the buttons, so the operator read it as the Redis Username field. The Name field is the first field, above Color, and is often scrolled out of view. A failed save scrolls to the first field with an error and focuses it. The message says "Connection name is required". Optional: when Name is empty, suggest one from the host and database.
-- [ ] Change: Redis with a password typed but none set on the server. The server answers `AUTH` with "AUTH <password> called without any password configured for the default user". The usual .NET client (StackExchange.Redis) ignores that error, so the team believed the server had a password. krust connects anyway and shows a warning in the dialog and the status bar: "This server has no password; the one you entered was not used." (Operator approval pending; ask before building it.)
+- Declined, do not build: Redis with a password typed but none set on the server. The server answers `AUTH` with "AUTH <password> called without any password configured for the default user". The usual .NET client (StackExchange.Redis) ignores that error, so the team believed the server had a password. The idea was that krust connects anyway and warns. Today krust shows the server's error, which is correct: the operator clears the password field.
 - [x] Change (done in `F1`): long errors in the dialog footer show in full (wrap, or expand on click) instead of being cut off.
-- [ ] Live: a window test saves with an empty Name and checks that the error sits under Name and Name has focus (done in `F1`). A live test connects to a Redis with no password while giving one, and gets the warning.
+- [x] Live: a window test saves with an empty Name and checks that the error sits under Name and Name has focus (done in `F1`).
 
 ### F3: value editor dialog with JSON
 
@@ -703,20 +719,45 @@ F1 UX findings, 2026-12-14 (the small `F2` and `F4` items, added to the same PR)
 - [ ] Change: this replaces the single-line inline input for long or multi-line text, which closes the `P6` open item "Multi-line text is edited in a single-line input".
 - [ ] Live: a window test opens a hash field holding minified JSON, formats it, saves without "Save formatted", and checks with `HGET` that the stored bytes are unchanged. Another edits a value and checks the new bytes.
 
-### F4: navigation: menus, quick open, tab focus, database filter
+### F4: navigation
+
+`F4` is split into four PRs, built in the order `F4a`, `F4b`, `F4c`, `F4d` (with `F5` between `F4a` and `F4b`). The tab strip scroll is done in `F1`:
+
+- [x] Change (done in `F1`): opening a table or key from the sidebar, or switching to its tab, scrolls the tab strip so that tab is fully visible (`app/src/shell/mod.rs`).
+
+### F4a: database filter
+
+The operator's MariaDB has dozens of databases, and the tree shows all of them. Build this first.
+
+- [ ] Depends on: nothing.
+- [ ] Files: `core/src/model/` (the connection), `core/src/connections/` (load and save), `app/src/connections/dialog.rs`, `app/src/shell/tree.rs`.
+- [ ] Change: "Databases to show" per connection: "All" (the default) or a chosen list. It sits in the connection dialog for Postgres and MariaDB, as a list of the server's databases with checkboxes, loaded on demand with Test connection's settings. It is saved in `connections.json` as an optional field; a file without it loads as "All" (test with a 0.1.0 file). The tree shows only the chosen databases, with a quiet "Show all N databases" row at the end that shows the rest until the connection closes.
+- [ ] Change: a filter box at the top of the sidebar tree ("Filter databases and tables"). Typing narrows the tree to databases and tables whose name contains the text, case-insensitive, and expands the matches. Escape or the clear button empties it. It works without any setup and on top of "Databases to show". For Redis it filters the loaded key list the same way, without a new SCAN.
+- [ ] Change: when the connection's Database field names a database, the tree opens with that database expanded.
+- [ ] Live: a window test sets "Databases to show" to one scratch database and checks the others are hidden and come back with "Show all"; a window test types in the filter box and checks the tree narrows; a test loads a `connections.json` from 0.1.0 unchanged. Screenshots: `docs/screens/f4a-*.png`.
+
+### F4b: right-click menus
 
 - [ ] Depends on: nothing. The tab menu was planned for `P3c`; build its close items here, and leave the split and window items to `P3c`.
 - [ ] Change: right-click menus.
   - Tab: Close, Close others, Close tabs to the right, Close all.
-  - Connection in the rail and the sidebar header: Connect or Disconnect, Edit, Rename, Duplicate, Delete. Today the operator has to select a connection and then press the edit button.
+  - Connection in the rail and the sidebar header: Connect or Disconnect, Edit, Rename, Duplicate, Delete, and "Databases to show…" (from `F4a`). Today the operator has to select a connection and then press the edit button.
   - Table in the tree: Open, Open in SQL editor, Copy name.
   - Redis key in the tree: Open, Copy key, Delete (through the existing Production guard).
-  - Every destructive item asks first, as today.
-- [x] Change (done in `F1`): opening a table or key from the sidebar, or switching to its tab, scrolls the tab strip so that tab is fully visible (`app/src/shell/mod.rs`).
-- [ ] Change: quick open. `Ctrl P` and `Ctrl K` open the palette from the UI spec ("Shell"). Typing filters tables (all open connections, fuzzy) and Redis keys already loaded in the tree; Enter opens the tab. Actions (new query, new connection, settings) can come later.
-- [ ] Change: a per-connection database filter. A server with many databases (the operator's MariaDB has dozens) overwhelms the tree. The connection dialog, or the connection's right-click menu, gets "Databases to show": all, or a chosen list. It is saved in `connections.json` and applied in the tree and the palette.
+  - Every destructive item asks first, as today. Pending edits in a closed tab ask first, as the close button does.
+- [ ] Live: window tests for the tab menu's close items and the connection menu's Edit, Rename and Delete.
+
+### F4c: quick open
+
+- [ ] Depends on: nothing; uses the `F4a` filter if it has landed.
+- [ ] Change: `Ctrl P` and `Ctrl K` open the palette from the UI spec ("Shell"). Typing filters tables (all open connections, fuzzy) and Redis keys already loaded in the tree; Enter opens the tab. Databases hidden by "Databases to show" stay out. Actions (new query, new connection, settings) can come later.
+- [ ] Live: a window test opens the palette, types part of a table name, presses Enter, and checks the tab opens.
+
+### F4d: settings dialog
+
+- [ ] Depends on: nothing.
 - [ ] Change: a Settings dialog shell per the UI spec ("Settings"), with General and About, and Keyboard listing the shortcuts. Tools waits for `P7`.
-- [ ] Live: window tests for the tab menu's close items, the connection menu's Edit and Delete, scrolling to a far tab, the palette opening a table by name, and the database filter hiding a database.
+- [ ] Live: a window test opens Settings and checks Keyboard lists `Ctrl P`.
 
 ### F5: key column colors and foreign keys
 
