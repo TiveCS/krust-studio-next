@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`.
+MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`.
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -197,11 +197,11 @@ MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Scroll a million rows, sort, filter per column type, search text columns, and count rows.
   - Edit cells (`NULL` apart from empty text), add rows with defaults, and mark rows for delete.
   - Review the changes and their SQL, then apply them in one transaction. A Production delete needs its tick first. A failure rolls back and keeps the edits.
+  - Browse Redis: find keys by pattern in a `:` tree loaded by `SCAN`, view and edit string, hash, list, set, sorted set and stream values, set or remove a TTL, switch databases, and run commands in a console. A Production connection sends key deletes through Review & apply.
   - Open SQL editor tabs on Postgres and MariaDB with SQL syntax highlighting, schema-backed completions, statement/selection/script execution, multi-statement result tabs, error line diagnostics, query cancellation, and per-connection query history.
 - Deferred:
   - `P3c` splits, pop-out windows and the activity tray.
   - `P7` dump and restore.
-  - `P8` Redis.
   - `P9` S3.
   - Signed installers (`P10`). The installers, the bundled fonts and the update check are built; the builds are unsigned until the operator has certificates.
   - The `Ctrl K` palette and side inspectors (`P3` findings).
@@ -261,13 +261,13 @@ MVP fixes, 2026-12-13 (`mvp-fixes` branch, Windows 11, Postgres 17.12 and MariaD
 
 ### S0: GPUI spike (throwaway)
 
-- [ ] Depends on: nothing.
-- [ ] Files: `spikes/s0/` only. Nothing in this folder ships.
-- [ ] Change: one GPUI window with a `Dock` layout. The left panel has a `Tree` of tables. The center has a `DataTable` that pages through a 1,000,000-row Postgres table, 500 rows per request, plus one editable cell. The bottom has an `Editor` with SQL highlighting and a `CompletionProvider` that suggests table names. Database calls run on tokio and return to GPUI tasks.
-- [ ] Pass: the spike builds and runs on Windows. Scrolling to row 900,000 shows the right rows. A double-click opens an input in a cell, and Enter writes the value to Postgres. Typing `SELECT * FROM b` suggests `big_table`.
-- [ ] Measure: build time, idle memory, memory after the scroll, and frame time while scrolling.
-- [ ] Fail: if the cell edit or the scroll fails and no fix appears within the spike, switch to the Tauri 2 and React fallback. Record the reason in this plan.
-- [ ] Result: the operator sees the spike run and confirms GPUI, the layout, and the density.
+- [x] Depends on: nothing.
+- [x] Files: `spikes/s0/` only. Nothing in this folder ships.
+- [x] Change: one GPUI window with a `Dock` layout. The left panel has a `Tree` of tables. The center has a `DataTable` that pages through a 1,000,000-row Postgres table, 500 rows per request, plus one editable cell. The bottom has an `Editor` with SQL highlighting and a `CompletionProvider` that suggests table names. Database calls run on tokio and return to GPUI tasks. Built with resizable panels instead of `Dock` (S0 findings).
+- [x] Pass: the spike builds and runs on Windows. Scrolling to row 900,000 shows the right rows. A double-click opens an input in a cell, and Enter writes the value to Postgres. Typing `SELECT * FROM b` suggests `big_table`. The spike proved the scroll and the Postgres write; the double-click editor and the completion popup were proven later by the `P6` and `P5` window tests.
+- [x] Measure: build time, idle memory, memory after the scroll, and frame time while scrolling.
+- [x] Fail: if the cell edit or the scroll fails and no fix appears within the spike, switch to the Tauri 2 and React fallback. Record the reason in this plan. Not triggered: both passed.
+- [x] Result: the operator sees the spike run and confirms GPUI, the layout, and the density.
 
 S0 findings, 2026-12-12 (Windows 11, Postgres 17 in Podman on port 55432):
 
@@ -433,7 +433,7 @@ P3b findings, 2026-12-13 (Windows 11, Alpine `sshd` bastion on port 12222, Postg
 - [x] Files: `core/src/sql/browse/`, `app/src/table_browser/`. Also `SqlDriver::count` and `SqlDriver::estimate` with their `Dialect` statements, and `dev/perf-browse.ps1`.
 - [x] Change: an object tree, a table tab with server-side paging, sort by column, a filter builder per column type, and quick search over text columns. Row counts use an estimate from the catalog, with an exact count on request.
 - [x] Result: the user filters `type_matrix` and scrolls `big_table`.
-- [ ] Live: definition of done step 2 on both SQL stores. Postgres passes in window tests and in the release build. MariaDB passes in window tests; the release build repeated all of it except quick search (`P2` findings).
+- [x] Live: definition of done step 2 on both SQL stores. Postgres passes in window tests and in the release build. MariaDB passes in window tests; the release build repeated all of it except quick search (`P2` findings). Quick search on MariaDB ran in the release build on 2026-12-14: `user99999@` found its 1 row of `big_table` in 1,385 ms (`docs/screens/p4-mariadb-search.png`).
 - [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores. Memory passes. Page time passes in key order, filtered on the first pages, and on every page the scroll test read. It fails for pages deep in a sort on a column without an index, and for quick search on `big_table` (see the findings). On MariaDB page time also fails in key order past about row 350,000, and memory was not measured (`P2` findings).
 
 P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
@@ -540,13 +540,30 @@ P6 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
 ### P8: Redis browser
 
-- [ ] Depends on: `P3`.
-- [ ] UI: "Redis" and "Production connections" in the UI spec.
-- [ ] Files: `core/src/redis/`, `app/src/redis/`.
-- [ ] Change: a key tree built from `SCAN MATCH` with a `:` separator, loaded page by page. A viewer and editor for string, hash, list, set, sorted set, and stream values. TTL edit. A database selector. A command console. Redis Cluster is out of scope for v1.
-- [ ] Result: the user finds a key by pattern and edits its value.
-- [ ] Live: definition of done step 6.
-- [ ] Perf: time to show the first 1,000 keys from a database with 1,000,000 keys. The app does not call `KEYS`.
+- [x] Depends on: `P3`.
+- [x] UI: "Redis" and "Production connections" in the UI spec.
+- [x] Files: `core/src/redis/`, `app/src/redis/`. Also `core/src/connections/session.rs` (`Session::Redis`), `core/tests/{redis_live,connections}.rs`, `app/src/{sessions,theme}.rs`, `app/src/shell/{mod,tabs}.rs`, `app/src/connections/dialog.rs` (Redis connects instead of "Coming soon"), `app/tests/window/{main,redis,connections_ui}.rs`, and `.github/workflows/ci.yml` (Redis in the live CI services).
+- [x] Change: a key tree built from `SCAN MATCH` with a `:` separator, loaded page by page. A viewer and editor for string, hash, list, set, sorted set, and stream values. TTL edit. A database selector. A command console. Redis Cluster is out of scope for v1.
+- [x] Result: the user finds a key by pattern and edits its value.
+- [x] Live: definition of done step 6.
+- [x] Perf: time to show the first 1,000 keys from a database with 1,000,000 keys. The app does not call `KEYS`.
+
+P8 findings, 2026-12-14 (Windows 11, Redis 7.4.9 in Podman, `redis` crate 1.8.5):
+
+- Driver: `RedisDriver` holds one `MultiplexedConnection` behind a tokio mutex, with the selected database beside it, so `SELECT` and the commands after it never interleave with another tab's. Connect times out after 10 s and each reply after 30 s. Over an SSH tunnel the client keeps the real host name (so TLS checks it) and reaches the tunnel's local port through a fixed-address DNS resolver.
+- Pinned database: key tabs, the new-key dialog and deletes go through `RedisDriver::on_db(db)`, which checks the active database while it holds the connection lock. A database switch from the selector or a console `SELECT` closes the key tabs of the old database; a write that still races it fails with "active database changed to DB n (this tab is for DB m)" instead of landing in the wrong database. An earlier version checked first and wrote after, with the lock released in between.
+- Key tree: `scan_page` sends `SCAN cursor MATCH pattern COUNT n` (`n` from 100 to 2,000) until it has the keys asked for, the cursor returns to 0, or 500 steps pass, and drops the duplicates `SCAN` may return. The sidebar reads 200 keys per page, with "Load more keys" at the end, and waits 300 ms after typing in the pattern box. `KeyTree` splits keys on `:` into folders with key counts.
+- Values: one tab per key, titled with the key. Hashes and sets load whole (`HGETALL`, `SMEMBERS`); lists and sorted sets show their first 500 items, and streams their first 200 entries. Every type can add and remove items; hash values, list items and sorted-set scores also edit in place. Saving a string keeps its TTL. Edits apply at once. A delete asks in place, or on a Production connection opens Review & apply with the `DEL` command and a "Yes, delete key …" tick before Apply turns on.
+- Console: a line splits into arguments with quotes and escapes, and replies print in `redis-cli` form with the time each command took. `SELECT` in the console moves the selector and the tree with it.
+- Perf, `KRUST_LIVE=1 KRUST_PERF=1 cargo test -p krust-core --test redis_live scan_first_1000_of_1_000_000_keys -- --nocapture`, 1,000,000 keys seeded into scratch DB 15 in 2.59 s, 11 runs after a warm-up: `scan_page("*", 0, 1000)` median 7.18 ms (6.02–9.91 ms), one `SCAN` per call, and `KeyTree::build` plus flatten 2.72 ms (2.06–4.02 ms). `PING` takes 1.02 ms. `INFO commandstats` shows 12 `SCAN` calls and no `KEYS` call. The sidebar's first page is 200 keys, so it shows sooner than this.
+- Real app: the release build on a temporary `KRUST_CONFIG_DIR`, with two Redis connections to scratch DB 14 (one flagged Production) and their passwords written by `cmdkey`, driven by UI Automation and posted messages. The pattern `shop:user:*` matched 2 of 11 keys. The run changed the hash field `plan` and set a 60 s TTL (Redis read 58 s back), showed a stream's entries, and ran four console commands. On the Production connection, a delete opened Review & apply, and the key was gone after the tick and Apply. DB 14, the keychain entries and the config folder were removed afterward. Screenshots: `docs/screens/p8-pattern-hash-edit.png`, `p8-stream.png`, `p8-console.png`, `p8-production-delete.png`.
+- Fixed from the real-app run: the inline edit boxes for a hash value, a list item and a sorted-set score had no accessible name; they now read "Value of <field>", "Item #<n>" and "Score of <member>". The sidebar header squeezed a Production connection's name to "…" next to the tag, the database text and five buttons; Redis now leaves the database text and the "Reload keys" button to the selector row under the header, and the header gap is 4 px, so "Shop cache (pr…" shows where "…" did. A longer name still truncates in the default sidebar width.
+- Gotchas: the UI Automation `SelectionItem` and `ExpandCollapse` patterns do nothing on tree rows; a posted click toggles them. A posted click must use client coordinates (`ScreenToClient`): window-rect coordinates sit 9 px off and miss a 12 px button. Once, the first `ValuePattern.SetValue` after launch stored "teamsame" for "team"; three more tries stored the right text (compare the posted-input note in `P6`).
+- Verification: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `KRUST_LIVE=1 cargo test --workspace -j 2` pass (238 tests), including the live Redis suite (round trip of every type, TTL, `SCAN` without `KEYS`, console, database switch, and Redis over the SSH bastion) and 4 Redis window tests (the sidebar before connecting, DoD step 6, the Production delete tick, and the new-key dialog with a database switch that closes stale tabs).
+- Open items:
+  - Redis Cluster, Sentinel and TLS against a real certificate have not run. The dev Redis has no TLS.
+  - Large hashes and sets load whole; `HSCAN` and `SSCAN` paging are left for later.
+  - The console runs any command, including `FLUSHDB`, with no Production guard.
 
 ### P9: S3 browser
 

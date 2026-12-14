@@ -93,7 +93,9 @@ async fn postgres_over_ssh_bastion_reaches_pg_private_and_checks_known_hosts() {
     );
     let tunnel_addr = connected.tunnel_addr().expect("session should hold tunnel");
 
-    let Session::Sql(driver) = &connected.session;
+    let Session::Sql(driver) = &connected.session else {
+        panic!("expected a SQL session");
+    };
     let tables: Vec<String> = driver
         .tables("public")
         .await
@@ -195,7 +197,9 @@ async fn mariadb_over_ssh_bastion_reaches_mariadb_or_checks_auth_failure() {
         connected.server
     );
     let tunnel_addr = connected.tunnel_addr().expect("session should hold tunnel");
-    let Session::Sql(driver) = &connected.session;
+    let Session::Sql(driver) = &connected.session else {
+        panic!("expected a SQL session");
+    };
     assert_eq!(driver.schemas().await.unwrap(), ["krust"]);
 
     drop(connected);

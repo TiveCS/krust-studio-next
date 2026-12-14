@@ -95,7 +95,9 @@ async fn query_session_isolates_transactions_and_runs_select_and_update(store: S
     let connected = connect(&config, Some(&password), None, None)
         .await
         .expect("connect main session");
-    let Session::Sql(main_driver) = &connected.session;
+    let Session::Sql(main_driver) = &connected.session else {
+        panic!("expected a SQL session");
+    };
     let query_session = connected
         .open_sql_driver(&config, Some(&password))
         .await
@@ -214,7 +216,9 @@ async fn cancel_stops_editor_sleep_while_main_session_stays_responsive(store: St
     let connected = connect(&config, Some(&password), None, None)
         .await
         .expect("connect main session");
-    let Session::Sql(main_driver) = &connected.session;
+    let Session::Sql(main_driver) = &connected.session else {
+        panic!("expected a SQL session");
+    };
     let query_session = connected
         .open_sql_driver(&config, Some(&password))
         .await
@@ -256,7 +260,9 @@ async fn schema_catalog_load_returns_type_matrix_and_drives_completions(store: S
     let connected = connect(&config, Some(&password), None, None)
         .await
         .expect("connect main session");
-    let Session::Sql(driver) = &connected.session;
+    let Session::Sql(driver) = &connected.session else {
+        panic!("expected a SQL session");
+    };
 
     let catalog = SchemaCatalog::load(driver.as_ref())
         .await

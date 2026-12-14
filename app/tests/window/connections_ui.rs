@@ -201,6 +201,62 @@ async fn a_mariadb_connection_tests_saves_and_opens_from_the_dialog(cx: &mut Tes
     .unwrap();
 }
 
+#[gpui_kit::test]
+async fn a_redis_connection_tests_saves_and_opens_from_the_dialog(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    open_new_connection_dialog(cx, window).await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("kind-redis", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("dialog").find("field-port").value(),
+            Some("6379"),
+            "the port follows the store type"
+        );
+        fill(window, "field-name", "local-redis", cx);
+        fill(window, "field-host", "127.0.0.1", cx);
+        fill(window, "field-port", "16379", cx);
+        fill(window, "field-redis-database", "0", cx);
+        fill(window, "field-password", "krust-dev", cx);
+        window.within("dialog").click("test", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        dialog_label(window, "footer-status").starts_with("Connected · Redis 7.")
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("save", cx)
+    })
+    .unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("dialog").is_none()
+            && window.try_find("redis-pattern").is_some()
+            && window.try_find("redis-db-select").is_some()
+    });
+    let saved = cx.update(|cx| fixture.state.connections.read(cx).list().to_vec());
+    assert!(matches!(saved[0].config, ConnectionConfig::Redis(_)));
+    let file = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+    assert!(
+        !file.contains("krust-dev"),
+        "the Redis password reached the file: {file}"
+    );
+    cx.update_window(window, |_, window, _| {
+        let status = label(window, "status-connection");
+        assert!(
+            status.starts_with("Redis 7.") && status.contains("local-redis"),
+            "status bar: {status}"
+        );
+    })
+    .unwrap();
+}
+
 /// Verify checks the server's certificate. The dev Postgres presents a
 /// self-signed one, so Verify fails where Required connects.
 #[gpui_kit::test]
@@ -291,6 +347,22 @@ async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &m
     open_new_connection_dialog(cx, window).await;
 
     cx.update_window(window, |_, window, cx| {
+        assert!(
+            window
+                .within("dialog")
+                .within("kind-redis")
+                .try_find("kind-soon")
+                .is_none(),
+            "Redis is supported and does not show the Soon tag"
+        );
+        assert!(
+            window
+                .within("dialog")
+                .within("kind-s3-compatible")
+                .try_find("kind-soon")
+                .is_some(),
+            "S3 still shows the Soon tag"
+        );
         window.within("dialog").click("kind-redis", cx);
         window.render_frame(cx);
         assert_eq!(
@@ -298,7 +370,10 @@ async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &m
             Some("6379"),
             "the port follows the store type"
         );
-        fill(window, "field-host", "127.0.0.1", cx);
+        window.within("dialog").click("kind-s3-compatible", cx);
+        window.render_frame(cx);
+        fill(window, "field-endpoint", "http://127.0.0.1:19000", cx);
+        fill(window, "field-access-key", "krust", cx);
         window.within("dialog").click("test", cx);
     })
     .unwrap();

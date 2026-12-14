@@ -13,6 +13,7 @@ hmac = "0.13.0"
 # rustls with ring, as for Postgres, and the pure-Rust compression backend, so
 # nothing here needs a C toolchain beyond what the workspace already builds.
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
+redis = { version = "1.8.5", default-features = false, features = ["streams", "tokio-rustls-comp"] }
 # ring is the crypto provider that the workspace already builds; aws-lc-rs
 # needs CMake and NASM on Windows.
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }

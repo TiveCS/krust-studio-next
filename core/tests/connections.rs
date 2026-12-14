@@ -44,28 +44,6 @@ async fn stores_krust_cannot_open_yet_say_so_instead_of_connecting() {
     };
     let cases = [
         (
-            ConnectionConfig::Redis(RedisConfig {
-                host: "127.0.0.1".into(),
-                port: 16379,
-                username: None,
-                database: 0,
-                tls: false,
-                ssh: None,
-            }),
-            StoreKind::Redis,
-        ),
-        (
-            ConnectionConfig::Redis(RedisConfig {
-                host: "127.0.0.1".into(),
-                port: 16379,
-                username: None,
-                database: 0,
-                tls: false,
-                ssh: Some(tunnel.clone()),
-            }),
-            StoreKind::Redis,
-        ),
-        (
             ConnectionConfig::S3(S3Config {
                 endpoint: "http://127.0.0.1:19000".into(),
                 region: "us-east-1".into(),
@@ -132,7 +110,9 @@ async fn a_saved_postgres_connection_reopens_from_disk_and_lists_its_tables() {
         connected.server
     );
 
-    let Session::Sql(driver) = connected.session;
+    let Session::Sql(driver) = connected.session else {
+        panic!("expected a SQL session");
+    };
     let tables: Vec<String> = driver
         .tables("public")
         .await
@@ -162,6 +142,37 @@ async fn a_mariadb_connection_opens_and_names_the_server() {
         "{}",
         connected.server
     );
-    let Session::Sql(driver) = connected.session;
+    let Session::Sql(driver) = connected.session else {
+        panic!("expected a SQL session");
+    };
     assert_eq!(driver.schemas().await.unwrap(), ["krust"]);
+}
+
+#[tokio::test]
+async fn a_redis_connection_opens_and_names_the_server() {
+    if !live() {
+        return;
+    }
+    let config = ConnectionConfig::Redis(RedisConfig {
+        host: "127.0.0.1".into(),
+        port: 16379,
+        username: None,
+        database: 0,
+        tls: false,
+        ssh: None,
+    });
+    let connected = connect(&config, Some(&Secret::new("krust-dev")), None, None)
+        .await
+        .expect("connect to the dev Redis");
+    assert!(
+        connected.server.starts_with("Redis 7."),
+        "{}",
+        connected.server
+    );
+    let Session::Redis(driver) = connected.session else {
+        panic!("expected a Redis session");
+    };
+    let reply = driver.run_command("PING").await.unwrap();
+    assert!(!reply.is_error);
+    assert_eq!(reply.text, "PONG");
 }

@@ -137,7 +137,9 @@ impl SqlEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let Session::Sql(catalog_driver) = connected.session.clone();
+        let Session::Sql(catalog_driver) = connected.session.clone() else {
+            unreachable!("SQL editor requires a SQL session");
+        };
         let dialect = catalog_driver.dialect();
         let catalog = Arc::new(RwLock::new(SchemaCatalog::default()));
         let editor = cx.new(|cx| {
