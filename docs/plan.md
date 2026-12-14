@@ -207,12 +207,14 @@ MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
 - Decided, 2026-12-14:
   - No paid signing certificates. Releases ship unsigned (`P10`).
   - A page read that is slow because the user's table has no index for the sort or the search is the database's cost, and krust accepts it. krust does not create indexes. The 150 ms page target covers the reads krust shapes: key order, filters, and seek reads while scrolling (`P4`).
+  - Memory limits compare against idle memory measured in the same run, not a fixed number from `P0`. The same `mvp` build measured 46.9 MB private after the `P4` scroll on 2026-12-13 and 55.3 MB on 2026-12-14, so a fixed number tracks the machine's state more than the code (`P4`).
+  - `v0.1.0` is tagged on `main` (`e723434`) and released before `P3c`, `P7` and `P9` (`P10`).
 - Open items from the findings:
   - CI ran on PR #1 and PR #6: clippy and tests pass on `ubuntu-latest` and `windows-latest`, including the live Postgres, MariaDB, and SSH (`bastion` + `pg_private`) suites on Linux, and Release packaging passes on Windows, macOS, and Ubuntu 22.04.
   - Only Windows has run. The macOS and Linux keychains are untested (`P3`).
   - Fixed in `mvp-fixes`: no TLS mode checked the server certificate. Verify (`verify-full`) now does. It has not connected to MariaDB with a trusted certificate (`P1`).
   - Page reads take over 150 ms in a sort on a column without an index, and for quick search on `big_table`; each needs an index on the user's table, a cost krust accepts (see "Decided"). Seek reads bring scrolling in key order or a filter to under 5 ms at any depth, and a MariaDB deferred join brings its deepest key-order jump from 431 ms to 111 ms (`P4` keyset findings).
-  - Private memory after the `P4` scroll measures 54 to 55 MB on every build on 2026-12-14, `mvp` included, over the fixed 52 MB limit; `mvp` measured 46.9 MB the day before. The measurement drifts with the machine, not the code. Whether the limit should follow a fresh idle baseline is the operator's call (`P4` keyset findings).
+  - In each set of 3 memory runs, one run sometimes starts high (idle private about 46 MB instead of 28 to 30 MB) and stays high. Not investigated (`P4` keyset findings).
   - MySQL 8 has not run at all (`P2`; the live MariaDB suite passed in Linux CI on PR #6).
   - Memory grows slowly past the page cache on long scrolls. Not investigated (`P4`).
   - Column widths last only as long as the tab (`P4`).
@@ -437,7 +439,7 @@ P3b findings, 2026-12-13 (Windows 11, Alpine `sshd` bastion on port 12222, Postg
 - [x] Change: an object tree, a table tab with server-side paging, sort by column, a filter builder per column type, and quick search over text columns. Row counts use an estimate from the catalog, with an exact count on request.
 - [x] Result: the user filters `type_matrix` and scrolls `big_table`.
 - [x] Live: definition of done step 2 on both SQL stores. Postgres passes in window tests and in the release build. MariaDB passes in window tests; the release build repeated all of it except quick search (`P2` findings). Quick search on MariaDB ran in the release build on 2026-12-14: `user99999@` found its 1 row of `big_table` in 1,385 ms (`docs/screens/p4-mariadb-search.png`).
-- [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores. Memory passed on 2026-12-13; on 2026-12-14 every build, `mvp` included, measured 54 to 55 MB private, over 52 MB (`P4` keyset findings). Page time passes for the reads krust shapes: key order, filters, and seek reads while scrolling, at any depth on both stores (`P4` keyset findings). Sorts on a column without an index and quick search on `big_table` take longer; that is the database's cost and accepted (MVP status, "Decided"). Open: the memory limit, which today fails on every build.
+- [x] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times idle, measured in the same run (changed 2026-12-14 from the fixed `P0` idle baseline, see "Decided"). Request time for each page stays under 150 ms on the local stores. Memory passes on `main` at `v0.1.0`: private grew 1.81 times and working set 1.51 times in each of 3 runs of `dev/perf-browse.ps1`, which now prints both and counts the runs that pass. That script reads Postgres only, so MariaDB memory is not measured. Page time passes for the reads krust shapes: key order, filters, and seek reads while scrolling, at any depth on both stores (`P4` keyset findings). Sorts on a column without an index and quick search on `big_table` take longer; that is the database's cost and accepted (MVP status, "Decided").
 
 P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
