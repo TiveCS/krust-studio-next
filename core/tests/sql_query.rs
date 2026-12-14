@@ -39,6 +39,7 @@ impl Store {
             tls: TlsMode::Disable,
             ca_file: None,
             ssh: None,
+            shown_schemas: None,
         };
         match self {
             Self::Postgres => ConnectionConfig::Postgres(sql),

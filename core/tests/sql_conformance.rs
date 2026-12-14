@@ -56,6 +56,7 @@ impl Store {
             tls,
             ca_file: None,
             ssh: None,
+            shown_schemas: None,
         }
     }
 

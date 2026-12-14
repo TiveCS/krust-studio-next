@@ -63,6 +63,7 @@ async fn postgres_over_ssh_bastion_reaches_pg_private_and_checks_known_hosts() {
         tls: TlsMode::Prefer,
         ca_file: None,
         ssh: Some(bastion_ssh()),
+        shown_schemas: None,
     });
     let db_pw = Secret::new("krust-dev");
     let ssh_pw = Secret::new("krust-dev");
@@ -155,6 +156,7 @@ async fn mariadb_over_ssh_bastion_reaches_mariadb_or_checks_auth_failure() {
         tls: TlsMode::Prefer,
         ca_file: None,
         ssh: Some(bastion_ssh()),
+        shown_schemas: None,
     });
     let db_pw = Secret::new("krust-dev");
     let wrong_ssh_pw = Secret::new("wrong-ssh-password");

@@ -2,11 +2,15 @@
 //! or delete. See "Connection dialog" and "Production connections" in the UI
 //! spec.
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Instant,
+};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -16,7 +20,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
-    connections::{ConnectError, PasswordChange, connect},
+    connections::{ConnectError, PasswordChange, Session, connect},
     model::{ColorPreset, Connection, ConnectionConfig, ConnectionId, Secret, StoreKind, TlsMode},
     ssh::{HostKey, KNOWN_HOSTS_ENV, KnownHosts, SshError},
 };
@@ -92,6 +96,17 @@ enum Footer {
     ConfirmDelete,
 }
 
+/// Where the load of the server's schemas, for "Only these", stands.
+enum SchemaLoad {
+    /// Not loaded yet, or the last load failed and the footer says why.
+    NotLoaded,
+    /// Holds the load; dropping it stops waiting for the result.
+    Loading {
+        _task: Task<()>,
+    },
+    Loaded,
+}
+
 pub struct ConnectionDialog {
     state: AppState,
     /// The connection being edited; `None` for a new one.
@@ -108,6 +123,14 @@ pub struct ConnectionDialog {
     path_style: bool,
     ssh: bool,
     ssh_auth: SshAuthKind,
+    /// "Databases to show" on SQL stores: `None` for All, or the ticked
+    /// names. "Only these" starts empty; a save refuses it until one is
+    /// ticked.
+    shown_schemas: Option<BTreeSet<String>>,
+    /// The names "Only these" offers: the saved picks, and every schema the
+    /// server listed. A pick stays in the list after it is unticked.
+    schema_names: BTreeSet<String>,
+    schema_load: SchemaLoad,
     name: Entity<InputState>,
     fields: HashMap<Field, Entity<InputState>>,
     ssh_fields: HashMap<SshField, Entity<InputState>>,
@@ -180,6 +203,12 @@ impl ConnectionDialog {
             .as_ref()
             .map_or_else(Draft::default, |saved| Draft::from_config(&saved.config));
         let saved_ssh_auth = draft.ssh.enabled.then_some(draft.ssh.auth);
+        let shown_schemas = saved.as_ref().and_then(|saved| match &saved.config {
+            ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) => {
+                sql.shown_schemas.clone()
+            }
+            ConnectionConfig::Redis(_) | ConnectionConfig::S3(_) => None,
+        });
 
         let name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -269,6 +298,9 @@ impl ConnectionDialog {
             path_style: draft.path_style,
             ssh: draft.ssh.enabled,
             ssh_auth: draft.ssh.auth,
+            schema_names: shown_schemas.clone().unwrap_or_default(),
+            shown_schemas,
+            schema_load: SchemaLoad::NotLoaded,
             state,
             name,
             fields,
@@ -341,8 +373,93 @@ impl ConnectionDialog {
             });
         }
         self.kind = kind;
+        // Another store type has other schemas.
+        self.shown_schemas = None;
+        self.schema_names.clear();
+        self.schema_load = SchemaLoad::NotLoaded;
         self.footer = Footer::Idle;
         self.invalid = None;
+        cx.notify();
+    }
+
+    /// Switches "Databases to show" between All and Only these. Only these
+    /// loads the server's list the first time.
+    fn set_shown_only(&mut self, only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if only == self.shown_schemas.is_some() {
+            return;
+        }
+        self.shown_schemas = only.then(BTreeSet::new);
+        self.invalid = None;
+        if only && matches!(self.schema_load, SchemaLoad::NotLoaded) {
+            self.load_schemas(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_shown_schema(&mut self, name: &str, shown: bool, cx: &mut Context<Self>) {
+        let Some(picked) = &mut self.shown_schemas else {
+            return;
+        };
+        if shown {
+            picked.insert(name.to_owned());
+        } else {
+            picked.remove(name);
+        }
+        self.invalid = None;
+        cx.notify();
+    }
+
+    /// Reads the server's schemas with the settings Test connection uses.
+    fn load_schemas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let CheckedConfig {
+            config,
+            password,
+            ssh_secret,
+        } = match self.checked_config(cx) {
+            Ok(checked) => checked,
+            Err(stop) => return self.stop(stop, window, cx),
+        };
+        let known_hosts = self.state.known_hosts.clone();
+        let loading = krust_core::spawn(async move {
+            let connected = connect(
+                &config,
+                password.as_ref(),
+                ssh_secret.as_ref(),
+                known_hosts.as_ref(),
+            )
+            .await?;
+            let Session::Sql(driver) = &connected.session else {
+                return Err(ConnectError::ComingSoon(config.kind()));
+            };
+            driver.schemas().await.map_err(ConnectError::Sql)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = loading.await;
+            this.update(cx, |this, cx| {
+                this.schema_load = match result {
+                    Ok(Ok(names)) => {
+                        this.schema_names.extend(names);
+                        SchemaLoad::Loaded
+                    }
+                    Ok(Err(ConnectError::Ssh(SshError::UnknownHostKey(key)))) => {
+                        this.footer = Footer::TrustHostKey(key);
+                        SchemaLoad::NotLoaded
+                    }
+                    Ok(Err(error)) => {
+                        this.footer = Footer::Problem(error.to_string().into());
+                        SchemaLoad::NotLoaded
+                    }
+                    Err(error) => {
+                        this.footer =
+                            Footer::Problem(format!("The list did not load: {error}").into());
+                        SchemaLoad::NotLoaded
+                    }
+                };
+                cx.notify();
+            })
+            .ok();
+        });
+        self.schema_load = SchemaLoad::Loading { _task: task };
         cx.notify();
     }
 
@@ -484,10 +601,17 @@ impl ConnectionDialog {
             Ok(name) => name,
             Err(invalid) => return self.stop(invalid.into(), window, cx),
         };
-        let config = match self.checked_config(cx) {
+        let mut config = match self.checked_config(cx) {
             Ok(checked) => checked.config,
             Err(stop) => return self.stop(stop, window, cx),
         };
+        let shown_schemas = match form::shown_schemas(self.kind, self.shown_schemas.as_ref()) {
+            Ok(shown) => shown,
+            Err(invalid) => return self.stop(invalid.into(), window, cx),
+        };
+        if let ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) = &mut config {
+            sql.shown_schemas = shown_schemas;
+        }
         self.invalid = None;
         let connections = self.state.connections.clone();
         let id = match &self.editing {
@@ -572,11 +696,14 @@ impl ConnectionDialog {
             Stop::Field(invalid) => invalid,
         };
         let input = match invalid.slot {
-            Slot::Name => &self.name,
-            Slot::Field(field) => &self.fields[&field],
-            Slot::Ssh(field) => &self.ssh_fields[&field],
+            Slot::Name => Some(&self.name),
+            Slot::Field(field) => Some(&self.fields[&field]),
+            Slot::Ssh(field) => Some(&self.ssh_fields[&field]),
+            Slot::ShownSchemas => None,
         };
-        input.update(cx, |input, cx| input.focus(window, cx));
+        if let Some(input) = input {
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
         self.form_scroll
             .scroll_to_item(self.form_child(invalid.slot));
         self.invalid = Some(invalid);
@@ -598,6 +725,8 @@ impl ConnectionDialog {
                 // The CA file sits in the TLS card, after the SSH card.
                 .map_or(FIRST_ROW + rows.len() + 1, |row| FIRST_ROW + row),
             Slot::Ssh(_) => FIRST_ROW + rows.len(),
+            // "Databases to show" follows the TLS card.
+            Slot::ShownSchemas => FIRST_ROW + rows.len() + 2,
         }
     }
 
@@ -956,6 +1085,10 @@ impl ConnectionDialog {
             }))
             .child(self.render_ssh(palette, cx))
             .child(self.render_transport(palette, cx))
+            .when(
+                matches!(self.kind, StoreKind::Postgres | StoreKind::MariaDb),
+                |form| form.child(self.render_shown_schemas(palette, cx)),
+            )
             .child(card(
                 "production",
                 lucide("flag").text_color(palette.danger),
@@ -1104,6 +1237,119 @@ impl ConnectionDialog {
             )
             .into_any_element(),
         }
+    }
+
+    /// "Databases to show" ("Schemas to show" on Postgres): All, or Only
+    /// these with a checkbox per schema on the server.
+    fn render_shown_schemas(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, description, noun) = match self.kind {
+            StoreKind::MariaDb => (
+                "Databases to show",
+                "The sidebar lists only the databases you pick.",
+                "databases",
+            ),
+            _ => (
+                "Schemas to show",
+                "The sidebar lists only the schemas you pick.",
+                "schemas",
+            ),
+        };
+        let control = segmented(
+            [
+                ("shown-schemas-all", "All", false),
+                ("shown-schemas-only", "Only these", true),
+            ]
+            .into_iter()
+            .map(|(id, label, only)| {
+                (
+                    id,
+                    label,
+                    only == self.shown_schemas.is_some(),
+                    cx.listener(
+                        move |this: &mut Self,
+                              _: &ClickEvent,
+                              window: &mut Window,
+                              cx: &mut Context<Self>| {
+                            this.set_shown_only(only, window, cx)
+                        },
+                    ),
+                )
+            }),
+            palette,
+        );
+        let shown_card = card(
+            "shown-schemas",
+            lucide("list-filter").text_color(palette.muted),
+            title,
+            description,
+            control.into_any_element(),
+            palette,
+        );
+        let Some(picked) = &self.shown_schemas else {
+            return shown_card;
+        };
+        let status = match &self.schema_load {
+            SchemaLoad::NotLoaded => format!("Load the server's {noun} to pick from."),
+            SchemaLoad::Loading { .. } => format!("Loading {noun}…"),
+            SchemaLoad::Loaded => format!("Tick the {noun} to show."),
+        };
+        let loading = matches!(self.schema_load, SchemaLoad::Loading { .. });
+        let loaded = matches!(self.schema_load, SchemaLoad::Loaded);
+        shown_card.child(
+            v_flex()
+                .pt_3()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("shown-schemas-status")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(SharedString::from(status.clone()))
+                                .flex_1()
+                                .text_size(px(11.))
+                                .text_color(palette.muted)
+                                .child(status),
+                        )
+                        .child(
+                            Button::new("shown-schemas-load")
+                                .label(if loaded { "Reload list" } else { "Load list" })
+                                .icon(lucide("refresh-cw"))
+                                .xsmall()
+                                .ghost()
+                                .disabled(loading)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.load_schemas(window, cx)
+                                    }),
+                                ),
+                        ),
+                )
+                .when(!self.schema_names.is_empty(), |body| {
+                    body.child(
+                        v_flex()
+                            .id("shown-schemas-list")
+                            .test_support()
+                            .max_h(px(196.))
+                            .overflow_y_scroll()
+                            .gap_1()
+                            .children(self.schema_names.iter().map(|name| {
+                                let owned = name.clone();
+                                Checkbox::new(SharedString::from(format!("shown-schema:{name}")))
+                                    .checked(picked.contains(name))
+                                    .label(name.clone())
+                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                        this.set_shown_schema(&owned, *checked, cx)
+                                    }))
+                            })),
+                    )
+                })
+                .when_some(self.error_for(Slot::ShownSchemas), |body, error| {
+                    body.child(field_error(error, palette))
+                }),
+        )
     }
 
     fn render_footer(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1279,16 +1525,19 @@ pub(super) fn field_block(
         )
         .child(input)
         .when_some(error, |block, error| {
-            block.child(
-                div()
-                    .id("field-error")
-                    .test_support()
-                    .role(Role::Alert)
-                    .aria_label(SharedString::from(error.to_owned()))
-                    .text_size(px(11.))
-                    .child(Label::new(error.to_owned()).text_color(palette.danger)),
-            )
+            block.child(field_error(error, palette))
         })
+}
+
+/// A field's problem, shown under it.
+fn field_error(error: &str, palette: &Palette) -> impl IntoElement {
+    div()
+        .id("field-error")
+        .test_support()
+        .role(Role::Alert)
+        .aria_label(SharedString::from(error.to_owned()))
+        .text_size(px(11.))
+        .child(Label::new(error.to_owned()).text_color(palette.danger))
 }
 
 /// A bordered row with an icon, a title, a description, and a control on the

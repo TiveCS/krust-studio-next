@@ -246,6 +246,7 @@ pub fn dev_postgres() -> SqlConfig {
         tls: TlsMode::Prefer,
         ca_file: None,
         ssh: None,
+        shown_schemas: None,
     }
 }
 

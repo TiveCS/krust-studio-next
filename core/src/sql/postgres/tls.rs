@@ -187,6 +187,7 @@ mod tests {
             tls: TlsMode::VerifyFull,
             ca_file: None,
             ssh: None,
+            shown_schemas: None,
         }
     }
 
