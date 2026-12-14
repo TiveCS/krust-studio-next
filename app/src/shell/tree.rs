@@ -1,7 +1,9 @@
 //! The object tree of one open SQL connection: schemas, then their tables
-//! and views. A schema loads its objects the first time it opens.
+//! and views. A schema loads its objects the first time it opens. The tree
+//! lists the connection's "Databases to show", and the filter box narrows
+//! that list.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use gpui_kit::component::{
     Sizable as _, h_flex,
@@ -10,7 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use krust_core::sql::{SqlDriver, TableInfo, TableKind, TableRef};
+use krust_core::sql::{Dialect, SqlDriver, TableInfo, TableKind, TableRef};
 
 use crate::theme::{Palette, lucide};
 
@@ -72,6 +74,36 @@ enum Row {
         text: SharedString,
         error: bool,
     },
+    /// Ends the list while "Databases to show" hides some schemas.
+    ShowAll {
+        total: usize,
+    },
+}
+
+/// Whether the tree lists `schema`, from the three inputs that decide it:
+/// the connection's "Databases to show" (`shown`, `None` for all), the
+/// session's "Show all", and the filter box's lowercased text (`needle`).
+///
+/// Returns `None` to hide the schema, or the text its objects must hold.
+/// A schema whose name holds the needle lists all of its objects, so a
+/// database found by name shows its tables when opened. Any other schema
+/// shows only while it is open with a loaded object that matches.
+fn object_filter<'a>(
+    schema: &Schema,
+    shown: Option<&BTreeSet<String>>,
+    show_all: bool,
+    needle: &'a str,
+) -> Option<&'a str> {
+    if !show_all && shown.is_some_and(|shown| !shown.contains(&schema.name)) {
+        return None;
+    }
+    if schema.name.to_lowercase().contains(needle) {
+        return Some("");
+    }
+    let object_matches = schema.open
+        && matches!(&schema.objects, Some(Load::Ready(objects))
+            if objects.iter().any(|object| object.name.to_lowercase().contains(needle)));
+    object_matches.then_some(needle)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +115,10 @@ pub struct ObjectTree {
     driver: Arc<dyn SqlDriver>,
     /// The schema to open when the schemas load.
     open: Option<String>,
+    /// The connection's "Databases to show"; `None` lists every schema.
+    shown: Option<BTreeSet<String>>,
+    /// The user clicked "Show all": list every schema while the tree lives.
+    show_all: bool,
     schemas: Load<Vec<Schema>>,
     filter: Entity<InputState>,
     selected: Option<TableRef>,
@@ -93,15 +129,21 @@ pub struct ObjectTree {
 impl EventEmitter<TreeEvent> for ObjectTree {}
 
 impl ObjectTree {
-    /// A tree over the schemas of `driver` that opens `open`, or the only
-    /// schema.
+    /// A tree over the schemas of `driver` that lists `shown` (all when
+    /// `None`) and opens `open`, or the only schema.
     pub fn new(
         driver: Arc<dyn SqlDriver>,
         open: Option<String>,
+        shown: Option<BTreeSet<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter objects"));
+        let placeholder = format!("Filter {} and tables", schemas_word(driver.dialect()));
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .clean_on_escape()
+        });
         let filter_events = cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -110,6 +152,8 @@ impl ObjectTree {
         let mut tree = Self {
             driver,
             open,
+            shown,
+            show_all: false,
             schemas: Load::Loading,
             filter,
             selected: None,
@@ -216,14 +260,15 @@ impl ObjectTree {
         }
     }
 
-    /// The visible rows, after the filter. A filter opens every group so
-    /// matches show.
+    /// The visible rows, after "Databases to show" and the filter box
+    /// ([`object_filter`]). Filter text opens every group so matches show.
     fn rows(&self, cx: &App) -> Vec<Row> {
-        let needle = self.filter.read(cx).value().trim().to_lowercase();
+        let filter_text = self.filter.read(cx).value().trim().to_lowercase();
+        let word = schemas_word(self.driver.dialect());
         let mut rows = Vec::new();
         let schemas = match &self.schemas {
             Load::Loading => {
-                rows.push(note(0, "Loading schemas…", false));
+                rows.push(note(0, format!("Loading {word}…"), false));
                 return rows;
             }
             Load::Failed(error) => {
@@ -233,9 +278,13 @@ impl ObjectTree {
             Load::Ready(schemas) => schemas,
         };
         if schemas.is_empty() {
-            rows.push(note(0, "No schemas", false));
+            rows.push(note(0, format!("No {word}"), false));
         }
+        let shown = self.shown.as_ref();
         for (index, schema) in schemas.iter().enumerate() {
+            let Some(needle) = object_filter(schema, shown, self.show_all, &filter_text) else {
+                continue;
+            };
             rows.push(Row::Schema(index));
             if !schema.open {
                 continue;
@@ -257,7 +306,7 @@ impl ObjectTree {
                     .iter()
                     .enumerate()
                     .filter(|(_, object)| {
-                        group.holds(object.kind) && object.name.to_lowercase().contains(&needle)
+                        group.holds(object.kind) && object.name.to_lowercase().contains(needle)
                     })
                     .map(|(index, _)| index)
                     .collect();
@@ -283,13 +332,19 @@ impl ObjectTree {
                 }
             }
             if !any {
-                let text = if needle.is_empty() {
-                    "No tables or views"
-                } else {
-                    "No matches"
-                };
-                rows.push(note(1, text, false));
+                rows.push(note(1, "No tables or views", false));
             }
+        }
+        if rows.is_empty() && !filter_text.is_empty() {
+            rows.push(note(0, "No matches", false));
+        }
+        if schemas
+            .iter()
+            .any(|schema| object_filter(schema, shown, self.show_all, "").is_none())
+        {
+            rows.push(Row::ShowAll {
+                total: schemas.len(),
+            });
         }
         rows
     }
@@ -375,6 +430,40 @@ impl ObjectTree {
                 ref text,
                 error,
             } => self.render_note(depth, text, error, palette),
+            Row::ShowAll { total } => {
+                let label = SharedString::from(format!(
+                    "Show all {total} {}",
+                    schemas_word(self.driver.dialect())
+                ));
+                h_flex()
+                    .id("tree-show-all")
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .h(ROW_HEIGHT)
+                    .mx_1()
+                    // Under the schema names, past the chevron column.
+                    .pl(px(24.))
+                    .pr_2()
+                    .gap(px(6.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(palette.muted)
+                    .hover(|row| row.bg(palette.hover).text_color(palette.text))
+                    .child(
+                        lucide("list")
+                            .size(px(14.))
+                            .flex_none()
+                            .text_color(palette.muted),
+                    )
+                    .child(label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_all = true;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
         }
     }
 
@@ -396,6 +485,14 @@ impl ObjectTree {
             .overflow_hidden()
             .child(text.clone())
             .into_any_element()
+    }
+}
+
+/// What the tree's top level is called: a MariaDB schema is a database.
+fn schemas_word(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "schemas",
+        Dialect::MariaDb => "databases",
     }
 }
 
@@ -486,6 +583,7 @@ impl Render for ObjectTree {
                     Input::new(&self.filter)
                         .id("tree-filter")
                         .small()
+                        .cleanable(true)
                         .prefix(lucide("search").size(px(13.)).text_color(palette.muted)),
                 ),
             )
