@@ -26,5 +26,16 @@ fn main_window_paints_the_core_version_in_the_dark_theme(cx: &mut gpui_kit::Test
             gpui_kit::rgb(0x07080A).into(),
             "the Krust background"
         );
+        // Without a dark highlight theme gpui-kit drew the SQL editor white.
+        let editor = &cx.theme().highlight_theme.style;
+        assert_eq!(
+            editor.editor_background,
+            Some(gpui_kit::rgb(0x07080A).into()),
+            "the code editor's background"
+        );
+        assert_eq!(
+            editor.editor_foreground,
+            Some(gpui_kit::rgb(0xEDEEF0).into())
+        );
     });
 }
