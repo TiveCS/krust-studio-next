@@ -85,9 +85,19 @@ impl std::error::Error for UpdateError {}
 /// The request blocks, so it runs on the core runtime's blocking threads.
 /// Await it from any executor.
 pub async fn latest_release(url: &str) -> Result<Release, UpdateError> {
+    latest_release_with_token(url, None).await
+}
+
+/// Like [`latest_release`], sending a GitHub token so the request counts
+/// against the token's rate limit instead of the caller's address. CI passes
+/// its job token; the app asks without one.
+pub async fn latest_release_with_token(
+    url: &str,
+    token: Option<String>,
+) -> Result<Release, UpdateError> {
     let url = url.to_owned();
     let body = crate::RUNTIME
-        .spawn_blocking(move || get(&url))
+        .spawn_blocking(move || get(&url, token.as_deref()))
         .await
         .map_err(|error| UpdateError::Request(format!("the request task stopped: {error}")))??;
     parse_release(&body)
@@ -97,7 +107,7 @@ pub async fn latest_release(url: &str) -> Result<Release, UpdateError> {
     deprecated,
     reason = "ring lacks post-quantum key exchange, but the workspace already builds it and aws-lc-rs needs CMake and NASM on Windows"
 )]
-fn get(url: &str) -> Result<String, UpdateError> {
+fn get(url: &str, token: Option<&str>) -> Result<String, UpdateError> {
     let roots: Vec<_> = rustls_native_certs::load_native_certs()
         .certs
         .iter()
@@ -116,9 +126,13 @@ fn get(url: &str) -> Result<String, UpdateError> {
         .build()
         .into();
     let failed = |error: ureq::Error| UpdateError::Request(error.to_string());
-    agent
+    let mut request = agent
         .get(url)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github+json");
+    if let Some(token) = token {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    request
         .call()
         .map_err(failed)?
         .into_body()
