@@ -12,7 +12,7 @@ use std::{
     env,
     ops::RangeInclusive,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use krust_core::{
@@ -21,7 +21,8 @@ use krust_core::{
         Sort, SqlConfig, TlsMode, Value,
     },
     sql::{
-        Browse, IndexInfo, Outcome, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
+        Browse, ForeignKey, IndexInfo, Outcome, SqlDriver, SqlError, TableInfo, TableKind,
+        TableRef,
         browse::{Anchor, PAGE_ROWS, Query, search_filter},
         mariadb::MariaDbDriver,
         postgres::PgDriver,
@@ -1492,6 +1493,89 @@ async fn keyset_pages_match_offset_pages(store: Store) {
     }
 }
 
+async fn describe_reads_single_and_composite_foreign_keys(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let dialect = db.dialect();
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000;
+    let suffix = format!("{}_{unique}", std::process::id());
+    let parent = store.table(&format!("f5_fk_parent_{suffix}"));
+    let child = store.table(&format!("f5_fk_child_{suffix}"));
+    let q_parent = dialect.quote_table(&parent);
+    let q_child = dialect.quote_table(&child);
+    let fk_single = dialect.quote_ident(&format!("fk_{suffix}_a_single"));
+    let fk_composite = dialect.quote_ident(&format!("fk_{suffix}_b_composite"));
+
+    db.execute(&format!(
+        "CREATE TABLE {q_parent} (
+            id integer NOT NULL,
+            tenant_id integer NOT NULL,
+            code varchar(32) NOT NULL,
+            PRIMARY KEY (id),
+            UNIQUE (code, tenant_id)
+        )"
+    ))
+    .await
+    .unwrap();
+    let child_created = db
+        .execute(&format!(
+            "CREATE TABLE {q_child} (
+                parent_id integer NOT NULL,
+                line_no integer NOT NULL,
+                ref_tenant integer NOT NULL,
+                ref_code varchar(32) NOT NULL,
+                PRIMARY KEY (parent_id, line_no),
+                CONSTRAINT {fk_single} FOREIGN KEY (parent_id) REFERENCES {q_parent} (id),
+                CONSTRAINT {fk_composite} FOREIGN KEY (ref_code, ref_tenant)
+                    REFERENCES {q_parent} (code, tenant_id)
+            )"
+        ))
+        .await;
+
+    let described = match child_created {
+        Ok(_) => Ok((db.describe(&parent).await, db.describe(&child).await)),
+        Err(error) => Err(error),
+    };
+
+    db.execute(&format!(
+        "DROP TABLE IF EXISTS {q_child}; DROP TABLE IF EXISTS {q_parent};"
+    ))
+    .await
+    .unwrap();
+
+    let (parent_details, child_details) = described.unwrap();
+    let parent_details = parent_details.unwrap();
+    let child_details = child_details.unwrap();
+
+    assert!(parent_details.foreign_keys.is_empty());
+    assert_eq!(child_details.primary_key, ["parent_id", "line_no"]);
+    assert_eq!(
+        child_details.foreign_keys,
+        vec![
+            ForeignKey {
+                column: "parent_id".into(),
+                referenced_table: parent.clone(),
+                referenced_column: "id".into(),
+            },
+            ForeignKey {
+                column: "ref_code".into(),
+                referenced_table: parent.clone(),
+                referenced_column: "code".into(),
+            },
+            ForeignKey {
+                column: "ref_tenant".into(),
+                referenced_table: parent,
+                referenced_column: "tenant_id".into(),
+            },
+        ]
+    );
+}
+
 /// One test per check and store, such as `mariadb::cancel_stops_a_running_statement`.
 macro_rules! for_each_store {
     ($($check:ident),* $(,)?) => {
@@ -1529,4 +1613,5 @@ for_each_store!(
     first_page_of_big_table,
     table_browser_reads_of_big_table,
     keyset_pages_match_offset_pages,
+    describe_reads_single_and_composite_foreign_keys,
 );
