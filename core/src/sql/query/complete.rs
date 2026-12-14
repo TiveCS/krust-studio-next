@@ -1280,6 +1280,7 @@ mod tests {
                     None,
                 )],
                 primary_key: Vec::new(),
+                foreign_keys: Vec::new(),
                 indexes: Vec::new(),
                 estimated_rows: None,
             })

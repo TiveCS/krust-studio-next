@@ -23,7 +23,7 @@ use gpui_kit::*;
 use krust_core::{
     model::{Cell, Column, ColumnKind, Direction, ResultSet, Sort, Value},
     sql::{
-        ColumnInfo, Dialect, SqlDriver, SqlError, TableDetails, TableRef,
+        ColumnInfo, Dialect, ForeignKey, SqlDriver, SqlError, TableDetails, TableRef,
         browse::{PageCache, Query, RowCount, Ticket},
         edit::{Draft, Edits},
     },
@@ -51,6 +51,7 @@ pub struct Grid {
     /// `columns` as a page read asks for them.
     read_columns: Vec<Column>,
     primary_key: Vec<String>,
+    foreign_keys: Vec<ForeignKey>,
     query: Query,
     pages: PageCache,
     count: RowCount,
@@ -101,6 +102,45 @@ enum RowMark {
     Draft,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnKey {
+    Plain,
+    Primary,
+    Foreign,
+    PrimaryAndForeign,
+}
+
+impl ColumnKey {
+    fn from_flags(primary: bool, foreign: bool) -> Self {
+        match (primary, foreign) {
+            (false, false) => Self::Plain,
+            (true, false) => Self::Primary,
+            (false, true) => Self::Foreign,
+            (true, true) => Self::PrimaryAndForeign,
+        }
+    }
+
+    fn is_primary(self) -> bool {
+        matches!(self, Self::Primary | Self::PrimaryAndForeign)
+    }
+
+    fn header_color(self, palette: &Palette, fk_color: Hsla) -> Option<Hsla> {
+        match self {
+            Self::Plain => None,
+            Self::Primary | Self::PrimaryAndForeign => Some(palette.warning),
+            Self::Foreign => Some(fk_color),
+        }
+    }
+
+    fn tag_count(self) -> usize {
+        match self {
+            Self::Plain => 0,
+            Self::Primary | Self::Foreign => 1,
+            Self::PrimaryAndForeign => 2,
+        }
+    }
+}
+
 impl Grid {
     pub fn new(driver: Arc<dyn SqlDriver>, table: TableRef, details: TableDetails) -> Self {
         let read_columns: Vec<Column> = details
@@ -121,6 +161,7 @@ impl Grid {
             columns: details.columns,
             read_columns,
             primary_key: details.primary_key,
+            foreign_keys: details.foreign_keys,
             query: Query::default(),
             pages: PageCache::new(CACHE_PAGES),
             count: RowCount::Unknown,
@@ -498,6 +539,13 @@ impl Grid {
     fn width(&self, col: usize) -> Option<Pixels> {
         self.widths.get(col).copied()
     }
+
+    fn column_key(&self, name: &str) -> ColumnKey {
+        ColumnKey::from_flags(
+            self.primary_key.iter().any(|key| key == name),
+            self.foreign_keys.iter().any(|fk| fk.column == name),
+        )
+    }
 }
 
 impl TableDelegate for Grid {
@@ -520,8 +568,12 @@ impl TableDelegate for Grid {
                 .text_right();
         }
         let column = &self.columns[col - 1].column;
+        let tags = self.column_key(&column.name).tag_count();
         GridColumn::new(SharedString::from(column.name.clone()), column.name.clone())
-            .width(self.width(col).unwrap_or_else(|| default_width(column)))
+            .width(
+                self.width(col)
+                    .unwrap_or_else(|| default_width(column, tags)),
+            )
             .min_width(px(48.))
             .movable(false)
             .paddings(Edges {
@@ -531,6 +583,17 @@ impl TableDelegate for Grid {
                 right: CELL_PAD_X,
             })
             .when(right_aligned(column.kind), GridColumn::text_right)
+    }
+
+    fn th_bg(&self, col: usize, cx: &App) -> Option<Background> {
+        if col == 0 {
+            return None;
+        }
+        let palette = Palette::of(cx);
+        let name = &self.columns[col - 1].column.name;
+        self.column_key(name)
+            .header_color(&palette, cx.theme().info)
+            .map(|color| color.opacity(0.10).into())
     }
 
     fn render_tr(
@@ -558,9 +621,14 @@ impl TableDelegate for Grid {
         if col == 0 {
             return div().into_any_element();
         }
+        let fk_color = cx.theme().info;
         let info = &self.columns[col - 1];
         let name = info.column.name.clone();
-        let key = self.primary_key.contains(&name);
+        let key_kind = self.column_key(&name);
+        let name_color = key_kind
+            .header_color(&palette, fk_color)
+            .unwrap_or(palette.text);
+        let fk_hint = fk_hint(&self.foreign_keys, &name);
         let sorted = self
             .query
             .sort
@@ -569,7 +637,7 @@ impl TableDelegate for Grid {
             .map(|sort| sort.direction);
         // `json` has no ordering; `jsonb` does.
         let sortable = info.column.db_type != "json";
-        let hint = column_hint(info, key);
+        let hint = column_hint(info, key_kind.is_primary(), fk_hint.as_deref());
         h_flex()
             .id(("th", col))
             .test_support()
@@ -581,17 +649,27 @@ impl TableDelegate for Grid {
             .text_size(px(12.))
             .child(
                 Label::new(name)
-                    .text_color(palette.text)
+                    .text_color(name_color)
                     .font_weight(FontWeight::MEDIUM)
                     .truncate(),
             )
-            .when(key, |th| {
-                th.child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(palette.warning)
-                        .child("PK"),
-                )
+            .when(key_kind.is_primary(), |th| {
+                th.child(key_tag(
+                    ("pk-tag", col),
+                    ("pk-tag-label", col),
+                    "PK",
+                    palette.warning,
+                    None,
+                ))
+            })
+            .when_some(fk_hint, |th, fk_hint| {
+                th.child(key_tag(
+                    ("fk-tag", col),
+                    ("fk-tag-label", col),
+                    "FK",
+                    fk_color,
+                    Some(fk_hint),
+                ))
             })
             .child(div().flex_1())
             .child(
@@ -874,7 +952,42 @@ fn mono_kind(kind: ColumnKind) -> bool {
     !matches!(kind, ColumnKind::Text)
 }
 
-fn default_width(column: &Column) -> Pixels {
+fn key_tag(
+    id: (&'static str, usize),
+    label_id: (&'static str, usize),
+    text: &'static str,
+    color: Hsla,
+    hint: Option<SharedString>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .flex_none()
+        .px(px(4.))
+        .rounded(px(3.))
+        .bg(color.opacity(0.16))
+        .aria_label(text)
+        .when_some(hint, |tag, hint| {
+            let tooltip_text = hint.clone();
+            tag.aria_description(hint).tooltip(move |window, cx| {
+                let tooltip_text = tooltip_text.clone();
+                Tooltip::element(move |_, cx| {
+                    Label::new(tooltip_text.clone()).text_color(cx.theme().popover_foreground)
+                })
+                .build(window, cx)
+            })
+        })
+        .child(
+            Label::new(text)
+                .id(label_id)
+                .text_size(px(10.))
+                .line_height(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color),
+        )
+}
+
+fn default_width(column: &Column, key_tags: usize) -> Pixels {
     let by_kind: f32 = match column.kind {
         ColumnKind::Bool => 72.,
         ColumnKind::Integer => 110.,
@@ -886,8 +999,8 @@ fn default_width(column: &Column) -> Pixels {
         ColumnKind::Binary | ColumnKind::Array => 180.,
         ColumnKind::Other => 150.,
     };
-    // Room for the header: name, type, and a sort arrow.
     let header = 40.
+        + 28. * key_tags as f32
         + 7.5 * column.name.chars().count() as f32
         + 6.5 * short_type(&column.db_type).chars().count() as f32;
     px(by_kind.max(header).min(420.))
@@ -911,11 +1024,27 @@ fn short_type(db_type: &str) -> SharedString {
         .into()
 }
 
-/// The header's hover hint: full type, nullability, default and comment.
-fn column_hint(info: &ColumnInfo, key: bool) -> SharedString {
+fn fk_hint(foreign_keys: &[ForeignKey], column: &str) -> Option<SharedString> {
+    let mut targets: Vec<String> = Vec::new();
+    for fk in foreign_keys.iter().filter(|fk| fk.column == column) {
+        let target = format!(
+            "{}.{}({})",
+            fk.referenced_table.schema, fk.referenced_table.name, fk.referenced_column
+        );
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    (!targets.is_empty()).then(|| format!("References {}", targets.join(", ")).into())
+}
+
+fn column_hint(info: &ColumnInfo, primary: bool, fk: Option<&str>) -> SharedString {
     let mut parts = vec![info.column.db_type.clone()];
-    if key {
+    if primary {
         parts.push("primary key".into());
+    }
+    if let Some(fk) = fk {
+        parts.push(fk.to_owned());
     }
     parts.push(
         if info.nullable {
@@ -980,8 +1109,35 @@ fn byte_size(len: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{Hsla, rgb};
+    use krust_core::{
+        model::{Column, ColumnKind},
+        sql::{ColumnInfo, ForeignKey, TableRef},
+    };
+
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
-    use super::{SHOWN_CHARS, byte_size, digits, hex, one_line, short_type};
+    use super::{
+        ColumnKey, SHOWN_CHARS, byte_size, column_hint, default_width, digits, fk_hint, hex,
+        one_line, short_type,
+    };
+    use crate::theme::Palette;
+
+    fn sample_palette() -> (Palette, Hsla) {
+        let palette = Palette {
+            background: rgb(0x07080A).into(),
+            panel: rgb(0x0B0C0E).into(),
+            elevated: rgb(0x121316).into(),
+            hover: rgb(0x16181C).into(),
+            border: rgb(0x1A1C20).into(),
+            text: rgb(0xEDEEF0).into(),
+            muted: rgb(0x8A8E97).into(),
+            accent: rgb(0xF07A3A).into(),
+            danger: rgb(0xF2555A).into(),
+            warning: rgb(0xE5B54B).into(),
+            success: rgb(0x4CC38A).into(),
+        };
+        (palette, rgb(0x6C9EF8).into())
+    }
 
     #[test]
     fn long_and_multi_line_text_fits_one_line() {
@@ -1018,5 +1174,82 @@ mod tests {
         assert_eq!(digits(9), 1);
         assert_eq!(digits(10), 2);
         assert_eq!(digits(1_000_000), 7);
+    }
+
+    #[test]
+    fn pk_and_fk_use_distinct_non_danger_colors() {
+        let (palette, fk_color) = sample_palette();
+        let pk = ColumnKey::from_flags(true, false)
+            .header_color(&palette, fk_color)
+            .unwrap();
+        let fk = ColumnKey::from_flags(false, true)
+            .header_color(&palette, fk_color)
+            .unwrap();
+        let both = ColumnKey::from_flags(true, true)
+            .header_color(&palette, fk_color)
+            .unwrap();
+        assert_eq!(
+            ColumnKey::from_flags(false, false).header_color(&palette, fk_color),
+            None
+        );
+        assert_ne!(pk, fk);
+        assert_ne!(pk, palette.danger);
+        assert_ne!(fk, palette.danger);
+        assert_eq!(both, pk);
+        assert_eq!(ColumnKey::Plain.tag_count(), 0);
+        assert_eq!(ColumnKey::Primary.tag_count(), 1);
+        assert_eq!(ColumnKey::Foreign.tag_count(), 1);
+        assert_eq!(ColumnKey::PrimaryAndForeign.tag_count(), 2);
+    }
+
+    #[test]
+    fn fk_hint_formats_single_composite_and_deduplicated_targets() {
+        let fks = vec![
+            ForeignKey {
+                column: "customer_id".into(),
+                referenced_table: TableRef::new("shop", "customers"),
+                referenced_column: "id".into(),
+            },
+            ForeignKey {
+                column: "tenant_id".into(),
+                referenced_table: TableRef::new("shop", "regions"),
+                referenced_column: "tenant_id".into(),
+            },
+            ForeignKey {
+                column: "tenant_id".into(),
+                referenced_table: TableRef::new("shop", "regions"),
+                referenced_column: "tenant_id".into(),
+            },
+            ForeignKey {
+                column: "tenant_id".into(),
+                referenced_table: TableRef::new("shop", "tenants"),
+                referenced_column: "id".into(),
+            },
+        ];
+        assert_eq!(
+            fk_hint(&fks, "customer_id").as_deref(),
+            Some("References shop.customers(id)")
+        );
+        assert_eq!(
+            fk_hint(&fks, "tenant_id").as_deref(),
+            Some("References shop.regions(tenant_id), shop.tenants(id)")
+        );
+        assert_eq!(fk_hint(&fks, "total"), None);
+
+        let info = ColumnInfo {
+            column: Column {
+                name: "customer_id".into(),
+                db_type: "integer".into(),
+                kind: ColumnKind::Integer,
+            },
+            nullable: false,
+            default: None,
+            comment: None,
+        };
+        assert_eq!(
+            column_hint(&info, true, Some("References shop.customers(id)")).as_ref(),
+            "integer · primary key · References shop.customers(id) · not null"
+        );
+        assert!(default_width(&info.column, 2) > default_width(&info.column, 0));
     }
 }

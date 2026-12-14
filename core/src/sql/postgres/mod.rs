@@ -17,8 +17,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use self::text::TextParam;
 use super::{
-    Browse, ColumnInfo, Dialect, IndexInfo, Outcome, Result, ServerError, SqlDriver, SqlError,
-    Statement, TableDetails, TableInfo, TableKind, TableRef,
+    Browse, ColumnInfo, Dialect, ForeignKey, IndexInfo, Outcome, Result, ServerError, SqlDriver,
+    SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef,
 };
 use crate::model::{Column, ColumnKind, Filter, ResultSet, Secret, SqlConfig};
 
@@ -159,6 +159,7 @@ impl SqlDriver for PgDriver {
             return Ok(TableDetails {
                 columns: Vec::new(),
                 primary_key: Vec::new(),
+                foreign_keys: Vec::new(),
                 indexes: Vec::new(),
                 estimated_rows: None,
             });
@@ -210,6 +211,31 @@ impl SqlDriver for PgDriver {
             .map(|row| get(row, 0))
             .collect::<Result<_>>()?;
 
+        let foreign_keys = self
+            .query(
+                "SELECT la.attname, fn.nspname, fc.relname, fa.attname
+                 FROM pg_constraint c
+                 JOIN pg_class fc ON fc.oid = c.confrelid
+                 JOIN pg_namespace fn ON fn.oid = fc.relnamespace
+                 CROSS JOIN LATERAL unnest(c.conkey, c.confkey)
+                   WITH ORDINALITY AS k(local_attnum, ref_attnum, ord)
+                 JOIN pg_attribute la ON la.attrelid = c.conrelid AND la.attnum = k.local_attnum
+                 JOIN pg_attribute fa ON fa.attrelid = c.confrelid AND fa.attnum = k.ref_attnum
+                 WHERE c.conrelid = $1 AND c.contype = 'f' AND c.conparentid = 0
+                 ORDER BY c.conname, k.ord",
+                &[&oid],
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(ForeignKey {
+                    column: get(row, 0)?,
+                    referenced_table: TableRef::new(get::<String>(row, 1)?, get::<String>(row, 2)?),
+                    referenced_column: get(row, 3)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+
         // A key column that is an expression has attnum 0 and no attribute,
         // so it falls back to the expression text.
         let indexes = self
@@ -241,6 +267,7 @@ impl SqlDriver for PgDriver {
         Ok(TableDetails {
             columns,
             primary_key,
+            foreign_keys,
             indexes,
             estimated_rows,
         })
