@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`.
+MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`.
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -209,7 +209,8 @@ MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - CI ran on PR #1 and PR #6: clippy and tests pass on `ubuntu-latest` and `windows-latest`, including the live Postgres, MariaDB, and SSH (`bastion` + `pg_private`) suites on Linux, and Release packaging passes on Windows, macOS, and Ubuntu 22.04.
   - Only Windows has run. The macOS and Linux keychains are untested (`P3`).
   - Fixed in `mvp-fixes`: no TLS mode checked the server certificate. Verify (`verify-full`) now does. It has not connected to MariaDB with a trusted certificate (`P1`).
-  - Page reads fail the 150 ms target deep in a sort on a column without an index, and for quick search on `big_table`. Keyset reads and search indexes are left for later (`P4`). On MariaDB they also fail in key order past about row 350,000; a deferred join is left for later (`P2`).
+  - Page reads fail the 150 ms target in a sort on a column without an index, and for quick search on `big_table`; each needs an index on the user's table. Seek reads on `p4-keyset` bring scrolling in key order or a filter to under 5 ms at any depth, and a MariaDB deferred join brings its deepest key-order jump from 431 ms to 111 ms (`P4` keyset findings).
+  - Private memory after the `P4` scroll is 54.7 MB, over the 52 MB limit; it was 46.9 MB when `P4` landed. The `p8-redis` build measures the same, so the growth came before `p4-keyset`. Not yet found (`P4` keyset findings).
   - MySQL 8 has not run at all (`P2`; the live MariaDB suite passed in Linux CI on PR #6).
   - Memory grows slowly past the page cache on long scrolls. Not investigated (`P4`).
   - Column widths last only as long as the tab (`P4`).
@@ -470,6 +471,38 @@ P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
   - Once, during screenshots, the window shrank to its size before DPI scaling (1294 × 807) while GPUI kept the 1618 × 1009 layout, which cut off the right side. It did not happen again after a restart. Not investigated.
 - Real app: the release build on a temporary `KRUST_CONFIG_DIR`, with the password written to Credential Manager by `cmdkey` (target `{id}:password.krust`). The run connected, opened `big_table`, scrolled to row 900,229, and counted 1,000,000 rows. It filtered `status is one of paid, shipped` and `total > 900` to about 49,914 rows, and sorted by `total` descending. In `type_matrix` it showed the `NULL` tokens, searched for `null` (1 row), and showed the error for `id = abc`. Screenshots: `docs/screens/p4-big-table.png`, `p4-filter-builder.png`, `p4-filtered-sorted.png`, `p4-type-matrix.png`, `p4-search.png`, `p4-error.png`.
 - Not checked: macOS and Linux. Column widths last only as long as the tab. MariaDB is covered in the `P2` findings.
+
+P4 keyset findings, 2026-12-14 (`p4-keyset` branch, Windows 11, Postgres 17.12 and MariaDB 11.8.10 in Podman):
+
+- Seek reads: when the page cache holds a neighbor of the page it reads, `Query::page` reads from that row instead of using `OFFSET`. `PageCache::anchor` picks the last row of a full page before, or else the first row of a page after. A read backward flips every sort direction and an outer query puts the rows back in order. The `WHERE` clause has one branch per sort column (the earlier columns equal, this one past), plus a bound on the first column alone so the server can use an index on it. `NULL`s sort high on Postgres and low on MariaDB, and the seek follows each. MariaDB compares integers and decimals as `CAST(? AS DECIMAL(65, s))`, so a 64-bit id is not rounded through a double. Values are bound parameters.
+- A page does not seek when it has no primary key, when a sort column is a float (its text may not round-trip), bytes, `json`, an array, a MariaDB `enum` or `set` (sorted by position, not text), or another type, or when no neighbor page is in the cache (a jump with the scroll bar). Those pages use `OFFSET`.
+- Deferred join: a MariaDB `OFFSET` read past the first page selects the page's primary keys first, then joins the table on them (`JOIN (SELECT pk ... LIMIT n OFFSET m) AS page_keys USING (pk)`). Postgres keeps the plain read: with the join its sorted jump to row 900,000 got slower (754 ms to 1,274 ms).
+- The live test `keyset_pages_match_offset_pages` builds a scratch table of 40 rows with `NULL`s in every sort column and ids above 2^53, and checks on both stores that every page read by seeking forward and backward matches the same page read by `OFFSET`, across 12 sorts and filters.
+- Page time per read, release build, median of 11 (`table_browser_reads`). "Seek" reads from the last row of the page before; "jump" is an `OFFSET` read.
+
+  | Read | Postgres jump | Postgres seek | MariaDB jump before | MariaDB jump | MariaDB seek |
+  | --- | --- | --- | --- | --- | --- |
+  | Key order, row 0 | 3.9 ms | | 2.4 ms | 2.4 ms | |
+  | Key order, row 500,000 | 54 ms | 3.5 ms | 227 ms | 61 ms | 2–4.6 ms |
+  | Key order, row 900,000 | 98 ms | 3.5 ms | 431 ms | 111 ms | 2–4.6 ms |
+  | `total` descending, row 100,000 | 460 ms | 170 ms | 493 ms | | 394–406 ms |
+  | `total` descending, row 900,000 | 890 ms | 103 ms | 1.55 s | 563 ms | 215–230 ms |
+  | `status = 'paid'`, row 200,000 | 146 ms | 4.2 ms | 376 ms | 167 ms | 3.3 ms |
+  | Quick search `user99999@` | 916 ms | | 1.33 s | 1.5 s | |
+
+- Still over 150 ms: sorts on `total`, which has no index (a seek still scans the rows past the anchor and keeps the top 500), quick search, which scans the table with `ILIKE`, and on MariaDB a jump deep into a sort or filter. Each needs an index on the user's table, and krust does not create indexes.
+- Real app, release build, 3 runs of `dev/perf-browse.ps1` on Postgres. The status line's page time had a median of 3 ms and a worst of 7 ms. The `p8-redis` build before this branch measured 9 ms on the same machine (11 ms in `P4`).
+
+  | | Working set | Private |
+  | --- | --- | --- |
+  | Idle | 55.4 MB | 30.3 MB |
+  | `big_table` open | 69.5 MB | 40.1 MB |
+  | After 100,000 rows | 77.5 MB | 54.7 MB |
+  | `p8-redis` build, after 100,000 rows | 76.2 MB | 54.4 MB |
+  | Limit, 2 × `P0` idle | 102 MB | 52 MB |
+
+  Private memory after the scroll is now over the limit, by the same amount on the build before this branch, so seek reads did not cause it. It was 46.9 MB when `P4` landed; the growth came in between and is not yet found.
+- Window test: `big_table_scrolls` scrolls back up 1,000 rows after its jump, which reads pages backward by seeking, and checks that row n holds id n + 1 on both stores.
 
 ### P5: SQL editor
 
