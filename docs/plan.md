@@ -210,7 +210,7 @@ MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Only Windows has run. The macOS and Linux keychains are untested (`P3`).
   - Fixed in `mvp-fixes`: no TLS mode checked the server certificate. Verify (`verify-full`) now does. It has not connected to MariaDB with a trusted certificate (`P1`).
   - Page reads fail the 150 ms target in a sort on a column without an index, and for quick search on `big_table`; each needs an index on the user's table. Seek reads on `p4-keyset` bring scrolling in key order or a filter to under 5 ms at any depth, and a MariaDB deferred join brings its deepest key-order jump from 431 ms to 111 ms (`P4` keyset findings).
-  - Private memory after the `P4` scroll is 54.7 MB, over the 52 MB limit; it was 46.9 MB when `P4` landed. The `p8-redis` build measures the same, so the growth came before `p4-keyset`. Not yet found (`P4` keyset findings).
+  - Private memory after the `P4` scroll measures 54 to 55 MB on every build on 2026-12-14, `mvp` included, over the fixed 52 MB limit; `mvp` measured 46.9 MB the day before. The measurement drifts with the machine, not the code. Whether the limit should follow a fresh idle baseline is the operator's call (`P4` keyset findings).
   - MySQL 8 has not run at all (`P2`; the live MariaDB suite passed in Linux CI on PR #6).
   - Memory grows slowly past the page cache on long scrolls. Not investigated (`P4`).
   - Column widths last only as long as the tab (`P4`).
@@ -435,7 +435,7 @@ P3b findings, 2026-12-13 (Windows 11, Alpine `sshd` bastion on port 12222, Postg
 - [x] Change: an object tree, a table tab with server-side paging, sort by column, a filter builder per column type, and quick search over text columns. Row counts use an estimate from the catalog, with an exact count on request.
 - [x] Result: the user filters `type_matrix` and scrolls `big_table`.
 - [x] Live: definition of done step 2 on both SQL stores. Postgres passes in window tests and in the release build. MariaDB passes in window tests; the release build repeated all of it except quick search (`P2` findings). Quick search on MariaDB ran in the release build on 2026-12-14: `user99999@` found its 1 row of `big_table` in 1,385 ms (`docs/screens/p4-mariadb-search.png`).
-- [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores. Memory passes. Page time passes in key order, filtered on the first pages, and on every page the scroll test read. It fails for pages deep in a sort on a column without an index, and for quick search on `big_table` (see the findings). On MariaDB page time also fails in key order past about row 350,000, and memory was not measured (`P2` findings).
+- [ ] Perf: app memory after a scroll through 100,000 rows of `big_table` stays under 2 times the `P0` idle baseline. Request time for each page stays under 150 ms on the local stores. Memory passed on 2026-12-13; on 2026-12-14 every build, `mvp` included, measured 54 to 55 MB private, over 52 MB (`P4` keyset findings). Page time passes in key order, filtered on the first pages, and on every page the scroll test read. It fails for pages deep in a sort on a column without an index, and for quick search on `big_table` (see the findings). On MariaDB page time also fails in key order past about row 350,000, and memory was not measured (`P2` findings).
 
 P4 findings, 2026-12-13 (Windows 11, Postgres 17.12 in Podman):
 
@@ -499,9 +499,11 @@ P4 keyset findings, 2026-12-14 (`p4-keyset` branch, Windows 11, Postgres 17.12 a
   | `big_table` open | 69.5 MB | 40.1 MB |
   | After 100,000 rows | 77.5 MB | 54.7 MB |
   | `p8-redis` build, after 100,000 rows | 76.2 MB | 54.4 MB |
+  | `mvp` build, idle | 44.5 MB | 28.0 MB |
+  | `mvp` build, after 100,000 rows | 74.0 MB | 55.3 MB (50.2–70.1) |
   | Limit, 2 × `P0` idle | 102 MB | 52 MB |
 
-  Private memory after the scroll is now over the limit, by the same amount on the build before this branch, so seek reads did not cause it. It was 46.9 MB when `P4` landed; the growth came in between and is not yet found.
+  Private memory after the scroll is over the limit on every build today, including `mvp`, the code that measured 46.9 MB on 2026-12-13. So no change since `P4` caused it; the same binary measures higher on the machine as it is now. It is noisy: in each set of 3 runs one run started high (idle private 45.6 MB on `mvp`, 48.3 MB on `p8-redis`) and stayed high. Measured against today's idle (28 to 30 MB), every build stays under 2 times idle. Where the memory goes on a long scroll is still not investigated.
 - Window test: `big_table_scrolls` scrolls back up 1,000 rows after its jump, which reads pages backward by seeking, and checks that row n holds id n + 1 on both stores.
 
 ### P5: SQL editor
