@@ -101,7 +101,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 ### Shell (canvas row 7)
 
-- Left to right: a rail with one icon per connection, an object tree for the active connection, then tabs. `Ctrl K` opens a palette that searches tables, Redis keys, S3 objects and actions across all connections.
+- Left to right: a rail with one icon per connection, an object tree for the active connection, then tabs. `Ctrl K` (and `Ctrl P`) opens a palette that searches tables, Redis keys, S3 objects and actions across all connections. Typing a table name and pressing Enter opens its tab.
 - Each connection has a color (8 presets) and an icon (12 curated icons, plus "More…" with search). The default is the store kind: Postgres blue database, MariaDB teal database, Redis red layers, S3 amber cloud.
 - Splits: any tab can split right or down, by the tab menu, by `Ctrl \`, or by dragging the tab to an edge of a pane. While a tab is dragged, the target half shows an accent tint and a "Drop to split right" label. Panes can mix connections. The focused pane draws a 2 px accent line on its active tab. The sidebar, breadcrumb and status bar follow the focused pane.
 - Tab menu: Split right, Split down, Move to new window, Pin tab, Close, Close others, Close tabs to the right, Reopen closed tab.
@@ -127,7 +127,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 - The fields change per store type. S3 asks for endpoint, region, keys, an optional bucket and path-style.
 - The SSH section collapses to one row with a switch while it is off.
-- Test results and errors show inline in the footer, not in a banner.
+- Test results and connection errors show inline in the footer, not in a banner. A field's own error ("Connection name is required") shows directly under that field, and a failed save scrolls to the first such field and focuses it (0.1.0 feedback).
 - Passwords go to the OS keychain, and the dialog says so under the field.
 
 ### Destructive actions (canvas row 9)
@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`.
+MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is released from `main`. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5` and `P11`); take `F1` next.
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -259,6 +259,12 @@ MVP fixes, 2026-12-13 (`mvp-fixes` branch, Windows 11, Postgres 17.12 and MariaD
 | `P8` Redis | `P3` |
 | `P9` S3 | `P3` |
 | `P10` packaging | all |
+| `F1` 0.1.0 bug fixes | nothing; land first |
+| `F2` connection dialog and Redis auth | nothing |
+| `F3` value editor dialog with JSON | `F1` |
+| `F4` navigation: menus, quick open, tab focus, database filter | nothing |
+| `F5` key column colors and foreign keys | nothing |
+| `P11` table management | `F5` |
 
 - After `P3` lands, `P3b`, `P4`, `P5`, `P8`, and `P9` are independent. They touch disjoint folders: `core/src/ssh`, `core/src/sql/browse`, `core/src/sql/query`, `core/src/redis`, `core/src/s3`, and the matching `app/src/<feature>` folders.
 - `P6` waits for `P4`, because it edits rows in the grid that `P4` builds.
@@ -643,6 +649,69 @@ P10 findings, 2026-12-13 (Windows 11, cargo-packager 0.11.8, Postgres 17.12 in P
   - The icon belongs on the canvas for the operator's review.
   - `Version::current()` panics if the workspace version becomes a pre-release such as `0.2.0-rc.1`; a unit test fails first.
   - No setting turns the update check off; Settings (`P3c` and later) is where it belongs.
+
+## 0.1.0 feedback
+
+The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the work laptop against the team's MariaDB and Redis. Their feedback is split into the PRs below, `F1` first. Each PR branches from `main` and targets `main`. The same rules apply as for the `P` PRs: tick the boxes you verified, add a findings block, and take screenshots under `docs/screens/<pr>-*.png`.
+
+### F1: 0.1.0 bug fixes
+
+- [ ] Depends on: nothing. Land this first.
+- [ ] Bug, data safety: Redis values that are not valid UTF-8 are corrupted on save. `core/src/redis/driver.rs` turns every value into text with `lossy_utf8` (and `String::from_utf8_lossy`), which replaces invalid bytes. The value view shows the garbled text, and "Save value" writes it back, so the original bytes are lost even when the user changed nothing. Seen on a 3,072-byte binary String written by a .NET app. The same path covers hash fields and values, list items, set and sorted set members, stream fields, and key names.
+  - Change: keep raw bytes from the driver up to the view (`Vec<u8>`, or an enum `Text(String) | Bytes(Vec<u8>)`). Show a value that is not UTF-8 as "Binary · N bytes" with a hex preview, and offer no text edit for it. A key name that is not UTF-8 must still open, rename and delete by its raw bytes.
+  - Live: a test writes a binary String, a binary hash field and a binary list item to the dev Redis (scratch keys, deleted afterward), opens each, checks that the view says binary and offers no Save, and checks with `GET`/`HGET`/`LINDEX` that the bytes are unchanged.
+- [ ] Bug: the SQL editor renders white in the dark app. Cause: `app/src/krust-theme.json` has no `highlight` section, so gpui-component 0.13 `Theme::apply_config` (`theme/schema.rs`) keeps `HighlightTheme::default_light()`, which sets the editor's background and syntax colors. It has been white since `P5`; no screenshot of the editor was ever taken. Change: add a dark `highlight` section in Krust colors (editor background `#07080A`, the UI spec's text colors, and readable keyword, string, number and comment colors). Result: a screenshot of the SQL editor with a query, `docs/screens/f1-sql-editor.png`.
+- [ ] Bug: with tabs from two connections open (for example a MariaDB table and a Redis key), switching to the other connection's tab leaves the breadcrumb, sidebar and title on the old connection. They must follow the active tab's connection (UI spec, "Shell"). A window test switches between a MariaDB tab and a Redis tab and checks the breadcrumb each time.
+- [ ] To confirm with the operator: one screenshot showed the left edge of the main area cut off ("Expiry" and "Field" clipped). It may only be a crop.
+
+### F2: connection dialog and Redis auth
+
+- [ ] Depends on: nothing.
+- [ ] Files: `app/src/connections/dialog.rs`, `app/src/connections/form.rs`, `core/src/redis/driver.rs`.
+- [ ] Change: field errors sit directly under their field. Today `form.rs` (`required(text, "Name")`) returns "Name is required" and the dialog shows it in the footer next to the buttons, so the operator read it as the Redis Username field. The Name field is the first field, above Color, and is often scrolled out of view. A failed save scrolls to the first field with an error and focuses it. The message says "Connection name is required". Optional: when Name is empty, suggest one from the host and database.
+- [ ] Change: Redis with a password typed but none set on the server. The server answers `AUTH` with "AUTH <password> called without any password configured for the default user". The usual .NET client (StackExchange.Redis) ignores that error, so the team believed the server had a password. krust connects anyway and shows a warning in the dialog and the status bar: "This server has no password; the one you entered was not used." (Operator approval pending; ask before building it.)
+- [ ] Change: long errors in the dialog footer show in full (wrap, or expand on click) instead of being cut off.
+- [ ] Live: a window test saves with an empty Name and checks that the error sits under Name and Name has focus. A live test connects to a Redis with no password while giving one, and gets the warning.
+
+### F3: value editor dialog with JSON
+
+- [ ] Depends on: `F1` (raw bytes).
+- [ ] Files: a new `app/src/value_editor/`, used from `app/src/redis/key_view.rs` and `app/src/table_browser/`.
+- [ ] Change: every text value can open in a wide dialog (about 80% of the window) with a multi-line editor: Redis strings, hash values, list items, set and sorted set members, stream fields, and text and `json` cells in the table browser. Open it with an "Open editor" button or a double-click; it also opens read-only just to read a large value. Reuse the `P5` editor (`EditorState`, with the `F1` dark highlight theme) and highlight JSON.
+- [ ] Change: JSON. When the value parses as JSON, offer Format (2-space indent) and Minify. Invalid JSON shows the parse error with its line. Save writes the value in its original compact form unless the user chooses "Save formatted". Values like the .NET app's `{"$id":"1","$values":[...]}` must round-trip byte for byte when only formatted for reading.
+- [ ] Change: this replaces the single-line inline input for long or multi-line text, which closes the `P6` open item "Multi-line text is edited in a single-line input".
+- [ ] Live: a window test opens a hash field holding minified JSON, formats it, saves without "Save formatted", and checks with `HGET` that the stored bytes are unchanged. Another edits a value and checks the new bytes.
+
+### F4: navigation: menus, quick open, tab focus, database filter
+
+- [ ] Depends on: nothing. The tab menu was planned for `P3c`; build its close items here, and leave the split and window items to `P3c`.
+- [ ] Change: right-click menus.
+  - Tab: Close, Close others, Close tabs to the right, Close all.
+  - Connection in the rail and the sidebar header: Connect or Disconnect, Edit, Rename, Duplicate, Delete. Today the operator has to select a connection and then press the edit button.
+  - Table in the tree: Open, Open in SQL editor, Copy name.
+  - Redis key in the tree: Open, Copy key, Delete (through the existing Production guard).
+  - Every destructive item asks first, as today.
+- [ ] Change: opening a table or key from the sidebar, or switching to its tab, scrolls the tab strip so that tab is fully visible (`app/src/shell/tabs.rs`).
+- [ ] Change: quick open. `Ctrl P` and `Ctrl K` open the palette from the UI spec ("Shell"). Typing filters tables (all open connections, fuzzy) and Redis keys already loaded in the tree; Enter opens the tab. Actions (new query, new connection, settings) can come later.
+- [ ] Change: a per-connection database filter. A server with many databases (the operator's MariaDB has dozens) overwhelms the tree. The connection dialog, or the connection's right-click menu, gets "Databases to show": all, or a chosen list. It is saved in `connections.json` and applied in the tree and the palette.
+- [ ] Change: a Settings dialog shell per the UI spec ("Settings"), with General and About, and Keyboard listing the shortcuts. Tools waits for `P7`.
+- [ ] Live: window tests for the tab menu's close items, the connection menu's Edit and Delete, scrolling to a far tab, the palette opening a table by name, and the database filter hiding a database.
+
+### F5: key column colors and foreign keys
+
+- [ ] Depends on: nothing.
+- [ ] Files: `core/src/sql/postgres/mod.rs` and `core/src/sql/mariadb/mod.rs` (`describe`), `core/src/model/`, `app/src/table_browser/grid.rs`.
+- [ ] Change: `describe` also reads foreign keys (column, referenced table and column). Postgres reads `pg_constraint`; MariaDB reads `information_schema.KEY_COLUMN_USAGE`.
+- [ ] Change: the grid header colors primary key columns in one color (with the existing `PK` tag) and foreign key columns in another (with an `FK` tag whose hover hint names the referenced table and column). Both stay readable on the dark theme and are not the Production red.
+- [ ] Live: the conformance suite checks the foreign keys of a scratch pair of tables on both stores; a window test checks the PK and FK tags.
+
+### P11: table management
+
+- [ ] Depends on: `F5` (foreign key metadata).
+- [ ] Change: create a table, drop a table (Production asks with a typed confirmation), rename it. Manage columns: add, edit (name, type, nullable, default, comment) and remove. Add and remove foreign keys and indexes. Every change previews its DDL in a review dialog before it runs, like Review & apply.
+- [ ] Change: DDL compiles through the dialect, with identifiers through its quoting function and no user value inside a SQL string except where DDL has no parameters (defaults and comments are escaped by the dialect, with tests that include injection attempts).
+- [ ] Live: the conformance suite creates a scratch table, alters it in each way and drops it, on both stores.
+- [ ] To design first: the UI (a structure tab next to the data tab, or a dialog). Ask the operator before building.
 
 ## What stays unproven
 
