@@ -2,6 +2,7 @@
 
 mod common;
 mod connections_ui;
+mod database_filter;
 mod main_window;
 mod redis;
 mod row_editing;

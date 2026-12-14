@@ -329,6 +329,7 @@ mod tests {
                 tls: TlsMode::Prefer,
                 ca_file: None,
                 ssh: None,
+                shown_schemas: None,
             }),
         }
     }
@@ -555,6 +556,118 @@ mod tests {
             .unwrap();
         assert_eq!(store.ssh_secret(&id).unwrap(), None);
         assert_eq!(secrets.get("ssh-conn:ssh_secret").unwrap(), None);
+    }
+
+    /// A `connections.json` as krust 0.1.0 wrote it, before "Databases to
+    /// show".
+    const FILE_0_1_0: &str = r#"{
+  "version": 1,
+  "connections": [
+    {
+      "id": "c18a1f2e3d4c5b6a",
+      "name": "team-maria",
+      "color": "teal",
+      "icon": "database",
+      "production": true,
+      "config": {
+        "kind": "mariadb",
+        "host": "db.internal",
+        "port": 3306,
+        "user": "ops",
+        "database": "shop",
+        "tls": "prefer"
+      }
+    },
+    {
+      "id": "c18a1f2e3d4c5b6b",
+      "name": "reporting",
+      "color": "blue",
+      "icon": "server",
+      "production": false,
+      "config": {
+        "kind": "postgres",
+        "host": "pg.internal",
+        "port": 5432,
+        "user": "krust",
+        "tls": "verify-full",
+        "ca_file": "/etc/ssl/team-ca.pem",
+        "ssh": {
+          "host": "bastion.example.com",
+          "port": 22,
+          "user": "ops",
+          "auth": {
+            "method": "agent"
+          }
+        }
+      }
+    },
+    {
+      "id": "c18a1f2e3d4c5b6c",
+      "name": "cache",
+      "color": "red",
+      "icon": "layers",
+      "production": false,
+      "config": {
+        "kind": "redis",
+        "host": "127.0.0.1",
+        "port": 6379,
+        "database": 0,
+        "tls": false
+      }
+    }
+  ]
+}"#;
+
+    #[test]
+    fn a_0_1_0_file_lists_every_schema_and_saves_back_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        fs::write(&path, FILE_0_1_0).unwrap();
+        let secrets = Arc::new(MemorySecrets::default());
+        let mut store = store(dir.path(), &secrets);
+
+        let filters: Vec<_> = store
+            .list()
+            .iter()
+            .filter_map(|connection| match &connection.config {
+                ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) => {
+                    Some(sql.shown_schemas.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(filters, [None, None], "both SQL connections list all");
+        for connection in store.list().to_vec() {
+            store
+                .save(connection, PasswordChange::Keep, PasswordChange::Keep)
+                .unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), FILE_0_1_0);
+    }
+
+    #[test]
+    fn a_database_filter_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MemorySecrets::default());
+        let mut connection = postgres("a", "team");
+        if let ConnectionConfig::Postgres(sql) = &mut connection.config {
+            sql.shown_schemas = Some(["shop".to_owned(), "billing".to_owned()].into());
+        }
+        store(dir.path(), &secrets)
+            .save(
+                connection.clone(),
+                PasswordChange::Keep,
+                PasswordChange::Keep,
+            )
+            .unwrap();
+
+        let text = fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            json["connections"][0]["config"]["shown_schemas"],
+            serde_json::json!(["billing", "shop"])
+        );
+        assert_eq!(store(dir.path(), &secrets).list(), [connection]);
     }
 
     #[test]

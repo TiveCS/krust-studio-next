@@ -105,6 +105,7 @@ async fn a_postgres_connection_made_in_the_dialog_reloads_from_disk_without_its_
             tls: TlsMode::Prefer,
             ca_file: None,
             ssh: None,
+            shown_schemas: None,
         })
     );
     assert_eq!(
@@ -578,6 +579,7 @@ async fn deleting_a_connection_asks_first_and_removes_its_password(cx: &mut Test
                         tls: TlsMode::Prefer,
                         ca_file: None,
                         ssh: None,
+                        shown_schemas: None,
                     }),
                 },
                 PasswordChange::Set(Secret::new("scratch-password")),
@@ -686,6 +688,7 @@ fn a_production_connection_carries_a_red_tag_beside_its_name(cx: &mut TestAppCon
                         tls: TlsMode::Require,
                         ca_file: None,
                         ssh: None,
+                        shown_schemas: None,
                     }),
                 },
                 PasswordChange::Clear,

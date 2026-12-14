@@ -2,7 +2,7 @@
 //! a [`ConnectionConfig`]. Pure: no GPUI types, so the rules test without a
 //! window.
 
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use krust_core::model::{ConnectionConfig, RedisConfig, S3Config, SqlConfig, StoreKind, TlsMode};
 
@@ -15,6 +15,8 @@ pub enum Slot {
     Name,
     Field(Field),
     Ssh(SshField),
+    /// The "Databases to show" card.
+    ShownSchemas,
 }
 
 /// What the user typed that can't be saved, and where.
@@ -178,6 +180,9 @@ impl Draft {
     }
 
     /// The config for `kind`, or the first problem and the field it is in.
+    ///
+    /// A SQL config lists every schema: "Databases to show" is not needed to
+    /// connect, so the dialog adds it on save ([`shown_schemas`]).
     pub fn config(&self, kind: StoreKind) -> Result<ConnectionConfig, Invalid> {
         let ssh = self.ssh.tunnel()?;
         Ok(match kind {
@@ -193,6 +198,7 @@ impl Draft {
                         TlsMode::Disable | TlsMode::Prefer | TlsMode::Require => None,
                     },
                     ssh,
+                    shown_schemas: None,
                 };
                 if kind == StoreKind::Postgres {
                     ConnectionConfig::Postgres(sql)
@@ -296,6 +302,24 @@ pub fn name(text: &str) -> Result<String, Invalid> {
     }
 }
 
+/// "Databases to show" as saved: `None` for All, or the ticked names. "Only
+/// these" with nothing ticked can't be saved.
+pub fn shown_schemas(
+    kind: StoreKind,
+    picked: Option<&BTreeSet<String>>,
+) -> Result<Option<BTreeSet<String>>, Invalid> {
+    match picked {
+        Some(names) if names.is_empty() => Err(Invalid::new(
+            Slot::ShownSchemas,
+            match kind {
+                StoreKind::MariaDb => "Pick at least one database, or choose All",
+                _ => "Pick at least one schema, or choose All",
+            },
+        )),
+        picked => Ok(picked.cloned()),
+    }
+}
+
 fn required(text: &str, field: Field, label: &str) -> Result<String, Invalid> {
     match text.trim() {
         "" => Err(Invalid::new(
@@ -352,6 +376,7 @@ mod tests {
                 tls: TlsMode::Prefer,
                 ca_file: None,
                 ssh: None,
+                shown_schemas: None,
             })
         );
         assert_eq!(
@@ -415,6 +440,30 @@ mod tests {
         assert_eq!(
             name(" "),
             Err(Invalid::new(Slot::Name, "Connection name is required"))
+        );
+    }
+
+    #[test]
+    fn only_these_with_nothing_ticked_is_refused_under_the_card() {
+        let picked = BTreeSet::from(["shop".to_owned()]);
+        assert_eq!(shown_schemas(StoreKind::MariaDb, None), Ok(None));
+        assert_eq!(
+            shown_schemas(StoreKind::MariaDb, Some(&picked)),
+            Ok(Some(picked))
+        );
+        assert_eq!(
+            shown_schemas(StoreKind::MariaDb, Some(&BTreeSet::new())),
+            Err(Invalid::new(
+                Slot::ShownSchemas,
+                "Pick at least one database, or choose All"
+            ))
+        );
+        assert_eq!(
+            shown_schemas(StoreKind::Postgres, Some(&BTreeSet::new())),
+            Err(Invalid::new(
+                Slot::ShownSchemas,
+                "Pick at least one schema, or choose All"
+            ))
         );
     }
 

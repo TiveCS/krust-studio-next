@@ -134,6 +134,10 @@ async fn an_ssh_connection_saves_its_tunnel_and_keeps_the_ssh_secret_out_of_the_
             window.within("dialog").find("field-ssh-user").value(),
             Some("ops")
         );
+        // The switch heads the SSH card, above the fields scrolled to.
+        let up = ScrollDelta::Pixels(point(px(0.), px(600.)));
+        window.within("dialog").scroll("connection-form", up, cx);
+        window.render_frame(cx);
         window.within("dialog").click("ssh-switch", cx);
         window.render_frame(cx);
         assert!(window.within("dialog").try_find("field-ssh-host").is_none());
@@ -253,6 +257,7 @@ fn shell_prompts_for_unknown_host_key_and_rejects_a_changed_key(cx: &mut TestApp
                             user: "krust".into(),
                             auth: SshAuth::Password,
                         }),
+                        shown_schemas: None,
                     }),
                 },
                 PasswordChange::Set(Secret::new("krust-dev")),

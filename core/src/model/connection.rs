@@ -1,4 +1,4 @@
-use std::{fmt, path::PathBuf};
+use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -176,6 +176,11 @@ pub struct SqlConfig {
     pub ca_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshTunnel>,
+    /// The schemas the sidebar tree lists ("Databases to show"; a MariaDB
+    /// schema is a database). `None` lists all of them. A file from before
+    /// this field loads as `None`, and `None` is not written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_schemas: Option<BTreeSet<String>>,
 }
 
 /// TLS for a SQL connection, with the meaning that `libpq` gives each mode.
@@ -299,6 +304,7 @@ mod tests {
                         path: "/home/ops/.ssh/id_ed25519".into(),
                     },
                 }),
+                shown_schemas: None,
             }),
         };
         let json = serde_json::to_value(&connection).unwrap();
@@ -347,6 +353,7 @@ mod tests {
                 tls: TlsMode::Prefer,
                 ca_file: None,
                 ssh: None,
+                shown_schemas: None,
             })
         );
     }
