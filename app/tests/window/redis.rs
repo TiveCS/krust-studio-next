@@ -11,8 +11,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, SharedString, TestAppContext,
-    test::TestWindowExt as _,
+    AnyWindowHandle, AppContext as _, ElementId, ScrollDelta, SharedString, TestAppContext, point,
+    px, test::TestWindowExt as _,
 };
 use krust_core::{
     connections::PasswordChange,
@@ -580,6 +580,11 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
 
     // 8. Non-Production in-place delete of str_key.
     let str_tab_id = ElementId::from(SharedString::from(format!("tab:db0:{str_key}")));
+    // The strip follows the newest tab; scroll back to the first one.
+    step(cx, window, |window, cx| {
+        let start = ScrollDelta::Pixels(point(px(4000.), px(0.)));
+        window.scroll("tab-strip", start, cx);
+    });
     step(cx, window, |window, cx| {
         window.click(str_tab_id.clone(), cx)
     });
