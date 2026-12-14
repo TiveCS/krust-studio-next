@@ -182,6 +182,10 @@ try {
                 OpenPrivate     = $opened.PrivateMB
                 ScrolledWS      = $scrolled.WorkingSetMB
                 ScrolledPrivate = $scrolled.PrivateMB
+                # The P4 limit: memory after the scroll stays under 2 times
+                # idle, measured in the same run.
+                WSGrowth        = [math]::Round($scrolled.WorkingSetMB / $idle.WorkingSetMB, 2)
+                PrivateGrowth   = [math]::Round($scrolled.PrivateMB / $idle.PrivateMB, 2)
                 ScrollSeconds   = $scrollSeconds
                 PageMsMedian    = if ($sorted.Count) { $sorted[[int][math]::Floor(($sorted.Count - 1) / 2)] } else { $null }
                 PageMsMax       = if ($sorted.Count) { $sorted[-1] } else { $null }
@@ -206,8 +210,12 @@ finally {
 }
 
 $results | Format-List | Out-String | Write-Output
-foreach ($metric in 'IdleWS', 'IdlePrivate', 'OpenWS', 'OpenPrivate', 'ScrolledWS', 'ScrolledPrivate', 'PageMsMedian') {
+foreach ($metric in 'IdleWS', 'IdlePrivate', 'OpenWS', 'OpenPrivate', 'ScrolledWS', 'ScrolledPrivate', 'WSGrowth', 'PrivateGrowth', 'PageMsMedian') {
     $sorted = @($results | ForEach-Object { $_.$metric } | Sort-Object)
     if (-not $sorted.Count) { continue }
     "{0,-16} median {1}  min {2}  max {3}  ({4} runs)" -f $metric, $sorted[[int][math]::Floor(($sorted.Count - 1) / 2)], $sorted[0], $sorted[-1], $sorted.Count
+}
+$over = @($results | Where-Object { $_.WSGrowth -ge 2 -or $_.PrivateGrowth -ge 2 })
+if ($results.Count) {
+    "Memory limit (under 2 x idle of the same run): {0} of {1} runs pass" -f ($results.Count - $over.Count), $results.Count
 }
