@@ -14,7 +14,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use krust_core::redis::{KeyTree, KeyTreeRow, RedisDriver};
+use krust_core::redis::{KeyTree, KeyTreeRow, RedisDriver, RedisKey};
 
 use crate::theme::{Palette, lucide};
 
@@ -25,7 +25,7 @@ const PATTERN_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RedisTreeEvent {
-    OpenKey { database: u16, key: String },
+    OpenKey { database: u16, key: RedisKey },
     DatabaseChanged(u16),
 }
 
@@ -43,8 +43,8 @@ pub struct RedisKeyTree {
     pattern_input: Entity<InputState>,
     applied_pattern: String,
     pattern_delay: Task<()>,
-    keys: Vec<String>,
-    seen: HashSet<String>,
+    keys: Vec<RedisKey>,
+    seen: HashSet<RedisKey>,
     tree: KeyTree,
     expanded: HashSet<String>,
     next_cursor: u64,
@@ -52,7 +52,7 @@ pub struct RedisKeyTree {
     loading_more: bool,
     error: Option<SharedString>,
     generation: u64,
-    selected: Option<String>,
+    selected: Option<RedisKey>,
     scroll: UniformListScrollHandle,
     _pattern_events: Subscription,
 }
@@ -141,7 +141,7 @@ impl RedisKeyTree {
 
     /// Inserts a newly created key into the visible tree without losing the
     /// user's current expanded folders.
-    pub fn insert_key(&mut self, database: u16, key: String, cx: &mut Context<Self>) {
+    pub fn insert_key(&mut self, database: u16, key: RedisKey, cx: &mut Context<Self>) {
         if self.database != database {
             return;
         }
@@ -157,7 +157,7 @@ impl RedisKeyTree {
     }
 
     /// Removes a deleted key from the visible tree immediately.
-    pub fn remove_key(&mut self, database: u16, key: &str, cx: &mut Context<Self>) {
+    pub fn remove_key(&mut self, database: u16, key: &RedisKey, cx: &mut Context<Self>) {
         if self.database != database {
             return;
         }
@@ -168,7 +168,7 @@ impl RedisKeyTree {
                 *size = size.saturating_sub(1);
             }
         }
-        if self.selected.as_deref() == Some(key) {
+        if self.selected.as_ref() == Some(key) {
             self.selected = None;
         }
         cx.notify();
@@ -341,7 +341,7 @@ impl RedisKeyTree {
         cx.notify();
     }
 
-    fn open_key(&mut self, key: String, cx: &mut Context<Self>) {
+    fn open_key(&mut self, key: RedisKey, cx: &mut Context<Self>) {
         self.selected = Some(key.clone());
         cx.emit(RedisTreeEvent::OpenKey {
             database: self.database,
@@ -464,15 +464,17 @@ impl RedisKeyTree {
                 name,
                 depth,
             }) => {
-                let selected = self.selected.as_deref() == Some(full_key.as_str());
+                let selected = self.selected.as_ref() == Some(full_key);
                 let key_click = full_key.clone();
-                let id = SharedString::from(format!("redis-key:{full_key}"));
+                let display_key = full_key.display();
+                let id = SharedString::from(format!("redis-key:{display_key}"));
+                let aria = display_key.into_owned();
                 let label: SharedString = name.clone().into();
                 h_flex()
                     .id(id)
                     .test_support()
                     .role(Role::TreeItem)
-                    .aria_label(full_key.clone())
+                    .aria_label(aria)
                     .aria_selected(selected)
                     .h(ROW_HEIGHT)
                     .mx_1()

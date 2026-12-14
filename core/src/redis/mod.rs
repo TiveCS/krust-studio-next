@@ -2,7 +2,10 @@ pub mod command;
 mod driver;
 pub mod tree;
 
-use std::{borrow::Cow, fmt};
+use std::{
+    borrow::Cow,
+    fmt::{self, Write as _},
+};
 
 pub use command::{format_value, tokenize};
 pub use driver::{RedisDb, RedisDriver};
@@ -163,6 +166,113 @@ impl From<Vec<u8>> for RedisBytes {
     }
 }
 
+/// A Redis key name stored as its exact bytes. Commands always send the raw
+/// bytes; [`RedisKey::display`] formats UTF-8 as text and escapes `\` as `\\`
+/// and non-printable or non-UTF-8 bytes as `\xNN`, so distinct keys always
+/// have distinct display strings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RedisKey(RedisBytes);
+
+impl RedisKey {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(RedisBytes::new(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        self.0.as_text()
+    }
+
+    pub fn is_text(&self) -> bool {
+        self.0.is_text()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn display(&self) -> Cow<'_, str> {
+        escape_key_bytes(self.as_bytes())
+    }
+}
+
+impl fmt::Display for RedisKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.display())
+    }
+}
+
+impl AsRef<[u8]> for RedisKey {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl From<&str> for RedisKey {
+    fn from(text: &str) -> Self {
+        Self(RedisBytes::from(text))
+    }
+}
+
+impl From<String> for RedisKey {
+    fn from(text: String) -> Self {
+        Self(RedisBytes::from(text))
+    }
+}
+
+impl From<Vec<u8>> for RedisKey {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl From<&[u8]> for RedisKey {
+    fn from(bytes: &[u8]) -> Self {
+        Self::new(bytes.to_vec())
+    }
+}
+
+impl From<RedisBytes> for RedisKey {
+    fn from(bytes: RedisBytes) -> Self {
+        Self(bytes)
+    }
+}
+
+pub(crate) fn escape_key_bytes(bytes: &[u8]) -> Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && !text.chars().any(|ch| ch == '\\' || ch.is_control())
+    {
+        return Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch == '\\' {
+                out.push_str("\\\\");
+            } else if ch.is_control() {
+                let mut buf = [0u8; 4];
+                for &byte in ch.encode_utf8(&mut buf).as_bytes() {
+                    let _ = write!(out, "\\x{byte:02x}");
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        for &byte in chunk.invalid() {
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    Cow::Owned(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamEntry {
     pub id: String,
@@ -182,7 +292,7 @@ pub enum RedisValue {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyDetails {
-    pub key: String,
+    pub key: RedisKey,
     pub kind: KeyType,
     pub ttl: Ttl,
     pub total_len: u64,
@@ -191,7 +301,7 @@ pub struct KeyDetails {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanPage {
-    pub keys: Vec<String>,
+    pub keys: Vec<RedisKey>,
     pub next_cursor: u64,
 }
 
@@ -219,6 +329,105 @@ mod tests {
         let long = RedisBytes::new(vec![0xff; 100]);
         assert!(long.display().ends_with(" …"));
         assert_eq!(long.display().matches("ff").count(), HEX_PREVIEW);
+    }
+
+    #[test]
+    fn key_escape_preserves_utf8_escapes_bytes_and_backslashes_and_is_injective() {
+        let plain = RedisKey::from("user:1:héllo");
+        assert_eq!(plain.as_text(), Some("user:1:héllo"));
+        assert_eq!(plain.display(), "user:1:héllo");
+        assert!(matches!(plain.display(), Cow::Borrowed(_)));
+
+        let binary = RedisKey::new(vec![0xff, 0xfe, b':', b'b', b'l', b'o', b'b']);
+        assert_eq!(binary.as_text(), None);
+        assert_eq!(binary.display(), r"\xff\xfe:blob");
+        assert_eq!(binary.to_string(), r"\xff\xfe:blob");
+
+        let literal_escape = RedisKey::from(r"\xff\xfe:blob");
+        assert_eq!(literal_escape.display(), r"\\xff\\xfe:blob");
+        assert_ne!(binary.display(), literal_escape.display());
+
+        let backslash = RedisKey::from(r"a\b");
+        assert_eq!(backslash.display(), r"a\\b");
+
+        let control = RedisKey::new(vec![b'a', 0x00, b'\n', 0x7f, b'b']);
+        assert_eq!(control.display(), r"a\x00\x0a\x7fb");
+        assert_ne!(
+            control.display(),
+            RedisKey::from(r"a\x00\x0a\x7fb").display()
+        );
+
+        let mixed = RedisKey::new(b"caf\xc3\xa9:\xff".to_vec());
+        assert_eq!(mixed.display(), "café:\\xff");
+
+        let samples: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0x00],
+            vec![0x0a],
+            vec![0x5c],
+            vec![0x5c, 0x5c],
+            vec![0x7f],
+            vec![0x80],
+            vec![0xc2, 0x85],
+            vec![0xc3, 0x28],
+            vec![0xc3, 0xa9],
+            vec![0xe2, 0x80],
+            vec![0xff],
+            vec![0xff, 0xfe],
+            b"\\xff".to_vec(),
+            b"\\xff\\xfe".to_vec(),
+            b"\\\\xff".to_vec(),
+            b"\\x00".to_vec(),
+            b"\\x7f".to_vec(),
+            b"\\xc2\\x85".to_vec(),
+            b"a\\b".to_vec(),
+            b"a\\\\b".to_vec(),
+            b"\xff:blob".to_vec(),
+            b"\\xff:blob".to_vec(),
+            b"caf\xc3\xa9:\xff".to_vec(),
+            b"caf\xc3\xa9:\\xff".to_vec(),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for sample in &samples {
+            let escaped = RedisKey::new(sample.clone()).display().into_owned();
+            assert!(
+                seen.insert(escaped.clone()),
+                "collision for {sample:?} -> {escaped:?}"
+            );
+            assert_eq!(
+                unescape_key(&escaped),
+                *sample,
+                "escaped form {escaped:?} did not round-trip to {sample:?}"
+            );
+        }
+
+        for byte in 0u8..=u8::MAX {
+            let single = vec![byte];
+            let escaped = RedisKey::new(single.clone()).display().into_owned();
+            assert_eq!(unescape_key(&escaped), single);
+        }
+    }
+
+    fn unescape_key(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next().expect("incomplete escape") {
+                    '\\' => out.push(b'\\'),
+                    'x' => {
+                        let hi = chars.next().expect("high hex").to_digit(16).unwrap() as u8;
+                        let lo = chars.next().expect("low hex").to_digit(16).unwrap() as u8;
+                        out.push((hi << 4) | lo);
+                    }
+                    other => panic!("unexpected escape \\{other}"),
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        out
     }
 
     #[test]

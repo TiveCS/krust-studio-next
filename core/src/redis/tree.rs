@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use super::{RedisKey, escape_key_bytes};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyTreeRow {
     Folder {
@@ -10,7 +12,7 @@ pub enum KeyTreeRow {
         count: usize,
     },
     Key {
-        full_key: String,
+        full_key: RedisKey,
         name: String,
         depth: usize,
     },
@@ -18,26 +20,26 @@ pub enum KeyTreeRow {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct LeafKey {
-    name: String,
-    full_key: String,
+    name: Vec<u8>,
+    full_key: RedisKey,
 }
 
 struct KeyPath<'a> {
-    folders: Vec<&'a str>,
-    leaf: &'a str,
+    folders: Vec<&'a [u8]>,
+    leaf: &'a [u8],
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Node {
-    folders: BTreeMap<String, Node>,
+    folders: BTreeMap<Vec<u8>, Node>,
     keys: BTreeSet<LeafKey>,
     count: usize,
 }
 
 impl Node {
-    fn insert(&mut self, folders: &[&str], leaf: &str, full_key: &str) -> bool {
+    fn insert(&mut self, folders: &[&[u8]], leaf: &[u8], full_key: &RedisKey) -> bool {
         if let Some((&head, rest)) = folders.split_first() {
-            let child = self.folders.entry(head.to_owned()).or_default();
+            let child = self.folders.entry(head.to_vec()).or_default();
             let inserted = child.insert(rest, leaf, full_key);
             if inserted {
                 self.count += 1;
@@ -45,8 +47,8 @@ impl Node {
             inserted
         } else {
             let inserted = self.keys.insert(LeafKey {
-                name: leaf.to_owned(),
-                full_key: full_key.to_owned(),
+                name: leaf.to_vec(),
+                full_key: full_key.clone(),
             });
             if inserted {
                 self.count += 1;
@@ -62,7 +64,8 @@ impl Node {
         expanded: &HashSet<String>,
         out: &mut Vec<KeyTreeRow>,
     ) {
-        for (name, child) in &self.folders {
+        for (segment, child) in &self.folders {
+            let name = escape_key_bytes(segment).into_owned();
             let prefix = if parent_prefix.is_empty() {
                 name.clone()
             } else {
@@ -71,7 +74,7 @@ impl Node {
             let open = expanded.contains(&prefix);
             out.push(KeyTreeRow::Folder {
                 prefix: prefix.clone(),
-                name: name.clone(),
+                name,
                 depth,
                 open,
                 count: child.count,
@@ -83,7 +86,7 @@ impl Node {
         for key in &self.keys {
             out.push(KeyTreeRow::Key {
                 full_key: key.full_key.clone(),
-                name: key.name.clone(),
+                name: escape_key_bytes(&key.name).into_owned(),
                 depth,
             });
         }
@@ -101,13 +104,13 @@ impl KeyTree {
     /// leaf segment.
     ///
     /// Leading, trailing, and consecutive colons stay attached to their
-    /// adjacent non-colon text (and colon-only keys stay a single root leaf) so
-    /// folder names are never empty and distinct keys never collide. An empty
-    /// key `""` stays a single root leaf with an empty name.
-    pub fn build(keys: &[String]) -> Self {
+    /// adjacent non-colon bytes (and colon-only keys stay a single root leaf)
+    /// so folder names are never empty and distinct keys never collide. An
+    /// empty key `""` stays a single root leaf with an empty name.
+    pub fn build(keys: &[RedisKey]) -> Self {
         let mut root = Node::default();
         for key in keys {
-            let path = split_key_path(key);
+            let path = split_key_path(key.as_bytes());
             root.insert(&path.folders, path.leaf, key);
         }
         Self { root }
@@ -130,12 +133,11 @@ impl KeyTree {
     }
 }
 
-fn split_key_path(key: &str) -> KeyPath<'_> {
-    let bytes = key.as_bytes();
+fn split_key_path(bytes: &[u8]) -> KeyPath<'_> {
     let Some(last_non_colon) = bytes.iter().rposition(|&b| b != b':') else {
         return KeyPath {
             folders: Vec::new(),
-            leaf: key,
+            leaf: bytes,
         };
     };
 
@@ -146,7 +148,7 @@ fn split_key_path(key: &str) -> KeyPath<'_> {
     for (idx, &byte) in bytes.iter().enumerate() {
         if byte == b':' {
             if seg_has_non_colon && idx < last_non_colon {
-                folders.push(&key[start..idx]);
+                folders.push(&bytes[start..idx]);
                 start = idx + 1;
                 seg_has_non_colon = false;
             }
@@ -157,7 +159,7 @@ fn split_key_path(key: &str) -> KeyPath<'_> {
 
     KeyPath {
         folders,
-        leaf: &key[start..],
+        leaf: &bytes[start..],
     }
 }
 
@@ -165,8 +167,8 @@ fn split_key_path(key: &str) -> KeyPath<'_> {
 mod tests {
     use super::*;
 
-    fn keys(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| (*s).to_owned()).collect()
+    fn keys(list: &[&str]) -> Vec<RedisKey> {
+        list.iter().map(|s| RedisKey::from(*s)).collect()
     }
 
     fn expanded(list: &[&str]) -> HashSet<String> {
@@ -330,10 +332,10 @@ mod tests {
         assert_eq!(tree.len(), input.len());
 
         let rows = tree.flatten(&expanded(&[":lead", "a", "a::b", "a:b"]));
-        let leaf_keys: HashSet<&str> = rows
+        let leaf_keys: HashSet<&RedisKey> = rows
             .iter()
             .filter_map(|row| match row {
-                KeyTreeRow::Key { full_key, .. } => Some(full_key.as_str()),
+                KeyTreeRow::Key { full_key, .. } => Some(full_key),
                 KeyTreeRow::Folder { name, .. } => {
                     assert!(!name.is_empty(), "folders should never have empty names");
                     None
@@ -342,10 +344,74 @@ mod tests {
             .collect();
         for expected_key in &input {
             assert!(
-                leaf_keys.contains(expected_key.as_str()),
+                leaf_keys.contains(expected_key),
                 "missing {expected_key:?} in {rows:?}"
             );
         }
+    }
+
+    #[test]
+    fn splits_non_utf8_keys_on_colon_byte_and_keeps_backslash_keys_distinct() {
+        let binary_key = RedisKey::new(vec![0xff, 0xfe, b':', b'b', b'l', b'o', b'b']);
+        let literal_key = RedisKey::from(r"\xff\xfe:blob");
+        let binary_leaf = RedisKey::new(vec![b'g', b':', 0xff]);
+        let literal_leaf = RedisKey::from(r"g:\xff");
+
+        let tree = KeyTree::build(&[
+            binary_key.clone(),
+            literal_key.clone(),
+            binary_leaf.clone(),
+            literal_leaf.clone(),
+        ]);
+        assert_eq!(tree.len(), 4);
+
+        let rows = tree.flatten(&expanded(&[r"\xff\xfe", r"\\xff\\xfe", "g"]));
+        assert_eq!(
+            rows,
+            vec![
+                KeyTreeRow::Folder {
+                    prefix: r"\\xff\\xfe".into(),
+                    name: r"\\xff\\xfe".into(),
+                    depth: 0,
+                    open: true,
+                    count: 1,
+                },
+                KeyTreeRow::Key {
+                    full_key: literal_key,
+                    name: "blob".into(),
+                    depth: 1,
+                },
+                KeyTreeRow::Folder {
+                    prefix: "g".into(),
+                    name: "g".into(),
+                    depth: 0,
+                    open: true,
+                    count: 2,
+                },
+                KeyTreeRow::Key {
+                    full_key: literal_leaf,
+                    name: r"\\xff".into(),
+                    depth: 1,
+                },
+                KeyTreeRow::Key {
+                    full_key: binary_leaf,
+                    name: r"\xff".into(),
+                    depth: 1,
+                },
+                KeyTreeRow::Folder {
+                    prefix: r"\xff\xfe".into(),
+                    name: r"\xff\xfe".into(),
+                    depth: 0,
+                    open: true,
+                    count: 1,
+                },
+                KeyTreeRow::Key {
+                    full_key: binary_key,
+                    name: "blob".into(),
+                    depth: 1,
+                },
+            ]
+        );
     }
 
     #[test]
