@@ -12,6 +12,7 @@ use gpui_kit::*;
 use krust_core::model::{SshAuth, SshTunnel};
 
 use super::dialog::{field_block, segmented};
+use super::form::{Invalid, Slot};
 use crate::theme::Palette;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -149,17 +150,21 @@ impl SshDraft {
         }
     }
 
-    pub fn tunnel(&self) -> Result<Option<SshTunnel>, String> {
+    pub fn tunnel(&self) -> Result<Option<SshTunnel>, Invalid> {
         if !self.enabled {
             return Ok(None);
         }
-        let host = required(&self.host, "SSH host")?;
+        let host = required(&self.host, SshField::Host, "SSH host")?;
         let port = ssh_port(&self.port)?;
-        let user = required(&self.user, "SSH user")?;
+        let user = required(&self.user, SshField::User, "SSH user")?;
         let auth = match self.auth {
             SshAuthKind::Password => SshAuth::Password,
             SshAuthKind::KeyFile => SshAuth::KeyFile {
-                path: PathBuf::from(required(&self.key_path, "Private key file")?),
+                path: PathBuf::from(required(
+                    &self.key_path,
+                    SshField::KeyPath,
+                    "Private key file",
+                )?),
             },
             SshAuthKind::Agent => SshAuth::Agent,
         };
@@ -172,27 +177,37 @@ impl SshDraft {
     }
 }
 
-fn required(text: &str, label: &str) -> Result<String, String> {
+fn required(text: &str, field: SshField, label: &str) -> Result<String, Invalid> {
     match text.trim() {
-        "" => Err(format!("{label} is required")),
+        "" => Err(Invalid::new(
+            Slot::Ssh(field),
+            format!("{label} is required"),
+        )),
         text => Ok(text.to_owned()),
     }
 }
 
-fn ssh_port(text: &str) -> Result<u16, String> {
+fn ssh_port(text: &str) -> Result<u16, Invalid> {
     text.trim()
         .parse()
         .ok()
         .filter(|port| *port > 0)
-        .ok_or_else(|| "SSH port must be a whole number from 1 to 65535".to_owned())
+        .ok_or_else(|| {
+            Invalid::new(
+                Slot::Ssh(SshField::Port),
+                "SSH port must be a whole number from 1 to 65535",
+            )
+        })
 }
 
 pub(super) fn render_fields(
     auth: SshAuthKind,
     fields: &HashMap<SshField, Entity<InputState>>,
+    invalid: Option<&Invalid>,
     palette: &Palette,
     on_auth: impl Fn(SshAuthKind, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let field = |field| ssh_row_field(field, fields, invalid, palette);
     let on_auth = Rc::new(on_auth);
     let auth_control = segmented(
         SshAuthKind::ALL.into_iter().map(|kind| {
@@ -216,15 +231,10 @@ pub(super) fn render_fields(
             h_flex()
                 .gap_3()
                 .items_start()
-                .child(ssh_row_field(SshField::Host, fields, palette))
-                .child(ssh_row_field(SshField::Port, fields, palette)),
+                .child(field(SshField::Host))
+                .child(field(SshField::Port)),
         )
-        .child(
-            h_flex()
-                .gap_3()
-                .items_start()
-                .child(ssh_row_field(SshField::User, fields, palette)),
-        )
+        .child(h_flex().gap_3().items_start().child(field(SshField::User)))
         .child(
             h_flex()
                 .gap_3()
@@ -241,22 +251,26 @@ pub(super) fn render_fields(
 
     match auth {
         SshAuthKind::Password => {
-            body = body.child(h_flex().gap_3().items_start().child(
-                ssh_row_field(SshField::Password, fields, palette).child(keychain_note(palette)),
-            ));
+            body = body.child(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .child(field(SshField::Password).child(keychain_note(palette))),
+            );
         }
         SshAuthKind::KeyFile => {
             body = body
-                .child(h_flex().gap_3().items_start().child(ssh_row_field(
-                    SshField::KeyPath,
-                    fields,
-                    palette,
-                )))
                 .child(
-                    h_flex().gap_3().items_start().child(
-                        ssh_row_field(SshField::Passphrase, fields, palette)
-                            .child(keychain_note(palette)),
-                    ),
+                    h_flex()
+                        .gap_3()
+                        .items_start()
+                        .child(field(SshField::KeyPath)),
+                )
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_start()
+                        .child(field(SshField::Passphrase).child(keychain_note(palette))),
                 );
         }
         SshAuthKind::Agent => {
@@ -273,15 +287,19 @@ pub(super) fn render_fields(
 fn ssh_row_field(
     field: SshField,
     fields: &HashMap<SshField, Entity<InputState>>,
+    invalid: Option<&Invalid>,
     palette: &Palette,
 ) -> Div {
+    let error = invalid
+        .filter(|invalid| invalid.slot == Slot::Ssh(field))
+        .map(|invalid| invalid.message.as_str());
     let mut input = Input::new(&fields[&field])
         .id(field.id())
         .aria_label(field.label());
     if field.is_secret() {
         input = input.mask_toggle();
     }
-    let block = field_block(field.label(), input, palette);
+    let block = field_block(field.label(), input, error, palette);
     if field.is_narrow() {
         div().w(px(120.)).child(block)
     } else {
@@ -410,7 +428,10 @@ mod tests {
         for (edit, message) in cases {
             let mut draft = enabled_draft();
             edit(&mut draft);
-            assert_eq!(draft.tunnel(), Err(message.into()));
+            assert_eq!(
+                draft.tunnel().map_err(|invalid| invalid.message),
+                Err(message.into())
+            );
         }
     }
 }

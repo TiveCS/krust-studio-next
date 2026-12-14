@@ -6,7 +6,32 @@ use std::path::PathBuf;
 
 use krust_core::model::{ConnectionConfig, RedisConfig, S3Config, SqlConfig, StoreKind, TlsMode};
 
-use super::ssh_form::SshDraft;
+use super::ssh_form::{SshDraft, SshField};
+
+/// The input a problem belongs to, so the dialog can show the message under
+/// it and move the focus there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Name,
+    Field(Field),
+    Ssh(SshField),
+}
+
+/// What the user typed that can't be saved, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invalid {
+    pub slot: Slot,
+    pub message: String,
+}
+
+impl Invalid {
+    pub fn new(slot: Slot, message: impl Into<String>) -> Self {
+        Self {
+            slot,
+            message: message.into(),
+        }
+    }
+}
 
 /// One text field of the dialog. Which fields show, and in which rows,
 /// depends on the store kind ([`rows`]). The CA file shows in the TLS card
@@ -152,16 +177,15 @@ impl Draft {
         *slot = value;
     }
 
-    /// The config for `kind`, or the first problem, written for the dialog
-    /// footer.
-    pub fn config(&self, kind: StoreKind) -> Result<ConnectionConfig, String> {
+    /// The config for `kind`, or the first problem and the field it is in.
+    pub fn config(&self, kind: StoreKind) -> Result<ConnectionConfig, Invalid> {
         let ssh = self.ssh.tunnel()?;
         Ok(match kind {
             StoreKind::Postgres | StoreKind::MariaDb => {
                 let sql = SqlConfig {
-                    host: required(&self.host, "Host")?,
+                    host: required(&self.host, Field::Host, "Host")?,
                     port: port(&self.port)?,
-                    user: required(&self.user, "User")?,
+                    user: required(&self.user, Field::User, "User")?,
                     database: optional(&self.database),
                     tls: self.tls,
                     ca_file: match self.tls {
@@ -177,27 +201,33 @@ impl Draft {
                 }
             }
             StoreKind::Redis => ConnectionConfig::Redis(RedisConfig {
-                host: required(&self.host, "Host")?,
+                host: required(&self.host, Field::Host, "Host")?,
                 port: port(&self.port)?,
                 username: optional(&self.user),
                 database: match self.redis_database.trim() {
                     "" => 0,
-                    text => text
-                        .parse()
-                        .map_err(|_| "Database number must be a whole number".to_owned())?,
+                    text => text.parse().map_err(|_| {
+                        Invalid::new(
+                            Slot::Field(Field::RedisDatabase),
+                            "Database number must be a whole number",
+                        )
+                    })?,
                 },
                 tls: self.redis_tls,
                 ssh,
             }),
             StoreKind::S3 => {
-                let endpoint = required(&self.endpoint, "Endpoint")?;
+                let endpoint = required(&self.endpoint, Field::Endpoint, "Endpoint")?;
                 if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
-                    return Err("Endpoint must start with http:// or https://".into());
+                    return Err(Invalid::new(
+                        Slot::Field(Field::Endpoint),
+                        "Endpoint must start with http:// or https://",
+                    ));
                 }
                 ConnectionConfig::S3(S3Config {
                     endpoint,
                     region: optional(&self.region).unwrap_or_else(|| "us-east-1".into()),
-                    access_key_id: required(&self.access_key, "Access key ID")?,
+                    access_key_id: required(&self.access_key, Field::AccessKey, "Access key ID")?,
                     bucket: optional(&self.bucket),
                     path_style: self.path_style,
                     ssh,
@@ -258,14 +288,20 @@ impl Draft {
     }
 }
 
-/// The connection name, or the footer message when it is empty.
-pub fn name(text: &str) -> Result<String, String> {
-    required(text, "Name")
+/// The connection name, or why it can't be saved.
+pub fn name(text: &str) -> Result<String, Invalid> {
+    match text.trim() {
+        "" => Err(Invalid::new(Slot::Name, "Connection name is required")),
+        text => Ok(text.to_owned()),
+    }
 }
 
-fn required(text: &str, label: &str) -> Result<String, String> {
+fn required(text: &str, field: Field, label: &str) -> Result<String, Invalid> {
     match text.trim() {
-        "" => Err(format!("{label} is required")),
+        "" => Err(Invalid::new(
+            Slot::Field(field),
+            format!("{label} is required"),
+        )),
         text => Ok(text.to_owned()),
     }
 }
@@ -276,12 +312,17 @@ fn optional(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn port(text: &str) -> Result<u16, String> {
+fn port(text: &str) -> Result<u16, Invalid> {
     text.trim()
         .parse()
         .ok()
         .filter(|port| *port > 0)
-        .ok_or_else(|| "Port must be a whole number from 1 to 65535".to_owned())
+        .ok_or_else(|| {
+            Invalid::new(
+                Slot::Field(Field::Port),
+                "Port must be a whole number from 1 to 65535",
+            )
+        })
 }
 
 #[cfg(test)]
@@ -355,28 +396,26 @@ mod tests {
     #[test]
     fn bad_input_names_the_field() {
         type Edit = fn(&mut Draft);
-        let cases: [(Edit, &str); 5] = [
-            (|d| d.host = "  ".into(), "Host is required"),
-            (|d| d.user = String::new(), "User is required"),
-            (
-                |d| d.port = "abc".into(),
-                "Port must be a whole number from 1 to 65535",
-            ),
-            (
-                |d| d.port = "0".into(),
-                "Port must be a whole number from 1 to 65535",
-            ),
-            (
-                |d| d.port = "70000".into(),
-                "Port must be a whole number from 1 to 65535",
-            ),
+        const PORT: &str = "Port must be a whole number from 1 to 65535";
+        let cases: [(Edit, Field, &str); 5] = [
+            (|d| d.host = "  ".into(), Field::Host, "Host is required"),
+            (|d| d.user = String::new(), Field::User, "User is required"),
+            (|d| d.port = "abc".into(), Field::Port, PORT),
+            (|d| d.port = "0".into(), Field::Port, PORT),
+            (|d| d.port = "70000".into(), Field::Port, PORT),
         ];
-        for (edit, message) in cases {
+        for (edit, field, message) in cases {
             let mut draft = postgres_draft();
             edit(&mut draft);
-            assert_eq!(draft.config(StoreKind::Postgres), Err(message.into()));
+            assert_eq!(
+                draft.config(StoreKind::Postgres),
+                Err(Invalid::new(Slot::Field(field), message))
+            );
         }
-        assert_eq!(name(" "), Err("Name is required".into()));
+        assert_eq!(
+            name(" "),
+            Err(Invalid::new(Slot::Name, "Connection name is required"))
+        );
     }
 
     #[test]
@@ -389,7 +428,10 @@ mod tests {
         };
         assert_eq!(
             draft.config(StoreKind::S3),
-            Err("Endpoint must start with http:// or https://".into())
+            Err(Invalid::new(
+                Slot::Field(Field::Endpoint),
+                "Endpoint must start with http:// or https://"
+            ))
         );
         draft.endpoint = "http://127.0.0.1:19000".into();
         let ConnectionConfig::S3(s3) = draft.config(StoreKind::S3).unwrap() else {
