@@ -81,6 +81,8 @@ pub struct Shell {
     trees: HashMap<ConnectionId, SidebarTree>,
     tabs: Vec<Tab>,
     active_tab: Option<usize>,
+    /// Scrolls the tab strip so the active tab is in view.
+    tab_scroll: ScrollHandle,
     last_query_number: HashMap<ConnectionId, u32>,
     /// The last connection dialog opened. Holding it keeps the view alive
     /// after it closes, so its Saved or Deleted event still arrives.
@@ -152,6 +154,7 @@ impl Shell {
             trees: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
+            tab_scroll: ScrollHandle::new(),
             last_query_number: HashMap::new(),
             dialog: None,
             new_key_dialog: None,
@@ -529,6 +532,7 @@ impl Shell {
     /// sidebar, breadcrumb and status bar follow the tab (UI spec, "Shell").
     fn focus_tab(&mut self, index: usize) {
         self.active_tab = Some(index);
+        self.tab_scroll.scroll_to_item(index);
         if let Some(tab) = self.tabs.get(index) {
             self.active = Some(tab.target.connection().clone());
         }
@@ -1253,9 +1257,11 @@ impl Shell {
                     .child(
                         h_flex()
                             .id("tab-strip")
+                            .test_support()
                             .absolute()
                             .inset_0()
                             .overflow_x_scroll()
+                            .track_scroll(&self.tab_scroll)
                             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                                 let selected = index == active;
                                 let color = connections
