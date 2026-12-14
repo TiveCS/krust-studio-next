@@ -958,3 +958,255 @@ fn binary_values_show_read_only_and_keep_their_bytes(cx: &mut TestAppContext) {
         "the hash value's bytes are unchanged"
     );
 }
+
+const BINARY_KEY_SUFFIX_LUA: &str = "string.char(255, 254) .. ':blob'";
+
+#[gpui_kit::test]
+fn non_utf8_key_names_open_and_delete_by_raw_bytes(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+
+    let prefix = unique_prefix("f1b");
+    let folder = prefix.trim_end_matches(':').to_owned();
+    let mut guard = RedisKeyGuard::new();
+
+    let mut binary_bytes = prefix.as_bytes().to_vec();
+    binary_bytes.extend_from_slice(&[0xff, 0xfe, b':', b'b', b'l', b'o', b'b']);
+    let binary_key = guard.track(0, binary_bytes);
+    let literal_key = guard.track(0, format!(r"{prefix}\xff\xfe:blob"));
+
+    let seeded = redis_cli(&[
+        "EVAL",
+        &format!(
+            "redis.call('SET', KEYS[1] .. {BINARY_KEY_SUFFIX_LUA}, 'binary key value'); return redis.call('SET', KEYS[2], 'literal backslash value')"
+        ),
+        "2",
+        &prefix,
+        literal_key.as_text().unwrap(),
+    ]);
+    if seeded.is_none() {
+        eprintln!("skipped: needs redis-cli in the dev Redis container");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_fixture, window) = open_redis_connection(cx, dir.path(), false);
+
+    let pattern = format!("{prefix}*");
+    step(cx, window, |window, cx| {
+        window.click("redis-pattern", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input(&pattern, cx);
+        window.press("enter", cx);
+    });
+
+    let root_folder_id = ElementId::from(SharedString::from(format!("redis-folder:{folder}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(root_folder_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click(root_folder_id.clone(), cx)
+    });
+
+    let binary_folder_id = ElementId::from(SharedString::from(format!(
+        r"redis-folder:{folder}:\xff\xfe"
+    )));
+    let literal_folder_id = ElementId::from(SharedString::from(format!(
+        r"redis-folder:{folder}:\\xff\\xfe"
+    )));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(binary_folder_id.clone()).is_some()
+            && window.try_find(literal_folder_id.clone()).is_some()
+    });
+
+    step(cx, window, |window, cx| {
+        window.click(binary_folder_id.clone(), cx)
+    });
+    let binary_key_id = ElementId::from(SharedString::from(format!("redis-key:{binary_key}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(binary_key_id.clone()).is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, binary_key_id.clone()), binary_key.to_string());
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click(binary_key_id.clone(), cx)
+    });
+    let binary_tab_id = ElementId::from(SharedString::from(format!("tab:db0:{binary_key}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(binary_tab_id.clone()).is_some()
+            && label(window, "redis-key-type") == "String"
+            && label(window, "redis-string-value") == "binary key value"
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "redis-key-name"), binary_key.to_string());
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click(literal_folder_id.clone(), cx)
+    });
+    let literal_key_id = ElementId::from(SharedString::from(format!("redis-key:{literal_key}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(literal_key_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click(literal_key_id.clone(), cx)
+    });
+    let literal_tab_id = ElementId::from(SharedString::from(format!("tab:db0:{literal_key}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(literal_tab_id.clone()).is_some()
+            && label(window, "redis-string-value") == "literal backslash value"
+    });
+
+    step(cx, window, |window, cx| {
+        let start = ScrollDelta::Pixels(point(px(4000.), px(0.)));
+        window.scroll("tab-strip", start, cx);
+    });
+    step(cx, window, |window, cx| {
+        window.click(binary_tab_id.clone(), cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-name") == binary_key.to_string()
+    });
+
+    step(cx, window, |window, cx| {
+        window.click("redis-delete-key", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("redis-delete-confirm-bar").is_some());
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("redis-delete-confirm", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(binary_tab_id.clone()).is_none()
+            && window.try_find(binary_key_id.clone()).is_none()
+    });
+
+    assert_eq!(
+        redis_cli(&[
+            "EVAL",
+            &format!("return redis.call('EXISTS', KEYS[1] .. {BINARY_KEY_SUFFIX_LUA})"),
+            "1",
+            &prefix,
+        ])
+        .as_deref(),
+        Some("0"),
+        "non-UTF-8 key must be deleted from Redis"
+    );
+    assert_eq!(
+        redis_cli(&["EXISTS", literal_key.as_text().unwrap()]).as_deref(),
+        Some("1"),
+        "literal backslash sibling key must stay intact"
+    );
+}
+
+#[gpui_kit::test]
+fn non_utf8_key_deletes_through_production_guard(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+
+    let prefix = unique_prefix("f1b_prod");
+    let folder = prefix.trim_end_matches(':').to_owned();
+    let mut guard = RedisKeyGuard::new();
+
+    let mut binary_bytes = prefix.as_bytes().to_vec();
+    binary_bytes.extend_from_slice(&[0xff, 0xfe, b':', b'b', b'l', b'o', b'b']);
+    let binary_key = guard.track(0, binary_bytes);
+
+    let seeded = redis_cli(&[
+        "EVAL",
+        &format!("return redis.call('SET', KEYS[1] .. {BINARY_KEY_SUFFIX_LUA}, 'prod secret')"),
+        "1",
+        &prefix,
+    ]);
+    if seeded.is_none() {
+        eprintln!("skipped: needs redis-cli in the dev Redis container");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_fixture, window) = open_redis_connection(cx, dir.path(), true);
+
+    let pattern = format!("{prefix}*");
+    step(cx, window, |window, cx| {
+        window.click("redis-pattern", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input(&pattern, cx);
+        window.press("enter", cx);
+    });
+
+    let root_folder_id = ElementId::from(SharedString::from(format!("redis-folder:{folder}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(root_folder_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click(root_folder_id.clone(), cx)
+    });
+
+    let binary_folder_id = ElementId::from(SharedString::from(format!(
+        r"redis-folder:{folder}:\xff\xfe"
+    )));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(binary_folder_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click(binary_folder_id.clone(), cx)
+    });
+
+    let binary_key_id = ElementId::from(SharedString::from(format!("redis-key:{binary_key}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(binary_key_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click(binary_key_id.clone(), cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-type") == "String"
+            && label(window, "redis-string-value") == "prod secret"
+    });
+
+    step(cx, window, |window, cx| {
+        window.click("redis-delete-key", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("redis-prod-delete-dialog").is_some());
+        assert_eq!(
+            window.find("redis-prod-delete-apply").disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click("redis-prod-delete-check", cx)
+    });
+    let binary_tab_id = ElementId::from(SharedString::from(format!("tab:db0:{binary_key}")));
+    step(cx, window, |window, cx| {
+        window.click("redis-prod-delete-apply", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-prod-delete-dialog").is_none()
+            && window.try_find(binary_tab_id.clone()).is_none()
+    });
+
+    assert_eq!(
+        redis_cli(&[
+            "EVAL",
+            &format!("return redis.call('EXISTS', KEYS[1] .. {BINARY_KEY_SUFFIX_LUA})"),
+            "1",
+            &prefix,
+        ])
+        .as_deref(),
+        Some("0"),
+        "Production delete must remove the non-UTF-8 key by raw bytes"
+    );
+}

@@ -771,3 +771,231 @@ async fn binary_values_come_back_byte_for_byte() {
         .unwrap();
     assert_eq!(stored, blob, "reading never changed the stored bytes");
 }
+
+#[tokio::test]
+async fn non_utf8_key_names_round_trip_through_scan_read_rename_and_delete() {
+    if !live() {
+        return;
+    }
+
+    let password = dev_password();
+    let driver = RedisDriver::connect(&dev_redis(0), Some(&password))
+        .await
+        .expect("connect to dev Redis");
+    let mut raw = raw_connection().await;
+    let prefix = unique_prefix("f1b");
+    let folder = prefix.trim_end_matches(':').to_owned();
+    let mut guard = KeyGuard::new();
+
+    let mut binary_str_bytes = prefix.as_bytes().to_vec();
+    binary_str_bytes.extend_from_slice(&[0xff, 0xfe, b':', b'b', b'l', b'o', b'b']);
+    let binary_str_key = guard.track(0, binary_str_bytes);
+
+    let mut binary_hash_bytes = prefix.as_bytes().to_vec();
+    binary_hash_bytes.extend_from_slice(&[0xff, 0xfe, b':', b'h', b'a', b's', b'h']);
+    let binary_hash_key = guard.track(0, binary_hash_bytes);
+
+    let backslash_key = guard.track(0, format!(r"{prefix}\xff\xfe:blob"));
+    let renamed_key = guard.track(0, format!("{prefix}renamed:from_binary"));
+
+    let _: () = redis::cmd("SET")
+        .arg(binary_str_key.as_bytes())
+        .arg("binary key string")
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("HSET")
+        .arg(binary_hash_key.as_bytes())
+        .arg("role")
+        .arg("binary-hash-owner")
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("SET")
+        .arg(backslash_key.as_bytes())
+        .arg("literal backslash")
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+
+    let mut scanned = Vec::new();
+    let mut cursor = 0u64;
+    let pattern = format!("{prefix}*");
+    loop {
+        let page = driver.scan_page(&pattern, cursor, 100).await.unwrap();
+        scanned.extend(page.keys);
+        cursor = page.next_cursor;
+        if cursor == 0 {
+            break;
+        }
+    }
+
+    let scanned_set: HashSet<&RedisKey> = scanned.iter().collect();
+    assert!(
+        scanned_set.contains(&binary_str_key),
+        "SCAN missed exact binary string key in {scanned:?}"
+    );
+    assert!(
+        scanned_set.contains(&binary_hash_key),
+        "SCAN missed exact binary hash key in {scanned:?}"
+    );
+    assert!(
+        scanned_set.contains(&backslash_key),
+        "SCAN missed literal backslash key in {scanned:?}"
+    );
+    assert_ne!(
+        binary_str_key.display(),
+        backslash_key.display(),
+        "binary key and literal backslash key must display differently"
+    );
+
+    let tree = KeyTree::build(&scanned);
+    let expanded: HashSet<String> = [
+        folder.clone(),
+        format!(r"{folder}:\xff\xfe"),
+        format!(r"{folder}:\\xff\\xfe"),
+    ]
+    .into_iter()
+    .collect();
+    let rows = tree.flatten(&expanded);
+    assert!(rows.contains(&KeyTreeRow::Folder {
+        prefix: format!(r"{folder}:\xff\xfe"),
+        name: r"\xff\xfe".into(),
+        depth: 1,
+        open: true,
+        count: 2,
+    }));
+    assert!(rows.contains(&KeyTreeRow::Folder {
+        prefix: format!(r"{folder}:\\xff\\xfe"),
+        name: r"\\xff\\xfe".into(),
+        depth: 1,
+        open: true,
+        count: 1,
+    }));
+    assert!(rows.contains(&KeyTreeRow::Key {
+        full_key: binary_str_key.clone(),
+        name: "blob".into(),
+        depth: 2,
+    }));
+    assert!(rows.contains(&KeyTreeRow::Key {
+        full_key: backslash_key.clone(),
+        name: "blob".into(),
+        depth: 2,
+    }));
+
+    let str_details = driver
+        .inspect(&binary_str_key)
+        .await
+        .unwrap()
+        .expect("binary string key must open");
+    assert_eq!(str_details.key, binary_str_key);
+    assert_eq!(str_details.kind, KeyType::String);
+    assert_eq!(str_details.ttl, Ttl::NoExpiry);
+    assert_eq!(
+        str_details.value,
+        RedisValue::String("binary key string".into())
+    );
+
+    driver.set_ttl(&binary_str_key, Some(300)).await.unwrap();
+    let with_ttl = driver.inspect(&binary_str_key).await.unwrap().unwrap();
+    assert!(
+        matches!(with_ttl.ttl, Ttl::Seconds(secs) if secs > 0 && secs <= 300),
+        "expected positive TTL, got {:?}",
+        with_ttl.ttl
+    );
+    let backslash_ttl: i64 = redis::cmd("TTL")
+        .arg(backslash_key.as_bytes())
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(backslash_ttl, -1, "backslash key TTL must stay untouched");
+
+    driver.set_ttl(&binary_str_key, None).await.unwrap();
+    let persisted = driver.inspect(&binary_str_key).await.unwrap().unwrap();
+    assert_eq!(persisted.ttl, Ttl::NoExpiry);
+
+    driver
+        .set_string(&binary_str_key, "updated binary key", false)
+        .await
+        .unwrap();
+    let raw_updated: Vec<u8> = redis::cmd("GET")
+        .arg(binary_str_key.as_bytes())
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(raw_updated, b"updated binary key");
+
+    let hash_details = driver
+        .inspect(&binary_hash_key)
+        .await
+        .unwrap()
+        .expect("binary hash key must open");
+    assert_eq!(hash_details.key, binary_hash_key);
+    assert_eq!(hash_details.kind, KeyType::Hash);
+    assert_eq!(
+        hash_details.value,
+        RedisValue::Hash(vec![("role".into(), "binary-hash-owner".into())])
+    );
+    driver
+        .hash_set(&binary_hash_key, "extra", "yes")
+        .await
+        .unwrap();
+    let updated_hash = driver.inspect(&binary_hash_key).await.unwrap().unwrap();
+    assert_eq!(updated_hash.total_len, 2);
+
+    let backslash_details = driver
+        .inspect(&backslash_key)
+        .await
+        .unwrap()
+        .expect("backslash key must stay readable");
+    assert_eq!(
+        backslash_details.value,
+        RedisValue::String("literal backslash".into())
+    );
+
+    driver
+        .rename_key(&binary_str_key, &renamed_key)
+        .await
+        .unwrap();
+    let old_exists: u64 = redis::cmd("EXISTS")
+        .arg(binary_str_key.as_bytes())
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(
+        old_exists, 0,
+        "original binary key should be gone after RENAME"
+    );
+    let renamed_details = driver
+        .inspect(&renamed_key)
+        .await
+        .unwrap()
+        .expect("renamed key must exist");
+    assert_eq!(
+        renamed_details.value,
+        RedisValue::String("updated binary key".into())
+    );
+    let backslash_after_rename: Vec<u8> = redis::cmd("GET")
+        .arg(backslash_key.as_bytes())
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(backslash_after_rename, b"literal backslash");
+
+    assert_eq!(driver.delete_key(&binary_hash_key).await.unwrap(), 1);
+    let hash_exists: u64 = redis::cmd("EXISTS")
+        .arg(binary_hash_key.as_bytes())
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(hash_exists, 0);
+
+    assert_eq!(driver.delete_key(&renamed_key).await.unwrap(), 1);
+    assert_eq!(driver.delete_key(&backslash_key).await.unwrap(), 1);
+    let backslash_exists: u64 = redis::cmd("EXISTS")
+        .arg(backslash_key.as_bytes())
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(backslash_exists, 0);
+}
