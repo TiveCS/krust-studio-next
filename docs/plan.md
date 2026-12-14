@@ -755,9 +755,20 @@ The operator's MariaDB has dozens of databases, and the tree shows all of them. 
 
 ### F4d: settings dialog
 
-- [ ] Depends on: nothing.
-- [ ] Change: a Settings dialog shell per the UI spec ("Settings"), with General and About, and Keyboard listing the shortcuts. Tools waits for `P7`.
-- [ ] Live: a window test opens Settings and checks Keyboard lists `Ctrl P`.
+- [x] Depends on: nothing.
+- [x] Change: a Settings dialog shell per the UI spec ("Settings"), with General and About, and Keyboard listing the shortcuts. Tools waits for `P7`.
+- [x] Live: a window test opens Settings and checks Keyboard lists today's shortcuts (`Ctrl P` lands later in `F4c`, see findings).
+
+F4d findings, 2026-12-14 (`f4d-settings` branch, Windows 11, Postgres 17.12, MariaDB 11.8.10 and Redis 7.4.9 in Podman):
+
+- Dialog and entry points: `app/src/settings/mod.rs` opens a 680 px modal Settings dialog with a left menu holding General, Keyboard and About only (Appearance, Connections, Tools and Activity stay out until their features land). `app/src/shell/mod.rs` adds the gear button ("Settings") at the bottom of the left rail and binds `OpenSettings` to `ctrl-,` on Windows and Linux and `cmd-,` on macOS. `Shell` now tracks and takes initial focus so `ctrl-,` works right after window open and after closing a dialog, and `open_settings` returns early if a dialog is already active. Escape and the header Close button close the dialog, while `on_ok` returns `false` so pressing Enter inside Settings does not dismiss it.
+- General: `settings::config_folder` resolves the folder where `connections.json` lives from the active store path (or `StoreError::Load`/`Save` parent) and falls back to `krust_core::connections::config_dir`, honoring `KRUST_CONFIG_DIR`. It renders inside a read-only selectable `Input` in JetBrains Mono.
+- Keyboard: `app/src/settings/shortcuts.rs` keeps all 12 current shortcuts from `shell`, `sql_editor`, `table_browser`, `table_browser::edit` and `Dialog` in one static `SHORTCUTS` table grouped under General, SQL editor and Table browser, so `F4c` adds `Ctrl P` with one entry. Typed `Key` and `Platform` values format `Primary` as `Ctrl` on Windows and Linux and `Cmd` on macOS, while `Ctrl Space` stays `Ctrl Space` on all platforms. The initial 440 px body height clipped the last three Table browser rows in the first release screenshot; raising the body to 520 px with 28 px rows fits all three groups cleanly while keeping `overflow_y_scroll`.
+- About: shows `krust`, `krust_core::VERSION` (the same constant the status bar paints), a clickable `https://github.com/TiveCS/krust-studio-next` link, and the workspace license from `Cargo.toml` (`MIT` via `option_env!("CARGO_PKG_LICENSE")`).
+- Tests: 7 unit tests in `app/src/settings/` (platform formatting for `MacOs` and `Other`, unique ids and group coverage, bundled icons, section list, config folder resolution, workspace license) and 2 window tests in `app/tests/window/settings.rs` (`gear_button_and_shortcut_open_settings_and_escape_or_close_closes_it` and `settings_shows_general_keyboard_and_about_only`). Because `F4c` has not landed yet, the Keyboard window test checks today's shortcuts (`New query` with `Ctrl N`, `Run query` with `Ctrl Enter`, `Run script` with `Ctrl Shift Enter`, `Open settings` with `Ctrl ,`, `Show completions` with `Ctrl Space`) rather than `Ctrl P`. Negative check: removing the `ctrl-,` binding caused the shortcut test to time out waiting for `settings-dialog`, and setting `readonly(false)` caused the General test to fail when typed text mutated the path.
+- Checks: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `KRUST_LIVE=1 cargo test --workspace -j 2`: 263 passed, 0 failed.
+- Real app: release build `target/release/krust.exe` launched against a temporary `KRUST_CONFIG_DIR` and driven via `ui.ps1`. Clicking the rail gear button opened General showing the temp folder path; typing into the Config folder field left the path unchanged; Keyboard listed all 12 shortcuts across the three groups (`docs/screens/f4d-settings-keyboard.png`); About showed `krust v0.1.0`, the repository link and `MIT` (`docs/screens/f4d-settings-about.png`); Escape closed the dialog. The process was stopped and the temp folder deleted afterward.
+- Still open: `Ctrl P` and `Ctrl K` will be added to `SHORTCUTS` when `F4c` lands; macOS `Cmd` key rendering and `cmd-,` dispatch are verified by unit tests on Windows and have not run on macOS.
 
 ### F5: key column colors and foreign keys
 

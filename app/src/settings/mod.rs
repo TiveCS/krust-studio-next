@@ -148,7 +148,7 @@ impl Render for SettingsDialog {
             .child(self.render_header(&palette))
             .child(
                 h_flex()
-                    .h(px(440.))
+                    .h(px(520.))
                     .items_start()
                     .child(self.render_menu(&palette, cx))
                     .child(self.render_content(&palette, mono)),
@@ -474,7 +474,7 @@ fn render_shortcut_row(
         .id(shortcut.id)
         .test_support()
         .aria_label(summary)
-        .min_h(px(32.))
+        .min_h(px(28.))
         .px_3()
         .py_1()
         .gap_3()
