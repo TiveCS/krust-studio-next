@@ -10,7 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use krust_core::redis::RedisDriver;
+use krust_core::redis::{RedisDriver, RedisKey};
 
 use crate::theme::{Palette, lucide};
 
@@ -75,7 +75,7 @@ impl NewKeyKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NewKeyEvent {
-    Created { database: u16, key: String },
+    Created { database: u16, key: RedisKey },
 }
 
 pub struct NewKeyDialog {
@@ -138,12 +138,13 @@ impl NewKeyDialog {
         if self.saving {
             return;
         }
-        let key = self.key_input.read(cx).value().trim().to_owned();
-        if key.is_empty() {
+        let key_text = self.key_input.read(cx).value().trim().to_owned();
+        if key_text.is_empty() {
             self.error = Some("Key name is required".into());
             cx.notify();
             return;
         }
+        let key = RedisKey::from(key_text);
         let field = self.field_input.read(cx).value().to_string();
         if self.kind.needs_field() && field.trim().is_empty() {
             self.error = Some("Field name is required".into());

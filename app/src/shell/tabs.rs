@@ -8,6 +8,7 @@ use gpui_kit::{AnyView, App, AppContext as _, Entity, SharedString, Subscription
 use krust_core::{
     connections::{Connected, Session},
     model::ConnectionId,
+    redis::RedisKey,
     sql::TableRef,
 };
 
@@ -33,7 +34,7 @@ pub enum TabTarget {
     RedisKey {
         connection: ConnectionId,
         database: u16,
-        key: String,
+        key: RedisKey,
     },
     RedisConsole {
         connection: ConnectionId,
@@ -54,7 +55,7 @@ impl TabTarget {
         match self {
             Self::Table { table, .. } => table.name.clone().into(),
             Self::Query { number, .. } => format!("Query {number}").into(),
-            Self::RedisKey { key, .. } => key.clone().into(),
+            Self::RedisKey { key, .. } => key.to_string().into(),
             Self::RedisConsole { .. } => "Console".into(),
         }
     }

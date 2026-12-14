@@ -13,7 +13,7 @@ use std::{
 use krust_core::{
     connections::{ConnectError, Session, connect},
     model::{ConnectionConfig, RedisConfig, Secret, SshAuth, SshTunnel},
-    redis::{KeyTree, KeyTreeRow, KeyType, RedisDriver, RedisValue, StreamEntry, Ttl},
+    redis::{KeyTree, KeyTreeRow, KeyType, RedisDriver, RedisKey, RedisValue, StreamEntry, Ttl},
     ssh::{KnownHosts, SshError},
 };
 
@@ -58,7 +58,7 @@ fn unique_prefix(label: &str) -> String {
 
 /// Deletes every registered `(db, key)` on drop, even if a test panics.
 struct KeyGuard {
-    entries: Vec<(u16, String)>,
+    entries: Vec<(u16, RedisKey)>,
 }
 
 impl KeyGuard {
@@ -68,7 +68,7 @@ impl KeyGuard {
         }
     }
 
-    fn track(&mut self, db: u16, key: impl Into<String>) -> String {
+    fn track(&mut self, db: u16, key: impl Into<RedisKey>) -> RedisKey {
         let key = key.into();
         self.entries.push((db, key.clone()));
         key
@@ -328,7 +328,7 @@ async fn dod_step_6_redis_round_trip_all_types_ttl_scan_and_console() {
     let pattern = format!("{prefix}*");
     loop {
         let page = driver.scan_page(&pattern, cursor, 100).await.unwrap();
-        let page_unique: HashSet<&str> = page.keys.iter().map(String::as_str).collect();
+        let page_unique: HashSet<&RedisKey> = page.keys.iter().collect();
         assert_eq!(page_unique.len(), page.keys.len(), "page had duplicates");
         scanned.extend(page.keys);
         cursor = page.next_cursor;
@@ -353,7 +353,7 @@ async fn dod_step_6_redis_round_trip_all_types_ttl_scan_and_console() {
         "scan_page should execute SCAN"
     );
 
-    let scanned_set: HashSet<&str> = scanned.iter().map(String::as_str).collect();
+    let scanned_set: HashSet<&RedisKey> = scanned.iter().collect();
     for expected in [
         &str_key,
         &hash_key,
@@ -363,7 +363,7 @@ async fn dod_step_6_redis_round_trip_all_types_ttl_scan_and_console() {
         &stream_key,
     ] {
         assert!(
-            scanned_set.contains(expected.as_str()),
+            scanned_set.contains(expected),
             "pattern scan missed {expected} in {scanned:?}"
         );
     }
@@ -570,7 +570,7 @@ async fn scan_first_1000_of_1_000_000_keys() {
             page.keys.len()
         );
         assert_ne!(page.next_cursor, 0, "expected non-zero next cursor");
-        let unique: HashSet<&str> = page.keys.iter().map(String::as_str).collect();
+        let unique: HashSet<&RedisKey> = page.keys.iter().collect();
         assert_eq!(
             unique.len(),
             page.keys.len(),
@@ -661,7 +661,7 @@ async fn binary_values_come_back_byte_for_byte() {
 
     let string_key = guard.track(0, format!("{prefix}string"));
     let _: () = redis::cmd("SET")
-        .arg(&string_key)
+        .arg(string_key.as_bytes())
         .arg(&blob)
         .query_async(&mut raw)
         .await
@@ -675,7 +675,7 @@ async fn binary_values_come_back_byte_for_byte() {
 
     let hash_key = guard.track(0, format!("{prefix}hash"));
     let _: () = redis::cmd("HSET")
-        .arg(&hash_key)
+        .arg(hash_key.as_bytes())
         .arg(&blob)
         .arg("text field name")
         .arg("binary value")
@@ -701,7 +701,7 @@ async fn binary_values_come_back_byte_for_byte() {
     );
     driver.hash_del(&hash_key, &blob).await.unwrap();
     let left: Vec<Vec<u8>> = redis::cmd("HKEYS")
-        .arg(&hash_key)
+        .arg(hash_key.as_bytes())
         .query_async(&mut raw)
         .await
         .unwrap();
@@ -713,7 +713,7 @@ async fn binary_values_come_back_byte_for_byte() {
 
     let list_key = guard.track(0, format!("{prefix}list"));
     let _: () = redis::cmd("RPUSH")
-        .arg(&list_key)
+        .arg(list_key.as_bytes())
         .arg(&blob)
         .query_async(&mut raw)
         .await
@@ -726,7 +726,7 @@ async fn binary_values_come_back_byte_for_byte() {
 
     let set_key = guard.track(0, format!("{prefix}set"));
     let _: () = redis::cmd("SADD")
-        .arg(&set_key)
+        .arg(set_key.as_bytes())
         .arg(&blob)
         .arg("plain")
         .query_async(&mut raw)
@@ -734,7 +734,7 @@ async fn binary_values_come_back_byte_for_byte() {
         .unwrap();
     driver.set_remove(&set_key, &blob).await.unwrap();
     let members: Vec<Vec<u8>> = redis::cmd("SMEMBERS")
-        .arg(&set_key)
+        .arg(set_key.as_bytes())
         .query_async(&mut raw)
         .await
         .unwrap();
@@ -742,7 +742,7 @@ async fn binary_values_come_back_byte_for_byte() {
 
     let zset_key = guard.track(0, format!("{prefix}zset"));
     let _: () = redis::cmd("ZADD")
-        .arg(&zset_key)
+        .arg(zset_key.as_bytes())
         .arg(1)
         .arg(&blob)
         .query_async(&mut raw)
@@ -750,7 +750,7 @@ async fn binary_values_come_back_byte_for_byte() {
         .unwrap();
     driver.zset_add(&zset_key, &blob, 5.0).await.unwrap();
     let score: f64 = redis::cmd("ZSCORE")
-        .arg(&zset_key)
+        .arg(zset_key.as_bytes())
         .arg(&blob)
         .query_async(&mut raw)
         .await
@@ -758,14 +758,14 @@ async fn binary_values_come_back_byte_for_byte() {
     assert_eq!(score, 5.0, "the score changed on the exact member");
     driver.zset_remove(&zset_key, &blob).await.unwrap();
     let count: u64 = redis::cmd("ZCARD")
-        .arg(&zset_key)
+        .arg(zset_key.as_bytes())
         .query_async(&mut raw)
         .await
         .unwrap();
     assert_eq!(count, 0);
 
     let stored: Vec<u8> = redis::cmd("GET")
-        .arg(&string_key)
+        .arg(string_key.as_bytes())
         .query_async(&mut raw)
         .await
         .unwrap();

@@ -12,7 +12,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::redis::{
-    KeyDetails, KeyType, RedisBytes, RedisDriver, RedisError, RedisValue, StreamEntry, Ttl,
+    KeyDetails, KeyType, RedisBytes, RedisDriver, RedisError, RedisKey, RedisValue, StreamEntry,
+    Ttl,
 };
 
 use super::{key_type_color, quiet_danger_variant};
@@ -24,7 +25,7 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RedisKeyEvent {
-    Deleted { database: u16, key: String },
+    Deleted { database: u16, key: RedisKey },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +36,7 @@ enum ProdDeleteEvent {
 struct ProdDeleteDialog {
     driver: Arc<RedisDriver>,
     database: u16,
-    key: String,
+    key: RedisKey,
     connection: SharedString,
     confirmed: bool,
     applying: bool,
@@ -48,7 +49,7 @@ impl ProdDeleteDialog {
     fn open(
         driver: Arc<RedisDriver>,
         database: u16,
-        key: String,
+        key: RedisKey,
         connection: SharedString,
         window: &mut Window,
         cx: &mut App,
@@ -198,7 +199,7 @@ impl Render for ProdDeleteDialog {
                                     )
                                     .child(
                                         div().flex_1().min_w_0().font_family(mono.clone()).child(
-                                            Label::new(self.key.clone())
+                                            Label::new(self.key.to_string())
                                                 .text_size(px(12.))
                                                 .text_color(palette.text)
                                                 .truncate(),
@@ -311,7 +312,7 @@ pub struct RedisKeyView {
     driver: Arc<RedisDriver>,
     owner: Owner,
     database: u16,
-    key: String,
+    key: RedisKey,
     details: Load<Option<KeyDetails>>,
     busy: bool,
     status: Option<SharedString>,
@@ -341,7 +342,7 @@ impl RedisKeyView {
         driver: Arc<RedisDriver>,
         owner: Owner,
         database: u16,
-        key: String,
+        key: RedisKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -450,7 +451,7 @@ impl RedisKeyView {
     fn run_mutation<Fut>(
         &mut self,
         ok_status: impl Into<SharedString>,
-        op: impl FnOnce(Arc<RedisDriver>, u16, String) -> Fut + Send + 'static,
+        op: impl FnOnce(Arc<RedisDriver>, u16, RedisKey) -> Fut + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) where
@@ -912,6 +913,8 @@ impl Render for RedisKeyView {
             _ => (None, None, None),
         };
 
+        let key_display: SharedString = self.key.to_string().into();
+
         let header = h_flex()
             .min_h(px(40.))
             .flex_none()
@@ -924,13 +927,20 @@ impl Render for RedisKeyView {
             .border_color(palette.border)
             .child(lucide("key-round").size(px(14.)).text_color(palette.accent))
             .child(
-                div().flex_1().min_w_0().font_family(mono.clone()).child(
-                    Label::new(self.key.clone())
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text)
-                        .truncate(),
-                ),
+                div()
+                    .id("redis-key-name")
+                    .test_support()
+                    .aria_label(key_display.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(mono.clone())
+                    .child(
+                        Label::new(key_display)
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text)
+                            .truncate(),
+                    ),
             )
             .when_some(kind_badge, |bar, kind| {
                 let color = key_type_color(&kind, &palette);

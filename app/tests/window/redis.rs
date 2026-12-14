@@ -17,7 +17,7 @@ use gpui_kit::{
 use krust_core::{
     connections::PasswordChange,
     model::{ColorPreset, Connection, ConnectionConfig, ConnectionId, RedisConfig, Secret},
-    redis::{KeyType, RedisDriver, RedisValue, StreamEntry, Ttl},
+    redis::{KeyType, RedisDriver, RedisKey, RedisValue, StreamEntry, Ttl},
 };
 
 use crate::common::{Fixture, LIVE_WAIT, block, label, live, open, settle};
@@ -51,7 +51,7 @@ fn unique_prefix(tag: &str) -> String {
 
 /// Deletes every registered `(db, key)` on drop, even if a test panics.
 struct RedisKeyGuard {
-    entries: Vec<(u16, String)>,
+    entries: Vec<(u16, RedisKey)>,
 }
 
 impl RedisKeyGuard {
@@ -61,7 +61,7 @@ impl RedisKeyGuard {
         }
     }
 
-    fn track(&mut self, db: u16, key: impl Into<String>) -> String {
+    fn track(&mut self, db: u16, key: impl Into<RedisKey>) -> RedisKey {
         let key = key.into();
         self.entries.push((db, key.clone()));
         key
@@ -284,7 +284,7 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
     });
     step(cx, window, |window, cx| window.click(folder_id.clone(), cx));
 
-    let key_id = |k: &str| ElementId::from(SharedString::from(format!("redis-key:{k}")));
+    let key_id = |k: &RedisKey| ElementId::from(SharedString::from(format!("redis-key:{k}")));
     settle(cx, window, LIVE_WAIT, |window, _| {
         [
             &str_key,
@@ -318,7 +318,7 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
         assert_eq!(details.kind, KeyType::String);
         assert_eq!(details.value, RedisValue::String("edited string".into()));
     }
-    if let Some(cli) = redis_cli(&["GET", &str_key]) {
+    if let Some(cli) = redis_cli(&["GET", str_key.as_text().unwrap()]) {
         assert_eq!(cli, "edited string");
     }
 
@@ -338,7 +338,7 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
             details.ttl
         );
     }
-    if let Some(cli) = redis_cli(&["TTL", &str_key]) {
+    if let Some(cli) = redis_cli(&["TTL", str_key.as_text().unwrap()]) {
         let secs: i64 = cli.parse().expect("numeric TTL from redis-cli");
         assert!(secs > 0 && secs <= 120, "unexpected redis-cli TTL: {secs}");
     }
@@ -353,7 +353,7 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
         let details = block(async move { v.inspect(&k).await.unwrap().unwrap() });
         assert_eq!(details.ttl, Ttl::NoExpiry);
     }
-    if let Some(cli) = redis_cli(&["TTL", &str_key]) {
+    if let Some(cli) = redis_cli(&["TTL", str_key.as_text().unwrap()]) {
         assert_eq!(cli, "-1");
     }
 
@@ -387,7 +387,7 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
             ])
         );
     }
-    if let Some(cli) = redis_cli(&["HGET", &hash_key, "role"]) {
+    if let Some(cli) = redis_cli(&["HGET", hash_key.as_text().unwrap(), "role"]) {
         assert_eq!(cli, "admin");
     }
 
@@ -432,7 +432,7 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
             ])
         );
     }
-    if let Some(cli) = redis_cli(&["LRANGE", &list_key, "0", "-1"]) {
+    if let Some(cli) = redis_cli(&["LRANGE", list_key.as_text().unwrap(), "0", "-1"]) {
         assert_eq!(cli, "second-edited\nthird\nfourth");
     }
 
@@ -462,7 +462,7 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
             RedisValue::Set(vec!["beta".into(), "gamma".into()])
         );
     }
-    if let Some(cli) = redis_cli(&["SISMEMBER", &set_key, "gamma"]) {
+    if let Some(cli) = redis_cli(&["SISMEMBER", set_key.as_text().unwrap(), "gamma"]) {
         assert_eq!(cli, "1");
     }
 
@@ -503,7 +503,7 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
             RedisValue::ZSet(vec![("charlie".into(), 15.5), ("alice".into(), 42.5)])
         );
     }
-    if let Some(cli) = redis_cli(&["ZSCORE", &zset_key, "alice"]) {
+    if let Some(cli) = redis_cli(&["ZSCORE", zset_key.as_text().unwrap(), "alice"]) {
         assert_eq!(cli, "42.5");
     }
 
@@ -549,7 +549,7 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
             }
         );
     }
-    if let Some(cli) = redis_cli(&["XLEN", &stream_key]) {
+    if let Some(cli) = redis_cli(&["XLEN", stream_key.as_text().unwrap()]) {
         assert_eq!(cli, "1");
     }
 
@@ -607,7 +607,7 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
         let k = str_key.clone();
         assert_eq!(block(async move { v.inspect(&k).await.unwrap() }), None);
     }
-    if let Some(cli) = redis_cli(&["EXISTS", &str_key]) {
+    if let Some(cli) = redis_cli(&["EXISTS", str_key.as_text().unwrap()]) {
         assert_eq!(cli, "0");
     }
 }
@@ -738,7 +738,7 @@ fn new_key_dialog_creates_key_and_database_switch_closes_stale_tabs(cx: &mut Tes
     step(cx, window, |window, cx| {
         let mut dialog = window.within("dialog");
         dialog.click("redis-new-key-name", cx);
-        dialog.input(&created_key, cx);
+        dialog.input(created_key.as_text().unwrap(), cx);
         dialog.click("redis-new-key-value", cx);
         dialog.input("fresh value", cx);
         dialog.click("redis-new-key-create", cx);
@@ -876,8 +876,8 @@ fn binary_values_show_read_only_and_keep_their_bytes(cx: &mut TestAppContext) {
             "redis.call('SET', KEYS[1], {BLOB_LUA}); return redis.call('HSET', KEYS[2], 'data', {BLOB_LUA}, 'name', 'plain')"
         ),
         "2",
-        &str_key,
-        &hash_key,
+        str_key.as_text().unwrap(),
+        hash_key.as_text().unwrap(),
     ]);
     if seeded.is_none() {
         eprintln!("skipped: needs redis-cli in the dev Redis container");
@@ -907,7 +907,7 @@ fn binary_values_show_read_only_and_keep_their_bytes(cx: &mut TestAppContext) {
         window.try_find(folder_id.clone()).is_some()
     });
     step(cx, window, |window, cx| window.click(folder_id.clone(), cx));
-    let key_id = |k: &str| ElementId::from(SharedString::from(format!("redis-key:{k}")));
+    let key_id = |k: &RedisKey| ElementId::from(SharedString::from(format!("redis-key:{k}")));
     settle(cx, window, LIVE_WAIT, |window, _| {
         window.try_find(key_id(&str_key)).is_some() && window.try_find(key_id(&hash_key)).is_some()
     });
@@ -944,12 +944,16 @@ fn binary_values_show_read_only_and_keep_their_bytes(cx: &mut TestAppContext) {
     .unwrap();
 
     assert_eq!(
-        unchanged(&str_key, "redis.call('GET', KEYS[1])").as_deref(),
+        unchanged(str_key.as_text().unwrap(), "redis.call('GET', KEYS[1])").as_deref(),
         Some("1"),
         "the String's bytes are unchanged"
     );
     assert_eq!(
-        unchanged(&hash_key, "redis.call('HGET', KEYS[1], 'data')").as_deref(),
+        unchanged(
+            hash_key.as_text().unwrap(),
+            "redis.call('HGET', KEYS[1], 'data')"
+        )
+        .as_deref(),
         Some("1"),
         "the hash value's bytes are unchanged"
     );
