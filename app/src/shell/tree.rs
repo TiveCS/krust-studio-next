@@ -164,6 +164,13 @@ impl ObjectTree {
         tree
     }
 
+    pub fn loaded_tables(&self) -> Vec<(TableRef, TableKind)> {
+        let Load::Ready(schemas) = &self.schemas else {
+            return Vec::new();
+        };
+        loaded_tables_from(schemas, self.shown.as_ref(), self.show_all)
+    }
+
     /// Reads the schemas again. Opens the schema the tree was made to open,
     /// or the only schema.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -488,6 +495,26 @@ impl ObjectTree {
     }
 }
 
+fn loaded_tables_from(
+    schemas: &[Schema],
+    shown: Option<&BTreeSet<String>>,
+    show_all: bool,
+) -> Vec<(TableRef, TableKind)> {
+    schemas
+        .iter()
+        .filter(|schema| object_filter(schema, shown, show_all, "").is_some())
+        .filter_map(|schema| match &schema.objects {
+            Some(Load::Ready(objects)) => Some((&schema.name, objects)),
+            _ => None,
+        })
+        .flat_map(|(schema_name, objects)| {
+            objects
+                .iter()
+                .map(move |info| (TableRef::new(schema_name, &info.name), info.kind))
+        })
+        .collect()
+}
+
 /// What the tree's top level is called: a MariaDB schema is a database.
 fn schemas_word(dialect: Dialect) -> &'static str {
     match dialect {
@@ -603,5 +630,89 @@ impl Render for ObjectTree {
                 .track_scroll(&self.scroll)
                 .flex_1(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use krust_core::sql::{TableInfo, TableKind, TableRef};
+
+    use super::{Load, Schema, loaded_tables_from};
+
+    fn ready_schema(name: &str, open: bool, objects: Vec<(&str, TableKind)>) -> Schema {
+        Schema {
+            name: name.into(),
+            open,
+            objects: Some(Load::Ready(
+                objects
+                    .into_iter()
+                    .map(|(table, kind)| TableInfo {
+                        name: table.into(),
+                        kind,
+                    })
+                    .collect(),
+            )),
+            tables_open: true,
+            views_open: false,
+        }
+    }
+
+    #[test]
+    fn loaded_tables_excludes_databases_hidden_by_shown_schemas() {
+        let schemas = vec![
+            ready_schema("billing", true, vec![("invoices", TableKind::Table)]),
+            ready_schema(
+                "internal",
+                true,
+                vec![
+                    ("audit_log", TableKind::Table),
+                    ("active_users", TableKind::View),
+                ],
+            ),
+            Schema {
+                name: "unloaded".into(),
+                open: false,
+                objects: None,
+                tables_open: true,
+                views_open: false,
+            },
+        ];
+        let shown = BTreeSet::from(["billing".to_owned()]);
+
+        let filtered = loaded_tables_from(&schemas, Some(&shown), false);
+        assert_eq!(
+            filtered,
+            vec![(TableRef::new("billing", "invoices"), TableKind::Table)]
+        );
+
+        let revealed = loaded_tables_from(&schemas, Some(&shown), true);
+        assert_eq!(
+            revealed,
+            vec![
+                (TableRef::new("billing", "invoices"), TableKind::Table),
+                (TableRef::new("internal", "audit_log"), TableKind::Table),
+                (TableRef::new("internal", "active_users"), TableKind::View),
+            ]
+        );
+
+        let all = loaded_tables_from(&schemas, None, false);
+        assert_eq!(all, revealed);
+    }
+
+    #[test]
+    fn loaded_tables_keeps_tables_from_collapsed_visible_schema() {
+        let schemas = vec![ready_schema(
+            "public",
+            false,
+            vec![("big_table", TableKind::Table)],
+        )];
+
+        let tables = loaded_tables_from(&schemas, None, false);
+        assert_eq!(
+            tables,
+            vec![(TableRef::new("public", "big_table"), TableKind::Table)]
+        );
     }
 }
