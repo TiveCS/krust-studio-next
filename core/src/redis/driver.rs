@@ -12,7 +12,8 @@ use redis::{
 use tokio::sync::{Mutex, MutexGuard};
 
 use super::{
-    CommandReply, KeyDetails, KeyType, RedisError, RedisValue, ScanPage, StreamEntry, Ttl, command,
+    CommandReply, KeyDetails, KeyType, RedisBytes, RedisError, RedisValue, ScanPage, StreamEntry,
+    Ttl, command,
 };
 use crate::model::{RedisConfig, Secret};
 
@@ -219,12 +220,17 @@ impl RedisDriver {
         self.set_string_in(None, key, value, keep_ttl).await
     }
 
-    pub async fn hash_set(&self, key: &str, field: &str, value: &str) -> Result<(), RedisError> {
-        self.hash_set_in(None, key, field, value).await
+    pub async fn hash_set(
+        &self,
+        key: &str,
+        field: impl AsRef<[u8]>,
+        value: &str,
+    ) -> Result<(), RedisError> {
+        self.hash_set_in(None, key, field.as_ref(), value).await
     }
 
-    pub async fn hash_del(&self, key: &str, field: &str) -> Result<(), RedisError> {
-        self.hash_del_in(None, key, field).await
+    pub async fn hash_del(&self, key: &str, field: impl AsRef<[u8]>) -> Result<(), RedisError> {
+        self.hash_del_in(None, key, field.as_ref()).await
     }
 
     pub async fn list_set(&self, key: &str, index: i64, value: &str) -> Result<(), RedisError> {
@@ -246,16 +252,21 @@ impl RedisDriver {
         self.set_add_in(None, key, member).await
     }
 
-    pub async fn set_remove(&self, key: &str, member: &str) -> Result<(), RedisError> {
-        self.set_remove_in(None, key, member).await
+    pub async fn set_remove(&self, key: &str, member: impl AsRef<[u8]>) -> Result<(), RedisError> {
+        self.set_remove_in(None, key, member.as_ref()).await
     }
 
-    pub async fn zset_add(&self, key: &str, member: &str, score: f64) -> Result<(), RedisError> {
-        self.zset_add_in(None, key, member, score).await
+    pub async fn zset_add(
+        &self,
+        key: &str,
+        member: impl AsRef<[u8]>,
+        score: f64,
+    ) -> Result<(), RedisError> {
+        self.zset_add_in(None, key, member.as_ref(), score).await
     }
 
-    pub async fn zset_remove(&self, key: &str, member: &str) -> Result<(), RedisError> {
-        self.zset_remove_in(None, key, member).await
+    pub async fn zset_remove(&self, key: &str, member: impl AsRef<[u8]>) -> Result<(), RedisError> {
+        self.zset_remove_in(None, key, member.as_ref()).await
     }
 
     pub async fn stream_add(
@@ -377,7 +388,7 @@ impl RedisDriver {
                 let Some(bytes) = raw_val else {
                     return Ok(None);
                 };
-                (strlen, RedisValue::String(lossy_utf8(bytes)))
+                (strlen, RedisValue::String(RedisBytes::new(bytes)))
             }
             KeyType::Hash => {
                 let (raw_entries, hlen): (redis::Value, u64) = redis::pipe()
@@ -403,7 +414,7 @@ impl RedisDriver {
                     .query_async(&mut guard.conn)
                     .await
                     .map_err(map_error)?;
-                let items = raw_items.into_iter().map(lossy_utf8).collect();
+                let items = raw_items.into_iter().map(RedisBytes::new).collect();
                 (llen, RedisValue::List(items))
             }
             KeyType::Set => {
@@ -415,7 +426,8 @@ impl RedisDriver {
                     .query_async(&mut guard.conn)
                     .await
                     .map_err(map_error)?;
-                let mut members: Vec<String> = raw_members.into_iter().map(lossy_utf8).collect();
+                let mut members: Vec<RedisBytes> =
+                    raw_members.into_iter().map(RedisBytes::new).collect();
                 members.sort();
                 (scard, RedisValue::Set(members))
             }
@@ -484,7 +496,7 @@ impl RedisDriver {
         &self,
         expected: Option<u16>,
         key: &str,
-        field: &str,
+        field: &[u8],
         value: &str,
     ) -> Result<(), RedisError> {
         let mut guard = self.lock_db(expected).await?;
@@ -501,7 +513,7 @@ impl RedisDriver {
         &self,
         expected: Option<u16>,
         key: &str,
-        field: &str,
+        field: &[u8],
     ) -> Result<(), RedisError> {
         let mut guard = self.lock_db(expected).await?;
         redis::cmd("HDEL")
@@ -596,7 +608,7 @@ impl RedisDriver {
         &self,
         expected: Option<u16>,
         key: &str,
-        member: &str,
+        member: &[u8],
     ) -> Result<(), RedisError> {
         let mut guard = self.lock_db(expected).await?;
         redis::cmd("SREM")
@@ -611,7 +623,7 @@ impl RedisDriver {
         &self,
         expected: Option<u16>,
         key: &str,
-        member: &str,
+        member: &[u8],
         score: f64,
     ) -> Result<(), RedisError> {
         if score.is_nan() {
@@ -631,7 +643,7 @@ impl RedisDriver {
         &self,
         expected: Option<u16>,
         key: &str,
-        member: &str,
+        member: &[u8],
     ) -> Result<(), RedisError> {
         let mut guard = self.lock_db(expected).await?;
         redis::cmd("ZREM")
@@ -780,14 +792,21 @@ impl RedisDb<'_> {
             .await
     }
 
-    pub async fn hash_set(&self, key: &str, field: &str, value: &str) -> Result<(), RedisError> {
+    pub async fn hash_set(
+        &self,
+        key: &str,
+        field: impl AsRef<[u8]>,
+        value: &str,
+    ) -> Result<(), RedisError> {
         self.driver
-            .hash_set_in(Some(self.db), key, field, value)
+            .hash_set_in(Some(self.db), key, field.as_ref(), value)
             .await
     }
 
-    pub async fn hash_del(&self, key: &str, field: &str) -> Result<(), RedisError> {
-        self.driver.hash_del_in(Some(self.db), key, field).await
+    pub async fn hash_del(&self, key: &str, field: impl AsRef<[u8]>) -> Result<(), RedisError> {
+        self.driver
+            .hash_del_in(Some(self.db), key, field.as_ref())
+            .await
     }
 
     pub async fn list_set(&self, key: &str, index: i64, value: &str) -> Result<(), RedisError> {
@@ -812,18 +831,27 @@ impl RedisDb<'_> {
         self.driver.set_add_in(Some(self.db), key, member).await
     }
 
-    pub async fn set_remove(&self, key: &str, member: &str) -> Result<(), RedisError> {
-        self.driver.set_remove_in(Some(self.db), key, member).await
-    }
-
-    pub async fn zset_add(&self, key: &str, member: &str, score: f64) -> Result<(), RedisError> {
+    pub async fn set_remove(&self, key: &str, member: impl AsRef<[u8]>) -> Result<(), RedisError> {
         self.driver
-            .zset_add_in(Some(self.db), key, member, score)
+            .set_remove_in(Some(self.db), key, member.as_ref())
             .await
     }
 
-    pub async fn zset_remove(&self, key: &str, member: &str) -> Result<(), RedisError> {
-        self.driver.zset_remove_in(Some(self.db), key, member).await
+    pub async fn zset_add(
+        &self,
+        key: &str,
+        member: impl AsRef<[u8]>,
+        score: f64,
+    ) -> Result<(), RedisError> {
+        self.driver
+            .zset_add_in(Some(self.db), key, member.as_ref(), score)
+            .await
+    }
+
+    pub async fn zset_remove(&self, key: &str, member: impl AsRef<[u8]>) -> Result<(), RedisError> {
+        self.driver
+            .zset_remove_in(Some(self.db), key, member.as_ref())
+            .await
     }
 
     pub async fn stream_add(
@@ -882,6 +910,14 @@ fn lossy_utf8(bytes: Vec<u8>) -> String {
         .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
+/// A reply as stored bytes: bulk strings exactly, anything else as its text.
+fn value_to_bytes(value: &redis::Value) -> RedisBytes {
+    match value {
+        redis::Value::BulkString(bytes) => RedisBytes::new(bytes.clone()),
+        other => RedisBytes::from(value_to_string(other)),
+    }
+}
+
 fn value_to_string(value: &redis::Value) -> String {
     match value {
         redis::Value::BulkString(bytes) => String::from_utf8_lossy(bytes).into_owned(),
@@ -921,19 +957,19 @@ fn parse_db_count(value: &redis::Value) -> Option<u16> {
     (parsed > 0).then_some(parsed)
 }
 
-fn parse_kv_pairs(value: &redis::Value) -> Result<Vec<(String, String)>, RedisError> {
+fn parse_kv_pairs(value: &redis::Value) -> Result<Vec<(RedisBytes, RedisBytes)>, RedisError> {
     match value {
         redis::Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len() / 2);
             let mut iter = items.iter();
             while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
-                out.push((value_to_string(k), value_to_string(v)));
+                out.push((value_to_bytes(k), value_to_bytes(v)));
             }
             Ok(out)
         }
         redis::Value::Map(entries) => Ok(entries
             .iter()
-            .map(|(k, v)| (value_to_string(k), value_to_string(v)))
+            .map(|(k, v)| (value_to_bytes(k), value_to_bytes(v)))
             .collect()),
         redis::Value::Nil => Ok(Vec::new()),
         other => Err(RedisError::Server(format!(
@@ -943,7 +979,7 @@ fn parse_kv_pairs(value: &redis::Value) -> Result<Vec<(String, String)>, RedisEr
     }
 }
 
-fn parse_zset_pairs(value: &redis::Value) -> Result<Vec<(String, f64)>, RedisError> {
+fn parse_zset_pairs(value: &redis::Value) -> Result<Vec<(RedisBytes, f64)>, RedisError> {
     let redis::Value::Array(items) = value else {
         return Err(RedisError::Server(format!(
             "unexpected sorted set response: {}",
@@ -960,7 +996,7 @@ fn parse_zset_pairs(value: &redis::Value) -> Result<Vec<(String, f64)>, RedisErr
                 continue;
             };
             if parts.len() >= 2 {
-                let member = value_to_string(&parts[0]);
+                let member = value_to_bytes(&parts[0]);
                 let score = parse_score(&parts[1])?;
                 out.push((member, score));
             }
@@ -970,7 +1006,7 @@ fn parse_zset_pairs(value: &redis::Value) -> Result<Vec<(String, f64)>, RedisErr
     let mut out = Vec::with_capacity(items.len() / 2);
     let mut iter = items.iter();
     while let (Some(member), Some(score_val)) = (iter.next(), iter.next()) {
-        out.push((value_to_string(member), parse_score(score_val)?));
+        out.push((value_to_bytes(member), parse_score(score_val)?));
     }
     Ok(out)
 }

@@ -475,8 +475,82 @@ async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &m
 
         window.within("dialog").click("test", cx);
         window.render_frame(cx);
-        let footer = dialog_label(window, "footer-status");
-        assert_eq!(footer, "SSH host is required", "footer: {footer}");
+        assert_eq!(dialog_label(window, "field-error"), "SSH host is required");
+        assert_eq!(dialog_label(window, "footer-status"), "");
+    })
+    .unwrap();
+}
+
+/// 0.1.0 feedback: "Name is required" showed beside the buttons, far from
+/// the empty field.
+#[gpui_kit::test]
+async fn a_field_problem_shows_under_the_field_and_moves_the_focus_there(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    open_new_connection_dialog(cx, window).await;
+
+    let in_view = |window: &mut Window, id: &'static str| {
+        let dialog = window.within("dialog");
+        let form = dialog.find("connection-form").bounds();
+        let field = dialog.find(id).bounds();
+        field.top() >= form.top() && field.bottom() <= form.bottom()
+    };
+    cx.update_window(window, |_, window, cx| {
+        // Scroll the name out of view, then save with it empty.
+        window.within("dialog").click("ssh-switch", cx);
+        window.render_frame(cx);
+        let down = ScrollDelta::Pixels(point(px(0.), px(-600.)));
+        window.within("dialog").scroll("connection-form", down, cx);
+        window.render_frame(cx);
+        assert!(
+            !in_view(window, "field-name"),
+            "the test needs a scrolled form"
+        );
+        window.within("dialog").click("save", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        in_view(window, "field-name")
+    });
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(
+            dialog_label(window, "field-error"),
+            "Connection name is required"
+        );
+        assert_eq!(dialog_label(window, "footer-status"), "");
+
+        // The focus is in the name: typing fills it and clears the problem.
+        window.within("dialog").input("shop", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("dialog").find("field-name").value(),
+            Some("shop")
+        );
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        dialog_label(window, "field-error").is_empty()
+    });
+    cx.update_window(window, |_, window, cx| {
+        // The next problem is the SSH host, further down.
+        window.within("dialog").click("save", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        in_view(window, "field-ssh-host")
+    });
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(dialog_label(window, "field-error"), "SSH host is required");
+        window.within("dialog").input("bastion", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("dialog").find("field-ssh-host").value(),
+            Some("bastion")
+        );
     })
     .unwrap();
 }

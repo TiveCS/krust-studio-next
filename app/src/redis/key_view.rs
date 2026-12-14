@@ -12,7 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::redis::{
-    KeyDetails, KeyType, RedisDriver, RedisError, RedisValue, StreamEntry, Ttl,
+    KeyDetails, KeyType, RedisBytes, RedisDriver, RedisError, RedisValue, StreamEntry, Ttl,
 };
 
 use super::{key_type_color, quiet_danger_variant};
@@ -322,13 +322,13 @@ pub struct RedisKeyView {
     string_input: Entity<TextareaState>,
     hash_new_field: Entity<InputState>,
     hash_new_value: Entity<InputState>,
-    editing_hash: Option<(String, Entity<InputState>)>,
+    editing_hash: Option<(RedisBytes, Entity<InputState>)>,
     list_new_value: Entity<InputState>,
     editing_list: Option<(usize, Entity<InputState>)>,
     set_new_member: Entity<InputState>,
     zset_new_member: Entity<InputState>,
     zset_new_score: Entity<InputState>,
-    editing_zset: Option<(String, Entity<InputState>)>,
+    editing_zset: Option<(RedisBytes, Entity<InputState>)>,
     stream_new_field: Entity<InputState>,
     stream_new_value: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
@@ -430,8 +430,8 @@ impl RedisKeyView {
         self.editing_zset = None;
         match result {
             Ok(Some(details)) => {
-                if let RedisValue::String(ref text) = details.value {
-                    let text = text.clone();
+                if let RedisValue::String(ref value) = details.value {
+                    let text = value.as_text().unwrap_or_default().to_owned();
                     self.string_input
                         .update(cx, |input, cx| input.set_value(text, window, cx));
                 }
@@ -568,7 +568,7 @@ impl RedisKeyView {
 
     fn start_edit_hash(
         &mut self,
-        field: String,
+        field: RedisBytes,
         current_value: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -598,7 +598,12 @@ impl RedisKeyView {
         );
     }
 
-    fn remove_hash_field(&mut self, field: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove_hash_field(
+        &mut self,
+        field: RedisBytes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.run_mutation(
             "Removed field",
             move |driver, db, key| async move { driver.on_db(db).hash_del(&key, &field).await },
@@ -680,7 +685,12 @@ impl RedisKeyView {
         );
     }
 
-    fn remove_set_member(&mut self, member: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove_set_member(
+        &mut self,
+        member: RedisBytes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.run_mutation(
             "Removed member",
             move |driver, db, key| async move { driver.on_db(db).set_remove(&key, &member).await },
@@ -725,7 +735,7 @@ impl RedisKeyView {
 
     fn start_edit_zset(
         &mut self,
-        member: String,
+        member: RedisBytes,
         current_score: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -767,7 +777,12 @@ impl RedisKeyView {
         );
     }
 
-    fn remove_zset_member(&mut self, member: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove_zset_member(
+        &mut self,
+        member: RedisBytes,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.run_mutation(
             "Removed member",
             move |driver, db, key| async move { driver.on_db(db).zset_remove(&key, &member).await },
@@ -1212,6 +1227,14 @@ impl RedisKeyView {
         mono: SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Load::Ready(Some(KeyDetails {
+            value: RedisValue::String(value),
+            ..
+        })) = &self.details
+            && !value.is_text()
+        {
+            return render_binary_string(value, palette, mono);
+        }
         let current = self.string_input.read(cx).value();
         v_flex()
             .p_4()
@@ -1253,7 +1276,7 @@ impl RedisKeyView {
 
     fn render_hash_editor(
         &self,
-        entries: &[(String, String)],
+        entries: &[(RedisBytes, RedisBytes)],
         total_len: u64,
         palette: &Palette,
         mono: SharedString,
@@ -1309,16 +1332,19 @@ impl RedisKeyView {
                         )
                     })
                     .children(entries.iter().enumerate().map(|(row_idx, (field, value))| {
+                        let field_text = field.display().into_owned();
+                        let value_text = value.display().into_owned();
+                        let value_is_text = value.is_text();
                         let editing = self
                             .editing_hash
                             .as_ref()
                             .filter(|(f, _)| f == field)
                             .map(|(_, input)| input.clone());
                         let field_edit = field.clone();
-                        let val_edit = value.clone();
+                        let val_edit = value_text.clone();
                         let field_remove = field.clone();
                         h_flex()
-                            .id(SharedString::from(format!("redis-hash-row:{field}")))
+                            .id(SharedString::from(format!("redis-hash-row:{field_text}")))
                             .test_support()
                             .min_h(px(28.))
                             .px_3()
@@ -1335,7 +1361,7 @@ impl RedisKeyView {
                                     .min_w_0()
                                     .font_family(mono.clone())
                                     .child(
-                                        Label::new(field.clone())
+                                        Label::new(field_text.clone())
                                             .text_size(px(12.))
                                             .text_color(palette.text)
                                             .truncate(),
@@ -1348,7 +1374,7 @@ impl RedisKeyView {
                                     .child(
                                         Input::new(&edit_input)
                                             .id("redis-hash-edit-input")
-                                            .aria_label(format!("Value of {field}"))
+                                            .aria_label(format!("Value of {field_text}"))
                                             .small(),
                                     )
                                     .into_any_element(),
@@ -1357,7 +1383,7 @@ impl RedisKeyView {
                                     .min_w_0()
                                     .font_family(mono.clone())
                                     .child(
-                                        Label::new(value.clone())
+                                        Label::new(value_text.clone())
                                             .text_size(px(12.))
                                             .text_color(palette.muted)
                                             .truncate(),
@@ -1370,7 +1396,7 @@ impl RedisKeyView {
                                         .gap_1()
                                         .child(
                                             Button::new(SharedString::from(format!(
-                                                "redis-hash-save:{field}"
+                                                "redis-hash-save:{field_text}"
                                             )))
                                             .primary()
                                             .xsmall()
@@ -1393,12 +1419,12 @@ impl RedisKeyView {
                                         .into_any_element()
                                 } else {
                                     Button::new(SharedString::from(format!(
-                                        "redis-hash-edit:{field}"
+                                        "redis-hash-edit:{field_text}"
                                     )))
                                     .ghost()
                                     .xsmall()
                                     .label("Edit")
-                                    .disabled(self.busy)
+                                    .disabled(self.busy || !value_is_text)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.start_edit_hash(
                                             field_edit.clone(),
@@ -1412,7 +1438,7 @@ impl RedisKeyView {
                             )
                             .child(
                                 Button::new(SharedString::from(format!(
-                                    "redis-hash-remove:{field}"
+                                    "redis-hash-remove:{field_text}"
                                 )))
                                 .xsmall()
                                 .custom(quiet)
@@ -1441,7 +1467,7 @@ impl RedisKeyView {
 
     fn render_list_editor(
         &self,
-        items: &[String],
+        items: &[RedisBytes],
         total_len: u64,
         palette: &Palette,
         mono: SharedString,
@@ -1499,12 +1525,14 @@ impl RedisKeyView {
                         )
                     })
                     .children(items.iter().enumerate().map(|(idx, value)| {
+                        let value_text = value.display().into_owned();
+                        let value_is_text = value.is_text();
                         let editing = self
                             .editing_list
                             .as_ref()
                             .filter(|(i, _)| *i == idx)
                             .map(|(_, input)| input.clone());
-                        let val_edit = value.clone();
+                        let val_edit = value_text.clone();
                         h_flex()
                             .id(SharedString::from(format!("redis-list-row:{idx}")))
                             .test_support()
@@ -1541,7 +1569,7 @@ impl RedisKeyView {
                                     .min_w_0()
                                     .font_family(mono.clone())
                                     .child(
-                                        Label::new(value.clone())
+                                        Label::new(value_text.clone())
                                             .text_size(px(12.))
                                             .text_color(palette.text)
                                             .truncate(),
@@ -1582,7 +1610,7 @@ impl RedisKeyView {
                                     .ghost()
                                     .xsmall()
                                     .label("Edit")
-                                    .disabled(self.busy)
+                                    .disabled(self.busy || !value_is_text)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.start_edit_list(idx, val_edit.clone(), window, cx)
                                     }))
@@ -1616,7 +1644,7 @@ impl RedisKeyView {
 
     fn render_set_editor(
         &self,
-        members: &[String],
+        members: &[RedisBytes],
         total_len: u64,
         palette: &Palette,
         mono: SharedString,
@@ -1665,9 +1693,10 @@ impl RedisKeyView {
                         )
                     })
                     .children(members.iter().enumerate().map(|(idx, member)| {
+                        let member_text = member.display().into_owned();
                         let member_remove = member.clone();
                         h_flex()
-                            .id(SharedString::from(format!("redis-set-row:{member}")))
+                            .id(SharedString::from(format!("redis-set-row:{member_text}")))
                             .test_support()
                             .min_h(px(28.))
                             .px_3()
@@ -1677,7 +1706,7 @@ impl RedisKeyView {
                             .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
                             .child(
                                 div().flex_1().min_w_0().font_family(mono.clone()).child(
-                                    Label::new(member.clone())
+                                    Label::new(member_text.clone())
                                         .text_size(px(12.))
                                         .text_color(palette.text)
                                         .truncate(),
@@ -1685,7 +1714,7 @@ impl RedisKeyView {
                             )
                             .child(
                                 Button::new(SharedString::from(format!(
-                                    "redis-set-remove:{member}"
+                                    "redis-set-remove:{member_text}"
                                 )))
                                 .xsmall()
                                 .custom(quiet)
@@ -1714,7 +1743,7 @@ impl RedisKeyView {
 
     fn render_zset_editor(
         &self,
-        entries: &[(String, f64)],
+        entries: &[(RedisBytes, f64)],
         total_len: u64,
         palette: &Palette,
         mono: SharedString,
@@ -1770,6 +1799,7 @@ impl RedisKeyView {
                         )
                     })
                     .children(entries.iter().enumerate().map(|(idx, (member, score))| {
+                        let member_text = member.display().into_owned();
                         let score = *score;
                         let editing = self
                             .editing_zset
@@ -1779,7 +1809,7 @@ impl RedisKeyView {
                         let member_edit = member.clone();
                         let member_remove = member.clone();
                         h_flex()
-                            .id(SharedString::from(format!("redis-zset-row:{member}")))
+                            .id(SharedString::from(format!("redis-zset-row:{member_text}")))
                             .test_support()
                             .min_h(px(28.))
                             .px_3()
@@ -1789,7 +1819,7 @@ impl RedisKeyView {
                             .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
                             .child(
                                 div().flex_1().min_w_0().font_family(mono.clone()).child(
-                                    Label::new(member.clone())
+                                    Label::new(member_text.clone())
                                         .text_size(px(12.))
                                         .text_color(palette.text)
                                         .truncate(),
@@ -1802,7 +1832,7 @@ impl RedisKeyView {
                                     .child(
                                         Input::new(&edit_input)
                                             .id("redis-zset-edit-score")
-                                            .aria_label(format!("Score of {member}"))
+                                            .aria_label(format!("Score of {member_text}"))
                                             .small(),
                                     )
                                     .into_any_element(),
@@ -1823,7 +1853,7 @@ impl RedisKeyView {
                                         .gap_1()
                                         .child(
                                             Button::new(SharedString::from(format!(
-                                                "redis-zset-save:{member}"
+                                                "redis-zset-save:{member_text}"
                                             )))
                                             .primary()
                                             .xsmall()
@@ -1846,7 +1876,7 @@ impl RedisKeyView {
                                         .into_any_element()
                                 } else {
                                     Button::new(SharedString::from(format!(
-                                        "redis-zset-edit:{member}"
+                                        "redis-zset-edit:{member_text}"
                                     )))
                                     .ghost()
                                     .xsmall()
@@ -1860,7 +1890,7 @@ impl RedisKeyView {
                             )
                             .child(
                                 Button::new(SharedString::from(format!(
-                                    "redis-zset-remove:{member}"
+                                    "redis-zset-remove:{member_text}"
                                 )))
                                 .xsmall()
                                 .custom(quiet)
@@ -1951,7 +1981,7 @@ impl RedisKeyView {
                         let fields_text = entry
                             .fields
                             .iter()
-                            .map(|(k, v)| format!("{k} = {v}"))
+                            .map(|(k, v)| format!("{} = {}", k.display(), v.display()))
                             .collect::<Vec<_>>()
                             .join("   ");
                         h_flex()
@@ -2025,6 +2055,42 @@ fn length_summary(kind: &KeyType, len: u64) -> String {
         KeyType::Stream => format!("{len} {}", if len == 1 { "entry" } else { "entries" }),
         KeyType::Other(_) => String::new(),
     }
+}
+
+/// A String value that is not UTF-8, such as compressed or serialized data.
+/// It shows read-only: editing it as text and saving would replace the bytes
+/// that are not text and lose the value.
+fn render_binary_string(value: &RedisBytes, palette: &Palette, mono: SharedString) -> AnyElement {
+    v_flex()
+        .p_4()
+        .gap_3()
+        .min_w_0()
+        .child(
+            Label::new(format!(
+                "Binary value, {} bytes. It is not text, so it can't be edited here; saving it as text would change its bytes.",
+                value.len()
+            ))
+            .text_size(px(12.))
+            .text_color(palette.muted),
+        )
+        .child(
+            div()
+                .id("redis-string-binary")
+                .test_support()
+                .aria_label(value.display().into_owned())
+                .w_full()
+                .min_w_0()
+                .p_3()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.panel)
+                .font_family(mono)
+                .text_size(px(12.))
+                .text_color(palette.text)
+                .child(value.display().into_owned()),
+        )
+        .into_any_element()
 }
 
 fn format_score(score: f64) -> String {

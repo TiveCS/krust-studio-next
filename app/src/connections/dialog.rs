@@ -22,7 +22,7 @@ use krust_core::{
 };
 
 use super::{
-    form::{self, Draft, Field},
+    form::{self, Draft, Field, Invalid, Slot},
     host_key,
     ssh_form::{self, SshAuthKind, SshDraft, SshField},
 };
@@ -52,6 +52,25 @@ pub enum DialogEvent {
     /// The connection was saved; the shell opens it.
     Saved(ConnectionId),
     Deleted(ConnectionId),
+}
+
+/// Why the dialog can't go on: a field to fix, shown under that field, or a
+/// problem for the footer.
+enum Stop {
+    Field(Invalid),
+    Problem(String),
+}
+
+impl From<Invalid> for Stop {
+    fn from(invalid: Invalid) -> Self {
+        Self::Field(invalid)
+    }
+}
+
+impl From<String> for Stop {
+    fn from(problem: String) -> Self {
+        Self::Problem(problem)
+    }
 }
 
 struct CheckedConfig {
@@ -93,6 +112,11 @@ pub struct ConnectionDialog {
     fields: HashMap<Field, Entity<InputState>>,
     ssh_fields: HashMap<SshField, Entity<InputState>>,
     footer: Footer,
+    /// The field the last test or save stopped at; its message shows under
+    /// it until the user edits the form.
+    invalid: Option<Invalid>,
+    /// Scrolls the form to the field in `invalid`.
+    form_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -212,6 +236,9 @@ impl ConnectionDialog {
         let mut subscriptions = Vec::new();
         for input in fields.values().chain(ssh_fields.values()).chain([&name]) {
             subscriptions.push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && this.invalid.take().is_some() {
+                    cx.notify();
+                }
                 if matches!(event, InputEvent::Change)
                     && matches!(
                         this.footer,
@@ -247,6 +274,8 @@ impl ConnectionDialog {
             fields,
             ssh_fields,
             footer: Footer::Idle,
+            invalid: None,
+            form_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -313,6 +342,7 @@ impl ConnectionDialog {
         }
         self.kind = kind;
         self.footer = Footer::Idle;
+        self.invalid = None;
         cx.notify();
     }
 
@@ -338,7 +368,7 @@ impl ConnectionDialog {
         draft
     }
 
-    fn checked_config(&self, cx: &App) -> Result<CheckedConfig, String> {
+    fn checked_config(&self, cx: &App) -> Result<CheckedConfig, Stop> {
         let config = self.draft(cx).config(self.kind)?;
         let typed = self.value(Field::Password, cx);
         let password = if !typed.is_empty() {
@@ -387,15 +417,16 @@ impl ConnectionDialog {
         })
     }
 
-    fn test(&mut self, cx: &mut Context<Self>) {
+    fn test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let CheckedConfig {
             config,
             password,
             ssh_secret,
         } = match self.checked_config(cx) {
             Ok(checked) => checked,
-            Err(problem) => return self.problem(problem, cx),
+            Err(stop) => return self.stop(stop, window, cx),
         };
+        self.invalid = None;
         let known_hosts = self.state.known_hosts.clone();
         let started = Instant::now();
         let opening = krust_core::spawn(async move {
@@ -430,7 +461,7 @@ impl ConnectionDialog {
         cx.notify();
     }
 
-    fn trust_host_key(&mut self, key: HostKey, cx: &mut Context<Self>) {
+    fn trust_host_key(&mut self, key: HostKey, window: &mut Window, cx: &mut Context<Self>) {
         let Some(known_hosts) = self
             .state
             .known_hosts
@@ -443,7 +474,7 @@ impl ConnectionDialog {
             );
         };
         match known_hosts.trust(&key) {
-            Ok(()) => self.test(cx),
+            Ok(()) => self.test(window, cx),
             Err(error) => self.problem(error.to_string(), cx),
         }
     }
@@ -451,12 +482,13 @@ impl ConnectionDialog {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = match form::name(&self.name.read(cx).value()) {
             Ok(name) => name,
-            Err(problem) => return self.problem(problem, cx),
+            Err(invalid) => return self.stop(invalid.into(), window, cx),
         };
         let config = match self.checked_config(cx) {
             Ok(checked) => checked.config,
-            Err(problem) => return self.problem(problem, cx),
+            Err(stop) => return self.stop(stop, window, cx),
         };
+        self.invalid = None;
         let connections = self.state.connections.clone();
         let id = match &self.editing {
             Some(id) => id.clone(),
@@ -530,6 +562,52 @@ impl ConnectionDialog {
             }
             Err(error) => self.problem(error.to_string(), cx),
         }
+    }
+
+    /// Shows a field's problem under it, scrolled into view and focused, or
+    /// any other problem in the footer.
+    fn stop(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
+        let invalid = match stop {
+            Stop::Problem(problem) => return self.problem(problem, cx),
+            Stop::Field(invalid) => invalid,
+        };
+        let input = match invalid.slot {
+            Slot::Name => &self.name,
+            Slot::Field(field) => &self.fields[&field],
+            Slot::Ssh(field) => &self.ssh_fields[&field],
+        };
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.form_scroll
+            .scroll_to_item(self.form_child(invalid.slot));
+        self.invalid = Some(invalid);
+        self.footer = Footer::Idle;
+        cx.notify();
+    }
+
+    /// The index of the form's child that holds `slot`; must follow the
+    /// order of the children in `render_form`.
+    fn form_child(&self, slot: Slot) -> usize {
+        // Name, color, icon, then the CONNECTION heading.
+        const FIRST_ROW: usize = 4;
+        let rows = form::rows(self.kind);
+        match slot {
+            Slot::Name => 0,
+            Slot::Field(field) => rows
+                .iter()
+                .position(|row| row.contains(&field))
+                // The CA file sits in the TLS card, after the SSH card.
+                .map_or(FIRST_ROW + rows.len() + 1, |row| FIRST_ROW + row),
+            Slot::Ssh(_) => FIRST_ROW + rows.len(),
+        }
+    }
+
+    /// The message to show under `slot`, if the last test or save stopped
+    /// there.
+    fn error_for(&self, slot: Slot) -> Option<&str> {
+        self.invalid
+            .as_ref()
+            .filter(|invalid| invalid.slot == slot)
+            .map(|invalid| invalid.message.as_str())
     }
 
     fn problem(&mut self, problem: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -612,7 +690,9 @@ impl Render for ConnectionDialog {
                         this.footer = Footer::Idle;
                         cx.notify();
                     }),
-                    cx.listener(move |this, _, _, cx| this.trust_host_key(trust_key.clone(), cx)),
+                    cx.listener(move |this, _, window, cx| {
+                        this.trust_host_key(trust_key.clone(), window, cx)
+                    }),
                 ))
             })
             .child(self.render_footer(&palette, cx))
@@ -739,6 +819,7 @@ impl ConnectionDialog {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
+            .track_scroll(&self.form_scroll)
             .px_5()
             .py_4()
             .gap_4()
@@ -746,9 +827,10 @@ impl ConnectionDialog {
             .child(
                 h_flex()
                     .gap_3()
-                    .items_end()
+                    .items_start()
                     .child(
                         div()
+                            .mt(px(20.))
                             .size(px(32.))
                             .flex()
                             .items_center()
@@ -762,6 +844,7 @@ impl ConnectionDialog {
                     .child(field_block(
                         "Name",
                         Input::new(&self.name).id("field-name").aria_label("Name"),
+                        self.error_for(Slot::Name),
                         palette,
                     )),
             )
@@ -849,7 +932,12 @@ impl ConnectionDialog {
                         if field == Field::Password {
                             input = input.mask_toggle();
                         }
-                        let block = field_block(field.label(self.kind), input, palette);
+                        let block = field_block(
+                            field.label(self.kind),
+                            input,
+                            self.error_for(Slot::Field(field)),
+                            palette,
+                        );
                         let block = if field.is_narrow() {
                             div().w(px(120.)).child(block)
                         } else {
@@ -908,6 +996,7 @@ impl ConnectionDialog {
             card.child(ssh_form::render_fields(
                 self.ssh_auth,
                 &self.ssh_fields,
+                self.invalid.as_ref(),
                 palette,
                 move |auth, window, cx| {
                     this.update(cx, |this, cx| this.set_ssh_auth(auth, window, cx))
@@ -965,6 +1054,7 @@ impl ConnectionDialog {
                                 Input::new(&self.fields[&field])
                                     .id(field.id())
                                     .aria_label(field.label(self.kind)),
+                                self.error_for(Slot::Field(field)),
                                 palette,
                             ))
                             .child(
@@ -1042,11 +1132,14 @@ impl ConnectionDialog {
             .active(palette.elevated);
         h_flex()
             .px_5()
-            .h(px(56.))
+            .py_3()
+            .min_h(px(56.))
             .gap_2()
             .border_t_1()
             .border_color(palette.border)
             .child(
+                // Long errors wrap instead of being cut off; very long ones
+                // scroll.
                 h_flex()
                     .id("footer-status")
                     .test_support()
@@ -1054,11 +1147,21 @@ impl ConnectionDialog {
                     .aria_label(status.clone())
                     .flex_1()
                     .min_w_0()
+                    .max_h(px(96.))
+                    .overflow_y_scroll()
+                    .items_start()
                     .gap_2()
                     .text_size(px(12.))
                     .text_color(color)
-                    .when_some(icon, |row, icon| row.child(lucide(icon).size(px(14.))))
-                    .child(Label::new(status).text_color(color).truncate()),
+                    .when_some(icon, |row, icon| {
+                        row.child(lucide(icon).size(px(14.)).flex_none().mt(px(2.)))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(status).text_color(color)),
+                    ),
             )
             .when(confirming, |footer| {
                 footer
@@ -1098,7 +1201,7 @@ impl ConnectionDialog {
                             .label("Test connection")
                             .small()
                             .disabled(matches!(self.footer, Footer::Testing { .. }))
-                            .on_click(cx.listener(|this, _, _, cx| this.test(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.test(window, cx))),
                     )
                     .child(
                         Button::new("cancel")
@@ -1157,7 +1260,13 @@ fn ssh_field_placeholder(
     }
 }
 
-pub(super) fn field_block(label: &'static str, input: impl IntoElement, palette: &Palette) -> Div {
+/// A label above an input, and the input's problem, if any, below it.
+pub(super) fn field_block(
+    label: &'static str,
+    input: impl IntoElement,
+    error: Option<&str>,
+    palette: &Palette,
+) -> Div {
     v_flex()
         .flex_1()
         .min_w_0()
@@ -1169,6 +1278,17 @@ pub(super) fn field_block(label: &'static str, input: impl IntoElement, palette:
                 .child(label),
         )
         .child(input)
+        .when_some(error, |block, error| {
+            block.child(
+                div()
+                    .id("field-error")
+                    .test_support()
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(error.to_owned()))
+                    .text_size(px(11.))
+                    .child(Label::new(error.to_owned()).text_color(palette.danger)),
+            )
+        })
 }
 
 /// A bordered row with an icon, a title, a description, and a control on the

@@ -589,3 +589,38 @@ fn ctrl_c_copies_the_selected_cell(cx: &mut TestAppContext) {
     let copied = cx.read_from_clipboard().expect("the cell was copied");
     assert_eq!(copied.text(), None);
 }
+
+/// 0.1.0 feedback: picking a table in the sidebar whose tab was scrolled out
+/// of the tab strip made it active without bringing it into view.
+#[gpui_kit::test]
+fn picking_an_open_table_scrolls_its_tab_into_view(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, "type_matrix");
+    let table_tab = "tab:public.type_matrix";
+    for _ in 0..15 {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("new-query", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    let in_view = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        window.render_frame(cx);
+        let strip = window.try_find("tab-strip").unwrap().bounds();
+        let tab = window.try_find(table_tab).unwrap().bounds();
+        tab.left() >= strip.left() && tab.right() <= strip.right()
+    };
+    common::settle(cx, window, LIVE_WAIT, |window, cx| {
+        window.try_find("tab:Query 15").is_some() && !in_view(window, cx)
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("table:public.type_matrix", cx)
+    })
+    .unwrap();
+    common::settle(cx, window, Duration::from_secs(5), in_view);
+}

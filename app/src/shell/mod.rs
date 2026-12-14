@@ -81,6 +81,8 @@ pub struct Shell {
     trees: HashMap<ConnectionId, SidebarTree>,
     tabs: Vec<Tab>,
     active_tab: Option<usize>,
+    /// Scrolls the tab strip so the active tab is in view.
+    tab_scroll: ScrollHandle,
     last_query_number: HashMap<ConnectionId, u32>,
     /// The last connection dialog opened. Holding it keeps the view alive
     /// after it closes, so its Saved or Deleted event still arrives.
@@ -152,6 +154,7 @@ impl Shell {
             trees: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
+            tab_scroll: ScrollHandle::new(),
             last_query_number: HashMap::new(),
             dialog: None,
             new_key_dialog: None,
@@ -473,7 +476,7 @@ impl Shell {
 
     fn open_tab(&mut self, target: TabTarget, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(index) = self.tabs.iter().position(|tab| tab.target == target) {
-            self.active_tab = Some(index);
+            self.focus_tab(index);
         } else {
             let Some(connected) = self.state.sessions.read(cx).connected(target.connection())
             else {
@@ -520,9 +523,19 @@ impl Shell {
                 body,
                 _subscription: subscription,
             });
-            self.active_tab = Some(self.tabs.len() - 1);
+            self.focus_tab(self.tabs.len() - 1);
         }
         cx.notify();
+    }
+
+    /// Makes tab `index` active, and its connection with it, so the
+    /// sidebar, breadcrumb and status bar follow the tab (UI spec, "Shell").
+    fn focus_tab(&mut self, index: usize) {
+        self.active_tab = Some(index);
+        self.tab_scroll.scroll_to_item(index);
+        if let Some(tab) = self.tabs.get(index) {
+            self.active = Some(tab.target.connection().clone());
+        }
     }
 
     /// Closes `closing` unless it would drop pending edits; then asks first.
@@ -618,12 +631,12 @@ impl Shell {
         };
         let tab = self.tabs.remove(index);
         tab.body.cancel_running(cx);
-        self.active_tab = match self.active_tab {
-            _ if self.tabs.is_empty() => None,
-            Some(active) if active > index => Some(active - 1),
-            Some(active) => Some(active.min(self.tabs.len() - 1)),
-            None => None,
-        };
+        match self.active_tab {
+            _ if self.tabs.is_empty() => self.active_tab = None,
+            Some(active) if active > index => self.active_tab = Some(active - 1),
+            Some(active) => self.focus_tab(active.min(self.tabs.len() - 1)),
+            None => {}
+        }
         cx.notify();
     }
 
@@ -687,21 +700,7 @@ impl Render for Shell {
 
 impl Shell {
     fn render_title_bar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut crumbs: Vec<SharedString> = Vec::new();
-        if let Some(connection) = self.active_connection(cx) {
-            crumbs.push(connection.name.clone().into());
-            if let ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) =
-                &connection.config
-                && let Some(database) = &sql.database
-            {
-                crumbs.push(database.clone().into());
-            }
-            if let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index))
-                && tab.target.connection() == &connection.id
-            {
-                crumbs.push(tab.target.path());
-            }
-        }
+        let crumbs = self.breadcrumb(cx);
         TitleBar::new().child(
             h_flex()
                 .gap_3()
@@ -718,6 +717,27 @@ impl Shell {
                         .child(crumbs.join("  /  ")),
                 ),
         )
+    }
+
+    /// The title bar's path: the active connection, its database, and the
+    /// active tab when it belongs to that connection.
+    pub fn breadcrumb(&self, cx: &App) -> Vec<SharedString> {
+        let mut crumbs: Vec<SharedString> = Vec::new();
+        if let Some(connection) = self.active_connection(cx) {
+            crumbs.push(connection.name.clone().into());
+            if let ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) =
+                &connection.config
+                && let Some(database) = &sql.database
+            {
+                crumbs.push(database.clone().into());
+            }
+            if let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index))
+                && tab.target.connection() == &connection.id
+            {
+                crumbs.push(tab.target.path());
+            }
+        }
+        crumbs
     }
 
     fn render_rail(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1237,9 +1257,11 @@ impl Shell {
                     .child(
                         h_flex()
                             .id("tab-strip")
+                            .test_support()
                             .absolute()
                             .inset_0()
                             .overflow_x_scroll()
+                            .track_scroll(&self.tab_scroll)
                             .children(self.tabs.iter().enumerate().map(|(index, tab)| {
                                 let selected = index == active;
                                 let color = connections
@@ -1298,7 +1320,7 @@ impl Shell {
                                         )
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.active_tab = Some(index);
+                                        this.focus_tab(index);
                                         cx.notify();
                                     }))
                             })),

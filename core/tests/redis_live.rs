@@ -623,3 +623,151 @@ async fn scan_first_1000_of_1_000_000_keys() {
         ms(tree_times[RUNS - 1]),
     );
 }
+
+/// A raw connection for writing and reading exact bytes, which the driver's
+/// text-based writes cannot do.
+async fn raw_connection() -> redis::aio::MultiplexedConnection {
+    let config = dev_redis(0);
+    let url = format!(
+        "redis://:{}@{}:{}/0",
+        dev_password().expose(),
+        config.host,
+        config.port
+    );
+    redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection to dev Redis")
+}
+
+/// 0.1.0 feedback: values that are not UTF-8 came back as lossy text, and
+/// saving them wrote that text back. They now come back byte for byte, and
+/// a binary field or member is removed by its exact bytes.
+#[tokio::test]
+async fn binary_values_come_back_byte_for_byte() {
+    if !live() {
+        return;
+    }
+    let password = dev_password();
+    let driver = RedisDriver::connect(&dev_redis(0), Some(&password))
+        .await
+        .expect("connect to dev Redis");
+    let mut raw = raw_connection().await;
+    let prefix = unique_prefix("binary");
+    let mut guard = KeyGuard::new();
+    // A gzip header and bytes that are not UTF-8 anywhere.
+    let blob: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x00, 0xff, 0xfe, 0x80, 0xc3, 0x28, 0x00];
+
+    let string_key = guard.track(0, format!("{prefix}string"));
+    let _: () = redis::cmd("SET")
+        .arg(&string_key)
+        .arg(&blob)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    let details = driver.inspect(&string_key).await.unwrap().unwrap();
+    let RedisValue::String(value) = &details.value else {
+        panic!("{details:?}")
+    };
+    assert_eq!(value.as_bytes(), blob.as_slice());
+    assert!(!value.is_text());
+
+    let hash_key = guard.track(0, format!("{prefix}hash"));
+    let _: () = redis::cmd("HSET")
+        .arg(&hash_key)
+        .arg(&blob)
+        .arg("text field name")
+        .arg("binary value")
+        .arg(&blob)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    let details = driver.inspect(&hash_key).await.unwrap().unwrap();
+    let RedisValue::Hash(entries) = &details.value else {
+        panic!("{details:?}")
+    };
+    assert!(
+        entries
+            .iter()
+            .any(|(field, value)| field.as_bytes() == blob.as_slice()
+                && value.as_text() == Some("text field name"))
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|(field, value)| field.as_text() == Some("binary value")
+                && value.as_bytes() == blob.as_slice())
+    );
+    driver.hash_del(&hash_key, &blob).await.unwrap();
+    let left: Vec<Vec<u8>> = redis::cmd("HKEYS")
+        .arg(&hash_key)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(
+        left,
+        vec![b"binary value".to_vec()],
+        "the binary field went"
+    );
+
+    let list_key = guard.track(0, format!("{prefix}list"));
+    let _: () = redis::cmd("RPUSH")
+        .arg(&list_key)
+        .arg(&blob)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    let details = driver.inspect(&list_key).await.unwrap().unwrap();
+    assert_eq!(
+        details.value,
+        RedisValue::List(vec![krust_core::redis::RedisBytes::new(blob.clone())])
+    );
+
+    let set_key = guard.track(0, format!("{prefix}set"));
+    let _: () = redis::cmd("SADD")
+        .arg(&set_key)
+        .arg(&blob)
+        .arg("plain")
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    driver.set_remove(&set_key, &blob).await.unwrap();
+    let members: Vec<Vec<u8>> = redis::cmd("SMEMBERS")
+        .arg(&set_key)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(members, vec![b"plain".to_vec()]);
+
+    let zset_key = guard.track(0, format!("{prefix}zset"));
+    let _: () = redis::cmd("ZADD")
+        .arg(&zset_key)
+        .arg(1)
+        .arg(&blob)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    driver.zset_add(&zset_key, &blob, 5.0).await.unwrap();
+    let score: f64 = redis::cmd("ZSCORE")
+        .arg(&zset_key)
+        .arg(&blob)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(score, 5.0, "the score changed on the exact member");
+    driver.zset_remove(&zset_key, &blob).await.unwrap();
+    let count: u64 = redis::cmd("ZCARD")
+        .arg(&zset_key)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    let stored: Vec<u8> = redis::cmd("GET")
+        .arg(&string_key)
+        .query_async(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(stored, blob, "reading never changed the stored bytes");
+}

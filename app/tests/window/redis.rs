@@ -11,8 +11,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, SharedString, TestAppContext,
-    test::TestWindowExt as _,
+    AnyWindowHandle, AppContext as _, ElementId, ScrollDelta, SharedString, TestAppContext, point,
+    px, test::TestWindowExt as _,
 };
 use krust_core::{
     connections::PasswordChange,
@@ -580,6 +580,11 @@ fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppCo
 
     // 8. Non-Production in-place delete of str_key.
     let str_tab_id = ElementId::from(SharedString::from(format!("tab:db0:{str_key}")));
+    // The strip follows the newest tab; scroll back to the first one.
+    step(cx, window, |window, cx| {
+        let start = ScrollDelta::Pixels(point(px(4000.), px(0.)));
+        window.scroll("tab-strip", start, cx);
+    });
     step(cx, window, |window, cx| {
         window.click(str_tab_id.clone(), cx)
     });
@@ -761,4 +766,191 @@ fn new_key_dialog_creates_key_and_database_switch_closes_stale_tabs(cx: &mut Tes
     settle(cx, window, LIVE_WAIT, |window, _| {
         window.try_find(tab_id.clone()).is_none()
     });
+}
+
+/// The breadcrumb as the title bar shows it. The test platform does not
+/// paint the title bar, so this reads the shell.
+fn breadcrumb(fixture: &Fixture, cx: &mut TestAppContext) -> String {
+    cx.update(|cx| fixture.shell.read(cx).breadcrumb(cx).join("  /  "))
+}
+
+/// 0.1.0 feedback: with a Redis tab and a Postgres tab open, switching tabs
+/// moved the tab but left the breadcrumb and sidebar on the other connection.
+#[gpui_kit::test]
+fn switching_to_another_connections_tab_moves_the_breadcrumb(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, window) = open_redis_connection(cx, dir.path(), false);
+    step(cx, window, |window, cx| window.click("redis-console", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("tab:Console").is_some()
+    });
+
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections.save(
+                Connection {
+                    id: ConnectionId::new("c-local-dev"),
+                    name: "local-dev".into(),
+                    color: ColorPreset::Blue,
+                    icon: "database".into(),
+                    production: false,
+                    config: crate::common::Store::Postgres.config(),
+                },
+                PasswordChange::Set(Secret::new("krust-dev")),
+                PasswordChange::Keep,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("rail:c-local-dev", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("table:public.type_matrix").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("table:public.type_matrix", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("tab:public.type_matrix").is_some()
+    });
+    let crumbs = breadcrumb(&fixture, cx);
+    assert!(
+        crumbs.starts_with("local-dev") && crumbs.ends_with("public.type_matrix"),
+        "after opening the table: {crumbs:?}"
+    );
+
+    step(cx, window, |window, cx| window.click("tab:Console", cx));
+    assert_eq!(
+        breadcrumb(&fixture, cx),
+        "local-redis  /  Console",
+        "after the Redis tab"
+    );
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window.try_find("redis-pattern").is_some(),
+            "the sidebar shows the Redis tree"
+        );
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click("tab:public.type_matrix", cx)
+    });
+    let crumbs = breadcrumb(&fixture, cx);
+    assert!(
+        crumbs.starts_with("local-dev") && crumbs.ends_with("public.type_matrix"),
+        "after the Postgres tab: {crumbs}"
+    );
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("redis-pattern").is_none());
+    })
+    .unwrap();
+}
+
+/// The bytes of the binary values below, as a Lua expression.
+const BLOB_LUA: &str = "string.char(31, 139, 8, 0, 255, 254, 128, 195, 40, 0)";
+
+/// 0.1.0 feedback: a binary String showed as garbled text, and "Save value"
+/// wrote that text back over the original bytes. It now shows read-only as
+/// hex with no Save, a binary hash value cannot be edited as text, and the
+/// stored bytes stay the same.
+#[gpui_kit::test]
+fn binary_values_show_read_only_and_keep_their_bytes(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let prefix = unique_prefix("binary");
+    let folder = prefix.trim_end_matches(':').to_owned();
+    let mut guard = RedisKeyGuard::new();
+    let str_key = guard.track(0, format!("{prefix}str"));
+    let hash_key = guard.track(0, format!("{prefix}hash"));
+    // The driver writes text only, so the binary values go in through Lua.
+    let seeded = redis_cli(&[
+        "EVAL",
+        &format!(
+            "redis.call('SET', KEYS[1], {BLOB_LUA}); return redis.call('HSET', KEYS[2], 'data', {BLOB_LUA}, 'name', 'plain')"
+        ),
+        "2",
+        &str_key,
+        &hash_key,
+    ]);
+    if seeded.is_none() {
+        eprintln!("skipped: needs redis-cli in the dev Redis container");
+        return;
+    }
+    let unchanged = |key: &str, read: &str| {
+        redis_cli(&[
+            "EVAL",
+            &format!("return ({read}) == {BLOB_LUA} and 1 or 0"),
+            "1",
+            key,
+        ])
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_fixture, window) = open_redis_connection(cx, dir.path(), false);
+    let pattern = format!("{prefix}*");
+    step(cx, window, |window, cx| {
+        window.click("redis-pattern", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input(&pattern, cx);
+        window.press("enter", cx);
+    });
+    let folder_id = ElementId::from(SharedString::from(format!("redis-folder:{folder}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(folder_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| window.click(folder_id.clone(), cx));
+    let key_id = |k: &str| ElementId::from(SharedString::from(format!("redis-key:{k}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(key_id(&str_key)).is_some() && window.try_find(key_id(&hash_key)).is_some()
+    });
+
+    step(cx, window, |window, cx| window.click(key_id(&str_key), cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-string-binary").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            label(window, "redis-string-binary"),
+            "Binary · 10 bytes · 1f 8b 08 00 ff fe 80 c3 28 00"
+        );
+        assert!(
+            window.try_find("redis-string-save").is_none(),
+            "no Save for a binary value"
+        );
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| window.click(key_id(&hash_key), cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-hash-edit:data").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-hash-edit:data", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window.try_find("redis-hash-edit-input").is_none(),
+            "a binary hash value does not open as text"
+        );
+    })
+    .unwrap();
+
+    assert_eq!(
+        unchanged(&str_key, "redis.call('GET', KEYS[1])").as_deref(),
+        Some("1"),
+        "the String's bytes are unchanged"
+    );
+    assert_eq!(
+        unchanged(&hash_key, "redis.call('HGET', KEYS[1], 'data')").as_deref(),
+        Some("1"),
+        "the hash value's bytes are unchanged"
+    );
 }

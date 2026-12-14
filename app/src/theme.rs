@@ -2,9 +2,10 @@
 //! `docs/plan.md`, applied through the gpui-kit theme so components pick
 //! them up.
 
-use std::{borrow::Cow, rc::Rc};
+use std::{borrow::Cow, rc::Rc, sync::Arc};
 
-use gpui_kit::component::{ActiveTheme as _, Icon, Theme, ThemeSet};
+use gpui_kit::component::highlighter::HighlightTheme;
+use gpui_kit::component::{ActiveTheme as _, Icon, Theme, ThemeMode, ThemeSet};
 use gpui_kit::{App, Hsla, SharedString, TextSystem, rgb};
 use krust_core::model::ColorPreset;
 
@@ -34,9 +35,28 @@ pub fn install(cx: &mut App) {
     add_fonts(cx.text_system());
     Theme::update(cx, |theme| {
         theme.apply_config(&config);
+        theme.highlight_theme = editor_theme();
         theme.font_family = UI_FONT.into();
         theme.mono_font_family = MONO_FONT.into();
     });
+}
+
+/// The code editor's colors. The theme file has no `highlight` section, and
+/// without one gpui-kit keeps its light editor theme, which drew the SQL
+/// editor white. This keeps gpui-kit's dark syntax colors and sets the
+/// editor's surfaces to the Krust tokens.
+fn editor_theme() -> Arc<HighlightTheme> {
+    let mut editor = (*HighlightTheme::default_dark()).clone();
+    editor.name = "Krust Dark".into();
+    editor.appearance = ThemeMode::Dark;
+    let style = &mut editor.style;
+    style.editor_background = Some(rgb(0x07080A).into());
+    style.editor_gutter_background = Some(rgb(0x07080A).into());
+    style.editor_foreground = Some(rgb(0xEDEEF0).into());
+    style.editor_active_line = Some(rgb(0x0F1013).into());
+    style.editor_line_number = Some(rgb(0x5C6069).into());
+    style.editor_active_line_number = Some(rgb(0x8A8E97).into());
+    Arc::new(editor)
 }
 
 /// The design's color roles, read from the installed theme. Views take
