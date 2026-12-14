@@ -4,9 +4,12 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
 
 ## Work
 
-- Take the next PR from "Pull requests" in `docs/plan.md`. One PR is one change with its own evidence. Branch from the newest open branch, because the PRs stack (`mvp` → `p2-mariadb` → `mvp-fixes` → ...), and open the PR against that branch.
+- Start at "Handover" under "0.1.0 feedback" in `docs/plan.md`. It names the next PR (`F4a` as of 2026-12-14), the order after it, the operator's decisions, and what is still open. One PR is one change with its own evidence.
+- Branch from `main` and open the PR against `main`. Stack on another branch only when your PR needs code from one that is still open, and then say so in the PR.
+- Ask the operator before anything public or hard to undo: pushing tags, publishing a release, or building an item the plan marks as waiting for approval (for example `P11`'s UI).
 - When a PR lands, tick the boxes you verified in its plan section and add a short "<PR> findings" block: what was measured, deviations, gotchas, and what stays open. Keep the "MVP status" list current.
 - Commit in small slices that each build and pass, so a cut-off loses nothing. Never push to `main` and never force-push.
+- Check a new test catches the bug: remove the fix, see the test fail, put the fix back. Note this in the findings.
 
 ## Build and test
 
@@ -18,6 +21,13 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
 - Live tests run only with `KRUST_LIVE=1` and need the dev databases. Start them with `podman compose -f dev/compose.yaml up -d --wait`, and check them with `bash dev/check.sh`. The ports and dev passwords are listed in `dev/compose.yaml`.
 - A test that writes to a database creates its own scratch table and drops it. Never change the seeded `type_matrix` or `big_table`.
 - Window tests use gpui-kit's test support (`app/tests/window/common/mod.rs`). They build into one test binary, `window`, because each test binary links GPUI again and its debug info takes ~300 MB (even with `line-tables-only` on dependencies in `Cargo.toml`). Add a new window test file as a module in `app/tests/window/main.rs`, not as a file directly under `app/tests/`. Run one file with `cargo test -p app --test window row_editing::`. When you need the real app, run it with `KRUST_CONFIG_DIR` set to a temp folder so the operator's connections stay untouched. Drive only the krust window, never the real mouse or keyboard. Save screenshots under `docs/screens/<pr>-*.png`.
+- Window test gotchas:
+  - `window.try_find(id)` only finds elements that call `.test_support()` after `.id(...)`.
+  - Effects such as input change subscriptions run after `cx.update_window` returns. Check their result in a later `common::settle(...)`, not in the same closure.
+  - The title bar is not painted on the test platform; read such state from the view (for example `Shell::breadcrumb`).
+  - The tab strip scrolls to the active tab, so older tabs can be out of view; scroll `tab-strip` before clicking one.
+- Don't edit source files while a build or test of the same crate runs; the result then belongs to neither version.
+- GPUI test builds leave tens of GB of stale artifacts in `target/debug/build/app`. Run `cargo clean -p app -p krust-core` when the disk runs low.
 
 ## Code
 
