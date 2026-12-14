@@ -5,6 +5,7 @@ mod connections_ui;
 mod main_window;
 mod redis;
 mod row_editing;
+mod settings;
 mod sql_editor;
 mod ssh_tunnels;
 mod table_browser;

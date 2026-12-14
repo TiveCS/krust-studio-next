@@ -3,6 +3,7 @@
 pub mod connections;
 pub mod redis;
 pub mod sessions;
+pub mod settings;
 pub mod shell;
 pub mod sql_editor;
 pub mod table_browser;
