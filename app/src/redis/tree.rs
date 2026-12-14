@@ -565,6 +565,15 @@ impl Render for RedisKeyTree {
                         Label::new(summary)
                             .text_size(px(11.))
                             .text_color(palette.muted),
+                    )
+                    .child(
+                        Button::new("redis-reload-keys")
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("refresh-cw"))
+                            .tooltip("Reload keys")
+                            .accessibility_label("Reload keys")
+                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     ),
             )
             .when(self.db_picker_open, |tree| {

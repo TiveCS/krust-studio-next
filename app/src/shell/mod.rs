@@ -896,24 +896,20 @@ impl Shell {
         let new_query_tip = "New query (Cmd+N)";
         #[cfg(not(target_os = "macos"))]
         let new_query_tip = "New query (Ctrl+N)";
+        // Redis shows its database in the selector row under the header, so
+        // the header leaves the room to the connection name.
         let database = match &connection.config {
             ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) => {
-                sql.database.clone().unwrap_or_default()
+                sql.database.clone()
             }
-            ConnectionConfig::Redis(redis) => {
-                let db = match self.trees.get(&id) {
-                    Some(SidebarTree::Redis(tree)) => u32::from(tree.read(cx).database()),
-                    _ => redis.database,
-                };
-                format!("db {db}")
-            }
-            ConnectionConfig::S3(s3) => s3.bucket.clone().unwrap_or_default(),
+            ConnectionConfig::Redis(_) => None,
+            ConnectionConfig::S3(s3) => s3.bucket.clone(),
         };
         let header = h_flex()
             .h(px(36.))
             .pl_3()
             .pr_1()
-            .gap_2()
+            .gap_1()
             .child(
                 Label::new(connection.name.clone())
                     .text_size(px(13.))
@@ -923,12 +919,14 @@ impl Shell {
                 header.child(production_tag(palette))
             })
             .child(div().flex_1())
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(palette.muted)
-                    .child(database),
-            )
+            .when_some(database, |header, database| {
+                header.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.muted)
+                        .child(database),
+                )
+            })
             .when(open_sql, |header| {
                 header.child(
                     Button::new("new-query")
@@ -969,20 +967,16 @@ impl Shell {
                             })),
                     )
             })
-            .when(open, |header| {
+            // Redis reloads its keys from the database row under the header.
+            .when(open && !open_redis, |header| {
                 let tree = self.trees.get(&id).cloned();
-                let reload_label = if open_redis {
-                    "Reload keys"
-                } else {
-                    "Reload schemas"
-                };
                 header.child(
                     Button::new("refresh-tree")
                         .ghost()
                         .xsmall()
                         .icon(lucide("refresh-cw"))
-                        .tooltip(reload_label)
-                        .accessibility_label(reload_label)
+                        .tooltip("Reload schemas")
+                        .accessibility_label("Reload schemas")
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if let Some(tree) = &tree {
                                 tree.reload(cx);

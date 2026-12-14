@@ -1346,7 +1346,10 @@ impl RedisKeyView {
                                     .flex_1()
                                     .min_w_0()
                                     .child(
-                                        Input::new(&edit_input).id("redis-hash-edit-input").small(),
+                                        Input::new(&edit_input)
+                                            .id("redis-hash-edit-input")
+                                            .aria_label(format!("Value of {field}"))
+                                            .small(),
                                     )
                                     .into_any_element(),
                                 None => div()
@@ -1527,7 +1530,10 @@ impl RedisKeyView {
                                     .flex_1()
                                     .min_w_0()
                                     .child(
-                                        Input::new(&edit_input).id("redis-list-edit-input").small(),
+                                        Input::new(&edit_input)
+                                            .id("redis-list-edit-input")
+                                            .aria_label(format!("Item #{idx}"))
+                                            .small(),
                                     )
                                     .into_any_element(),
                                 None => div()
@@ -1794,7 +1800,10 @@ impl RedisKeyView {
                                     .w(px(110.))
                                     .min_w_0()
                                     .child(
-                                        Input::new(&edit_input).id("redis-zset-edit-score").small(),
+                                        Input::new(&edit_input)
+                                            .id("redis-zset-edit-score")
+                                            .aria_label(format!("Score of {member}"))
+                                            .small(),
                                     )
                                     .into_any_element(),
                                 None => div()
