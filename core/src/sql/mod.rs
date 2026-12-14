@@ -37,8 +37,8 @@ pub trait SqlDriver: Send + Sync {
     /// Tables and views in `schema`, by name.
     async fn tables(&self, schema: &str) -> Result<Vec<TableInfo>>;
 
-    /// Columns, primary key, indexes, and the row estimate of one table. A
-    /// table that does not exist comes back with no columns.
+    /// Columns, primary key, foreign keys, indexes, and the row estimate of one
+    /// table. A table that does not exist comes back with no columns.
     async fn describe(&self, table: &TableRef) -> Result<TableDetails>;
 
     /// Runs SQL that the user wrote, which may hold several statements, and
@@ -103,10 +103,22 @@ pub struct TableDetails {
     /// Primary key columns in key order. Empty when the table has no primary
     /// key, and then the table is read-only.
     pub primary_key: Vec<String>,
+    /// Foreign key column mappings, ordered by constraint name and key order.
+    /// A composite foreign key produces one entry per local column.
+    pub foreign_keys: Vec<ForeignKey>,
     pub indexes: Vec<IndexInfo>,
     /// The row count from the catalog statistics. `None` when the table was
     /// never analyzed.
     pub estimated_rows: Option<u64>,
+}
+
+/// One column's foreign key reference to a column in another (or the same)
+/// table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub column: String,
+    pub referenced_table: TableRef,
+    pub referenced_column: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -18,8 +18,8 @@ use mysql_async::{
 use tokio::sync::Mutex;
 
 use super::{
-    Browse, ColumnInfo, Dialect, IndexInfo, Outcome, Result, ServerError, SqlDriver, SqlError,
-    Statement, TableDetails, TableInfo, TableKind, TableRef,
+    Browse, ColumnInfo, Dialect, ForeignKey, IndexInfo, Outcome, Result, ServerError, SqlDriver,
+    SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef,
     tls::{connection_error, trusted_roots},
 };
 use crate::model::{Column, Filter, ResultSet, Secret, SqlConfig, TlsMode};
@@ -227,6 +227,7 @@ impl SqlDriver for MariaDbDriver {
             return Ok(TableDetails {
                 columns: Vec::new(),
                 primary_key: Vec::new(),
+                foreign_keys: Vec::new(),
                 indexes: Vec::new(),
                 estimated_rows: None,
             });
@@ -300,9 +301,33 @@ impl SqlDriver for MariaDbDriver {
             .map(|index| index.columns.clone())
             .unwrap_or_default();
 
+        let foreign_keys = self
+            .catalog(
+                "SELECT column_name, referenced_table_schema, referenced_table_name,
+                        referenced_column_name
+                 FROM information_schema.key_column_usage
+                 WHERE table_schema = ? AND table_name = ?
+                   AND referenced_table_schema IS NOT NULL
+                   AND referenced_table_name IS NOT NULL
+                   AND referenced_column_name IS NOT NULL
+                 ORDER BY constraint_name, ordinal_position",
+                &at,
+            )
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(ForeignKey {
+                    column: get(row, 0)?,
+                    referenced_table: TableRef::new(get::<String>(row, 1)?, get::<String>(row, 2)?),
+                    referenced_column: get(row, 3)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+
         Ok(TableDetails {
             columns,
             primary_key,
+            foreign_keys,
             indexes,
             estimated_rows,
         })
