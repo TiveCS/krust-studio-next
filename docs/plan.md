@@ -663,6 +663,15 @@ For the next agent picking up this work:
 
 - `main` has everything through PR #16 (`F1`). Branch each PR from `main`, open it against `main`, one PR per section below. Follow `AGENTS.md` for checks, live tests and screenshots.
 - Order: `F4a` (the operator's daily pain: dozens of MariaDB databases in the tree), `F5` (small), `F4b`, `F4c`, `F4d`, `F3`, then `P11`. `P11` needs the operator's UI decision before any code.
+- Parallel lanes. The work splits into three lanes that touch different files, so up to three agents can run at once. Within a lane, go in order; each PR branches from `main` after the previous one in its lane has merged. Give each agent its own git worktree (`git worktree add ../krust-<lane> -b <branch> main`), because two agents in one folder overwrite each other's files and builds. Each worktree builds its own `target` folder (tens of GB for the GPUI tests), so check free disk first; run `cargo test -j 2` in only one lane at a time on a low-memory machine.
+
+  | Lane | PRs, in order | Files it owns |
+  |---|---|---|
+  | A: sidebar and shell | `F4a` → `F4b` → `F4c` | `app/src/shell/` (`tree.rs`, `mod.rs`, `tabs.rs`), `app/src/redis/tree.rs`, `app/src/connections/`, `core/src/model/connection.rs`, `core/src/connections/` |
+  | B: SQL schema and grid | `F5` → `F3` | `core/src/sql/` (`describe`), `app/src/table_browser/`, then a new `app/src/value_editor/` and `app/src/redis/key_view.rs` |
+  | C: small, independent | `F4d`, then the open `F1` item (Redis key names that are not UTF-8) | a new settings dialog with one entry point in `app/src/shell/mod.rs`; `core/src/redis/`, `app/src/redis/tree.rs` |
+
+  Shared spots: lane C's settings entry point and lane A both touch `app/src/shell/mod.rs`, and lane C's key-name fix and lane A's filter box both touch `app/src/redis/tree.rs`. Keep those edits small and rebase on `main` before opening the PR. `docs/plan.md` changes in every PR: edit only your own PR's section and findings, and merge conflicts there by keeping both sides. `P11` stays blocked until the operator picks its UI and `F5` has landed.
 - Decided by the operator: no paid code-signing certificates; slow reads on unindexed sorts and searches are the database's cost, not krust's; Redis "connect anyway" when the server has no password is not wanted (`F2`).
 - Still open with the operator: whether the clipped left edge in one 0.1.0 screenshot ("Expiry" and "Field" cut off in the Redis key view) is real or only a crop. If it is real, it is a bug for the next PR.
 - Not done from `F1`: Redis key names that are not UTF-8 list lossily and cannot be opened (nothing is written, so no data is at risk).
