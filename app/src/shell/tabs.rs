@@ -4,7 +4,7 @@
 //! To add a kind of tab, add a [`TabTarget`] variant, a [`TabBody`] variant,
 //! and their arms.
 
-use gpui_kit::{AnyView, App, AppContext as _, Entity, SharedString, Window};
+use gpui_kit::{AnyView, App, AppContext as _, Entity, SharedString, Subscription, Window};
 use krust_core::{
     connections::{Connected, Session},
     model::ConnectionId,
@@ -13,6 +13,7 @@ use krust_core::{
 
 use crate::{
     connections::Connections,
+    redis::{RedisConsole, RedisKeyView},
     sql_editor::SqlEditor,
     table_browser::{Owner, TableBrowser},
 };
@@ -29,12 +30,23 @@ pub enum TabTarget {
         connection: ConnectionId,
         number: u32,
     },
+    RedisKey {
+        connection: ConnectionId,
+        database: u16,
+        key: String,
+    },
+    RedisConsole {
+        connection: ConnectionId,
+    },
 }
 
 impl TabTarget {
     pub fn connection(&self) -> &ConnectionId {
         match self {
-            Self::Table { connection, .. } | Self::Query { connection, .. } => connection,
+            Self::Table { connection, .. }
+            | Self::Query { connection, .. }
+            | Self::RedisKey { connection, .. }
+            | Self::RedisConsole { connection } => connection,
         }
     }
 
@@ -42,14 +54,18 @@ impl TabTarget {
         match self {
             Self::Table { table, .. } => table.name.clone().into(),
             Self::Query { number, .. } => format!("Query {number}").into(),
+            Self::RedisKey { key, .. } => key.clone().into(),
+            Self::RedisConsole { .. } => "Console".into(),
         }
     }
 
-    /// The breadcrumb tail, such as `public.orders` or `Query 1`.
+    /// The breadcrumb tail, such as `public.orders`, `Query 1`, `db0:user:1`, or `Console`.
     pub fn path(&self) -> SharedString {
         match self {
             Self::Table { table, .. } => format!("{}.{}", table.schema, table.name).into(),
             Self::Query { number, .. } => format!("Query {number}").into(),
+            Self::RedisKey { database, key, .. } => format!("db{database}:{key}").into(),
+            Self::RedisConsole { .. } => "Console".into(),
         }
     }
 
@@ -57,7 +73,8 @@ impl TabTarget {
     pub fn icon(&self) -> &'static str {
         match self {
             Self::Table { .. } => "table",
-            Self::Query { .. } => "terminal",
+            Self::Query { .. } | Self::RedisConsole { .. } => "terminal",
+            Self::RedisKey { .. } => "key-round",
         }
     }
 }
@@ -65,12 +82,15 @@ impl TabTarget {
 pub struct Tab {
     pub target: TabTarget,
     pub body: TabBody,
+    pub _subscription: Option<Subscription>,
 }
 
 /// The view of a tab.
 pub enum TabBody {
     Table(Entity<TableBrowser>),
     Query(Entity<SqlEditor>),
+    RedisKey(Entity<RedisKeyView>),
+    RedisConsole(Entity<RedisConsole>),
 }
 
 impl TabBody {
@@ -78,6 +98,8 @@ impl TabBody {
         match self {
             Self::Table(browser) => browser.clone().into(),
             Self::Query(editor) => editor.clone().into(),
+            Self::RedisKey(key_view) => key_view.clone().into(),
+            Self::RedisConsole(console) => console.clone().into(),
         }
     }
 
@@ -85,14 +107,14 @@ impl TabBody {
     pub fn pending_edits(&self, cx: &App) -> usize {
         match self {
             Self::Table(browser) => browser.read(cx).pending_edits(cx),
-            Self::Query(_) => 0,
+            Self::Query(_) | Self::RedisKey(_) | Self::RedisConsole(_) => 0,
         }
     }
 
     /// Cancels any query running inside this tab before it closes.
     pub fn cancel_running(&self, cx: &mut App) {
         match self {
-            Self::Table(_) => {}
+            Self::Table(_) | Self::RedisKey(_) | Self::RedisConsole(_) => {}
             Self::Query(editor) => {
                 editor.update(cx, |editor, cx| editor.cancel(cx));
             }
@@ -111,7 +133,9 @@ pub fn tab_body(
 ) -> TabBody {
     match target {
         TabTarget::Table { connection, table } => {
-            let Session::Sql(driver) = connected.session;
+            let Session::Sql(driver) = connected.session else {
+                unreachable!("table tab requires a SQL session");
+            };
             let owner = Owner {
                 connections,
                 id: connection.clone(),
@@ -124,6 +148,32 @@ pub fn tab_body(
                 id: connection.clone(),
             };
             TabBody::Query(cx.new(|cx| SqlEditor::new(connected, owner, window, cx)))
+        }
+        TabTarget::RedisKey {
+            connection,
+            database,
+            key,
+        } => {
+            let Session::Redis(driver) = connected.session else {
+                unreachable!("Redis key tab requires a Redis session");
+            };
+            let owner = Owner {
+                connections,
+                id: connection.clone(),
+            };
+            TabBody::RedisKey(
+                cx.new(|cx| RedisKeyView::new(driver, owner, *database, key.clone(), window, cx)),
+            )
+        }
+        TabTarget::RedisConsole { connection } => {
+            let Session::Redis(driver) = connected.session else {
+                unreachable!("Redis console tab requires a Redis session");
+            };
+            let owner = Owner {
+                connections,
+                id: connection.clone(),
+            };
+            TabBody::RedisConsole(cx.new(|cx| RedisConsole::new(driver, owner, window, cx)))
         }
     }
 }

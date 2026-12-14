@@ -148,4 +148,31 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn bundled_icons_used_by_redis_exist() {
+        for name in [
+            "key-round",
+            "folder",
+            "chevron-down",
+            "chevron-right",
+            "search",
+            "database",
+            "plus",
+            "terminal",
+            "refresh-cw",
+            "trash",
+            "clock",
+            "play",
+            "x",
+            "circle-alert",
+            "circle-check",
+        ] {
+            let path = format!("icons/{name}.svg");
+            assert!(
+                AllAssets.load(&path).unwrap().is_some(),
+                "missing bundled icon {path}"
+            );
+        }
+    }
 }

@@ -1,0 +1,764 @@
+//! Redis browser window tests against the dev Redis in `dev/compose.yaml`,
+//! driven through the real GPUI views with pointer and keyboard input.
+//!
+//! Live tests run when `KRUST_LIVE=1` and clean up every scratch key on drop.
+
+use std::{
+    path::Path,
+    process::Command,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, ElementId, SharedString, TestAppContext,
+    test::TestWindowExt as _,
+};
+use krust_core::{
+    connections::PasswordChange,
+    model::{ColorPreset, Connection, ConnectionConfig, ConnectionId, RedisConfig, Secret},
+    redis::{KeyType, RedisDriver, RedisValue, StreamEntry, Ttl},
+};
+
+use crate::common::{Fixture, LIVE_WAIT, block, label, live, open, settle};
+
+fn dev_redis_config(database: u32) -> RedisConfig {
+    RedisConfig {
+        host: "127.0.0.1".into(),
+        port: 16379,
+        username: None,
+        database,
+        tls: false,
+        ssh: None,
+    }
+}
+
+fn dev_redis_driver(database: u32) -> Arc<RedisDriver> {
+    let config = dev_redis_config(database);
+    let password = Secret::new("krust-dev");
+    let driver = block(async move { RedisDriver::connect(&config, Some(&password)).await })
+        .expect("connect to dev Redis");
+    Arc::new(driver)
+}
+
+fn unique_prefix(tag: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("p8w_{tag}_{}_{nanos}:", std::process::id())
+}
+
+/// Deletes every registered `(db, key)` on drop, even if a test panics.
+struct RedisKeyGuard {
+    entries: Vec<(u16, String)>,
+}
+
+impl RedisKeyGuard {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn track(&mut self, db: u16, key: impl Into<String>) -> String {
+        let key = key.into();
+        self.entries.push((db, key.clone()));
+        key
+    }
+}
+
+impl Drop for RedisKeyGuard {
+    fn drop(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        block(async move {
+            let config = dev_redis_config(0);
+            let password = Secret::new("krust-dev");
+            let Ok(driver) = RedisDriver::connect(&config, Some(&password)).await else {
+                return;
+            };
+            for (db, key) in entries {
+                if driver.current_db() != db && driver.select_db(db).await.is_err() {
+                    continue;
+                }
+                let _ = driver.delete_key(&key).await;
+            }
+        });
+    }
+}
+
+/// Runs `redis-cli` inside the dev Redis container when `podman` or `docker`
+/// is available on `PATH` and can reach `krust-dev-redis-1`.
+fn redis_cli(args: &[&str]) -> Option<String> {
+    for runtime in ["podman", "docker"] {
+        let Ok(output) = Command::new(runtime)
+            .args([
+                "exec",
+                "krust-dev-redis-1",
+                "redis-cli",
+                "-a",
+                "krust-dev",
+                "--no-auth-warning",
+            ])
+            .args(args)
+            .output()
+        else {
+            continue;
+        };
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn step(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    act: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App),
+) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        act(window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+fn fill_input(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    id: impl Into<ElementId> + Clone,
+    text: &str,
+) {
+    step(cx, window, |window, cx| {
+        window.click(id.clone(), cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input(text, cx);
+    });
+}
+
+fn open_redis_connection(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    production: bool,
+) -> (Fixture, AnyWindowHandle) {
+    let fixture = open(cx, dir);
+    let window = fixture.window;
+    let id = ConnectionId::new("c-local-redis");
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections.save(
+                Connection {
+                    id: id.clone(),
+                    name: "local-redis".into(),
+                    color: ColorPreset::Red,
+                    icon: "layers".into(),
+                    production,
+                    config: ConnectionConfig::Redis(dev_redis_config(0)),
+                },
+                PasswordChange::Set(Secret::new("krust-dev")),
+                PasswordChange::Keep,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("rail:c-local-redis", cx);
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-pattern").is_some()
+            && window.try_find("redis-db-select").is_some()
+            && window.try_find("redis-console").is_some()
+            && window.try_find("redis-new-key").is_some()
+    });
+    (fixture, window)
+}
+
+#[gpui_kit::test]
+fn non_live_shell_hides_redis_controls_until_connected(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open(cx, dir.path());
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections.save(
+                Connection {
+                    id: ConnectionId::new("c-offline-redis"),
+                    name: "offline-redis".into(),
+                    color: ColorPreset::Red,
+                    icon: "layers".into(),
+                    production: false,
+                    config: ConnectionConfig::Redis(dev_redis_config(0)),
+                },
+                PasswordChange::Set(Secret::new("krust-dev")),
+                PasswordChange::Keep,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+    cx.update_window(fixture.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("redis-new-key").is_none());
+        assert!(window.try_find("redis-console").is_none());
+        assert!(window.try_find("welcome-redis-console").is_none());
+        assert!(window.try_find("redis-pattern").is_none());
+        assert!(window.try_find("redis-db-select").is_none());
+    })
+    .unwrap();
+}
+
+/// Definition of done step 6: find keys by pattern, edit string, hash, list,
+/// set, sorted set, stream, and TTL, run console commands, and delete in place.
+#[gpui_kit::test]
+fn dod_step_6_pattern_search_all_types_ttl_console_and_delete(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+
+    let verifier = dev_redis_driver(0);
+    let prefix = unique_prefix("dod6");
+    let folder = prefix.trim_end_matches(':').to_owned();
+    let mut guard = RedisKeyGuard::new();
+
+    let str_key = guard.track(0, format!("{prefix}str"));
+    let hash_key = guard.track(0, format!("{prefix}hash"));
+    let list_key = guard.track(0, format!("{prefix}list"));
+    let set_key = guard.track(0, format!("{prefix}set"));
+    let zset_key = guard.track(0, format!("{prefix}zset"));
+    let stream_key = guard.track(0, format!("{prefix}stream"));
+
+    // Seed all 6 core types outside the app.
+    let initial_stream_id = {
+        let v = verifier.clone();
+        let (sk, hk, lk, setk, zk, stk) = (
+            str_key.clone(),
+            hash_key.clone(),
+            list_key.clone(),
+            set_key.clone(),
+            zset_key.clone(),
+            stream_key.clone(),
+        );
+        block(async move {
+            v.set_string(&sk, "initial value", false).await.unwrap();
+            v.hash_set(&hk, "f1", "v1").await.unwrap();
+            v.hash_set(&hk, "f2", "v2").await.unwrap();
+            v.list_push(&lk, "first", false).await.unwrap();
+            v.list_push(&lk, "second", false).await.unwrap();
+            v.list_push(&lk, "third", false).await.unwrap();
+            v.set_add(&setk, "alpha").await.unwrap();
+            v.set_add(&setk, "beta").await.unwrap();
+            v.zset_add(&zk, "alice", 10.0).await.unwrap();
+            v.zset_add(&zk, "bob", 20.0).await.unwrap();
+            v.stream_add(&stk, "*", &[("event".into(), "boot".into())])
+                .await
+                .unwrap()
+        })
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_fixture, window) = open_redis_connection(cx, dir.path(), false);
+
+    // Pattern search via SCAN MATCH.
+    let pattern = format!("{prefix}*");
+    step(cx, window, |window, cx| {
+        window.click("redis-pattern", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input(&pattern, cx);
+        window.press("enter", cx);
+    });
+    let folder_id = ElementId::from(SharedString::from(format!("redis-folder:{folder}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(folder_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| window.click(folder_id.clone(), cx));
+
+    let key_id = |k: &str| ElementId::from(SharedString::from(format!("redis-key:{k}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        [
+            &str_key,
+            &hash_key,
+            &list_key,
+            &set_key,
+            &zset_key,
+            &stream_key,
+        ]
+        .iter()
+        .all(|k| window.try_find(key_id(k)).is_some())
+    });
+
+    // 1. String + TTL.
+    step(cx, window, |window, cx| window.click(key_id(&str_key), cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-type") == "String"
+            && label(window, "redis-ttl-display") == "No expiry"
+    });
+    fill_input(cx, window, "redis-string-value", "edited string");
+    step(cx, window, |window, cx| {
+        window.click("redis-string-save", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-status") == "Saved value"
+    });
+    {
+        let v = verifier.clone();
+        let k = str_key.clone();
+        let details = block(async move { v.inspect(&k).await.unwrap().unwrap() });
+        assert_eq!(details.kind, KeyType::String);
+        assert_eq!(details.value, RedisValue::String("edited string".into()));
+    }
+    if let Some(cli) = redis_cli(&["GET", &str_key]) {
+        assert_eq!(cli, "edited string");
+    }
+
+    // TTL: set 120s then remove expiry.
+    fill_input(cx, window, "redis-ttl-input", "120");
+    step(cx, window, |window, cx| window.click("redis-ttl-save", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-ttl-display").ends_with(" s")
+    });
+    {
+        let v = verifier.clone();
+        let k = str_key.clone();
+        let details = block(async move { v.inspect(&k).await.unwrap().unwrap() });
+        assert!(
+            matches!(details.ttl, Ttl::Seconds(secs) if secs > 0 && secs <= 120),
+            "expected positive TTL, got {:?}",
+            details.ttl
+        );
+    }
+    if let Some(cli) = redis_cli(&["TTL", &str_key]) {
+        let secs: i64 = cli.parse().expect("numeric TTL from redis-cli");
+        assert!(secs > 0 && secs <= 120, "unexpected redis-cli TTL: {secs}");
+    }
+
+    step(cx, window, |window, cx| window.click("redis-ttl-clear", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-ttl-display") == "No expiry"
+    });
+    {
+        let v = verifier.clone();
+        let k = str_key.clone();
+        let details = block(async move { v.inspect(&k).await.unwrap().unwrap() });
+        assert_eq!(details.ttl, Ttl::NoExpiry);
+    }
+    if let Some(cli) = redis_cli(&["TTL", &str_key]) {
+        assert_eq!(cli, "-1");
+    }
+
+    // 2. Hash: add field + remove field.
+    step(cx, window, |window, cx| window.click(key_id(&hash_key), cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-type") == "Hash"
+            && window.try_find("redis-hash-remove:f1").is_some()
+    });
+    fill_input(cx, window, "redis-hash-new-field", "role");
+    fill_input(cx, window, "redis-hash-new-value", "admin");
+    step(cx, window, |window, cx| window.click("redis-hash-add", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-hash-remove:role").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-hash-remove:f1", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-hash-remove:f1").is_none()
+    });
+    {
+        let v = verifier.clone();
+        let k = hash_key.clone();
+        let details = block(async move { v.inspect(&k).await.unwrap().unwrap() });
+        assert_eq!(
+            details.value,
+            RedisValue::Hash(vec![
+                ("f2".into(), "v2".into()),
+                ("role".into(), "admin".into()),
+            ])
+        );
+    }
+    if let Some(cli) = redis_cli(&["HGET", &hash_key, "role"]) {
+        assert_eq!(cli, "admin");
+    }
+
+    // 3. List: add item + edit item + remove item.
+    step(cx, window, |window, cx| window.click(key_id(&list_key), cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-type") == "List" && window.try_find("redis-list-edit:1").is_some()
+    });
+    fill_input(cx, window, "redis-list-new-value", "fourth");
+    step(cx, window, |window, cx| {
+        window.click("redis-list-push-tail", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-list-edit:3").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-list-edit:1", cx)
+    });
+    fill_input(cx, window, "redis-list-edit-input", "second-edited");
+    step(cx, window, |window, cx| {
+        window.click("redis-list-save:1", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-status") == "Saved item"
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-list-remove:0", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-list-edit:3").is_none()
+    });
+    {
+        let v = verifier.clone();
+        let k = list_key.clone();
+        let details = block(async move { v.inspect(&k).await.unwrap().unwrap() });
+        assert_eq!(
+            details.value,
+            RedisValue::List(vec![
+                "second-edited".into(),
+                "third".into(),
+                "fourth".into(),
+            ])
+        );
+    }
+    if let Some(cli) = redis_cli(&["LRANGE", &list_key, "0", "-1"]) {
+        assert_eq!(cli, "second-edited\nthird\nfourth");
+    }
+
+    // 4. Set: add member + remove member.
+    step(cx, window, |window, cx| window.click(key_id(&set_key), cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-type") == "Set"
+            && window.try_find("redis-set-remove:alpha").is_some()
+    });
+    fill_input(cx, window, "redis-set-new-member", "gamma");
+    step(cx, window, |window, cx| window.click("redis-set-add", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-set-remove:gamma").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-set-remove:alpha", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-set-remove:alpha").is_none()
+    });
+    {
+        let v = verifier.clone();
+        let k = set_key.clone();
+        let details = block(async move { v.inspect(&k).await.unwrap().unwrap() });
+        assert_eq!(
+            details.value,
+            RedisValue::Set(vec!["beta".into(), "gamma".into()])
+        );
+    }
+    if let Some(cli) = redis_cli(&["SISMEMBER", &set_key, "gamma"]) {
+        assert_eq!(cli, "1");
+    }
+
+    // 5. Sorted set: add member + update score + remove member.
+    step(cx, window, |window, cx| window.click(key_id(&zset_key), cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-type") == "Sorted set"
+            && window.try_find("redis-zset-remove:bob").is_some()
+    });
+    fill_input(cx, window, "redis-zset-new-member", "charlie");
+    fill_input(cx, window, "redis-zset-new-score", "15.5");
+    step(cx, window, |window, cx| window.click("redis-zset-add", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-zset-remove:charlie").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-zset-edit:alice", cx)
+    });
+    fill_input(cx, window, "redis-zset-edit-score", "42.5");
+    step(cx, window, |window, cx| {
+        window.click("redis-zset-save:alice", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-status") == "Updated score"
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-zset-remove:bob", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-zset-remove:bob").is_none()
+    });
+    {
+        let v = verifier.clone();
+        let k = zset_key.clone();
+        let details = block(async move { v.inspect(&k).await.unwrap().unwrap() });
+        assert_eq!(
+            details.value,
+            RedisValue::ZSet(vec![("charlie".into(), 15.5), ("alice".into(), 42.5)])
+        );
+    }
+    if let Some(cli) = redis_cli(&["ZSCORE", &zset_key, "alice"]) {
+        assert_eq!(cli, "42.5");
+    }
+
+    // 6. Stream: add entry + remove entry.
+    step(cx, window, |window, cx| {
+        window.click(key_id(&stream_key), cx)
+    });
+    let initial_remove_id = ElementId::from(SharedString::from(format!(
+        "redis-stream-remove:{initial_stream_id}"
+    )));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-type") == "Stream"
+            && window.try_find(initial_remove_id.clone()).is_some()
+    });
+    fill_input(cx, window, "redis-stream-new-field", "event");
+    fill_input(cx, window, "redis-stream-new-value", "edited");
+    step(cx, window, |window, cx| {
+        window.click("redis-stream-add", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-status").starts_with("Added entry")
+    });
+    step(cx, window, |window, cx| {
+        window.click(initial_remove_id.clone(), cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(initial_remove_id.clone()).is_none()
+    });
+    {
+        let v = verifier.clone();
+        let k = stream_key.clone();
+        let details = block(async move { v.inspect(&k).await.unwrap().unwrap() });
+        assert_eq!(details.total_len, 1);
+        let RedisValue::Stream(entries) = details.value else {
+            panic!("expected stream value");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0],
+            StreamEntry {
+                id: entries[0].id.clone(),
+                fields: vec![("event".into(), "edited".into())],
+            }
+        );
+    }
+    if let Some(cli) = redis_cli(&["XLEN", &stream_key]) {
+        assert_eq!(cli, "1");
+    }
+
+    // 7. Command console: PING and GET.
+    step(cx, window, |window, cx| window.click("redis-console", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-console-input").is_some()
+    });
+    fill_input(cx, window, "redis-console-input", "PING");
+    step(cx, window, |window, cx| {
+        window.click("redis-console-run", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-console-output").contains("PONG")
+    });
+    fill_input(
+        cx,
+        window,
+        "redis-console-input",
+        &format!("GET \"{str_key}\""),
+    );
+    step(cx, window, |window, cx| {
+        window.click("redis-console-run", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-console-output").contains("\"edited string\"")
+    });
+
+    // 8. Non-Production in-place delete of str_key.
+    let str_tab_id = ElementId::from(SharedString::from(format!("tab:db0:{str_key}")));
+    step(cx, window, |window, cx| {
+        window.click(str_tab_id.clone(), cx)
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-delete-key", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("redis-delete-confirm-bar").is_some());
+        assert!(window.try_find("redis-prod-delete-dialog").is_none());
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("redis-delete-confirm", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(str_tab_id.clone()).is_none()
+    });
+    {
+        let v = verifier.clone();
+        let k = str_key.clone();
+        assert_eq!(block(async move { v.inspect(&k).await.unwrap() }), None);
+    }
+    if let Some(cli) = redis_cli(&["EXISTS", &str_key]) {
+        assert_eq!(cli, "0");
+    }
+}
+
+/// A Production Redis connection routes key deletes through Review & apply
+/// with an explicit confirmation checkbox before Apply turns on.
+#[gpui_kit::test]
+fn production_delete_requires_review_and_apply_tick(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+
+    let verifier = dev_redis_driver(0);
+    let prefix = unique_prefix("prod");
+    let folder = prefix.trim_end_matches(':').to_owned();
+    let mut guard = RedisKeyGuard::new();
+    let prod_key = guard.track(0, format!("{prefix}secret"));
+
+    {
+        let v = verifier.clone();
+        let k = prod_key.clone();
+        block(async move {
+            v.set_string(&k, "keep safe", false).await.unwrap();
+        });
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_fixture, window) = open_redis_connection(cx, dir.path(), true);
+
+    let pattern = format!("{prefix}*");
+    step(cx, window, |window, cx| {
+        window.click("redis-pattern", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input(&pattern, cx);
+        window.press("enter", cx);
+    });
+    let folder_id = ElementId::from(SharedString::from(format!("redis-folder:{folder}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(folder_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| window.click(folder_id.clone(), cx));
+    let key_id = ElementId::from(SharedString::from(format!("redis-key:{prod_key}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(key_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| window.click(key_id, cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-type") == "String"
+    });
+
+    // Request delete -> opens Review & apply modal, NOT inline confirm bar.
+    step(cx, window, |window, cx| {
+        window.click("redis-delete-key", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("redis-delete-confirm-bar").is_none());
+        assert!(window.try_find("redis-prod-delete-dialog").is_some());
+        assert_eq!(
+            window.find("redis-prod-delete-apply").disabled(),
+            Some(true),
+            "Apply must stay disabled until ticked"
+        );
+    })
+    .unwrap();
+
+    // Clicking disabled Apply does not delete the key.
+    step(cx, window, |window, cx| {
+        window.click("redis-prod-delete-apply", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("redis-prod-delete-dialog").is_some());
+    })
+    .unwrap();
+    {
+        let v = verifier.clone();
+        let k = prod_key.clone();
+        assert!(block(async move { v.inspect(&k).await.unwrap() }).is_some());
+    }
+
+    // Tick the confirmation box -> Apply enables -> deletes key.
+    step(cx, window, |window, cx| {
+        window.click("redis-prod-delete-check", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_ne!(
+            window.find("redis-prod-delete-apply").disabled(),
+            Some(true),
+            "Apply should enable once ticked"
+        );
+    })
+    .unwrap();
+    let tab_id = ElementId::from(SharedString::from(format!("tab:db0:{prod_key}")));
+    step(cx, window, |window, cx| {
+        window.click("redis-prod-delete-apply", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-prod-delete-dialog").is_none()
+            && window.try_find(tab_id.clone()).is_none()
+    });
+    {
+        let v = verifier.clone();
+        let k = prod_key.clone();
+        assert_eq!(block(async move { v.inspect(&k).await.unwrap() }), None);
+    }
+}
+
+/// Creating a key through the modal opens its tab, and switching databases
+/// closes stale key tabs from the previous database.
+#[gpui_kit::test]
+fn new_key_dialog_creates_key_and_database_switch_closes_stale_tabs(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+
+    let verifier = dev_redis_driver(0);
+    let prefix = unique_prefix("newkey");
+    let mut guard = RedisKeyGuard::new();
+    let created_key = guard.track(0, format!("{prefix}created"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_fixture, window) = open_redis_connection(cx, dir.path(), false);
+
+    step(cx, window, |window, cx| window.click("redis-new-key", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-new-key-dialog").is_some()
+    });
+    step(cx, window, |window, cx| {
+        let mut dialog = window.within("dialog");
+        dialog.click("redis-new-key-name", cx);
+        dialog.input(&created_key, cx);
+        dialog.click("redis-new-key-value", cx);
+        dialog.input("fresh value", cx);
+        dialog.click("redis-new-key-create", cx);
+    });
+
+    let tab_id = ElementId::from(SharedString::from(format!("tab:db0:{created_key}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-new-key-dialog").is_none()
+            && window.try_find(tab_id.clone()).is_some()
+            && label(window, "redis-key-type") == "String"
+    });
+    {
+        let v = verifier.clone();
+        let k = created_key.clone();
+        let details = block(async move { v.inspect(&k).await.unwrap().unwrap() });
+        assert_eq!(details.value, RedisValue::String("fresh value".into()));
+    }
+
+    // Switch from DB 0 to DB 1 -> DB 0 key tab closes.
+    step(cx, window, |window, cx| window.click("redis-db-select", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-db:1").is_some()
+    });
+    step(cx, window, |window, cx| window.click("redis-db:1", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id.clone()).is_none()
+    });
+}

@@ -7,6 +7,7 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 
 pub mod connections;
 pub mod model;
+pub mod redis;
 pub mod sql;
 pub mod ssh;
 pub mod update;

@@ -7,6 +7,7 @@ use gpui_kit::{Context, EventEmitter};
 use krust_core::{
     connections::{ConnectError, Connected, Session},
     model::{Connection, ConnectionId, Secret},
+    redis::RedisDriver,
     sql::SqlDriver,
     ssh::{HostKey, KnownHosts, SshError},
 };
@@ -56,7 +57,28 @@ impl Sessions {
                 session: Session::Sql(driver),
                 ..
             }) => Some(driver.clone()),
-            SessionState::Connecting { .. }
+            SessionState::Open(Connected {
+                session: Session::Redis(_),
+                ..
+            })
+            | SessionState::Connecting { .. }
+            | SessionState::TrustHostKey(_)
+            | SessionState::Failed(_) => None,
+        }
+    }
+
+    /// The Redis driver of an open Redis session.
+    pub fn redis(&self, id: &ConnectionId) -> Option<Arc<RedisDriver>> {
+        match self.states.get(id)? {
+            SessionState::Open(Connected {
+                session: Session::Redis(driver),
+                ..
+            }) => Some(driver.clone()),
+            SessionState::Open(Connected {
+                session: Session::Sql(_),
+                ..
+            })
+            | SessionState::Connecting { .. }
             | SessionState::TrustHostKey(_)
             | SessionState::Failed(_) => None,
         }

@@ -136,8 +136,28 @@ pub struct Browse {
     pub filter: Option<Filter>,
     /// Add the primary key last so that pages do not overlap.
     pub sort: Vec<Sort>,
+    /// The table's primary key columns, or none. A MariaDB read past the
+    /// first page finds its rows by key first.
+    pub primary_key: Vec<String>,
     pub limit: u32,
+    /// Rows to skip. Ignored when `seek` is set.
     pub offset: u64,
+    /// Read from a known row instead of counting `offset` rows past the
+    /// start, so the server need not walk the rows before the page.
+    pub seek: Option<Seek>,
+}
+
+/// A keyset read: the `limit` rows right after an anchor row in `sort`
+/// order, or right before it when `backward`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seek {
+    /// The anchor row's text for each column of `sort`, in order; `None`
+    /// for `NULL`.
+    pub values: Vec<Option<String>>,
+    /// For each column of `sort`, whether it cannot hold `NULL`, such as a
+    /// primary key column.
+    pub not_null: Vec<bool>,
+    pub backward: bool,
 }
 
 /// SQL with its bound parameters. Each parameter is text that the database

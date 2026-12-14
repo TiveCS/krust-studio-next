@@ -2,14 +2,15 @@ use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use crate::{
     model::{Cell, ConnectionConfig, Secret, SshTunnel, StoreKind},
+    redis::{RedisDriver, RedisError},
     sql::{Outcome, SqlDriver, SqlError, mariadb::MariaDbDriver, postgres::PgDriver},
     ssh::{KNOWN_HOSTS_ENV, KnownHosts, SshError, Tunnel},
 };
 
-/// An open connection to one store. Redis and S3 add their own variants.
 #[derive(Clone)]
 pub enum Session {
     Sql(Arc<dyn SqlDriver>),
+    Redis(Arc<RedisDriver>),
 }
 
 /// A dedicated SQL session for a SQL editor tab, isolated from the shared
@@ -76,6 +77,7 @@ pub enum ConnectError {
     ComingSoon(StoreKind),
     Ssh(SshError),
     Sql(SqlError),
+    Redis(RedisError),
 }
 
 impl fmt::Display for ConnectError {
@@ -88,6 +90,7 @@ impl fmt::Display for ConnectError {
             ),
             Self::Ssh(error) => error.fmt(f),
             Self::Sql(error) => error.fmt(f),
+            Self::Redis(error) => error.fmt(f),
         }
     }
 }
@@ -148,6 +151,26 @@ pub async fn connect(
             Ok(Connected {
                 session: Session::Sql(Arc::new(driver)),
                 server: mariadb_server(&version),
+                tunnel: tunnel.map(Arc::new),
+            })
+        }
+        ConnectionConfig::Redis(redis) => {
+            let tunnel = open_tunnel(
+                redis.ssh.as_ref(),
+                ssh_secret,
+                &redis.host,
+                redis.port,
+                known_hosts,
+            )
+            .await?;
+            let tunnel_addr = tunnel.as_ref().map(Tunnel::local_addr);
+            let driver = RedisDriver::connect_via(redis, password, tunnel_addr)
+                .await
+                .map_err(ConnectError::Redis)?;
+            let server = driver.server_version().await.map_err(ConnectError::Redis)?;
+            Ok(Connected {
+                session: Session::Redis(Arc::new(driver)),
+                server,
                 tunnel: tunnel.map(Arc::new),
             })
         }
