@@ -219,6 +219,42 @@ fn big_table_scroll(cx: &mut TestAppContext, store: Store) {
         assert!(status.contains("last page"), "status: {status}");
     })
     .unwrap();
+
+    // Up 1,000 rows: the pages there end right before held pages, so the
+    // grid reads them backward from those pages' first rows.
+    cx.update_window(window, |_, window, cx| {
+        window.scroll(
+            "table",
+            ScrollDelta::Pixels(point(px(0.), px(28. * 1_000.))),
+            cx,
+        );
+    })
+    .unwrap();
+    let mut above = 0;
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        let status = label(window, "grid-status");
+        let Some(rows) = status.strip_prefix("Rows ") else {
+            return false;
+        };
+        above = rows
+            .split('–')
+            .next()
+            .unwrap()
+            .replace(',', "")
+            .parse::<usize>()
+            .unwrap();
+        above < first && (above - 1..above + 5).all(|row| cell(window, row, 1).is_some())
+    });
+    assert!(
+        (first - 1_100..=first - 900).contains(&above),
+        "the grid shows row {above} after row {first}"
+    );
+    cx.update_window(window, |_, window, _| {
+        for row in above - 1..above + 5 {
+            assert_eq!(cell(window, row, 0), Some((row + 1).to_string()));
+        }
+    })
+    .unwrap();
 }
 
 /// Table column of `c_text` in `type_matrix`.
