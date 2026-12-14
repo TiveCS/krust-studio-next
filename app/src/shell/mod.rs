@@ -9,7 +9,7 @@ pub mod tree;
 use std::{collections::HashMap, path::PathBuf};
 
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, TitleBar,
+    Disableable as _, Sizable as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, h_resizable,
     label::Label,
@@ -35,11 +35,12 @@ use crate::{
         open_new_key_dialog,
     },
     sessions::{SessionEvent, SessionState},
+    settings::open_settings_dialog,
     sql_editor::SqlEditor,
     theme::{Palette, connection_color, lucide},
 };
 
-actions!(shell, [NewQuery]);
+actions!(shell, [NewQuery, OpenSettings]);
 
 const CONTEXT: &str = "Shell";
 
@@ -49,6 +50,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-n", NewQuery, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-n", NewQuery, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-,", OpenSettings, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-,", OpenSettings, Some(CONTEXT)),
     ]);
 }
 
@@ -76,6 +81,7 @@ impl SidebarTree {
 
 pub struct Shell {
     state: AppState,
+    focus_handle: FocusHandle,
     /// The connection whose tree the sidebar shows.
     active: Option<ConnectionId>,
     trees: HashMap<ConnectionId, SidebarTree>,
@@ -142,6 +148,8 @@ impl Shell {
             cx.subscribe_in(&state.sessions, window, Self::on_session_event),
             cx.observe(&state.update, |_, _, cx| cx.notify()),
         ];
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let active = state
             .connections
             .read(cx)
@@ -150,6 +158,7 @@ impl Shell {
             .map(|connection| connection.id.clone());
         Self {
             state,
+            focus_handle,
             active,
             trees: HashMap::new(),
             tabs: Vec::new(),
@@ -367,6 +376,14 @@ impl Shell {
             }
         });
         self.dialog = Some((dialog, events));
+    }
+
+    /// Opens the modal Settings dialog when no other dialog is active.
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        open_settings_dialog(&self.state, window, cx);
     }
 
     /// Opens a new SQL query tab for the active connection when its SQL session is open.
@@ -667,8 +684,12 @@ impl Render for Shell {
         v_flex()
             .id("shell")
             .key_context(CONTEXT)
+            .track_focus(&self.focus_handle)
             .on_action(
                 cx.listener(|this, _: &NewQuery, window, cx| this.open_new_query(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
             .size_full()
             .bg(palette.background)
@@ -853,6 +874,19 @@ impl Shell {
                         cx.listener(|this, _, window, cx| this.open_dialog(None, window, cx)),
                     ),
             )
+            .child(div().flex_1())
+            .child({
+                #[cfg(target_os = "macos")]
+                let tip = "Settings (Cmd+,)";
+                #[cfg(not(target_os = "macos"))]
+                let tip = "Settings (Ctrl+,)";
+                Button::new("open-settings")
+                    .ghost()
+                    .icon(lucide("settings"))
+                    .tooltip(tip)
+                    .accessibility_label("Settings")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
+            })
     }
 
     fn render_sidebar(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
