@@ -29,15 +29,18 @@ pub enum RedisKeyEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ProdDeleteEvent {
+pub(crate) enum ProdDeleteEvent {
     Deleted,
 }
 
-struct ProdDeleteDialog {
+/// Reviews a key delete before it runs. On a Production connection, Apply
+/// stays off until the user ticks the confirmation.
+pub(crate) struct ProdDeleteDialog {
     driver: Arc<RedisDriver>,
     database: u16,
     key: RedisKey,
     connection: SharedString,
+    production: bool,
     confirmed: bool,
     applying: bool,
     error: Option<SharedString>,
@@ -46,11 +49,12 @@ struct ProdDeleteDialog {
 impl EventEmitter<ProdDeleteEvent> for ProdDeleteDialog {}
 
 impl ProdDeleteDialog {
-    fn open(
+    pub(crate) fn open(
         driver: Arc<RedisDriver>,
         database: u16,
         key: RedisKey,
         connection: SharedString,
+        production: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
@@ -59,7 +63,8 @@ impl ProdDeleteDialog {
             database,
             key,
             connection,
-            confirmed: false,
+            production,
+            confirmed: !production,
             applying: false,
             error: None,
         });
@@ -153,7 +158,9 @@ impl Render for ProdDeleteDialog {
                                         .text_size(px(12.))
                                         .text_color(palette.muted),
                                     )
-                                    .child(production_tag(&palette)),
+                                    .when(self.production, |row| {
+                                        row.child(production_tag(&palette))
+                                    }),
                             ),
                     )
                     .child(
@@ -221,7 +228,7 @@ impl Render for ProdDeleteDialog {
                                     ),
                             ),
                     )
-                    .child(
+                    .when(self.production, |body| body.child(
                         v_flex()
                             .gap_1()
                             .p_3()
@@ -255,7 +262,7 @@ impl Render for ProdDeleteDialog {
                                     .text_color(palette.muted),
                                 ),
                             ),
-                    )
+                    ))
                     .when_some(self.error.clone(), |body, error| {
                         body.child(
                             h_flex()
@@ -837,6 +844,7 @@ impl RedisKeyView {
                 self.database,
                 self.key.clone(),
                 connection,
+                true,
                 window,
                 cx,
             );

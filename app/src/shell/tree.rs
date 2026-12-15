@@ -8,6 +8,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use gpui_kit::component::{
     Sizable as _, h_flex,
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -109,6 +110,8 @@ fn object_filter<'a>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TreeEvent {
     OpenTable(TableRef),
+    /// Open a new query tab that reads the table.
+    OpenInEditor(TableRef),
 }
 
 pub struct ObjectTree {
@@ -439,9 +442,10 @@ impl ObjectTree {
                     schema.name.clone().into(),
                     None,
                     false,
-                    palette,
+                    *palette,
                     cx.listener(move |this, _, _, cx| this.toggle_schema(index, cx)),
                 )
+                .into_any_element()
             }
             Row::Group {
                 schema,
@@ -468,9 +472,10 @@ impl ObjectTree {
                     group.label().into(),
                     Some(count.to_string().into()),
                     false,
-                    palette,
+                    *palette,
                     cx.listener(move |this, _, _, cx| this.toggle_group(schema, group, cx)),
                 )
+                .into_any_element()
             }
             Row::Object { schema, object } => {
                 let Some(Load::Ready(objects)) = &schemas[schema].objects else {
@@ -496,9 +501,15 @@ impl ObjectTree {
                     info.name.clone().into(),
                     None,
                     selected,
-                    palette,
+                    *palette,
                     cx.listener(move |this, _, _, cx| this.open_object(schema, object, cx)),
                 )
+                .context_menu({
+                    let tree = cx.entity().downgrade();
+                    let table = TableRef::new(&schemas[schema].name, &info.name);
+                    move |menu, _, _| table_menu(menu, tree.clone(), table.clone())
+                })
+                .into_any_element()
             }
             Row::Note {
                 depth,
@@ -635,8 +646,33 @@ fn note_text(row: &Row) -> SharedString {
     }
 }
 
+/// The right-click menu of a table or view row (`F4b`).
+fn table_menu(menu: PopupMenu, tree: WeakEntity<ObjectTree>, table: TableRef) -> PopupMenu {
+    let item = |label: &'static str,
+                run: fn(&mut ObjectTree, TableRef, &mut Context<ObjectTree>)| {
+        let tree = tree.clone();
+        let table = table.clone();
+        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            tree.update(cx, |tree, cx| run(tree, table.clone(), cx))
+                .ok();
+        })
+    };
+    menu.item(item("Open", |tree, table, cx| {
+        tree.selected = Some(table.clone());
+        cx.emit(TreeEvent::OpenTable(table));
+        cx.notify();
+    }))
+    .item(item("Open in SQL editor", |_, table, cx| {
+        cx.emit(TreeEvent::OpenInEditor(table));
+    }))
+    .separator()
+    .item(item("Copy name", |_, table, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(table.name));
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn tree_row(
+fn tree_row<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
     id: SharedString,
     depth: usize,
     open: Option<bool>,
@@ -644,9 +680,9 @@ fn tree_row(
     label: SharedString,
     count: Option<SharedString>,
     selected: bool,
-    palette: &Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
+    palette: Palette,
+    on_click: F,
+) -> impl IntoElement + InteractiveElement + ParentElement + Styled {
     h_flex()
         .id(id)
         .on_click(on_click)
@@ -693,7 +729,6 @@ fn tree_row(
                     .child(count),
             )
         })
-        .into_any_element()
 }
 
 impl Render for ObjectTree {

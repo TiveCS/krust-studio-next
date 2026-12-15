@@ -3,6 +3,8 @@
 //! the UI spec. Splits, pop-out windows and the activity tray come in `P3c`.
 
 mod discard;
+mod menus;
+mod rename;
 pub mod tabs;
 pub mod tree;
 
@@ -13,11 +15,13 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex, h_resizable,
     label::Label,
+    menu::ContextMenuExt as _,
     resizable_panel, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
+    connections::PasswordChange,
     model::{Connection, ConnectionConfig, ConnectionId},
     sql::TableKind,
     ssh::{HostKey, KNOWN_HOSTS_ENV, KnownHosts},
@@ -25,6 +29,7 @@ use krust_core::{
 
 use self::{
     discard::Discard,
+    rename::RenameDialog,
     tabs::{Tab, TabBody, TabTarget, tab_body},
     tree::{ObjectTree, TreeEvent},
 };
@@ -35,8 +40,8 @@ use crate::{
         EntryKind, LoadingProgress, PaletteEntry, QuickOpen, QuickOpenEvent, open_quick_open,
     },
     redis::{
-        ConsoleEvent, NewKeyDialog, NewKeyEvent, RedisKeyEvent, RedisKeyTree, RedisTreeEvent,
-        open_new_key_dialog,
+        ConsoleEvent, NewKeyDialog, NewKeyEvent, ProdDeleteDialog, ProdDeleteEvent, RedisKeyEvent,
+        RedisKeyTree, RedisTreeEvent, open_new_key_dialog,
     },
     sessions::{SessionEvent, SessionState},
     settings::open_settings_dialog,
@@ -116,6 +121,8 @@ pub struct Shell {
     dialog: Option<(Entity<ConnectionDialog>, Subscription)>,
     new_key_dialog: Option<(Entity<NewKeyDialog>, Subscription)>,
     quick_open_dialog: Option<QuickOpenSession>,
+    rename_dialog: Option<Entity<RenameDialog>>,
+    key_delete_dialog: Option<(Entity<ProdDeleteDialog>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -123,7 +130,7 @@ pub struct Shell {
 /// apply.
 #[derive(Clone)]
 enum Closing {
-    Tab(TabTarget),
+    Tabs(Vec<TabTarget>),
     /// A disconnect closes the connection's tabs.
     Connection(ConnectionId),
     Window,
@@ -132,7 +139,7 @@ enum Closing {
 impl Closing {
     fn closes(&self, tab: &TabTarget) -> bool {
         match self {
-            Self::Tab(target) => target == tab,
+            Self::Tabs(targets) => targets.contains(tab),
             Self::Connection(id) => tab.connection() == id,
             Self::Window => true,
         }
@@ -190,6 +197,8 @@ impl Shell {
             dialog: None,
             new_key_dialog: None,
             quick_open_dialog: None,
+            rename_dialog: None,
+            key_delete_dialog: None,
             _subscriptions: subscriptions,
         }
     }
@@ -230,6 +239,9 @@ impl Shell {
                                 window,
                                 cx,
                             ),
+                            TreeEvent::OpenInEditor(table) => {
+                                this.open_table_in_editor(&connection, table, window, cx)
+                            }
                         },
                     )
                     .detach();
@@ -252,6 +264,9 @@ impl Shell {
                             ),
                             RedisTreeEvent::DatabaseChanged(db) => {
                                 this.on_redis_db_changed(&connection, *db, cx);
+                            }
+                            RedisTreeEvent::DeleteKey { database, key } => {
+                                this.review_key_delete(&connection, *database, key, window, cx)
                             }
                         },
                     )
@@ -566,6 +581,79 @@ impl Shell {
         );
     }
 
+    /// Opens a new query tab on connection `id` holding a `SELECT` of
+    /// `table`, ready to run.
+    fn open_table_in_editor(
+        &mut self,
+        id: &ConnectionId,
+        table: &krust_core::sql::TableRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(driver) = self.state.sessions.read(cx).sql(id) else {
+            return;
+        };
+        let sql = format!(
+            "SELECT * FROM {} LIMIT 100;",
+            driver.dialect().quote_table(table)
+        );
+        self.active = Some(id.clone());
+        self.open_new_query(window, cx);
+        if let Some(editor) = self.active_sql_editor() {
+            let editor = editor.read(cx).editor().clone();
+            editor.update(cx, |state, cx| state.set_value(sql, window, cx));
+        }
+    }
+
+    /// Reviews deleting `key` from the key tree's menu, with the Production
+    /// confirmation on a Production connection. Once deleted, the key leaves
+    /// the tree and its tab closes.
+    fn review_key_delete(
+        &mut self,
+        id: &ConnectionId,
+        database: u16,
+        key: &krust_core::redis::RedisKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(driver) = self.state.sessions.read(cx).redis(id) else {
+            return;
+        };
+        let Some(connection) = self.state.connections.read(cx).get(id) else {
+            return;
+        };
+        let (name, production) = (connection.name.clone(), connection.production);
+        let dialog = ProdDeleteDialog::open(
+            driver,
+            database,
+            key.clone(),
+            name.into(),
+            production,
+            window,
+            cx,
+        );
+        let connection = id.clone();
+        let key = key.clone();
+        let events = cx.subscribe(&dialog, move |this, _, event: &ProdDeleteEvent, cx| {
+            let ProdDeleteEvent::Deleted = event;
+            this.remove_tab(
+                &TabTarget::RedisKey {
+                    connection: connection.clone(),
+                    database,
+                    key: key.clone(),
+                },
+                cx,
+            );
+            if let Some(SidebarTree::Redis(tree)) = this.trees.get(&connection) {
+                tree.update(cx, |tree, cx| tree.remove_key(database, &key, cx));
+            }
+        });
+        self.key_delete_dialog = Some((dialog, events));
+    }
+
     /// Opens the Redis command console tab for `id`.
     pub fn open_redis_console(
         &mut self,
@@ -639,6 +727,11 @@ impl Shell {
             .and_then(|target| self.tabs.iter().position(|tab| tab.target == target))
             .or((!self.tabs.is_empty()).then_some(0));
         cx.notify();
+    }
+
+    /// What the open tabs show, in strip order.
+    pub fn tab_targets(&self) -> Vec<TabTarget> {
+        self.tabs.iter().map(|tab| tab.target.clone()).collect()
     }
 
     /// The currently active tab's [`SqlEditor`], if the active tab is a query tab.
@@ -748,9 +841,17 @@ impl Shell {
         let changes = format!("{edits} {}", if edits == 1 { "change" } else { "changes" });
         let tabs = and_list(pending.iter().map(|(title, _)| title.as_ref()));
         let text = match closing {
-            Closing::Tab(target) => Discard {
-                title: format!("Discard {changes} to {}?", target.title()).into(),
+            Closing::Tabs(targets) if targets.len() == 1 => Discard {
+                title: format!("Discard {changes} to {}?", targets[0].title()).into(),
                 detail: "They wait for Review & apply. Closing the tab drops them.".into(),
+                action: "Discard and close",
+            },
+            Closing::Tabs(_) => Discard {
+                title: format!("Discard {changes}?").into(),
+                detail: format!(
+                    "Changes in {tabs} wait for Review & apply. Closing the tabs drops them."
+                )
+                .into(),
                 action: "Discard and close",
             },
             Closing::Connection(id) => {
@@ -791,7 +892,11 @@ impl Shell {
 
     fn close_now(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
         match closing {
-            Closing::Tab(target) => self.remove_tab(&target, cx),
+            Closing::Tabs(targets) => {
+                for target in &targets {
+                    self.remove_tab(target, cx);
+                }
+            }
             Closing::Connection(id) => self.disconnect(&id, cx),
             Closing::Window => {
                 self.cancel_all_tabs(cx);
@@ -835,6 +940,134 @@ impl Shell {
         self.active_tab = active
             .and_then(|target| self.tabs.iter().position(|tab| tab.target == target))
             .or((!self.tabs.is_empty()).then_some(0));
+    }
+
+    /// Opens the Rename dialog for connection `id`.
+    fn open_rename(&mut self, id: &ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.rename_dialog = RenameDialog::open(self.state.clone(), id.clone(), window, cx);
+    }
+
+    /// Saves a copy of connection `id` named "<name> copy", with its
+    /// keychain secrets, and selects it without connecting.
+    fn duplicate(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+        let connections = self.state.connections.read(cx);
+        let Some(original) = connections.get(id).cloned() else {
+            return;
+        };
+        let secret = |secret: Result<Option<krust_core::model::Secret>, _>| match secret {
+            Ok(Some(secret)) => PasswordChange::Set(secret),
+            _ => PasswordChange::Keep,
+        };
+        let password = secret(connections.password(id));
+        let ssh_secret = secret(connections.ssh_secret(id));
+        let Ok(new_id) = connections.new_id() else {
+            return;
+        };
+        let copy = Connection {
+            id: new_id.clone(),
+            name: format!("{} copy", original.name),
+            ..original
+        };
+        let saved = self.state.connections.update(cx, |connections, cx| {
+            connections.save(copy, password, ssh_secret, cx)
+        });
+        if saved.is_ok() {
+            self.active = Some(new_id);
+            cx.notify();
+        }
+    }
+
+    /// Opens the connection dialog of `id` at its "Databases to show" card.
+    fn open_shown_schemas(
+        &mut self,
+        id: &ConnectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.open_dialog(Some(id.clone()), window, cx);
+        if let Some((dialog, _)) = &self.dialog {
+            dialog.update(cx, |dialog, cx| dialog.reveal_shown_schemas(cx));
+        }
+    }
+
+    /// Asks, then deletes connection `id`: its saved settings, its keychain
+    /// secrets, its session and its tabs, with any pending edits in them.
+    fn confirm_delete(&mut self, id: &ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(name) = self
+            .state
+            .connections
+            .read(cx)
+            .get(id)
+            .map(|connection| connection.name.clone())
+        else {
+            return;
+        };
+        let tabs = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.target.connection() == id)
+            .count();
+        let edits: usize = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.target.connection() == id)
+            .map(|tab| tab.body.pending_edits(cx))
+            .sum();
+        let mut detail = String::from(
+            "Its settings and the secrets saved in the OS keychain are removed. \
+             This cannot be undone.",
+        );
+        if tabs > 0 {
+            detail.push_str(&format!(
+                " Its {tabs} open {} close",
+                if tabs == 1 { "tab" } else { "tabs" }
+            ));
+            if edits > 0 {
+                detail.push_str(&format!(
+                    ", dropping {edits} {} that wait for Review & apply",
+                    if edits == 1 { "change" } else { "changes" }
+                ));
+            }
+            detail.push('.');
+        }
+        let shell = cx.entity().downgrade();
+        let id = id.clone();
+        discard::confirm(
+            Discard {
+                title: format!("Delete {name}?").into(),
+                detail: detail.into(),
+                action: "Delete connection",
+            },
+            window,
+            cx,
+            move |_, cx| {
+                shell
+                    .update(cx, |shell, cx| shell.delete_connection(&id, cx))
+                    .ok();
+            },
+        );
+    }
+
+    fn delete_connection(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+        let deleted = self
+            .state
+            .connections
+            .update(cx, |connections, cx| connections.delete(id, cx));
+        if deleted.is_ok() {
+            self.disconnect(id, cx);
+            self.trees.remove(id);
+            self.close_tabs_of(id, cx);
+            cx.notify();
+        }
     }
 
     fn active_connection<'a>(&self, cx: &'a App) -> Option<&'a Connection> {
@@ -932,6 +1165,7 @@ impl Shell {
     }
 
     fn render_rail(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = cx.entity().downgrade();
         let connections = self.state.connections.read(cx).list();
         let sessions = self.state.sessions.read(cx);
         v_flex()
@@ -1025,9 +1259,16 @@ impl Shell {
                                         .bg(color),
                                 )
                             })
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.activate(id.clone(), cx)),
-                            ),
+                            .on_click({
+                                let id = id.clone();
+                                cx.listener(move |this, _, _, cx| this.activate(id.clone(), cx))
+                            })
+                            .context_menu({
+                                let shell = shell.clone();
+                                move |menu, _, cx| {
+                                    menus::connection_menu(menu, shell.clone(), id.clone(), cx)
+                                }
+                            }),
                     )
             }))
             .when(!connections.is_empty(), |rail| {
@@ -1142,6 +1383,8 @@ impl Shell {
             ConnectionConfig::S3(s3) => s3.bucket.clone(),
         };
         let header = h_flex()
+            .id("sidebar-header")
+            .test_support()
             .h(px(36.))
             .pl_3()
             .pr_1()
@@ -1349,6 +1592,11 @@ impl Shell {
                         .into_any_element()
                 }
             };
+        let header = header.context_menu({
+            let shell = cx.entity().downgrade();
+            let id = connection.id.clone();
+            move |menu, _, cx| menus::connection_menu(menu, shell.clone(), id.clone(), cx)
+        });
         base.child(header).child(body).into_any_element()
     }
 
@@ -1458,6 +1706,7 @@ impl Shell {
                 .into_any_element();
         }
         let active = self.active_tab.unwrap_or(0);
+        let shell = cx.entity().downgrade();
         let connections = self.state.connections.read(cx);
         v_flex()
             .size_full()
@@ -1531,7 +1780,11 @@ impl Shell {
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
-                                                this.close(Closing::Tab(target.clone()), window, cx)
+                                                this.close(
+                                                    Closing::Tabs(vec![target.clone()]),
+                                                    window,
+                                                    cx,
+                                                )
                                             }),
                                         )
                                     })
@@ -1539,6 +1792,13 @@ impl Shell {
                                         this.focus_tab(index);
                                         cx.notify();
                                     }))
+                                    .context_menu({
+                                        let shell = shell.clone();
+                                        let target = tab.target.clone();
+                                        move |menu, _, cx| {
+                                            menus::tab_menu(menu, shell.clone(), target.clone(), cx)
+                                        }
+                                    })
                             })),
                     ),
             )

@@ -2,6 +2,7 @@
 
 mod common;
 mod connections_ui;
+mod context_menus;
 mod database_filter;
 mod key_columns;
 mod main_window;
