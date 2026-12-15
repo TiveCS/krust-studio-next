@@ -108,13 +108,13 @@ struct ScratchMariaDb {
 }
 
 impl ScratchMariaDb {
-    fn create(table: &str) -> Self {
+    fn create(prefix: &str, table: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos()
             % 1_000_000_000;
-        let name = format!("f4c_vis_{}_{nanos}", std::process::id());
+        let name = format!("f4c_{prefix}_{}_{nanos}", std::process::id());
         let config = root_mariadb_config(None, None);
         let driver = common::block(async move {
             let driver = MariaDbDriver::connect(&config, Some(&Secret::new(ROOT_PASSWORD))).await?;
@@ -123,12 +123,17 @@ impl ScratchMariaDb {
         .expect("connect to dev MariaDB as root");
         let scratch = Self { name, driver };
         let quoted_db = scratch.driver.dialect().quote_ident(&scratch.name);
-        let quoted_table = scratch.driver.dialect().quote_ident(table);
         scratch.run(&format!("CREATE DATABASE {quoted_db}"));
-        scratch.run(&format!(
+        scratch.create_table(table);
+        scratch
+    }
+
+    fn create_table(&self, table: &str) {
+        let quoted_db = self.driver.dialect().quote_ident(&self.name);
+        let quoted_table = self.driver.dialect().quote_ident(table);
+        self.run(&format!(
             "CREATE TABLE {quoted_db}.{quoted_table} (id INT PRIMARY KEY)"
         ));
-        scratch
     }
 
     fn run(&self, sql: &str) {
@@ -383,7 +388,7 @@ async fn hidden_databases_stay_out_of_quick_open(cx: &mut TestAppContext) {
         return;
     }
 
-    let scratch = ScratchMariaDb::create("visible_orders");
+    let scratch = ScratchMariaDb::create("vis", "visible_orders");
     let visible_db = scratch.name.clone();
     let dir = tempfile::tempdir().unwrap();
     let fixture = common::open(cx, dir.path());
@@ -481,7 +486,7 @@ async fn hidden_databases_stay_out_of_quick_open(cx: &mut TestAppContext) {
         window.press(CTRL_P, cx);
     })
     .unwrap();
-    common::settle(cx, window, WAIT, |window, _| {
+    common::settle(cx, window, common::LIVE_WAIT, |window, _| {
         window.try_find(hidden_big.clone()).is_some()
             && window.try_find(visible_row.clone()).is_some()
     });
@@ -491,5 +496,159 @@ async fn hidden_databases_stay_out_of_quick_open(cx: &mut TestAppContext) {
     .unwrap();
     common::settle(cx, window, WAIT, |window, _| {
         window.try_find("dialog").is_none()
+    });
+}
+
+#[gpui_kit::test]
+async fn closed_shown_database_loads_on_open_without_expanding_tree(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+
+    let open_scratch = ScratchMariaDb::create("open", "open_items");
+    let closed_scratch = ScratchMariaDb::create("closed", "closed_invoices");
+    let hidden_scratch = ScratchMariaDb::create("hidden", "hidden_secrets");
+    let open_db = open_scratch.name.clone();
+    let closed_db = closed_scratch.name.clone();
+    let hidden_db = hidden_scratch.name.clone();
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+
+    let id = ConnectionId::new("c-maria-closed");
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections
+                .save(
+                    Connection {
+                        id: id.clone(),
+                        name: "Multi MariaDB".into(),
+                        color: ColorPreset::Teal,
+                        icon: "database".into(),
+                        production: false,
+                        config: ConnectionConfig::MariaDb(root_mariadb_config(
+                            Some(&open_db),
+                            Some(BTreeSet::from([open_db.clone(), closed_db.clone()])),
+                        )),
+                    },
+                    PasswordChange::Set(Secret::new(ROOT_PASSWORD)),
+                    PasswordChange::Keep,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("rail:c-maria-closed", cx);
+    })
+    .unwrap();
+    let open_table_tree =
+        ElementId::from(SharedString::from(format!("table:{open_db}.open_items")));
+    let closed_schema_id = ElementId::from(SharedString::from(format!("schema:{closed_db}")));
+    let hidden_schema_id = ElementId::from(SharedString::from(format!("schema:{hidden_db}")));
+    common::settle(cx, window, common::LIVE_WAIT, |window, _| {
+        window.try_find(open_table_tree.clone()).is_some()
+            && window.try_find(closed_schema_id.clone()).is_some()
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(
+            window.find(closed_schema_id.clone()).expanded(),
+            Some(false)
+        );
+        assert!(window.try_find(hidden_schema_id.clone()).is_none());
+        window.press(CTRL_P, cx);
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        window.try_find("quick-open-input").is_some()
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.input("closed_inv", cx);
+    })
+    .unwrap();
+
+    let closed_row = ElementId::from(SharedString::from(format!(
+        "quick-open-row:table:c-maria-closed:{closed_db}.closed_invoices"
+    )));
+    common::settle(cx, window, common::LIVE_WAIT, |window, _| {
+        window.try_find(closed_row.clone()).is_some()
+            && window.try_find("quick-open-loading").is_none()
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(
+            window.find(closed_row.clone()).selected(),
+            Some(true),
+            "closed database match becomes selected when it loads"
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+
+    let closed_tab = ElementId::from(SharedString::from(format!(
+        "tab:{closed_db}.closed_invoices"
+    )));
+    common::settle(cx, window, common::LIVE_WAIT, |window, _| {
+        window.try_find("quick-open").is_none() && window.try_find(closed_tab.clone()).is_some()
+    });
+    let crumbs = cx.update(|cx| fixture.shell.read(cx).breadcrumb(cx));
+    assert_eq!(
+        crumbs,
+        vec![
+            "Multi MariaDB",
+            open_db.as_str(),
+            &format!("{closed_db}.closed_invoices"),
+        ]
+    );
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find(closed_schema_id.clone()).expanded(),
+            Some(false),
+            "loading closed database for quick open must not expand it in the sidebar"
+        );
+    })
+    .unwrap();
+
+    closed_scratch.create_table("after_cache");
+    cx.update_window(window, |_, window, cx| {
+        window.click(closed_schema_id.clone(), cx);
+    })
+    .unwrap();
+    let closed_table_tree = ElementId::from(SharedString::from(format!(
+        "table:{closed_db}.closed_invoices"
+    )));
+    let after_cache_tree =
+        ElementId::from(SharedString::from(format!("table:{closed_db}.after_cache")));
+    common::settle(cx, window, WAIT, |window, _| {
+        window.try_find(closed_table_tree.clone()).is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window.try_find(after_cache_tree.clone()).is_none(),
+            "expanding the closed database must reuse the cached tables from quick open"
+        );
+    })
+    .unwrap();
+
+    hidden_scratch.create_table("late_hidden");
+    cx.update_window(window, |_, window, cx| {
+        window.click("tree-show-all", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        window.try_find(hidden_schema_id.clone()).is_some()
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.click(hidden_schema_id, cx);
+    })
+    .unwrap();
+    let late_hidden_tree =
+        ElementId::from(SharedString::from(format!("table:{hidden_db}.late_hidden")));
+    common::settle(cx, window, common::LIVE_WAIT, |window, _| {
+        window.try_find(late_hidden_tree.clone()).is_some()
     });
 }
