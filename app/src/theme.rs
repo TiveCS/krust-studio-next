@@ -155,6 +155,8 @@ mod tests {
             "fast-forward",
             "square",
             "clock",
+            "database",
+            "folder",
             "trash",
             "circle-check",
             "circle-alert",

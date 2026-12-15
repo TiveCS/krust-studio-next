@@ -1,5 +1,7 @@
 use std::{
+    collections::BTreeSet,
     env,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -7,7 +9,9 @@ use krust_core::{
     connections::{Session, connect},
     model::{Cell, ConnectionConfig, Secret, SqlConfig, TlsMode},
     sql::{
-        Dialect, Outcome, SqlError, TableKind,
+        Dialect, Outcome, SqlDriver, SqlError, TableKind,
+        mariadb::MariaDbDriver,
+        postgres::PgDriver,
         query::{CandidateKind, SchemaCatalog, locate_error, split_statements, suggest},
     },
 };
@@ -44,6 +48,37 @@ impl Store {
         match self {
             Self::Postgres => ConnectionConfig::Postgres(sql),
             Self::MariaDb => ConnectionConfig::MariaDb(sql),
+        }
+    }
+
+    fn admin_sql_config(self) -> (SqlConfig, Secret) {
+        match self {
+            Self::Postgres => (
+                SqlConfig {
+                    host: "127.0.0.1".into(),
+                    port: 15432,
+                    user: "krust".into(),
+                    database: Some("krust".into()),
+                    tls: TlsMode::Disable,
+                    ca_file: None,
+                    ssh: None,
+                    shown_schemas: None,
+                },
+                Secret::new("krust-dev"),
+            ),
+            Self::MariaDb => (
+                SqlConfig {
+                    host: "127.0.0.1".into(),
+                    port: 13306,
+                    user: "root".into(),
+                    database: None,
+                    tls: TlsMode::Disable,
+                    ca_file: None,
+                    ssh: None,
+                    shown_schemas: None,
+                },
+                Secret::new("krust-dev-root"),
+            ),
         }
     }
 
@@ -332,6 +367,140 @@ async fn schema_catalog_load_returns_type_matrix_and_drives_completions(store: S
     assert_eq!(location.line, 3, "error: {located:?}");
 }
 
+async fn filtered_bulk_catalog_past_200_and_context_switching(store: Store) {
+    if !live() {
+        return;
+    }
+    let (admin_cfg, admin_pw) = store.admin_sql_config();
+    let driver: Arc<dyn SqlDriver> = match store {
+        Store::Postgres => Arc::new(
+            PgDriver::connect(&admin_cfg, Some(&admin_pw))
+                .await
+                .unwrap(),
+        ),
+        Store::MariaDb => Arc::new(
+            MariaDbDriver::connect(&admin_cfg, Some(&admin_pw))
+                .await
+                .unwrap(),
+        ),
+    };
+    let dialect = store.dialect();
+    let s1 = scratch_name("f8_shown");
+    let s2 = scratch_name("f8_hidden");
+    let q1 = dialect.quote_ident(&s1);
+    let q2 = dialect.quote_ident(&s2);
+
+    let create_ns = |q: &str| match store {
+        Store::Postgres => format!("CREATE SCHEMA {q}"),
+        Store::MariaDb => format!("CREATE DATABASE {q}"),
+    };
+    driver.execute(&create_ns(&q1)).await.unwrap();
+    driver.execute(&create_ns(&q2)).await.unwrap();
+
+    let result = tokio::spawn({
+        let driver = driver.clone();
+        let s1 = s1.clone();
+        let s2 = s2.clone();
+        let q1 = q1.clone();
+        let q2 = q2.clone();
+        async move {
+            // Seed 204 alphabetically earlier tables (`a001`..`a204`) plus
+            // `tasklist` (table #205) so any 200-table cap loses `tasklist`.
+            for i in 1..=204 {
+                let tbl = format!("{q1}.a{i:03}");
+                driver
+                    .execute(&format!("CREATE TABLE {tbl} (id INT PRIMARY KEY)"))
+                    .await
+                    .unwrap();
+            }
+            driver
+                .execute(&format!(
+                    "CREATE TABLE {q1}.tasklist (id INT PRIMARY KEY, title VARCHAR(32))"
+                ))
+                .await
+                .unwrap();
+            driver
+                .execute(&format!("INSERT INTO {q1}.tasklist VALUES (7, 'ship f8')"))
+                .await
+                .unwrap();
+            driver
+                .execute(&format!(
+                    "CREATE TABLE {q2}.hidden_tbl (id INT PRIMARY KEY)"
+                ))
+                .await
+                .unwrap();
+
+            assert!(driver.databases().await.unwrap().iter().any(|d| d
+                == match store {
+                    Store::Postgres => "krust",
+                    Store::MariaDb => s1.as_str(),
+                }));
+            if store == Store::MariaDb {
+                assert_eq!(driver.current_database().await.unwrap(), None);
+            } else {
+                assert_eq!(
+                    driver.current_database().await.unwrap().as_deref(),
+                    Some("krust")
+                );
+            }
+
+            let allowed = BTreeSet::from([s1.clone()]);
+            let catalog = SchemaCatalog::load_filtered(driver.as_ref(), Some(&allowed), Some(&s1))
+                .await
+                .unwrap();
+            assert_eq!(catalog.schemas, vec![s1.clone()]);
+            assert!(
+                !catalog
+                    .tables
+                    .iter()
+                    .any(|t| t.schema == s2 || t.name == "hidden_tbl"),
+                "hidden schema must stay out of filtered catalog"
+            );
+            let tasklist = catalog
+                .tables
+                .iter()
+                .find(|t| t.schema == s1 && t.name == "tasklist")
+                .expect("tasklist present beyond table #200");
+            assert!(
+                tasklist.columns.iter().any(|c| c.column.name == "id"),
+                "tasklist id column must load beyond 200 tables"
+            );
+            assert!(
+                tasklist.columns.iter().any(|c| c.column.name == "title"),
+                "tasklist title column must load beyond 200 tables"
+            );
+
+            let comp = suggest("SELECT tl. FROM tasklist tl", 10, dialect, &catalog);
+            assert!(comp.items.iter().any(|c| c.insert_text == "title"));
+
+            driver.use_schema(&s1).await.unwrap();
+            if store == Store::MariaDb {
+                assert_eq!(
+                    driver.current_database().await.unwrap().as_deref(),
+                    Some(s1.as_str())
+                );
+            }
+            let rows = driver
+                .execute("SELECT title FROM tasklist WHERE id = 7")
+                .await
+                .unwrap();
+            assert_eq!(first_text(&rows), "ship f8");
+        }
+    })
+    .await;
+
+    let drop_ns = |q: &str| match store {
+        Store::Postgres => format!("DROP SCHEMA IF EXISTS {q} CASCADE"),
+        Store::MariaDb => format!("DROP DATABASE IF EXISTS {q}"),
+    };
+    let _ = driver.execute(&drop_ns(&q1)).await;
+    let _ = driver.execute(&drop_ns(&q2)).await;
+
+    if let Err(err) = result {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
+
 mod postgres {
     use super::*;
 
@@ -348,6 +517,11 @@ mod postgres {
     #[tokio::test]
     async fn schema_catalog_and_completions() {
         schema_catalog_load_returns_type_matrix_and_drives_completions(Store::Postgres).await;
+    }
+
+    #[tokio::test]
+    async fn filtered_bulk_catalog_past_200_and_use_schema() {
+        filtered_bulk_catalog_past_200_and_context_switching(Store::Postgres).await;
     }
 }
 
@@ -367,5 +541,10 @@ mod mariadb {
     #[tokio::test]
     async fn schema_catalog_and_completions() {
         schema_catalog_load_returns_type_matrix_and_drives_completions(Store::MariaDb).await;
+    }
+
+    #[tokio::test]
+    async fn filtered_bulk_catalog_past_200_and_use_schema() {
+        filtered_bulk_catalog_past_200_and_context_switching(Store::MariaDb).await;
     }
 }

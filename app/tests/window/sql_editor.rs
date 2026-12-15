@@ -1,8 +1,9 @@
 use std::{
+    collections::BTreeSet,
     rc::Rc,
     sync::{Arc, RwLock},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use app::sql_editor::{
@@ -11,8 +12,8 @@ use app::sql_editor::{
     results::{ResultGrid, result_cell_id},
 };
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Context, Entity, ParentElement as _, Render, Styled as _,
-    TestAppContext, Window, WindowOptions,
+    AnyWindowHandle, AppContext as _, Context, ElementId, Entity, ParentElement as _, Render,
+    Styled as _, TestAppContext, Window, WindowOptions,
     base::input::DiagnosticSeverity,
     component::{
         Sizable as _,
@@ -25,9 +26,14 @@ use gpui_kit::{
 };
 use krust_core::{
     connections::PasswordChange,
-    model::{Cell, ColorPreset, Column, ColumnKind, Connection, ConnectionId, ResultSet, Secret},
+    model::{
+        Cell, ColorPreset, Column, ColumnKind, Connection, ConnectionConfig, ConnectionId,
+        ResultSet, Secret, SqlConfig,
+    },
     sql::{
-        ColumnInfo, Dialect, TableKind,
+        ColumnInfo, Dialect, SqlDriver, TableKind,
+        mariadb::MariaDbDriver,
+        postgres::PgDriver,
         query::{CatalogTable, QueryHistory, SchemaCatalog},
     },
 };
@@ -212,6 +218,15 @@ fn open_connected_query_tab(
     dir: &std::path::Path,
     store: Store,
 ) -> (Fixture, Entity<SqlEditor>) {
+    open_query_tab_with_config(cx, dir, store.config(), "krust-dev")
+}
+
+fn open_query_tab_with_config(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    config: ConnectionConfig,
+    password: &str,
+) -> (Fixture, Entity<SqlEditor>) {
     let fixture = open(cx, dir);
     let window = fixture.window;
     let id = ConnectionId::new("c-local-dev");
@@ -224,9 +239,9 @@ fn open_connected_query_tab(
                     color: ColorPreset::Blue,
                     icon: "database".into(),
                     production: false,
-                    config: store.config(),
+                    config,
                 },
-                PasswordChange::Set(Secret::new("krust-dev")),
+                PasswordChange::Set(Secret::new(password)),
                 PasswordChange::Keep,
                 cx,
             )
@@ -552,4 +567,485 @@ fn postgres_sql_editor_runs_errors_cancels_and_records_history(cx: &mut TestAppC
 #[gpui_kit::test]
 fn mariadb_sql_editor_runs_errors_cancels_and_records_history(cx: &mut TestAppContext) {
     sql_editor_workflow(cx, Store::MariaDb);
+}
+
+fn unique_tag() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000
+}
+
+fn mariadb_root_config(
+    database: Option<&str>,
+    shown_schemas: Option<BTreeSet<String>>,
+) -> SqlConfig {
+    SqlConfig {
+        port: 13306,
+        user: "root".into(),
+        database: database.map(str::to_owned),
+        shown_schemas,
+        ..common::dev_postgres()
+    }
+}
+
+struct MariaDbScratch {
+    names: Vec<String>,
+    driver: Arc<dyn SqlDriver>,
+}
+
+impl MariaDbScratch {
+    fn create(suffixes: &[&str]) -> Self {
+        let prefix = format!("f8_{}_{}", std::process::id(), unique_tag());
+        let config = mariadb_root_config(None, None);
+        let driver = common::block(async move {
+            let driver =
+                MariaDbDriver::connect(&config, Some(&Secret::new("krust-dev-root"))).await?;
+            Ok::<_, krust_core::sql::SqlError>(Arc::new(driver) as Arc<dyn SqlDriver>)
+        })
+        .unwrap_or_else(|error| panic!("connect to dev MariaDB as root: {error}"));
+        let scratch = Self {
+            names: suffixes.iter().map(|s| format!("{prefix}_{s}")).collect(),
+            driver,
+        };
+        for name in &scratch.names {
+            scratch.run(&format!("CREATE DATABASE {}", scratch.quote(name)));
+        }
+        scratch
+    }
+
+    fn quote(&self, ident: &str) -> String {
+        self.driver.dialect().quote_ident(ident)
+    }
+
+    fn run(&self, sql: &str) {
+        let driver = self.driver.clone();
+        let sql = sql.to_owned();
+        common::block(async move { driver.execute(&sql).await }).expect("scratch statement runs");
+    }
+}
+
+impl Drop for MariaDbScratch {
+    fn drop(&mut self) {
+        for name in &self.names {
+            let sql = format!("DROP DATABASE IF EXISTS {}", self.quote(name));
+            let driver = self.driver.clone();
+            if let Err(error) = common::block(async move { driver.execute(&sql).await }) {
+                eprintln!("could not drop MariaDB scratch database {name}: {error}");
+            }
+        }
+    }
+}
+
+struct PostgresScratch {
+    schemas: Vec<String>,
+    databases: Vec<String>,
+    driver: Arc<dyn SqlDriver>,
+}
+
+impl PostgresScratch {
+    fn connect() -> Self {
+        let config = common::dev_postgres();
+        let driver = common::block(async move {
+            let driver = PgDriver::connect(&config, Some(&Secret::new("krust-dev"))).await?;
+            Ok::<_, krust_core::sql::SqlError>(Arc::new(driver) as Arc<dyn SqlDriver>)
+        })
+        .unwrap_or_else(|error| panic!("connect to dev Postgres: {error}"));
+        Self {
+            schemas: Vec::new(),
+            databases: Vec::new(),
+            driver,
+        }
+    }
+
+    fn quote(&self, ident: &str) -> String {
+        self.driver.dialect().quote_ident(ident)
+    }
+
+    fn create_schema(&mut self, suffix: &str) -> String {
+        let name = format!("f8_{}_{}_{suffix}", std::process::id(), unique_tag());
+        let sql = format!("CREATE SCHEMA {}", self.quote(&name));
+        self.run(&sql);
+        self.schemas.push(name.clone());
+        name
+    }
+
+    fn create_database(&mut self, suffix: &str) -> String {
+        let name = format!("f8_{}_{}_{suffix}", std::process::id(), unique_tag());
+        let sql = format!("CREATE DATABASE {}", self.quote(&name));
+        self.run(&sql);
+        self.databases.push(name.clone());
+        name
+    }
+
+    fn run(&self, sql: &str) {
+        let driver = self.driver.clone();
+        let sql = sql.to_owned();
+        common::block(async move { driver.execute(&sql).await }).expect("scratch statement runs");
+    }
+
+    fn run_in_database(&self, database: &str, sql: &str) {
+        let config = SqlConfig {
+            database: Some(database.to_owned()),
+            ..common::dev_postgres()
+        };
+        let sql = sql.to_owned();
+        common::block(async move {
+            let driver = PgDriver::connect(&config, Some(&Secret::new("krust-dev"))).await?;
+            driver.execute(&sql).await?;
+            Ok::<_, krust_core::sql::SqlError>(())
+        })
+        .expect("scratch database statement runs");
+    }
+}
+
+impl Drop for PostgresScratch {
+    fn drop(&mut self) {
+        for name in &self.databases {
+            let sql = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.quote(name));
+            let driver = self.driver.clone();
+            if let Err(error) = common::block(async move { driver.execute(&sql).await }) {
+                eprintln!("could not drop Postgres scratch database {name}: {error}");
+            }
+        }
+        for name in &self.schemas {
+            let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", self.quote(name));
+            let driver = self.driver.clone();
+            if let Err(error) = common::block(async move { driver.execute(&sql).await }) {
+                eprintln!("could not drop Postgres scratch schema {name}: {error}");
+            }
+        }
+    }
+}
+
+fn pick_context_item(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    trigger_id: &'static str,
+    target: &str,
+    excluded: Option<&str>,
+) {
+    cx.update_window(window, |_, window, cx| {
+        window.click(trigger_id, cx);
+        let item_id: ElementId = {
+            let menu = window.within("popup-menu");
+            if let Some(excluded) = excluded {
+                assert!(
+                    menu.try_find_by_label(excluded).is_none(),
+                    "{excluded} should not appear in {trigger_id}"
+                );
+            }
+            menu.find_by_label(target)
+                .path()
+                .last()
+                .cloned()
+                .expect("menu item has ElementId")
+        };
+        window.within("popup-menu").click(item_id, cx);
+    })
+    .unwrap();
+}
+
+fn completion_labels(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    sql_editor: &Entity<SqlEditor>,
+    sql: &str,
+) -> Vec<String> {
+    let editor = cx.read(|cx| sql_editor.read(cx).editor().clone());
+    let len = sql.len();
+    let sql = sql.to_owned();
+    cx.update_window(window, |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_value(sql, window, cx);
+            state.set_selected_range(len..len, cx);
+            state.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(ShowCompletions), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        editor
+            .read(cx)
+            .completion_menu_state()
+            .items
+            .iter()
+            .map(|item| item.label.clone())
+            .collect()
+    })
+}
+
+fn wait_for_completion_label(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    sql_editor: &Entity<SqlEditor>,
+    sql: &str,
+    expected_label: &str,
+) {
+    let deadline = Instant::now() + LIVE_WAIT;
+    loop {
+        let labels = completion_labels(cx, window, sql_editor, sql);
+        if labels.iter().any(|l| l == expected_label) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for completion {expected_label:?} in {labels:?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn mariadb_editor_filters_catalog_and_switches_focused_database(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let scratch = MariaDbScratch::create(&["a", "b", "hidden"]);
+    let (db_a, db_b, db_hidden) = (
+        scratch.names[0].clone(),
+        scratch.names[1].clone(),
+        scratch.names[2].clone(),
+    );
+    let (qa, qb, qh) = (
+        scratch.quote(&db_a),
+        scratch.quote(&db_b),
+        scratch.quote(&db_hidden),
+    );
+    scratch.run(&format!(
+        "CREATE TABLE {qa}.orders_a (id INT PRIMARY KEY, note VARCHAR(32))"
+    ));
+    scratch.run(&format!("INSERT INTO {qa}.orders_a VALUES (1, 'from_a')"));
+    scratch.run(&format!(
+        "CREATE TABLE {qb}.items_b (id INT PRIMARY KEY, label VARCHAR(32))"
+    ));
+    scratch.run(&format!("INSERT INTO {qb}.items_b VALUES (1, 'from_b')"));
+    scratch.run(&format!(
+        "CREATE TABLE {qh}.secret_tbl (id INT PRIMARY KEY, secret_col VARCHAR(32))"
+    ));
+
+    let shown = BTreeSet::from([db_a.clone(), db_b.clone()]);
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, sql_editor) = open_query_tab_with_config(
+        cx,
+        dir.path(),
+        ConnectionConfig::MariaDb(mariadb_root_config(None, Some(shown))),
+        "krust-dev-root",
+    );
+    let window = fixture.window;
+
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "sql-db-select"), "No database");
+        assert!(window.try_find("sql-schema-select").is_none());
+    })
+    .unwrap();
+
+    // Hidden DB must not appear in completions before Show all.
+    let hidden_labels = completion_labels(cx, window, &sql_editor, "SELECT * FROM secret_");
+    let hidden_label = format!("{db_hidden}.secret_tbl");
+    assert!(
+        !hidden_labels.iter().any(|l| l == &hidden_label),
+        "hidden DB table must be filtered from completions: {hidden_labels:?}"
+    );
+
+    // Pick db_a from the database selector (asserting hidden DB is absent) and run unqualified SQL.
+    pick_context_item(cx, window, "sql-db-select", &db_a, Some(&db_hidden));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-db-select") == db_a && label(window, "sql-status") == "Ready"
+    });
+
+    let a_labels = completion_labels(cx, window, &sql_editor, "SELECT * FROM orders_");
+    assert!(
+        a_labels.iter().any(|l| l == &format!("{db_a}.orders_a")),
+        "expected {db_a}.orders_a in completions: {a_labels:?}"
+    );
+
+    set_editor_sql(cx, window, &sql_editor, "SELECT note FROM orders_a");
+    cx.update_window(window, |_, window, cx| window.click("sql-run", cx))
+        .unwrap();
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-status") == "Ready" && label(window, result_cell_id(0, 0)) == "from_a"
+    });
+
+    // Switch focused database to db_b and run unqualified query against items_b.
+    pick_context_item(cx, window, "sql-db-select", &db_b, Some(&db_hidden));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-db-select") == db_b && label(window, "sql-status") == "Ready"
+    });
+
+    set_editor_sql(cx, window, &sql_editor, "SELECT label FROM items_b");
+    cx.update_window(window, |_, window, cx| window.click("sql-run", cx))
+        .unwrap();
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-status") == "Ready" && label(window, result_cell_id(0, 0)) == "from_b"
+    });
+
+    // Clicking "Show all" in the sidebar brings the hidden DB into editor completions live.
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("tree-show-all").is_some()
+    });
+    cx.update_window(window, |_, window, cx| window.click("tree-show-all", cx))
+        .unwrap();
+    wait_for_completion_label(
+        cx,
+        window,
+        &sql_editor,
+        "SELECT * FROM secret_",
+        &hidden_label,
+    );
+}
+
+#[gpui_kit::test]
+fn mariadb_editor_auto_selects_single_shown_database(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let scratch = MariaDbScratch::create(&["only", "hidden"]);
+    let db_only = scratch.names[0].clone();
+    let q_only = scratch.quote(&db_only);
+    scratch.run(&format!(
+        "CREATE TABLE {q_only}.tasklist (id INT PRIMARY KEY, title VARCHAR(32))"
+    ));
+    scratch.run(&format!(
+        "INSERT INTO {q_only}.tasklist VALUES (1, 'auto_selected')"
+    ));
+
+    let shown = BTreeSet::from([db_only.clone()]);
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, sql_editor) = open_query_tab_with_config(
+        cx,
+        dir.path(),
+        ConnectionConfig::MariaDb(mariadb_root_config(None, Some(shown))),
+        "krust-dev-root",
+    );
+    let window = fixture.window;
+
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "sql-db-select"), db_only);
+    })
+    .unwrap();
+
+    set_editor_sql(cx, window, &sql_editor, "SELECT title FROM tasklist");
+    cx.update_window(window, |_, window, cx| window.click("sql-run", cx))
+        .unwrap();
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-status") == "Ready"
+            && label(window, result_cell_id(0, 0)) == "auto_selected"
+    });
+}
+
+#[gpui_kit::test]
+fn postgres_editor_switches_database_and_schema_and_filters_schemas(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let mut scratch = PostgresScratch::connect();
+    let s_shown = scratch.create_schema("shown");
+    let s_hidden = scratch.create_schema("hidden");
+    let db_other = scratch.create_database("other");
+
+    let q_shown = scratch.quote(&s_shown);
+    let q_hidden = scratch.quote(&s_hidden);
+    // Create 202 earlier tables (`a001`..`a202`) so `orders_pg` is past table #200.
+    scratch.run(&format!(
+        "DO $$ BEGIN
+            FOR i IN 1..202 LOOP
+                EXECUTE format('CREATE TABLE {q_shown}.a%s (id INT PRIMARY KEY)', lpad(i::text, 3, '0'));
+            END LOOP;
+        END $$;"
+    ));
+    scratch.run(&format!(
+        "CREATE TABLE {q_shown}.orders_pg (id INT PRIMARY KEY, f8_note TEXT)"
+    ));
+    scratch.run(&format!(
+        "INSERT INTO {q_shown}.orders_pg VALUES (1, 'from_schema')"
+    ));
+    scratch.run(&format!(
+        "CREATE TABLE {q_hidden}.secret_pg (id INT PRIMARY KEY, secret_col TEXT)"
+    ));
+    scratch.run_in_database(
+        &db_other,
+        "CREATE TABLE public.other_tbl (id INT PRIMARY KEY, tag TEXT)",
+    );
+    scratch.run_in_database(
+        &db_other,
+        "INSERT INTO public.other_tbl VALUES (1, 'from_other_db')",
+    );
+
+    let mut cfg = common::dev_postgres();
+    cfg.shown_schemas = Some(BTreeSet::from(["public".to_owned(), s_shown.clone()]));
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, sql_editor) =
+        open_query_tab_with_config(cx, dir.path(), ConnectionConfig::Postgres(cfg), "krust-dev");
+    let window = fixture.window;
+
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "sql-db-select"), "krust");
+        assert_eq!(label(window, "sql-schema-select"), "public");
+    })
+    .unwrap();
+
+    // Hidden schema must stay out of completions, and table #203 columns must be present.
+    let hidden_labels = completion_labels(cx, window, &sql_editor, "SELECT * FROM secret_");
+    assert!(
+        !hidden_labels
+            .iter()
+            .any(|l| l == &format!("{s_hidden}.secret_pg")),
+        "hidden schema must stay out of completions: {hidden_labels:?}"
+    );
+    let col_labels = completion_labels(cx, window, &sql_editor, "SELECT o.f8_ FROM orders_pg o");
+    assert!(
+        col_labels
+            .iter()
+            .any(|l| l == &format!("{s_shown}.orders_pg.f8_note")),
+        "expected column completion past table #200: {col_labels:?}"
+    );
+
+    // Switch focused schema to s_shown and run unqualified query.
+    pick_context_item(cx, window, "sql-schema-select", &s_shown, Some(&s_hidden));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-schema-select") == s_shown && label(window, "sql-status") == "Ready"
+    });
+
+    set_editor_sql(cx, window, &sql_editor, "SELECT f8_note FROM orders_pg");
+    cx.update_window(window, |_, window, cx| window.click("sql-run", cx))
+        .unwrap();
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-status") == "Ready"
+            && label(window, result_cell_id(0, 0)) == "from_schema"
+    });
+
+    // Switch focused database to db_other, verify schema resets to public, catalog reloads, and query runs on db_other.
+    pick_context_item(cx, window, "sql-db-select", &db_other, None);
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-db-select") == db_other && label(window, "sql-status") == "Ready"
+    });
+
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "sql-schema-select"), "public");
+    })
+    .unwrap();
+    let other_labels = completion_labels(cx, window, &sql_editor, "SELECT * FROM other_");
+    assert!(
+        other_labels.iter().any(|l| l == "public.other_tbl"),
+        "expected public.other_tbl in {db_other} completions: {other_labels:?}"
+    );
+
+    set_editor_sql(
+        cx,
+        window,
+        &sql_editor,
+        "SELECT current_database(), tag FROM other_tbl",
+    );
+    cx.update_window(window, |_, window, cx| window.click("sql-run", cx))
+        .unwrap();
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-status") == "Ready"
+            && label(window, result_cell_id(0, 0)) == db_other
+            && label(window, result_cell_id(0, 1)) == "from_other_db"
+    });
 }

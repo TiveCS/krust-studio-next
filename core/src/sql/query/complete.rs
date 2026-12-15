@@ -1,14 +1,16 @@
 //! Schema catalog loading and pure-Rust SQL autocompletion.
 
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{BTreeSet, HashSet},
+    ops::Range,
+};
 
 use super::split::{
     clamp_char_boundary, current_segment_range, match_dollar_tag, prev_is_ident_char,
     scan_block_comment, scan_line_comment, scan_single_quoted,
 };
-use crate::sql::{ColumnInfo, Dialect, SqlDriver, SqlError, TableKind, TableRef};
+use crate::sql::{ColumnInfo, Dialect, SqlDriver, SqlError, TableKind};
 
-const MAX_DESCRIBED_TABLES: usize = 200;
 const MAX_COMPLETIONS: usize = 100;
 
 /// One table or view in a [`SchemaCatalog`], along with its columns when
@@ -30,44 +32,52 @@ pub struct SchemaCatalog {
 }
 
 impl SchemaCatalog {
-    /// Loads schemas, tables, and columns from `driver`.
-    ///
-    /// Prioritizes `"public"` first when present and caps full `describe`
-    /// calls at 200 tables so large databases stay responsive; tables beyond
-    /// the cap still appear with empty `columns`.
+    /// Loads all visible schemas, tables, and columns from `driver`, prioritizing `"public"`.
     pub async fn load(driver: &dyn SqlDriver) -> Result<Self, SqlError> {
+        Self::load_filtered(driver, None, Some("public")).await
+    }
+
+    /// Loads schemas filtered by `allowed` (when `Some`) and bulk-loads all
+    /// their tables and columns, ordering `preferred` first.
+    pub async fn load_filtered(
+        driver: &dyn SqlDriver,
+        allowed: Option<&BTreeSet<String>>,
+        preferred: Option<&str>,
+    ) -> Result<Self, SqlError> {
         let mut schemas = driver.schemas().await?;
-        if let Some(pos) = schemas.iter().position(|schema| schema == "public")
+        if let Some(allowed) = allowed {
+            schemas.retain(|schema| allowed.contains(schema));
+        }
+        if let Some(pref) = preferred
+            && let Some(pos) = schemas.iter().position(|schema| schema == pref)
             && pos > 0
         {
-            let public = schemas.remove(pos);
-            schemas.insert(0, public);
+            let schema = schemas.remove(pos);
+            schemas.insert(0, schema);
         }
+        let tables = driver.catalog_tables(&schemas).await?;
+        Ok(Self { schemas, tables })
+    }
 
-        let mut tables = Vec::new();
-        let mut described = 0usize;
-        for schema in &schemas {
-            let infos = driver.tables(schema).await?;
-            for info in infos {
-                let columns = if described < MAX_DESCRIBED_TABLES {
-                    described += 1;
-                    driver
-                        .describe(&TableRef::new(schema, &info.name))
-                        .await?
-                        .columns
-                } else {
-                    Vec::new()
-                };
-                tables.push(CatalogTable {
-                    schema: schema.clone(),
-                    name: info.name,
-                    kind: info.kind,
-                    columns,
-                });
+    /// Moves `schema` and its tables to the front while preserving relative order.
+    pub fn prioritize_schema(&mut self, schema: &str) {
+        if let Some(pos) = self.schemas.iter().position(|s| s == schema)
+            && pos > 0
+        {
+            let focused = self.schemas.remove(pos);
+            self.schemas.insert(0, focused);
+        }
+        let mut front = Vec::with_capacity(self.tables.len());
+        let mut rest = Vec::new();
+        for table in self.tables.drain(..) {
+            if table.schema == schema {
+                front.push(table);
+            } else {
+                rest.push(table);
             }
         }
-
-        Ok(Self { schemas, tables })
+        front.extend(rest);
+        self.tables = front;
     }
 }
 
@@ -996,7 +1006,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{Column, ColumnKind, Filter, ResultSet},
-        sql::{Browse, Outcome, Statement, TableDetails, TableInfo},
+        sql::{Browse, Outcome, Statement, TableDetails, TableInfo, TableRef},
     };
 
     fn column_info(name: &str, db_type: &str, nullable: bool, comment: Option<&str>) -> ColumnInfo {
@@ -1306,7 +1316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catalog_load_prioritizes_public_and_caps_describes_at_200() {
+    async fn catalog_load_prioritizes_public_and_describes_all_tables() {
         let driver = MockDriver {
             schemas: vec!["analytics".into(), "public".into(), "zz_archive".into()],
             tables_per_schema: 100,
@@ -1314,14 +1324,39 @@ mod tests {
         let catalog = SchemaCatalog::load(&driver).await.unwrap();
         assert_eq!(catalog.schemas, ["public", "analytics", "zz_archive"]);
         assert_eq!(catalog.tables.len(), 300);
+        assert!(catalog.tables.iter().all(|t| !t.columns.is_empty()));
+    }
 
-        let described_count = catalog
-            .tables
-            .iter()
-            .filter(|t| !t.columns.is_empty())
-            .count();
-        assert_eq!(described_count, MAX_DESCRIBED_TABLES);
-        assert!(catalog.tables[..200].iter().all(|t| !t.columns.is_empty()));
-        assert!(catalog.tables[200..].iter().all(|t| t.columns.is_empty()));
+    #[tokio::test]
+    async fn catalog_load_filtered_excludes_hidden_schemas_and_prioritizes_preferred() {
+        let driver = MockDriver {
+            schemas: vec!["alpha".into(), "beta".into(), "hidden".into()],
+            tables_per_schema: 2,
+        };
+        let allowed = BTreeSet::from(["alpha".to_owned(), "beta".to_owned()]);
+        let catalog = SchemaCatalog::load_filtered(&driver, Some(&allowed), Some("beta"))
+            .await
+            .unwrap();
+        assert_eq!(catalog.schemas, ["beta", "alpha"]);
+        assert!(catalog.tables.iter().all(|t| t.schema != "hidden"));
+        assert!(catalog.tables[..2].iter().all(|t| t.schema == "beta"));
+        assert!(catalog.tables[2..].iter().all(|t| t.schema == "alpha"));
+    }
+
+    #[tokio::test]
+    async fn prioritize_schema_moves_focused_schema_and_tables_first() {
+        let driver = MockDriver {
+            schemas: vec!["alpha".into(), "beta".into(), "gamma".into()],
+            tables_per_schema: 2,
+        };
+        let mut catalog = SchemaCatalog::load_filtered(&driver, None, Some("alpha"))
+            .await
+            .unwrap();
+        assert_eq!(catalog.schemas, ["alpha", "beta", "gamma"]);
+        catalog.prioritize_schema("gamma");
+        assert_eq!(catalog.schemas, ["gamma", "alpha", "beta"]);
+        assert!(catalog.tables[..2].iter().all(|t| t.schema == "gamma"));
+        assert!(catalog.tables[2..4].iter().all(|t| t.schema == "alpha"));
+        assert!(catalog.tables[4..6].iter().all(|t| t.schema == "beta"));
     }
 }

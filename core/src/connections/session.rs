@@ -69,6 +69,23 @@ impl Connected {
             _tunnel: self.tunnel.clone(),
         })
     }
+
+    /// Opens an isolated SQL driver against `database` (when `Some`), reusing
+    /// this connection's SSH tunnel.
+    pub async fn open_sql_driver_in_database(
+        &self,
+        config: &ConnectionConfig,
+        password: Option<&Secret>,
+        database: Option<&str>,
+    ) -> Result<QuerySession, ConnectError> {
+        let mut adjusted = config.clone();
+        if let Some(database) = database
+            && let ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) = &mut adjusted
+        {
+            sql.database = Some(database.to_owned());
+        }
+        self.open_sql_driver(&adjusted, password).await
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
