@@ -6,6 +6,7 @@ mod database_filter;
 mod key_columns;
 mod main_window;
 mod quick_open;
+mod reconnect;
 mod redis;
 mod row_editing;
 mod settings;

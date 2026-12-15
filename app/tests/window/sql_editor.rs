@@ -213,7 +213,7 @@ fn non_live_shell_hides_new_query_until_connected(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-fn open_connected_query_tab(
+pub(crate) fn open_connected_query_tab(
     cx: &mut TestAppContext,
     dir: &std::path::Path,
     store: Store,
@@ -221,7 +221,7 @@ fn open_connected_query_tab(
     open_query_tab_with_config(cx, dir, store.config(), "krust-dev")
 }
 
-fn open_query_tab_with_config(
+pub(crate) fn open_query_tab_with_config(
     cx: &mut TestAppContext,
     dir: &std::path::Path,
     config: ConnectionConfig,
@@ -277,7 +277,7 @@ fn open_query_tab_with_config(
     (fixture, sql_editor)
 }
 
-fn set_editor_sql(
+pub(crate) fn set_editor_sql(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     sql_editor: &Entity<SqlEditor>,
