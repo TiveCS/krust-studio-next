@@ -1,9 +1,19 @@
 name: CI
 
+# Changes that touch only docs, screenshots or Markdown skip CI: nothing in
+# them builds or runs.
 on:
   push:
     branches: [main, mvp]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - LICENSE
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - LICENSE
 
 jobs:
   rust:
