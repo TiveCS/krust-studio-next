@@ -10,6 +10,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,7 +26,15 @@ const PATTERN_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RedisTreeEvent {
-    OpenKey { database: u16, key: RedisKey },
+    OpenKey {
+        database: u16,
+        key: RedisKey,
+    },
+    /// Review and delete a key, from its right-click menu.
+    DeleteKey {
+        database: u16,
+        key: RedisKey,
+    },
     DatabaseChanged(u16),
 }
 
@@ -513,9 +522,14 @@ impl RedisKeyTree {
                                     .text_color(palette.text),
                             ),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_key(key_click.clone(), cx);
-                    }))
+                    .on_click({
+                        let key = key_click.clone();
+                        cx.listener(move |this, _, _, cx| this.open_key(key.clone(), cx))
+                    })
+                    .context_menu({
+                        let tree = cx.entity().downgrade();
+                        move |menu, _, _| key_menu(menu, tree.clone(), key_click.clone())
+                    })
                     .into_any_element()
             }
         }
@@ -681,4 +695,27 @@ impl Render for RedisKeyTree {
                 )
             })
     }
+}
+
+/// The right-click menu of a key row (`F4b`).
+fn key_menu(menu: PopupMenu, tree: WeakEntity<RedisKeyTree>, key: RedisKey) -> PopupMenu {
+    let item = |label: &'static str,
+                run: fn(&mut RedisKeyTree, RedisKey, &mut Context<RedisKeyTree>)| {
+        let tree = tree.clone();
+        let key = key.clone();
+        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+            tree.update(cx, |tree, cx| run(tree, key.clone(), cx)).ok();
+        })
+    };
+    menu.item(item("Open", |tree, key, cx| tree.open_key(key, cx)))
+        .item(item("Copy key", |_, key, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(key.display().into_owned()));
+        }))
+        .separator()
+        .item(item("Delete", |tree, key, cx| {
+            cx.emit(RedisTreeEvent::DeleteKey {
+                database: tree.database,
+                key,
+            });
+        }))
 }

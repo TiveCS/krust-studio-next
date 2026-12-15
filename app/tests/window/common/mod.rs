@@ -195,6 +195,17 @@ pub fn open_table_in(
     table: &str,
     production: bool,
 ) -> AnyWindowHandle {
+    open_table_fixture(cx, dir, store, table, production).window
+}
+
+/// [`open_table_in`], returning the whole fixture.
+pub fn open_table_fixture(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    store: Store,
+    table: &str,
+    production: bool,
+) -> Fixture {
     let fixture = open(cx, dir);
     let window = fixture.window;
     let id = ConnectionId::new("c-local-dev");
@@ -234,7 +245,7 @@ pub fn open_table_in(
     settle(cx, window, LIVE_WAIT, |window, _| {
         cell(window, 0, 1).is_some()
     });
-    window
+    fixture
 }
 
 pub fn dev_postgres() -> SqlConfig {

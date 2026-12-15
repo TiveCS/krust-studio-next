@@ -33,7 +33,7 @@ fn dev_redis_config(database: u32) -> RedisConfig {
     }
 }
 
-fn dev_redis_driver(database: u32) -> Arc<RedisDriver> {
+pub(crate) fn dev_redis_driver(database: u32) -> Arc<RedisDriver> {
     let config = dev_redis_config(database);
     let password = Secret::new("krust-dev");
     let driver = block(async move { RedisDriver::connect(&config, Some(&password)).await })
@@ -41,7 +41,7 @@ fn dev_redis_driver(database: u32) -> Arc<RedisDriver> {
     Arc::new(driver)
 }
 
-fn unique_prefix(tag: &str) -> String {
+pub(crate) fn unique_prefix(tag: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -50,18 +50,18 @@ fn unique_prefix(tag: &str) -> String {
 }
 
 /// Deletes every registered `(db, key)` on drop, even if a test panics.
-struct RedisKeyGuard {
+pub(crate) struct RedisKeyGuard {
     entries: Vec<(u16, RedisKey)>,
 }
 
 impl RedisKeyGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: Vec::new(),
         }
     }
 
-    fn track(&mut self, db: u16, key: impl Into<RedisKey>) -> RedisKey {
+    pub(crate) fn track(&mut self, db: u16, key: impl Into<RedisKey>) -> RedisKey {
         let key = key.into();
         self.entries.push((db, key.clone()));
         key
@@ -147,7 +147,7 @@ fn fill_input(
     });
 }
 
-fn open_redis_connection(
+pub(crate) fn open_redis_connection(
     cx: &mut TestAppContext,
     dir: &Path,
     production: bool,

@@ -16,6 +16,8 @@ pub use self::{
     tree::{RedisKeyTree, RedisTreeEvent},
 };
 
+pub(crate) use self::key_view::{ProdDeleteDialog, ProdDeleteEvent};
+
 pub(crate) fn quiet_danger_variant(palette: &Palette, cx: &App) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
         .color(transparent_black())

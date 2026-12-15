@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F4b`, `F3`, and `P11` remain open from the 0.1.0 round, and `F7`, `F9`, `F10`, and `P12` remain open from the 0.2.0 round. See "Handover" and "0.2.0 feedback".
+MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) also bumps the workspace to `0.3.0`; once it merges, `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) can be tagged on `main` with the operator's go. `F3` and `P11` remain open from the 0.1.0 round, and `F7` and `P12` remain open from the 0.2.0 round. See "Handover" and "0.2.0 feedback".
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -670,18 +670,18 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 For the next agent picking up this work:
 
 - `main` (at `9bea693`) has all `v0.2.0` work (`F1` PR #16, `F4d` PR #19, `F1b` PR #20, `F4a` PR #21, `0.2.0` release bump PR #22, `F5` PR #23, `F4c` PR #24), the `0.2.0` feedback plan (PR #25), plus `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28). Branch each new PR from `main` and open it against `main`, one PR per section below. Follow `AGENTS.md` for checks, live tests, and screenshots.
-- `v0.2.0` shipped (`F4a`, `F4d`, `F1b`, `F5`, `F4c`, tagged `v0.2.0` and published as Latest on GitHub). `F5b`, `F6`, and `F8` are on `main` post-`v0.2.0`.
+- `v0.2.0` shipped (`F4a`, `F4d`, `F1b`, `F5`, `F4c`, tagged `v0.2.0` and published as Latest on GitHub). `F5b`, `F6`, `F8`, `F9` and `F10` are on `main` post-`v0.2.0`.
+- `0.3.0`: PR #32 (`F4b`) also bumps `app` and `krust-core` to `0.3.0`, so `v0.3.0` covers `F5b`, `F6`, `F8`, `F9`, `F10` and `F4b`. After it merges, the operator tags `v0.3.0` on `main` and the Release workflow builds a draft. `F7`, `F3`, `P12` and `P11` go to the next round.
 - Remaining `0.2.0` feedback items (tracked under `## 0.2.0 feedback`):
-  - `F9` (SQL editor autocomplete and writing ergonomics: `Tab`/`Enter` confirm, bare vs. qualified table insert, clause-aware statement-start keywords, `Ctrl+/` toggle comment, auto-uppercase keywords) — built on branch `claude/laughing-newton-mg8kfl`, waiting for review (see "F9 findings").
+  - `F9` (SQL editor autocomplete) merged in PR #30 and `F10` (auto-reconnect) in PR #31; `main` is at `efcaabe`.
   - `F7` (grid copy, multi-cell selection, and paste: fix Windows single-cell `Ctrl+C`, row copy, context menu copy/paste, rectangular block selection, paste with auto-created draft rows).
-  - `F10` (auto-reconnect on dropped SQL connections without closing open tabs) — built on `claude/f10-auto-reconnect` from `main`, waiting for review.
   - `P12` (workspace persistence across disconnect/reconnect and app restarts).
-- Remaining `0.1.0` round items: `F4b` (right-click menus for tabs, connections, tree items), `F3` (value editor dialog with JSON formatting), then `P11` (table management DDL — needs the operator's UI decision before any code).
+- Remaining `0.1.0` round items: `F4b` (right-click menus for tabs, connections, tree items) is built on `claude/laughing-newton-mg8kfl` from `main`, waiting for review (see "F4b findings"). Then `F3` (value editor dialog with JSON formatting), then `P11` (table management DDL — needs the operator's UI decision before any code).
 - `F5b` A/B check: `F5b` (PR #26) colored PK/FK cell values while keeping the `F5` header tint. Once the operator tests it, if the header tint distracts, a small follow-up PR removes it and keeps only the value colors.
 - Screenshots note: `F5b`, `F6`, and `F8` were verified on a headless Linux VM (Postgres 17.12, MariaDB 11.8.10, Redis 7.4.9 in Docker), so real-app Windows screenshots were not captured for them yet.
 - Decided by the operator: no paid code-signing certificates; slow reads on unindexed sorts and searches are the database's cost, not krust's; Redis "connect anyway" when the server has no password is not wanted (`F2`); edit-mode cell right-click menu keeps `Cut/Copy/Paste/Select All` plus cell actions (`F6`); multi-row paste past table end auto-creates draft rows (`F7`); Postgres query editor uses Database + Schema dropdowns (`F8`).
 - Still open with the operator: whether the clipped left edge in one 0.1.0 screenshot ("Expiry" and "Field" cut off in the Redis key view) is real or only a crop. If it is real, it is a bug for the next PR.
-- Releases: `v0.2.0` is published as Latest; `v0.1.0` is still a draft GitHub release from `main` at `e723434`. Never push tags or publish without the operator's go.
+- Releases: `v0.3.0` is not tagged yet (see above); `v0.2.0` is published as Latest; `v0.1.0` is still a draft GitHub release from `main` at `e723434`. Never push tags or publish without the operator's go.
 
 ### F1: 0.1.0 bug fixes
 
@@ -767,14 +767,75 @@ F4a findings, 2026-12-14 (`f4a-db-filter` branch, Windows 11, Postgres 17.12, Ma
 
 ### F4b: right-click menus
 
-- [ ] Depends on: nothing. The tab menu was planned for `P3c`; build its close items here, and leave the split and window items to `P3c`.
-- [ ] Change: right-click menus.
+- [x] Depends on: nothing. The tab menu was planned for `P3c`; build its close items here, and leave the split and window items to `P3c`.
+- [x] Change: right-click menus.
   - Tab: Close, Close others, Close tabs to the right, Close all.
   - Connection in the rail and the sidebar header: Connect or Disconnect, Edit, Rename, Duplicate, Delete, and "Databases to show…" (from `F4a`). Today the operator has to select a connection and then press the edit button.
   - Table in the tree: Open, Open in SQL editor, Copy name.
   - Redis key in the tree: Open, Copy key, Delete (through the existing Production guard).
   - Every destructive item asks first, as today. Pending edits in a closed tab ask first, as the close button does.
-- [ ] Live: window tests for the tab menu's close items and the connection menu's Edit, Rename and Delete.
+- [x] Live: window tests for the tab menu's close items and the connection menu's Edit, Rename and Delete.
+
+#### F4b findings, 2026-12-15
+
+Built on `claude/laughing-newton-mg8kfl` from `main` at `efcaabe`, on a headless Linux VM with Postgres 17.12, MariaDB 11.8.10 and Redis 7.4.12 in Docker.
+
+- **Menus** use gpui-kit's `ContextMenuExt::context_menu`. Each item calls the same `Shell` method as the matching button, so a menu item never skips a check the button makes.
+  - **Tab** (`app/src/shell/menus.rs`): Close, Close others, Close tabs to the right, then Close all. An item whose list is empty is disabled; for example, "Close tabs to the right" is disabled on the last tab. `Closing::Tab` became `Closing::Tabs(Vec<TabTarget>)`, so the close button and every menu item go through `Shell::close`. Closing tabs with pending edits asks first. One tab keeps the old text ("Discard 1 change to big_table?"). For several tabs the dialog reads "Discard N changes?", and its detail names the tabs.
+  - **Connection**, on its rail button and on the sidebar header (`sidebar-header`):
+    - "Disconnect" while the session is open or connecting, otherwise "Connect". Disconnect goes through the existing `Closing::Connection`, so pending edits ask first.
+    - Edit opens the connection dialog.
+    - Rename opens a small dialog (`app/src/shell/rename.rs`). It starts with the current name selected; Enter saves, and an empty name shows "Enter a name".
+    - Duplicate saves "<name> copy" with a new id, and copies the password and SSH secret in the keychain. It selects the copy but does not connect it.
+    - SQL connections only: "Schemas to show…" (Postgres) or "Databases to show…" (MariaDB) opens the dialog scrolled to that card (`ConnectionDialog::reveal_shown_schemas`).
+    - Delete asks first: "Delete <name>?". The detail says that the settings and keychain secrets go, that this cannot be undone, and how many tabs close and how many pending changes are dropped. Confirming deletes the connection, its secrets, its session, its tree and its tabs.
+  - **Table in the tree** (`app/src/shell/tree.rs`): Open, Open in SQL editor, then Copy name.
+  - **Redis key in the tree** (`app/src/redis/tree.rs`): Open, Copy key, then Delete. Delete opens the key view's own review dialog (`ProdDeleteDialog`, now `pub(crate)`) with `DEL <key>`. A Production connection still needs the "I understand" tick before Apply. On another connection the dialog shows no tick box and Apply is enabled. Once the key is deleted, its row and its tab go away.
+- **Deviations**:
+  - "Open in SQL editor" opens a new query tab with `SELECT * FROM "public"."type_matrix" LIMIT 100;`. The name is quoted by the dialect, and the query is not run; the user runs it.
+  - Copy name copies the bare table name (`type_matrix`), not `schema.table`. It is the name a user types in a query once the schema is focused (`F8`).
+  - The Postgres label is "Schemas to show…", matching the dialog card's own label.
+  - The connection Delete confirm reuses the discard dialog (`discard::confirm`), so its ids are `discard-dialog`, `discard-cancel` and `discard-confirm`.
+- **Gotchas**:
+  - Under the test feature, `.test_support()` wraps an element in `Observed<…>`. `tree_row` therefore returns `impl IntoElement + InteractiveElement + ParentElement + Styled`, not `Stateful<Div>`. It takes `Palette` by value, because in edition 2024 a returned `impl` captures every reference argument's lifetime.
+  - The connection dialog's root has no `test_support`. Tests look for its `test` button instead.
+  - A scratch table first named `f4b_tabs_…` fuzzy-matched `quick_open`'s `bt` query when both suites ran in one binary, and broke that test. The prefix is now `f4_menu`.
+  - Clearing an input in a window test needs `ctrl-a` and then `backspace` in one step. Backspace alone deletes one character.
+- **Tests** (`app/tests/window/context_menus.rs`):
+  - `connection_menu_renames_duplicates_edits_and_deletes` (no database needed) covers:
+    - Rename from the rail menu with Enter, and the empty-name error.
+    - Duplicate: the config and the password are copied, and the copy is selected and not connected.
+    - The sidebar-header menu's Connect and Edit items.
+    - "Schemas to show…" scrolls the dialog to the card.
+    - Delete: Cancel keeps the connection. Confirm removes it and its password, and leaves the copy.
+  - `tab_table_and_connection_menus_on_postgres` (live) covers:
+    - The table menu's Open, "Open in SQL editor" (the text is checked and the query run, giving 3 rows), and Copy name (clipboard).
+    - Close tabs to the right, which is then disabled.
+    - Close others with a pending edit asks first; Cancel keeps the edit.
+    - Close, and Close all with confirm. The scratch rows are unchanged.
+    - The connection menu's Disconnect.
+  - `redis_key_menu_copies_and_deletes_a_key` (live) covers Copy key, Open, and Delete with no tick on a non-Production connection. The key, its row and its tab are gone afterwards.
+- **Negative checks**, each restored afterwards:
+  1. Tab menu items calling `close_now` instead of `close`: the Postgres test failed at the expected discard dialog.
+  2. Duplicate not copying the password: the connection test failed (the password was `None`).
+  3. A non-Production key delete still needing the tick: the Redis test failed (Apply disabled).
+  4. The "to the right" list always empty: the Postgres test failed (`Query 1` still open).
+  5. `reveal_shown_schemas` not scrolling: the connection test failed (the card was not visible).
+  6. A deleted key's tab not removed: the Redis test failed.
+- **Real app** (Xvfb, `KRUST_CONFIG_DIR` in a temp folder, scratch Redis keys `f4b:demo:*` removed afterwards):
+  - `docs/screens/f4b-connection-menu.png`: the rail menu.
+  - `docs/screens/f4b-tab-menu.png`: the tab menu.
+  - `docs/screens/f4b-table-menu.png`: the table menu.
+  - `docs/screens/f4b-open-in-sql-editor.png`: the query that "Open in SQL editor" inserts.
+  - `docs/screens/f4b-rename-dialog.png`: the Rename dialog.
+  - `docs/screens/f4b-delete-connection.png`: the Delete confirm, with "Its 3 open tabs close".
+  - `docs/screens/f4b-redis-key-menu.png`: the Redis key menu.
+  - `docs/screens/f4b-redis-key-delete.png`: the review dialog on a non-Production connection. Apply then removed `f4b:demo:greeting`, and the tree showed 2 keys.
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed, and so did `cargo test -p app --lib` (49). `KRUST_LIVE=1 cargo test -p app --test window context_menus:: quick_open::` passed 6 of 6, twice. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 338 tests and 331 passed: `49` app lib, `73/76` app window, `156` core lib, `4` connections, `4/5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `0/2` ssh_tunnel and `1/2` update. All 7 failures are environmental and the same as on `F9` and `F10`: the 5 SSH tests have no bastion (Docker Hub 429), `api.github.com` answered 403, and the TLS verify window test fails on this container's trust store. All 3 `context_menus::` tests passed.
+- **Open**:
+  - The tab menu's split and window items wait for `P3c`.
+  - Menus for schemas, views, Redis folders and S3 objects were not in scope.
+  - Windows was not run here.
 
 ### F4c: quick open
 

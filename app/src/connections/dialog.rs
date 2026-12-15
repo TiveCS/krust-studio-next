@@ -688,6 +688,14 @@ impl ConnectionDialog {
         }
     }
 
+    /// Scrolls the form to its "Databases to show" card, for the
+    /// connection menu's "Databases to show…".
+    pub fn reveal_shown_schemas(&mut self, cx: &mut Context<Self>) {
+        self.form_scroll
+            .scroll_to_item(self.form_child(Slot::ShownSchemas));
+        cx.notify();
+    }
+
     /// Shows a field's problem under it, scrolled into view and focused, or
     /// any other problem in the footer.
     fn stop(&mut self, stop: Stop, window: &mut Window, cx: &mut Context<Self>) {
