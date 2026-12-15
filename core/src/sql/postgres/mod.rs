@@ -3,7 +3,7 @@
 mod text;
 mod tls;
 
-use std::{net::SocketAddr, pin::pin, time::Duration};
+use std::{collections::HashMap, net::SocketAddr, pin::pin, time::Duration};
 
 use async_trait::async_trait;
 use futures_util::TryStreamExt as _;
@@ -18,7 +18,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use self::text::TextParam;
 use super::{
     Browse, ColumnInfo, Dialect, ForeignKey, IndexInfo, Outcome, Result, ServerError, SqlDriver,
-    SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef,
+    SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef, query::CatalogTable,
 };
 use crate::model::{Column, ColumnKind, Filter, ResultSet, Secret, SqlConfig};
 
@@ -104,6 +104,36 @@ impl SqlDriver for PgDriver {
         Dialect::Postgres
     }
 
+    async fn databases(&self) -> Result<Vec<String>> {
+        let rows = self
+            .query(
+                "SELECT datname FROM pg_database
+                 WHERE NOT datistemplate AND datallowconn
+                 ORDER BY datname",
+                &[],
+            )
+            .await?;
+        rows.iter().map(|row| get(row, 0)).collect()
+    }
+
+    async fn current_database(&self) -> Result<Option<String>> {
+        let rows = self.query("SELECT current_database()", &[]).await?;
+        rows.first()
+            .map(|row| get::<Option<String>>(row, 0))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    async fn use_schema(&self, schema: &str) -> Result<()> {
+        let sql = format!(
+            "SET search_path TO {}",
+            Dialect::Postgres.quote_ident(schema)
+        );
+        let client = self.client.lock().await;
+        client.batch_execute(&sql).await.map_err(sql_error)?;
+        Ok(())
+    }
+
     async fn schemas(&self) -> Result<Vec<String>> {
         let rows = self
             .query(
@@ -130,18 +160,93 @@ impl SqlDriver for PgDriver {
             .await?;
         rows.iter()
             .map(|row| {
-                let kind = match get::<i8>(row, 1)? as u8 {
-                    b'v' => TableKind::View,
-                    b'm' => TableKind::MaterializedView,
-                    b'f' => TableKind::ForeignTable,
-                    _ => TableKind::Table,
-                };
                 Ok(TableInfo {
                     name: get(row, 0)?,
-                    kind,
+                    kind: pg_table_kind(get(row, 1)?),
                 })
             })
             .collect()
+    }
+
+    async fn catalog_tables(&self, schemas: &[String]) -> Result<Vec<CatalogTable>> {
+        if schemas.is_empty() {
+            return Ok(Vec::new());
+        }
+        let schema_order: HashMap<&str, usize> = schemas
+            .iter()
+            .enumerate()
+            .map(|(index, schema)| (schema.as_str(), index))
+            .collect();
+        let table_rows = self
+            .query(
+                "SELECT n.nspname::text, c.relname::text, c.relkind
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname::text = ANY($1)
+                   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                   AND NOT c.relispartition
+                 ORDER BY n.nspname, c.relname",
+                &[&schemas],
+            )
+            .await?;
+        let mut tables: Vec<CatalogTable> = table_rows
+            .iter()
+            .map(|row| {
+                Ok(CatalogTable {
+                    schema: get(row, 0)?,
+                    name: get(row, 1)?,
+                    kind: pg_table_kind(get(row, 2)?),
+                    columns: Vec::new(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        tables.sort_by(|left, right| {
+            let left_rank = schema_order
+                .get(left.schema.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let right_rank = schema_order
+                .get(right.schema.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            left_rank
+                .cmp(&right_rank)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+
+        let index: HashMap<(String, String), usize> = tables
+            .iter()
+            .enumerate()
+            .map(|(i, table)| ((table.schema.clone(), table.name.clone()), i))
+            .collect();
+
+        let column_rows = self
+            .query(
+                "SELECT n.nspname::text, c.relname::text,
+                        a.attname, format_type(a.atttypid, a.atttypmod),
+                        CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
+                        t.typcategory, NOT a.attnotnull,
+                        pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum)
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_attribute a ON a.attrelid = c.oid
+                 JOIN pg_type t ON t.oid = a.atttypid
+                 LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                 WHERE n.nspname::text = ANY($1)
+                   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                   AND NOT c.relispartition
+                   AND a.attnum > 0 AND NOT a.attisdropped
+                 ORDER BY n.nspname, c.relname, a.attnum",
+                &[&schemas],
+            )
+            .await?;
+        for row in &column_rows {
+            let schema: String = get(row, 0)?;
+            let name: String = get(row, 1)?;
+            if let Some(&table_index) = index.get(&(schema, name)) {
+                tables[table_index].columns.push(pg_column_info(row, 2)?);
+            }
+        }
+        Ok(tables)
     }
 
     async fn describe(&self, table: &TableRef) -> Result<TableDetails> {
@@ -182,18 +287,7 @@ impl SqlDriver for PgDriver {
             )
             .await?
             .iter()
-            .map(|row| {
-                Ok(ColumnInfo {
-                    column: Column {
-                        name: get(row, 0)?,
-                        db_type: get(row, 1)?,
-                        kind: text::catalog_kind(get(row, 2)?, get(row, 3)?),
-                    },
-                    nullable: get(row, 4)?,
-                    default: get(row, 5)?,
-                    comment: get(row, 6)?,
-                })
-            })
+            .map(|row| pg_column_info(row, 0))
             .collect::<Result<_>>()?;
 
         let primary_key = self
@@ -422,6 +516,28 @@ fn no_rows(what: &str) -> SqlError {
 
 fn text_params(statement: &Statement) -> impl ExactSizeIterator<Item = TextParam<'_>> {
     statement.params.iter().map(|param| TextParam(param))
+}
+
+fn pg_table_kind(relkind: i8) -> TableKind {
+    match relkind as u8 {
+        b'v' => TableKind::View,
+        b'm' => TableKind::MaterializedView,
+        b'f' => TableKind::ForeignTable,
+        _ => TableKind::Table,
+    }
+}
+
+fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
+    Ok(ColumnInfo {
+        column: Column {
+            name: get(row, offset)?,
+            db_type: get(row, offset + 1)?,
+            kind: text::catalog_kind(get(row, offset + 2)?, get(row, offset + 3)?),
+        },
+        nullable: get(row, offset + 4)?,
+        default: get(row, offset + 5)?,
+        comment: get(row, offset + 6)?,
+    })
 }
 
 fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T> {

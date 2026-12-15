@@ -6,6 +6,7 @@ pub mod completion;
 pub mod results;
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -26,6 +27,7 @@ use gpui_kit::{
             highlight_contains,
         },
         label::Label,
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         resizable::{resizable_panel, v_resizable},
         table::{DataTable, TableDelegate as _, TableEvent, TableSelection, TableState},
         v_flex,
@@ -35,8 +37,9 @@ use gpui_kit::{
 };
 use krust_core::{
     connections::{Connected, QuerySession, Session},
+    model::{ConnectionConfig, SqlConfig},
     sql::{
-        Dialect, Outcome, SqlError,
+        Dialect, Outcome, SqlDriver, SqlError,
         query::{
             HistoryStatus, QueryError, QueryHistory, SchemaCatalog, SourceLocation, locate_error,
             split_statements, statement_at, statements_in_range,
@@ -49,7 +52,7 @@ use self::{
     results::{ResultGrid, StatementOutcome, StatementResult},
 };
 use crate::{
-    shell::production_tag,
+    shell::{production_tag, tree::ObjectTree},
     table_browser::Owner,
     theme::{Palette, lucide},
 };
@@ -114,10 +117,153 @@ enum RunMode {
     Script,
 }
 
+enum FocusScope {
+    MariaDb {
+        databases: Vec<String>,
+        selected: Option<String>,
+        switching: bool,
+    },
+    Postgres {
+        databases: Vec<String>,
+        selected_database: Option<String>,
+        schemas: Vec<String>,
+        selected_schema: Option<String>,
+        switching: bool,
+    },
+}
+
+impl FocusScope {
+    fn empty(dialect: Dialect) -> Self {
+        match dialect {
+            Dialect::MariaDb => Self::MariaDb {
+                databases: Vec::new(),
+                selected: None,
+                switching: false,
+            },
+            Dialect::Postgres => Self::Postgres {
+                databases: Vec::new(),
+                selected_database: None,
+                schemas: Vec::new(),
+                selected_schema: None,
+                switching: false,
+            },
+        }
+    }
+
+    fn is_switching(&self) -> bool {
+        match self {
+            Self::MariaDb { switching, .. } | Self::Postgres { switching, .. } => *switching,
+        }
+    }
+
+    fn set_switching(&mut self, value: bool) {
+        match self {
+            Self::MariaDb { switching, .. } | Self::Postgres { switching, .. } => {
+                *switching = value;
+            }
+        }
+    }
+}
+
+fn sql_config(config: &ConnectionConfig) -> Option<&SqlConfig> {
+    match config {
+        ConnectionConfig::Postgres(sql) | ConnectionConfig::MariaDb(sql) => Some(sql),
+        _ => None,
+    }
+}
+
+async fn load_sql_context(
+    driver: &Arc<dyn SqlDriver>,
+    allowed: Option<&BTreeSet<String>>,
+    default_db: Option<&str>,
+) -> (FocusScope, Option<String>, Option<SchemaCatalog>) {
+    match driver.dialect() {
+        Dialect::MariaDb => {
+            let all_dbs = driver.databases().await.unwrap_or_default();
+            let mut visible_dbs = all_dbs.clone();
+            if let Some(allowed) = allowed {
+                visible_dbs.retain(|db| allowed.contains(db));
+            }
+            let current = driver.current_database().await.ok().flatten();
+            let selected = if let Some(current) = current {
+                Some(current)
+            } else if let Some(db) = default_db.filter(|db| !db.is_empty())
+                && all_dbs.iter().any(|candidate| candidate == db)
+                && driver.use_schema(db).await.is_ok()
+            {
+                Some(db.to_owned())
+            } else if visible_dbs.len() == 1 && driver.use_schema(&visible_dbs[0]).await.is_ok() {
+                Some(visible_dbs[0].clone())
+            } else {
+                None
+            };
+            let catalog =
+                SchemaCatalog::load_filtered(driver.as_ref(), allowed, selected.as_deref())
+                    .await
+                    .ok();
+            (
+                FocusScope::MariaDb {
+                    databases: visible_dbs,
+                    selected,
+                    switching: false,
+                },
+                None,
+                catalog,
+            )
+        }
+        Dialect::Postgres => {
+            let databases = driver.databases().await.unwrap_or_default();
+            let current_db = driver
+                .current_database()
+                .await
+                .ok()
+                .flatten()
+                .or_else(|| default_db.filter(|db| !db.is_empty()).map(str::to_owned));
+            let mut schemas = driver.schemas().await.unwrap_or_default();
+            if let Some(allowed) = allowed {
+                schemas.retain(|schema| allowed.contains(schema));
+            }
+            let selected_schema = if schemas.iter().any(|schema| schema == "public") {
+                Some("public".to_owned())
+            } else {
+                schemas.first().cloned()
+            };
+            if let Some(schema) = &selected_schema
+                && schema != "public"
+            {
+                let _ = driver.use_schema(schema).await;
+            }
+            let catalog =
+                SchemaCatalog::load_filtered(driver.as_ref(), allowed, selected_schema.as_deref())
+                    .await
+                    .ok();
+            (
+                FocusScope::Postgres {
+                    databases,
+                    selected_database: current_db.clone(),
+                    schemas,
+                    selected_schema,
+                    switching: false,
+                },
+                current_db,
+                catalog,
+            )
+        }
+    }
+}
+
 pub struct SqlEditor {
     owner: Owner,
+    connected: Connected,
     dialect: Dialect,
     editor: Entity<EditorState>,
+    catalog: Arc<RwLock<SchemaCatalog>>,
+    scope: FocusScope,
+    last_show_all: bool,
+    initial_database: Option<String>,
+    context_generation: u64,
+    context_error: Option<SharedString>,
+    _subscriptions: Vec<Subscription>,
     session: EditorSession,
     run: RunState,
     next_run_id: u64,
@@ -134,6 +280,7 @@ impl SqlEditor {
     pub fn new(
         connected: Connected,
         owner: Owner,
+        sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -169,17 +316,13 @@ impl SqlEditor {
             });
         let history = QueryHistory::load(history_path.clone());
 
-        let loading_catalog =
-            krust_core::spawn(async move { SchemaCatalog::load(catalog_driver.as_ref()).await });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(loaded)) = loading_catalog.await {
-                if let Ok(mut guard) = catalog.write() {
-                    *guard = loaded;
-                }
-                this.update(cx, |_, cx| cx.notify()).ok();
-            }
-        })
-        .detach();
+        let init_show_all = sql_tree
+            .as_ref()
+            .is_some_and(|tree| tree.read(cx).show_all());
+        let mut subscriptions = Vec::new();
+        if let Some(tree) = &sql_tree {
+            subscriptions.push(cx.observe(tree, Self::on_tree_changed));
+        }
 
         let connect_inputs = {
             let connections = owner.connections.read(cx);
@@ -192,21 +335,48 @@ impl SqlEditor {
             }
         };
 
+        let task_connected = connected.clone();
         let session = match connect_inputs {
             Ok((config, password)) => {
+                let shown_schemas = sql_config(&config).and_then(|sql| sql.shown_schemas.clone());
+                let default_db = sql_config(&config).and_then(|sql| sql.database.clone());
+                let allowed = (!init_show_all).then_some(shown_schemas).flatten();
                 let opening = krust_core::spawn(async move {
-                    connected.open_sql_driver(&config, password.as_ref()).await
+                    let qs = task_connected
+                        .open_sql_driver(&config, password.as_ref())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let driver = qs.driver();
+                    let (scope, initial_database, loaded_catalog) =
+                        load_sql_context(&driver, allowed.as_ref(), default_db.as_deref()).await;
+                    Ok::<_, String>((qs, scope, initial_database, loaded_catalog))
                 });
                 cx.spawn(async move |this, cx| {
                     let result = opening.await;
                     this.update(cx, |this, cx| {
-                        this.session = match result {
-                            Ok(Ok(qs)) => EditorSession::Ready(qs),
-                            Ok(Err(error)) => EditorSession::Failed(error.to_string().into()),
-                            Err(error) => EditorSession::Failed(
-                                format!("session task stopped: {error}").into(),
-                            ),
-                        };
+                        match result {
+                            Ok(Ok((qs, scope, initial_database, loaded_catalog))) => {
+                                this.session = EditorSession::Ready(qs);
+                                this.scope = scope;
+                                this.initial_database = initial_database;
+                                if let Some(loaded) = loaded_catalog
+                                    && let Ok(mut guard) = this.catalog.write()
+                                {
+                                    *guard = loaded;
+                                }
+                                if this.last_show_all != init_show_all {
+                                    this.refresh_context_for_show_all(cx);
+                                }
+                            }
+                            Ok(Err(error)) => {
+                                this.session = EditorSession::Failed(error.into());
+                            }
+                            Err(error) => {
+                                this.session = EditorSession::Failed(
+                                    format!("session task stopped: {error}").into(),
+                                );
+                            }
+                        }
                         cx.notify();
                     })
                     .ok();
@@ -219,8 +389,16 @@ impl SqlEditor {
 
         Self {
             owner,
+            connected,
             dialect,
             editor,
+            catalog,
+            scope: FocusScope::empty(dialect),
+            last_show_all: init_show_all,
+            initial_database: None,
+            context_generation: 0,
+            context_error: None,
+            _subscriptions: subscriptions,
             session,
             run: RunState::Idle,
             next_run_id: 0,
@@ -268,8 +446,316 @@ impl SqlEditor {
             .is_some_and(|connection| connection.production)
     }
 
+    fn is_switching(&self) -> bool {
+        self.scope.is_switching()
+    }
+
     fn can_run(&self) -> bool {
-        matches!(self.session, EditorSession::Ready(_)) && matches!(self.run, RunState::Idle)
+        matches!(self.session, EditorSession::Ready(_))
+            && matches!(self.run, RunState::Idle)
+            && !self.is_switching()
+    }
+
+    fn can_switch_context(&self) -> bool {
+        self.can_run()
+    }
+
+    fn allowed_schemas(&self, target_pg_db: Option<&str>, cx: &App) -> Option<BTreeSet<String>> {
+        if self.last_show_all {
+            return None;
+        }
+        if self.dialect == Dialect::Postgres && target_pg_db != self.initial_database.as_deref() {
+            return None;
+        }
+        self.owner
+            .connections
+            .read(cx)
+            .get(&self.owner.id)
+            .and_then(|connection| sql_config(&connection.config))
+            .and_then(|sql| sql.shown_schemas.clone())
+    }
+
+    fn on_tree_changed(&mut self, tree: Entity<ObjectTree>, cx: &mut Context<Self>) {
+        let show_all = tree.read(cx).show_all();
+        if show_all == self.last_show_all {
+            return;
+        }
+        self.last_show_all = show_all;
+        self.refresh_context_for_show_all(cx);
+    }
+
+    fn refresh_context_for_show_all(&mut self, cx: &mut Context<Self>) {
+        let EditorSession::Ready(qs) = &self.session else {
+            return;
+        };
+        if !matches!(self.run, RunState::Idle) || self.is_switching() {
+            return;
+        }
+        let target_pg_db = match &self.scope {
+            FocusScope::Postgres {
+                selected_database, ..
+            } => selected_database.as_deref(),
+            FocusScope::MariaDb { .. } => None,
+        };
+        let allowed = self.allowed_schemas(target_pg_db, cx);
+        let preferred = match &self.scope {
+            FocusScope::MariaDb { selected, .. } => selected.clone(),
+            FocusScope::Postgres {
+                selected_schema, ..
+            } => selected_schema.clone(),
+        };
+        let dialect = self.dialect;
+        let driver = qs.driver();
+        let generation = self.context_generation;
+
+        let task = krust_core::spawn(async move {
+            let list = match dialect {
+                Dialect::MariaDb => driver.databases().await.map(|mut dbs| {
+                    if let Some(allowed) = &allowed {
+                        dbs.retain(|d| allowed.contains(d));
+                    }
+                    dbs
+                }),
+                Dialect::Postgres => driver.schemas().await.map(|mut schemas| {
+                    if let Some(allowed) = &allowed {
+                        schemas.retain(|s| allowed.contains(s));
+                    }
+                    schemas
+                }),
+            };
+            let catalog = SchemaCatalog::load_filtered(
+                driver.as_ref(),
+                allowed.as_ref(),
+                preferred.as_deref(),
+            )
+            .await
+            .ok();
+            (list, catalog)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((list, loaded_catalog)) = task.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if this.context_generation != generation {
+                    return;
+                }
+                if let Ok(items) = list {
+                    match &mut this.scope {
+                        FocusScope::MariaDb { databases, .. } => *databases = items,
+                        FocusScope::Postgres { schemas, .. } => *schemas = items,
+                    }
+                }
+                if let Some(loaded) = loaded_catalog
+                    && let Ok(mut guard) = this.catalog.write()
+                {
+                    *guard = loaded;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn switch_mariadb_database(&mut self, database: String, cx: &mut Context<Self>) {
+        if !self.can_switch_context() {
+            return;
+        }
+        let FocusScope::MariaDb {
+            selected,
+            switching,
+            ..
+        } = &mut self.scope
+        else {
+            return;
+        };
+        if selected.as_deref() == Some(database.as_str()) {
+            return;
+        }
+        let EditorSession::Ready(qs) = &self.session else {
+            return;
+        };
+        let driver = qs.driver();
+        *switching = true;
+        self.context_error = None;
+        self.context_generation = self.context_generation.wrapping_add(1);
+        let generation = self.context_generation;
+        cx.notify();
+
+        let task =
+            krust_core::spawn(async move { driver.use_schema(&database).await.map(|()| database) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.context_generation != generation {
+                    return;
+                }
+                this.scope.set_switching(false);
+                match result {
+                    Ok(Ok(db)) => {
+                        if let FocusScope::MariaDb { selected, .. } = &mut this.scope {
+                            *selected = Some(db.clone());
+                        }
+                        if let Ok(mut guard) = this.catalog.write() {
+                            guard.prioritize_schema(&db);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        this.context_error = Some(error.to_string().into());
+                    }
+                    Err(error) => {
+                        this.context_error = Some(format!("switch task stopped: {error}").into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn switch_postgres_schema(&mut self, schema: String, cx: &mut Context<Self>) {
+        if !self.can_switch_context() {
+            return;
+        }
+        let FocusScope::Postgres {
+            selected_schema,
+            switching,
+            ..
+        } = &mut self.scope
+        else {
+            return;
+        };
+        if selected_schema.as_deref() == Some(schema.as_str()) {
+            return;
+        }
+        let EditorSession::Ready(qs) = &self.session else {
+            return;
+        };
+        let driver = qs.driver();
+        *switching = true;
+        self.context_error = None;
+        self.context_generation = self.context_generation.wrapping_add(1);
+        let generation = self.context_generation;
+        cx.notify();
+
+        let task =
+            krust_core::spawn(async move { driver.use_schema(&schema).await.map(|()| schema) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.context_generation != generation {
+                    return;
+                }
+                this.scope.set_switching(false);
+                match result {
+                    Ok(Ok(schema)) => {
+                        if let FocusScope::Postgres {
+                            selected_schema, ..
+                        } = &mut this.scope
+                        {
+                            *selected_schema = Some(schema.clone());
+                        }
+                        if let Ok(mut guard) = this.catalog.write() {
+                            guard.prioritize_schema(&schema);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        this.context_error = Some(error.to_string().into());
+                    }
+                    Err(error) => {
+                        this.context_error = Some(format!("switch task stopped: {error}").into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn switch_postgres_database(&mut self, database: String, cx: &mut Context<Self>) {
+        if !self.can_switch_context() {
+            return;
+        }
+        let FocusScope::Postgres {
+            selected_database, ..
+        } = &self.scope
+        else {
+            return;
+        };
+        if selected_database.as_deref() == Some(database.as_str()) {
+            return;
+        }
+        let connect_inputs = {
+            let connections = self.owner.connections.read(cx);
+            match connections.get(&self.owner.id).cloned() {
+                Some(connection) => match connections.password(&self.owner.id) {
+                    Ok(password) => Ok((connection.config, password)),
+                    Err(error) => Err(error.to_string()),
+                },
+                None => Err("connection no longer exists".to_owned()),
+            }
+        };
+        let (config, password) = match connect_inputs {
+            Ok(inputs) => inputs,
+            Err(message) => {
+                self.context_error = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
+        let allowed = self.allowed_schemas(Some(&database), cx);
+        let connected = self.connected.clone();
+        self.scope.set_switching(true);
+        self.context_error = None;
+        self.context_generation = self.context_generation.wrapping_add(1);
+        let generation = self.context_generation;
+        cx.notify();
+
+        let task = krust_core::spawn(async move {
+            let qs = connected
+                .open_sql_driver_in_database(&config, password.as_ref(), Some(&database))
+                .await
+                .map_err(|error| error.to_string())?;
+            let driver = qs.driver();
+            let (scope, _, catalog) =
+                load_sql_context(&driver, allowed.as_ref(), Some(&database)).await;
+            Ok::<_, String>((qs, scope, catalog))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this.context_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(Ok((qs, scope, loaded_catalog))) => {
+                        this.session = EditorSession::Ready(qs);
+                        this.scope = scope;
+                        if let Some(loaded) = loaded_catalog
+                            && let Ok(mut guard) = this.catalog.write()
+                        {
+                            *guard = loaded;
+                        }
+                        this.context_error = None;
+                    }
+                    Ok(Err(error)) => {
+                        // Keep the current session intact if opening the target DB fails.
+                        this.scope.set_switching(false);
+                        this.context_error = Some(error.into());
+                    }
+                    Err(error) => {
+                        this.scope.set_switching(false);
+                        this.context_error = Some(format!("switch task stopped: {error}").into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn run_query(&mut self, _: &RunQuery, window: &mut Window, cx: &mut Context<Self>) {
@@ -334,6 +820,7 @@ impl SqlEditor {
             .map(|span| (span.sql.to_owned(), span.range.start))
             .collect();
 
+        self.context_error = None;
         self.results.clear();
         self.result_subscriptions.clear();
         self.active_result = 0;
@@ -663,9 +1150,66 @@ impl Render for SqlEditor {
     }
 }
 
+struct ContextDropdown {
+    id: &'static str,
+    icon: &'static str,
+    label: String,
+    tooltip: &'static str,
+    items: Vec<String>,
+    selected: Option<String>,
+    enabled: bool,
+}
+
+fn render_context_dropdown(
+    spec: ContextDropdown,
+    on_select: impl Fn(String, &mut SqlEditor, &mut Context<SqlEditor>) + 'static,
+    cx: &mut Context<SqlEditor>,
+) -> AnyElement {
+    let ContextDropdown {
+        id,
+        icon,
+        label,
+        tooltip,
+        items,
+        selected,
+        enabled,
+    } = spec;
+    let button = Button::new(id)
+        .outline()
+        .xsmall()
+        .icon(lucide(icon))
+        .label(label)
+        .tooltip(tooltip);
+    if !enabled || items.is_empty() {
+        return button.disabled(true).into_any_element();
+    }
+    let entity = cx.entity().downgrade();
+    let on_select = Rc::new(on_select);
+    button
+        .dropdown_menu(move |menu: PopupMenu, _, _| {
+            items
+                .iter()
+                .fold(menu.scrollable(true).max_h(px(360.)), |menu, item| {
+                    let checked = selected.as_deref() == Some(item.as_str());
+                    let entity = entity.clone();
+                    let on_select = on_select.clone();
+                    let value = item.clone();
+                    menu.item(PopupMenuItem::new(item.clone()).checked(checked).on_click(
+                        move |_, _, cx| {
+                            let value = value.clone();
+                            let on_select = on_select.clone();
+                            let _ = entity.update(cx, |this, cx| on_select(value, this, cx));
+                        },
+                    ))
+                })
+        })
+        .into_any_element()
+}
+
 impl SqlEditor {
     fn render_toolbar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let can_run = self.can_run();
+        let can_switch = self.can_switch_context();
         let can_cancel = matches!(
             self.run,
             RunState::Running {
@@ -683,7 +1227,20 @@ impl SqlEditor {
                     palette.danger,
                     None,
                 ),
-                (EditorSession::Ready(_), RunState::Idle) => ("Ready".into(), palette.muted, None),
+                (EditorSession::Ready(_), _) if self.is_switching() => {
+                    ("Switching…".into(), palette.warning, None)
+                }
+                (EditorSession::Ready(_), RunState::Idle) => {
+                    if let Some(error) = &self.context_error {
+                        (
+                            format!("Context error: {error}").into(),
+                            palette.danger,
+                            None,
+                        )
+                    } else {
+                        ("Ready".into(), palette.muted, None)
+                    }
+                }
                 (
                     EditorSession::Ready(_),
                     RunState::Running {
@@ -769,6 +1326,8 @@ impl SqlEditor {
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(palette.border))
+            .children(self.render_context_controls(can_switch, cx))
+            .child(div().w(px(1.)).h(px(16.)).bg(palette.border))
             .child(
                 Button::new("sql-history")
                     .ghost()
@@ -800,6 +1359,69 @@ impl SqlEditor {
                             .text_color(status_color),
                     ),
             )
+    }
+
+    fn render_context_controls(&self, enabled: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        match &self.scope {
+            FocusScope::MariaDb {
+                databases,
+                selected,
+                switching,
+            } => vec![render_context_dropdown(
+                ContextDropdown {
+                    id: "sql-db-select",
+                    icon: "database",
+                    label: selected.clone().unwrap_or_else(|| "No database".to_owned()),
+                    tooltip: "Focused database",
+                    items: databases.clone(),
+                    selected: selected.clone(),
+                    enabled: enabled && !*switching,
+                },
+                |db, this, cx| this.switch_mariadb_database(db, cx),
+                cx,
+            )],
+            FocusScope::Postgres {
+                databases,
+                selected_database,
+                schemas,
+                selected_schema,
+                switching,
+            } => {
+                let active = enabled && !*switching;
+                vec![
+                    render_context_dropdown(
+                        ContextDropdown {
+                            id: "sql-db-select",
+                            icon: "database",
+                            label: selected_database
+                                .clone()
+                                .unwrap_or_else(|| "Database".to_owned()),
+                            tooltip: "Focused database",
+                            items: databases.clone(),
+                            selected: selected_database.clone(),
+                            enabled: active,
+                        },
+                        |db, this, cx| this.switch_postgres_database(db, cx),
+                        cx,
+                    ),
+                    render_context_dropdown(
+                        ContextDropdown {
+                            id: "sql-schema-select",
+                            icon: "folder",
+                            label: selected_schema
+                                .clone()
+                                .unwrap_or_else(|| "Schema".to_owned()),
+                            tooltip: "Focused schema",
+                            items: schemas.clone(),
+                            selected: selected_schema.clone(),
+                            enabled: active,
+                        },
+                        |schema, this, cx| this.switch_postgres_schema(schema, cx),
+                        cx,
+                    ),
+                ]
+            }
+        }
     }
 
     fn render_results(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {

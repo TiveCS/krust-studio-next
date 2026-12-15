@@ -15,6 +15,7 @@ use krust_core::{
 use crate::{
     connections::Connections,
     redis::{RedisConsole, RedisKeyView},
+    shell::tree::ObjectTree,
     sql_editor::SqlEditor,
     table_browser::{Owner, TableBrowser},
 };
@@ -138,6 +139,7 @@ pub fn tab_body(
     target: &TabTarget,
     connected: Connected,
     connections: Entity<Connections>,
+    sql_tree: Option<Entity<ObjectTree>>,
     window: &mut Window,
     cx: &mut App,
 ) -> TabBody {
@@ -157,7 +159,7 @@ pub fn tab_body(
                 connections,
                 id: connection.clone(),
             };
-            TabBody::Query(cx.new(|cx| SqlEditor::new(connected, owner, window, cx)))
+            TabBody::Query(cx.new(|cx| SqlEditor::new(connected, owner, sql_tree, window, cx)))
         }
         TabTarget::RedisKey {
             connection,

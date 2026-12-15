@@ -168,6 +168,10 @@ impl ObjectTree {
         tree
     }
 
+    pub fn show_all(&self) -> bool {
+        self.show_all
+    }
+
     pub fn loaded_tables(&self) -> Vec<(TableRef, TableKind)> {
         let Load::Ready(schemas) = &self.schemas else {
             return Vec::new();

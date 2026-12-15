@@ -63,6 +63,41 @@ pub trait SqlDriver: Send + Sync {
     /// rolls back every statement.
     async fn apply(&self, statements: &[Statement]) -> Result<Vec<u64>>;
 
+    /// Databases selectable on this server. On MariaDB a database is a schema.
+    async fn databases(&self) -> Result<Vec<String>> {
+        self.schemas().await
+    }
+
+    /// Currently active database for unqualified queries on this session, if known.
+    async fn current_database(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Switches the session's active schema (`USE` on MariaDB, `SET search_path` on Postgres).
+    async fn use_schema(&self, _schema: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Loads tables, views, and their columns across `schemas` in `schemas` slice order.
+    async fn catalog_tables(&self, schemas: &[String]) -> Result<Vec<query::CatalogTable>> {
+        let mut tables = Vec::new();
+        for schema in schemas {
+            for info in self.tables(schema).await? {
+                let columns = self
+                    .describe(&TableRef::new(schema, &info.name))
+                    .await?
+                    .columns;
+                tables.push(query::CatalogTable {
+                    schema: schema.clone(),
+                    name: info.name,
+                    kind: info.kind,
+                    columns,
+                });
+            }
+        }
+        Ok(tables)
+    }
+
     /// Asks the server to stop the call that runs now on this session. The
     /// stopped call returns [`SqlError::Canceled`].
     async fn cancel(&self) -> Result<()>;

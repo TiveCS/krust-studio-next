@@ -8,7 +8,7 @@
 
 mod text;
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{collections::HashMap, io, net::SocketAddr, time::Duration};
 
 use async_trait::async_trait;
 use mysql_async::{
@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 use super::{
     Browse, ColumnInfo, Dialect, ForeignKey, IndexInfo, Outcome, Result, ServerError, SqlDriver,
     SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef,
+    query::CatalogTable,
     tls::{connection_error, trusted_roots},
 };
 use crate::model::{Column, Filter, ResultSet, Secret, SqlConfig, TlsMode};
@@ -179,6 +180,26 @@ impl SqlDriver for MariaDbDriver {
         Dialect::MariaDb
     }
 
+    async fn databases(&self) -> Result<Vec<String>> {
+        self.schemas().await
+    }
+
+    async fn current_database(&self) -> Result<Option<String>> {
+        let mut conn = self.conn.lock().await;
+        // Text protocol avoids MariaDB binding `DATABASE()` at `PREPARE` time.
+        let db: Option<Option<String>> = conn
+            .query_first("SELECT DATABASE()")
+            .await
+            .map_err(sql_error)?;
+        Ok(db.flatten())
+    }
+
+    async fn use_schema(&self, schema: &str) -> Result<()> {
+        let sql = format!("USE {}", Dialect::MariaDb.quote_ident(schema));
+        let mut conn = self.conn.lock().await;
+        conn.query_drop(&sql).await.map_err(sql_error)
+    }
+
     async fn schemas(&self) -> Result<Vec<String>> {
         let rows = self
             .catalog(
@@ -214,6 +235,82 @@ impl SqlDriver for MariaDbDriver {
             .collect()
     }
 
+    async fn catalog_tables(&self, schemas: &[String]) -> Result<Vec<CatalogTable>> {
+        if schemas.is_empty() {
+            return Ok(Vec::new());
+        }
+        let schema_order: HashMap<&str, usize> = schemas
+            .iter()
+            .enumerate()
+            .map(|(index, schema)| (schema.as_str(), index))
+            .collect();
+        let mut tables = Vec::new();
+        for chunk in schemas.chunks(200) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let table_sql = format!(
+                "SELECT table_schema, table_name, table_type = 'VIEW'
+                 FROM information_schema.tables
+                 WHERE table_schema IN ({placeholders}) AND table_type <> 'TEMPORARY'
+                 ORDER BY table_schema, table_name"
+            );
+            for row in &self.catalog(&table_sql, &params).await? {
+                tables.push(CatalogTable {
+                    schema: get(row, 0)?,
+                    name: get(row, 1)?,
+                    kind: if get(row, 2)? {
+                        TableKind::View
+                    } else {
+                        TableKind::Table
+                    },
+                    columns: Vec::new(),
+                });
+            }
+        }
+        tables.sort_by(|left, right| {
+            let left_rank = schema_order
+                .get(left.schema.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            let right_rank = schema_order
+                .get(right.schema.as_str())
+                .copied()
+                .unwrap_or(usize::MAX);
+            left_rank
+                .cmp(&right_rank)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+
+        let index: HashMap<(String, String), usize> = tables
+            .iter()
+            .enumerate()
+            .map(|(i, table)| ((table.schema.clone(), table.name.clone()), i))
+            .collect();
+
+        for chunk in schemas.chunks(200) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let params: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let col_sql = format!(
+                "SELECT table_schema, table_name,
+                        column_name, column_type, data_type, is_nullable = 'YES',
+                        column_default, column_comment, extra LIKE '%auto_increment%'
+                 FROM information_schema.columns
+                 WHERE table_schema IN ({placeholders})
+                 ORDER BY table_schema, table_name, ordinal_position"
+            );
+            for row in &self.catalog(&col_sql, &params).await? {
+                let schema: String = get(row, 0)?;
+                let name: String = get(row, 1)?;
+                if let Some(&table_index) = index.get(&(schema, name)) {
+                    tables[table_index]
+                        .columns
+                        .push(mariadb_column_info(row, 2)?);
+                }
+            }
+        }
+        Ok(tables)
+    }
+
     async fn describe(&self, table: &TableRef) -> Result<TableDetails> {
         let at = [table.schema.as_str(), table.name.as_str()];
         let relation = self
@@ -245,30 +342,7 @@ impl SqlDriver for MariaDbDriver {
             )
             .await?
             .iter()
-            .map(|row| {
-                let data_type: String = get(row, 2)?;
-                // A nullable column without a default reports the default
-                // `NULL`; a string default comes quoted, as `'new'`. The
-                // server fills an `AUTO_INCREMENT` column, as a sequence
-                // default does on Postgres.
-                let default: Option<String> = get(row, 4)?;
-                let default = if get(row, 6)? {
-                    Some("auto_increment".to_owned())
-                } else {
-                    default.filter(|default| default != "NULL")
-                };
-                let comment: String = get(row, 5)?;
-                Ok(ColumnInfo {
-                    column: Column {
-                        name: get(row, 0)?,
-                        db_type: get(row, 1)?,
-                        kind: text::catalog_kind(&data_type),
-                    },
-                    nullable: get(row, 3)?,
-                    default,
-                    comment: (!comment.is_empty()).then_some(comment),
-                })
-            })
+            .map(|row| mariadb_column_info(row, 0))
             .collect::<Result<_>>()?;
 
         let mut indexes: Vec<IndexInfo> = Vec::new();
@@ -470,6 +544,31 @@ fn params(statement: &Statement) -> Params {
             .map(|param| Value::from(param.as_str()))
             .collect(),
     )
+}
+
+fn mariadb_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
+    let data_type: String = get(row, offset + 2)?;
+    // A nullable column without a default reports the default
+    // `NULL`; a string default comes quoted, as `'new'`. The
+    // server fills an `AUTO_INCREMENT` column, as a sequence
+    // default does on Postgres.
+    let default: Option<String> = get(row, offset + 4)?;
+    let default = if get::<Option<bool>>(row, offset + 6)?.unwrap_or(false) {
+        Some("auto_increment".to_owned())
+    } else {
+        default.filter(|default| default != "NULL")
+    };
+    let comment: Option<String> = get(row, offset + 5)?;
+    Ok(ColumnInfo {
+        column: Column {
+            name: get(row, offset)?,
+            db_type: get(row, offset + 1)?,
+            kind: text::catalog_kind(&data_type),
+        },
+        nullable: get(row, offset + 3)?,
+        default,
+        comment: comment.filter(|comment| !comment.is_empty()),
+    })
 }
 
 fn get<T: FromValue>(row: &Row, index: usize) -> Result<T> {

@@ -658,10 +658,15 @@ impl Shell {
             else {
                 return;
             };
+            let sql_tree = match self.trees.get(target.connection()) {
+                Some(SidebarTree::Sql(tree)) => Some(tree.clone()),
+                _ => None,
+            };
             let body = tab_body(
                 &target,
                 connected,
                 self.state.connections.clone(),
+                sql_tree,
                 window,
                 cx,
             );
