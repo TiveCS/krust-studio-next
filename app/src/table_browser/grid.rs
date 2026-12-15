@@ -714,7 +714,7 @@ impl TableDelegate for Grid {
         if let Some(editor) = &self.editing
             && self.is_editing(editor, row, column)
         {
-            return editor.render(&palette, cx);
+            return editor.render(row, &palette, cx);
         }
         let fk_color = cx.theme().info;
         let kind = self.columns[column].column.kind;

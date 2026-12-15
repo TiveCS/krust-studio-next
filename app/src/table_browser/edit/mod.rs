@@ -7,10 +7,11 @@
 
 mod review;
 
+use gpui_kit::base::input::{Copy, Cut, Paste, SelectAll};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     input::{Input, InputEvent, InputState},
-    menu::{PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     table::TableState,
 };
 use gpui_kit::*;
@@ -50,10 +51,14 @@ pub struct CellEditor {
 impl CellEditor {
     pub(super) fn render(
         &self,
+        row: usize,
         palette: &Palette,
         cx: &mut Context<TableState<Grid>>,
     ) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
+        let table = cx.entity().downgrade();
+        let input = self.input.clone();
+        let column = self.column;
         div()
             .id("cell-editor")
             .test_support()
@@ -70,6 +75,9 @@ impl CellEditor {
             .on_action(cx.listener(|table, _: &CancelEdit, window, cx| {
                 Grid::close_editor(table, window, cx)
             }))
+            .context_menu(move |menu, window, cx| {
+                editor_menu(menu, table.clone(), input.clone(), row, column, window, cx)
+            })
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.input)
@@ -175,14 +183,21 @@ impl Grid {
         };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
+                .context_menu(false)
                 .placeholder(placeholder)
                 .default_value(text)
         });
-        let events = cx.subscribe_in(&input, window, |table, _, event, window, cx| {
+        let events = cx.subscribe_in(&input, window, |table, input, event, window, cx| {
             match event {
                 // A click elsewhere keeps what the user typed: it is only
-                // staged, and Review & apply can take it back.
-                InputEvent::PressEnter { .. } | InputEvent::Blur => Self::commit(table, window, cx),
+                // staged, and Review & apply can take it back. Right-clicking
+                // moves focus to the popup menu, which keeps selection focus.
+                InputEvent::PressEnter { .. } => Self::commit(table, window, cx),
+                InputEvent::Blur => {
+                    if !input.read(cx).has_selection_focus(window, cx) {
+                        Self::commit(table, window, cx);
+                    }
+                }
                 InputEvent::Change => {
                     if let Some(editor) = &mut table.delegate_mut().editing {
                         editor.touched = true;
@@ -426,10 +441,6 @@ impl Start {
     }
 }
 
-/// What a menu item does to the cell at a table row and data column.
-type CellAction =
-    fn(&mut TableState<Grid>, usize, usize, &mut Window, &mut Context<TableState<Grid>>);
-
 /// The right-click menu of a data cell. It acts on the clicked cell, which
 /// becomes the selected cell.
 pub(super) fn cell_menu(
@@ -444,39 +455,137 @@ pub(super) fn cell_menu(
         return menu;
     };
     state.update(cx, |table, cx| table.set_selected_cell(row, column + 1, cx));
+    append_cell_actions(menu, state, row, column, false, cx)
+}
+
+/// The right-click menu while editing a cell inline. Keeps standard text
+/// actions (`Cut`, `Copy`, `Paste`, `Select All`) above cell actions.
+pub(super) fn editor_menu(
+    menu: PopupMenu,
+    table: WeakEntity<TableState<Grid>>,
+    input: Entity<InputState>,
+    row: usize,
+    column: usize,
+    _: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Some(state) = table.upgrade() else {
+        return menu;
+    };
+    let (capabilities, focus_handle) = {
+        let input = input.read(cx);
+        (input.context_menu_capabilities(), input.focus_handle(cx))
+    };
+    let editable = capabilities.is_editable();
+    let menu = menu
+        .action_context(focus_handle)
+        .menu_with_disabled(
+            "Cut",
+            Box::new(Cut),
+            !(editable && capabilities.is_copyable()),
+        )
+        .menu_with_disabled("Copy", Box::new(Copy), !capabilities.is_copyable())
+        .menu_with_disabled("Paste", Box::new(Paste), !editable)
+        .menu_with_disabled(
+            "Select All",
+            Box::new(SelectAll),
+            capabilities.is_disabled(),
+        )
+        .separator();
+    append_cell_actions(menu, state, row, column, true, cx)
+}
+
+fn append_cell_actions(
+    mut menu: PopupMenu,
+    state: Entity<TableState<Grid>>,
+    row: usize,
+    column: usize,
+    in_editor: bool,
+    cx: &App,
+) -> PopupMenu {
     let grid = state.read(cx).delegate();
     let nullable = grid.columns()[column].nullable;
-    let item = |label: &'static str, run: CellAction| {
+    let editor_touched = in_editor && grid.editing.as_ref().is_some_and(|editor| editor.touched);
+    fn menu_item<F>(
+        state: &Entity<TableState<Grid>>,
+        row: usize,
+        column: usize,
+        label: &'static str,
+        run: F,
+    ) -> PopupMenuItem
+    where
+        F: Fn(&mut TableState<Grid>, usize, usize, &mut Window, &mut Context<TableState<Grid>>)
+            + 'static,
+    {
         let state = state.clone();
         PopupMenuItem::new(label).on_click(move |_, window, cx| {
             state.update(cx, |table, cx| run(table, row, column, window, cx));
         })
-    };
-    let edit = item("Edit cell", |table, row, column, window, cx| {
-        Grid::begin_edit(table, row, column, window, cx)
-    });
-    let set_null = item("Set NULL", |table, row, column, _, cx| {
-        Grid::set_cell(table, row, column, Some(Value::Null), cx)
-    })
+    }
+    if !in_editor {
+        menu = menu.item(menu_item(
+            &state,
+            row,
+            column,
+            "Edit cell",
+            Grid::begin_edit,
+        ));
+    }
+    let set_null = menu_item(
+        &state,
+        row,
+        column,
+        "Set NULL",
+        move |table, row, column, window, cx| {
+            if in_editor {
+                Grid::write_editor(table, Some(Value::Null), window, cx);
+            } else {
+                Grid::set_cell(table, row, column, Some(Value::Null), cx);
+            }
+        },
+    )
     .disabled(!nullable);
-    let add_row = item("Add row", |table, _, _, window, cx| {
+    let add_row = menu_item(&state, row, column, "Add row", |table, _, _, window, cx| {
         Grid::add_row(table, window, cx)
     });
+    let delete_action = move |table: &mut TableState<Grid>,
+                              row: usize,
+                              _: usize,
+                              window: &mut Window,
+                              cx: &mut Context<TableState<Grid>>| {
+        Grid::toggle_delete(table, row, cx);
+        if in_editor {
+            table.focus_handle(cx).focus(window, cx);
+        }
+    };
     match grid.line(row) {
         Line::Draft(draft) => {
-            let defaulted = draft.values[column].is_none();
-            menu.item(edit)
-                .item(set_null)
+            let defaulted = draft.values[column].is_none() && !editor_touched;
+            menu.item(set_null)
                 .item(
-                    item("Use default", |table, row, column, _, cx| {
-                        Grid::set_cell(table, row, column, None, cx)
-                    })
+                    menu_item(
+                        &state,
+                        row,
+                        column,
+                        "Use default",
+                        move |table, row, column, window, cx| {
+                            if in_editor {
+                                Grid::write_editor(table, None, window, cx);
+                            } else {
+                                Grid::set_cell(table, row, column, None, cx);
+                            }
+                        },
+                    )
                     .disabled(defaulted),
                 )
                 .separator()
-                .item(item("Remove new row", |table, row, _, _, cx| {
-                    Grid::toggle_delete(table, row, cx)
-                }))
+                .item(menu_item(
+                    &state,
+                    row,
+                    column,
+                    "Remove new row",
+                    delete_action,
+                ))
         }
         Line::Row(_) => {
             let Some(edit_state) = grid
@@ -486,24 +595,29 @@ pub(super) fn cell_menu(
                 return menu;
             };
             if edit_state.is_some_and(|edit| edit.deleted) {
-                return menu.item(item("Restore row", |table, row, _, _, cx| {
-                    Grid::toggle_delete(table, row, cx)
-                }));
+                return menu.item(menu_item(&state, row, column, "Restore row", delete_action));
             }
-            let changed = edit_state.is_some_and(|edit| edit.value(column).is_some());
-            menu.item(edit)
-                .item(set_null)
+            let changed =
+                edit_state.is_some_and(|edit| edit.value(column).is_some()) || editor_touched;
+            menu.item(set_null)
                 .item(
-                    item("Revert cell", |table, row, column, _, cx| {
-                        Grid::revert_cell(table, row, column, cx)
-                    })
+                    menu_item(
+                        &state,
+                        row,
+                        column,
+                        "Revert cell",
+                        move |table, row, column, window, cx| {
+                            Grid::revert_cell(table, row, column, cx);
+                            if in_editor {
+                                Grid::close_editor(table, window, cx);
+                            }
+                        },
+                    )
                     .disabled(!changed),
                 )
                 .separator()
                 .item(add_row)
-                .item(item("Delete row", |table, row, _, _, cx| {
-                    Grid::toggle_delete(table, row, cx)
-                }))
+                .item(menu_item(&state, row, column, "Delete row", delete_action))
         }
     }
 }

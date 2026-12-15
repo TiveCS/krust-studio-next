@@ -121,6 +121,15 @@ impl TabBody {
             }
         }
     }
+
+    /// Reloads the active tab when its view supports refreshing.
+    pub fn refresh(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Table(browser) => browser.update(cx, |browser, cx| browser.reload(cx)),
+            Self::RedisKey(key_view) => key_view.update(cx, |view, cx| view.reload(window, cx)),
+            Self::Query(_) | Self::RedisConsole(_) => {}
+        }
+    }
 }
 
 /// Builds the view of a tab on `connected`, the session of the target's

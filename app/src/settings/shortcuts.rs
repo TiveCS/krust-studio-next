@@ -130,6 +130,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
         &[&[Key::Primary, Key::Literal("N")]],
     ),
     Shortcut::new(
+        "shortcut-refresh-tab",
+        ShortcutGroup::General,
+        "Refresh tab",
+        &[&[Key::Primary, Key::Literal("R")]],
+    ),
+    Shortcut::new(
         "shortcut-open-settings",
         ShortcutGroup::General,
         "Open settings",
@@ -214,6 +220,8 @@ mod tests {
     fn primary_modifier_formats_for_each_platform() {
         assert_eq!(find("New query").format_keys(Platform::Other), "Ctrl N");
         assert_eq!(find("New query").format_keys(Platform::MacOs), "Cmd N");
+        assert_eq!(find("Refresh tab").format_keys(Platform::Other), "Ctrl R");
+        assert_eq!(find("Refresh tab").format_keys(Platform::MacOs), "Cmd R");
         assert_eq!(find("Run query").format_keys(Platform::Other), "Ctrl Enter");
         assert_eq!(find("Run query").format_keys(Platform::MacOs), "Cmd Enter");
         assert_eq!(

@@ -148,7 +148,7 @@ impl Render for SettingsDialog {
             .child(self.render_header(&palette))
             .child(
                 h_flex()
-                    .h(px(520.))
+                    .h(px(552.))
                     .items_start()
                     .child(self.render_menu(&palette, cx))
                     .child(self.render_content(&palette, mono)),

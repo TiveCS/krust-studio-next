@@ -44,7 +44,7 @@ use crate::{
     theme::{Palette, connection_color, lucide},
 };
 
-actions!(shell, [NewQuery, OpenSettings, OpenQuickOpen]);
+actions!(shell, [NewQuery, OpenSettings, OpenQuickOpen, RefreshTab]);
 
 const CONTEXT: &str = "Shell";
 
@@ -66,6 +66,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-k", OpenQuickOpen, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-k", OpenQuickOpen, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-r", RefreshTab, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-r", RefreshTab, Some(CONTEXT)),
     ]);
 }
 
@@ -409,6 +413,16 @@ impl Shell {
             return;
         }
         open_settings_dialog(&self.state, window, cx);
+    }
+
+    /// Reloads the active tab when no modal dialog is open.
+    fn refresh_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        if let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index)) {
+            tab.body.refresh(window, cx);
+        }
     }
 
     /// Opens the quick-open palette when no other dialog is active.
@@ -838,6 +852,9 @@ impl Render for Shell {
             )
             .on_action(
                 cx.listener(|this, _: &OpenQuickOpen, window, cx| this.open_quick_open(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &RefreshTab, window, cx| this.refresh_active_tab(window, cx)),
             )
             .size_full()
             .bg(palette.background)
