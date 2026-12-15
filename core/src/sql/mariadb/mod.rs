@@ -515,6 +515,14 @@ impl SqlDriver for MariaDbDriver {
             .map_err(sql_error)?;
         killer.disconnect().await.map_err(sql_error)
     }
+
+    async fn ping(&self) -> Result<()> {
+        let mut conn = self.conn.lock().await;
+        match tokio::time::timeout(super::PING_TIMEOUT, conn.ping()).await {
+            Ok(result) => result.map_err(sql_error),
+            Err(_) => Err(super::ping_timed_out()),
+        }
+    }
 }
 
 fn result_set(columns: Vec<Column>, rows: Vec<Row>) -> ResultSet {

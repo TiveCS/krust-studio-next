@@ -8,6 +8,7 @@ pub mod edit;
 pub mod mariadb;
 pub mod postgres;
 pub mod query;
+pub mod reconnect;
 mod tls;
 
 use std::fmt;
@@ -101,6 +102,25 @@ pub trait SqlDriver: Send + Sync {
     /// Asks the server to stop the call that runs now on this session. The
     /// stopped call returns [`SqlError::Canceled`].
     async fn cancel(&self) -> Result<()>;
+
+    /// Checks that the session's connection still answers. Fails with
+    /// [`SqlError::Connection`] when the server closed it, the network
+    /// dropped it, or it gives no answer within [`PING_TIMEOUT`]. The timeout
+    /// starts once the session is free, so a long call that runs now does not
+    /// count against it.
+    async fn ping(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// How long [`SqlDriver::ping`] waits for an answer.
+pub const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn ping_timed_out() -> SqlError {
+    SqlError::Connection(format!(
+        "the server did not answer within {} seconds",
+        PING_TIMEOUT.as_secs()
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

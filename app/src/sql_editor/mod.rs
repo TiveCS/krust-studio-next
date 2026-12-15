@@ -126,6 +126,19 @@ enum RunState {
     },
 }
 
+/// What the editor knows about its session's connection to the server.
+enum Link {
+    Ok,
+    /// The connection dropped and krust opened a new one, which lost what
+    /// the old session held.
+    Reset,
+    /// A statement failed on the connection and opening it again did not
+    /// help.
+    Lost,
+    Reconnecting,
+    ReconnectFailed(SharedString),
+}
+
 #[derive(Clone, Copy)]
 enum RunMode {
     CurrentOrSelection,
@@ -281,6 +294,9 @@ pub struct SqlEditor {
     initial_database: Option<String>,
     context_generation: u64,
     context_error: Option<SharedString>,
+    link: Link,
+    /// The session's reconnect count that `link` already reflects.
+    seen_reconnects: u64,
     _subscriptions: Vec<Subscription>,
     session: EditorSession,
     run: RunState,
@@ -418,6 +434,8 @@ impl SqlEditor {
             initial_database: None,
             context_generation: 0,
             context_error: None,
+            link: Link::Ok,
+            seen_reconnects: 0,
             _subscriptions: subscriptions,
             session,
             run: RunState::Idle,
@@ -474,6 +492,50 @@ impl SqlEditor {
         matches!(self.session, EditorSession::Ready(_))
             && matches!(self.run, RunState::Idle)
             && !self.is_switching()
+            && !matches!(self.link, Link::Reconnecting)
+    }
+
+    /// Notes a reconnect that happened since the last look, on any call the
+    /// session made: a run, a catalog load or a switch.
+    fn notice_reconnects(&mut self) {
+        let EditorSession::Ready(qs) = &self.session else {
+            return;
+        };
+        let count = qs.reconnects();
+        if count > self.seen_reconnects {
+            self.link = Link::Reset;
+        }
+        // A switch opens a new session, whose count starts at 0.
+        self.seen_reconnects = count;
+    }
+
+    /// Opens the session's connection again, after automatic reconnecting
+    /// failed.
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        let EditorSession::Ready(qs) = &self.session else {
+            return;
+        };
+        if !matches!(self.run, RunState::Idle) || matches!(self.link, Link::Reconnecting) {
+            return;
+        }
+        let qs = qs.clone();
+        self.link = Link::Reconnecting;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = krust_core::spawn(async move { qs.reconnect().await }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.link = match result {
+                    Ok(Ok(())) => Link::Reset,
+                    Ok(Err(error)) => Link::ReconnectFailed(error.to_string().into()),
+                    Err(error) => Link::ReconnectFailed(error.to_string().into()),
+                };
+                if let EditorSession::Ready(qs) = &this.session {
+                    this.seen_reconnects = qs.reconnects();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn can_switch_context(&self) -> bool {
@@ -963,6 +1025,7 @@ impl SqlEditor {
             .collect();
 
         self.context_error = None;
+        self.link = Link::Ok;
         self.results.clear();
         self.result_subscriptions.clear();
         self.active_result = 0;
@@ -1115,6 +1178,11 @@ impl SqlEditor {
                             (false, Some(HistoryStatus::Canceled))
                         }
                         Err(error) => {
+                            if matches!(error, SqlError::Connection(_)) {
+                                // Replaced by `Reset` on the next render when
+                                // krust did reconnect.
+                                this.link = Link::Lost;
+                            }
                             let query_err = locate_error(&full_sql, span_start, &stmt_sql, &error);
                             if let Some(location) = query_err.location {
                                 let diagnostic = build_diagnostic(&full_sql, location, &query_err);
@@ -1251,6 +1319,7 @@ impl Focusable for SqlEditor {
 
 impl Render for SqlEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.notice_reconnects();
         let palette = Palette::of(cx);
         let editor_pane = v_flex()
             .size_full()
@@ -1376,14 +1445,21 @@ impl SqlEditor {
                     ("Switching…".into(), palette.warning, None)
                 }
                 (EditorSession::Ready(_), RunState::Idle) => {
-                    if let Some(error) = &self.context_error {
-                        (
+                    match (&self.context_error, &self.link) {
+                        (_, Link::Reconnecting) => ("Reconnecting…".into(), palette.warning, None),
+                        (Some(error), _) => (
                             format!("Context error: {error}").into(),
                             palette.danger,
                             None,
-                        )
-                    } else {
-                        ("Ready".into(), palette.muted, None)
+                        ),
+                        (None, Link::Ok) => ("Ready".into(), palette.muted, None),
+                        (None, Link::Reset) => (RECONNECTED_NOTICE.into(), palette.warning, None),
+                        (None, Link::Lost) => ("Connection lost".into(), palette.danger, None),
+                        (None, Link::ReconnectFailed(error)) => (
+                            format!("Reconnect failed: {error}").into(),
+                            palette.danger,
+                            None,
+                        ),
                     }
                 }
                 (
@@ -1485,6 +1561,26 @@ impl SqlEditor {
             )
             .child(div().flex_1())
             .when(production, |bar| bar.child(production_tag(palette)))
+            .when(
+                matches!(
+                    self.link,
+                    Link::Lost | Link::Reconnecting | Link::ReconnectFailed(_)
+                ),
+                |bar| {
+                    bar.child(
+                        Button::new("sql-reconnect")
+                            .xsmall()
+                            .icon(lucide("refresh-cw"))
+                            .label("Reconnect")
+                            .tooltip("Open this tab's connection to the server again")
+                            .disabled(
+                                matches!(self.link, Link::Reconnecting)
+                                    || !matches!(self.run, RunState::Idle),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))),
+                    )
+                },
+            )
             .when_some(progress, |bar, step| {
                 bar.child(
                     Label::new(step)
@@ -1964,6 +2060,10 @@ fn build_diagnostic(full_sql: &str, location: SourceLocation, error: &QueryError
     }
     diagnostic
 }
+
+/// The status after krust opened a dropped connection again.
+pub const RECONNECTED_NOTICE: &str =
+    "Reconnected: session settings, temporary tables and any open transaction were reset";
 
 fn one_line_preview(sql: &str) -> SharedString {
     const MAX_LEN: usize = 96;

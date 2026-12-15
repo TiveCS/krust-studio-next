@@ -498,6 +498,19 @@ impl SqlDriver for PgDriver {
             .await
             .map_err(sql_error)
     }
+
+    async fn ping(&self) -> Result<()> {
+        let client = self.client.lock().await;
+        if client.is_closed() {
+            return Err(SqlError::Connection(
+                "the connection to the server is closed".to_owned(),
+            ));
+        }
+        match tokio::time::timeout(super::PING_TIMEOUT, client.simple_query("")).await {
+            Ok(result) => result.map(drop).map_err(sql_error),
+            Err(_) => Err(super::ping_timed_out()),
+        }
+    }
 }
 
 /// The row estimate of a plan's top node, from the first line of `EXPLAIN`,
@@ -544,12 +557,28 @@ fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T> {
     row.try_get(index).map_err(sql_error)
 }
 
+/// Errors with which the server ends the session: an administrator's
+/// `pg_terminate_backend`, a shutdown or crash, a dropped database, and the
+/// idle timeouts. The connection is gone after them, so they are connection
+/// errors, which lets a reconnecting session open a new one.
+const SESSION_ENDED: [SqlState; 6] = [
+    SqlState::ADMIN_SHUTDOWN,
+    SqlState::CRASH_SHUTDOWN,
+    SqlState::CANNOT_CONNECT_NOW,
+    SqlState::DATABASE_DROPPED,
+    SqlState::IDLE_SESSION_TIMEOUT,
+    SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+];
+
 fn sql_error(error: tokio_postgres::Error) -> SqlError {
     let Some(db) = error.as_db_error() else {
         return super::tls::connection_error(&error);
     };
     if *db.code() == SqlState::QUERY_CANCELED {
         return SqlError::Canceled;
+    }
+    if SESSION_ENDED.contains(db.code()) {
+        return SqlError::Connection(db.message().to_owned());
     }
     SqlError::Server(ServerError {
         code: db.code().code().to_owned(),

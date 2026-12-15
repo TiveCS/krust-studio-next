@@ -674,7 +674,7 @@ For the next agent picking up this work:
 - Remaining `0.2.0` feedback items (tracked under `## 0.2.0 feedback`):
   - `F9` (SQL editor autocomplete and writing ergonomics: `Tab`/`Enter` confirm, bare vs. qualified table insert, clause-aware statement-start keywords, `Ctrl+/` toggle comment, auto-uppercase keywords) — built on branch `claude/laughing-newton-mg8kfl`, waiting for review (see "F9 findings").
   - `F7` (grid copy, multi-cell selection, and paste: fix Windows single-cell `Ctrl+C`, row copy, context menu copy/paste, rectangular block selection, paste with auto-created draft rows).
-  - `F10` (auto-reconnect on dropped SQL connections without closing open tabs).
+  - `F10` (auto-reconnect on dropped SQL connections without closing open tabs) — built on `claude/f10-auto-reconnect` from `main`, waiting for review.
   - `P12` (workspace persistence across disconnect/reconnect and app restarts).
 - Remaining `0.1.0` round items: `F4b` (right-click menus for tabs, connections, tree items), `F3` (value editor dialog with JSON formatting), then `P11` (table management DDL — needs the operator's UI decision before any code).
 - `F5b` A/B check: `F5b` (PR #26) colored PK/FK cell values while keeping the `F5` header tint. Once the operator tests it, if the header tint distracts, a small follow-up PR removes it and keeps only the value colors.
@@ -956,10 +956,56 @@ F6 findings, 2026-12-15 (`f6-table-ux-refresh` branch, headless Linux VM, Postgr
 
 ### F10: auto-reconnect on dropped SQL connections
 
-- [ ] Depends on: `P5`.
-- [ ] Bug: dropped TCP connections (`os error 10054` / `Connection to the server is closed.`) leave `SqlEditor` (and table browser) holding a dead `Conn`/`Client` socket with no recovery except manually disconnecting the whole connection (which triggers `close_tabs_of` in `app/src/shell/mod.rs` and loses open tabs and unsaved SQL).
-- [ ] Change (operator decision): auto-reconnect transparently when a query or read hits a closed connection (reopen the dead `QuerySession` / `SqlDriver` and retry where safe, showing a clear notice if session state or an open transaction was reset, plus a manual Reconnect button if auto-reconnect fails), keeping all open tabs intact.
-- [ ] Live: window tests simulating a server-killed or dropped connection on MariaDB and Postgres and verifying automatic recovery without closing open tabs.
+- [x] Depends on: `P5`.
+- [x] Bug: dropped TCP connections (`os error 10054` / `Connection to the server is closed.`) leave `SqlEditor` (and table browser) holding a dead `Conn`/`Client` socket with no recovery except manually disconnecting the whole connection (which triggers `close_tabs_of` in `app/src/shell/mod.rs` and loses open tabs and unsaved SQL).
+- [x] Change (operator decision): auto-reconnect transparently when a query or read hits a closed connection (reopen the dead `QuerySession` / `SqlDriver` and retry where safe, showing a clear notice if session state or an open transaction was reset, plus a manual Reconnect button if auto-reconnect fails), keeping all open tabs intact.
+- [x] Live: window tests simulating a server-killed or dropped connection on MariaDB and Postgres and verifying automatic recovery without closing open tabs.
+
+#### F10 findings, 2026-12-15
+
+Built on the `claude/f10-auto-reconnect` branch from `main`, on a headless Linux VM with Postgres 17.12 and MariaDB 11.8.10 in Docker.
+
+- **Design**: `core/src/sql/reconnect.rs` adds `ReconnectingDriver`, a `SqlDriver` that wraps one session and swaps in a new one when the connection is gone. `connections::connect` wraps the shared session (tree and table tabs), and `Connected::open_sql_driver` wraps each editor tab's `QuerySession`. The connector reopens with the same `SqlConfig`, password and SSH tunnel address. The password stays in memory for the session's life, never on disk. Tabs never see the swap, so nothing closes.
+- **What runs again, and what does not**:
+  - Catalog and grid reads (`schemas`, `tables`, `describe`, `browse`, `count`, `estimate`, `databases`, `current_database`, `catalog_tables`, `use_schema`) that fail with `SqlError::Connection` run once more on the new session.
+  - Before user SQL (`execute`) and saved edits (`apply`), the session is pinged, and a dead one is replaced first. So the usual case, a connection that dropped while idle, never sends the statement to a dead socket and never shows an error.
+  - A call cut off mid-run is not run again, because it may have taken effect. The error says "krust reconnected, but the statement may not have run: check, then run it again", or for edits "the changes may not have been saved: refresh to check". The one exception is a single read-only statement (`SELECT`, `SHOW`, `DESCRIBE`, `VALUES`, `TABLE`, `EXPLAIN` without `ANALYZE`, and no `INTO` or `FOR UPDATE`), which runs again.
+  - A `SqlError::Connection` on a session that still answers a ping is returned as is. MariaDB maps some non-transport driver errors to `Connection`, and those must not trigger a reconnect.
+- **State**: the schema or database chosen with `use_schema` (the F8 toolbar) is chosen again on the new session. `SET` values, temporary tables and an open transaction are lost. The editor's status then reads "Reconnected: session settings, temporary tables and any open transaction were reset" (warning color) until the next run. `SqlEditor::notice_reconnects` compares `QuerySession::reconnects()` on each render, so a reconnect during a catalog load or a switch shows too.
+- **Manual Reconnect**: when reconnecting fails, the statement's error ends with "Reconnecting failed: … Use Reconnect to try again". The status shows "Connection lost" and a Reconnect button (`sql-reconnect`) appears. The status then moves to "Reconnecting…", and on to the notice or "Reconnect failed: …".
+- **Ping**: `SqlDriver::ping` defaults to `Ok`. Postgres checks `Client::is_closed()` and then runs `simple_query("")`. MariaDB uses `COM_PING`. Both time out after `PING_TIMEOUT` (5 s), counted once the session lock is held, so a long call on the same session does not count against it.
+- **Gotcha, Postgres**: `pg_terminate_backend` on a statement that is running returns a server error `57P01` ("terminating connection due to administrator command"), not a transport error. `PgDriver`'s `sql_error` now maps the codes with which the server ends a session (`57P01`, `57P02`, `57P03`, `57P04`, `57P05` idle session timeout, `25P03` idle in transaction timeout) to `SqlError::Connection`. MariaDB's `KILL CONNECTION` already arrived as a connection error.
+- **Tests**:
+  - Seven unit tests in `reconnect.rs` with fake sessions cover:
+    - a read retried on the new session in the same schema;
+    - an idle drop before a write and before `apply`;
+    - a write cut off mid-call not run again;
+    - a read-only statement run again;
+    - a live session's connection error passed through;
+    - a failed reconnect, then a manual recovery;
+    - the read-only classifier.
+  - `core/tests/sql_reconnect.rs` (8 live tests) opens sessions as the app does and kills them on both stores, with `pg_terminate_backend` or `KILL CONNECTION`. It covers a write after an idle drop, a shared-session read, `use_schema` restored, and a statement cut off mid-run.
+  - `app/tests/window/reconnect.rs` (3 live window tests) covers:
+    - an editor tab whose session is killed on Postgres and on MariaDB, which runs on a new session with the notice, the same tab and its SQL;
+    - a Postgres scratch login role made `NOLOGIN` while its sessions are killed, so that auto-reconnect fails, the Reconnect button appears, fails once, and then succeeds after `LOGIN`. The role is dropped at the end.
+- **Negative checks** (restored after each):
+  1. No ping before writes: 2 live tests and the idle-drop unit test failed.
+  2. The shared session not wrapped: both `the_shared_session_reads_again_after_a_drop` tests failed.
+  3. The schema not restored: both `use_schema` live tests and the read unit test failed.
+  4. No retry of read-only statements: `a_read_only_statement_cut_off_mid_call_runs_again` failed.
+  5. Without the `57P0x` mapping, the Postgres mid-run test failed with `Server { code: "57P01" }` (seen on the first run).
+  6. No `notice_reconnects` and no Reconnect button: all 3 window tests failed.
+  7. Reconnecting turned off in core: all 3 window tests failed.
+- **Real app** (Xvfb, `KRUST_CONFIG_DIR` in a temp folder, sessions killed with `psql` in the container):
+  - `docs/screens/f10-reconnected.png`: the editor ran on backend 4271 after 4241 was killed, with the notice, and the `type_matrix` tab still open.
+  - `docs/screens/f10-cut-off-statement.png`: a `DO … pg_sleep(10)` killed mid-run, reported and not run again.
+  - `docs/screens/f10-table-tab-after-drop.png`: Refresh on the table tab after its shared session was killed, read through a new backend, 4346.
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 322 tests and 315 passed: `49` app lib, `67/70` app window, `146` core lib, `4` connections, `4/5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `0/2` ssh_tunnel and `1/2` update. All 7 failures are environmental and the same as on the F9 branch. Docker Hub answered 429 for the bastion image, so the 5 SSH tests had no bastion. `api.github.com` answered 403. The TLS verify window test failed on this container's trust store.
+- **Open**:
+  - A dropped SSH tunnel is not reopened. The new session goes through the same local tunnel address, so if the SSH session itself died, reconnecting fails and the user still has to disconnect.
+  - Table tabs show no notice: their reads hold no session state, and `apply` is one transaction.
+  - The editor's error panel places a connection error at line 1, column 1, as it did before.
+  - Windows (`os error 10054`) was not run here. The same code path handles it, since it maps to `SqlError::Connection`.
 
 ### P12: workspace persistence
 
