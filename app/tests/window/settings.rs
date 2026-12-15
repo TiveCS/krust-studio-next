@@ -153,6 +153,7 @@ async fn settings_shows_general_keyboard_and_about_only(cx: &mut TestAppContext)
     let quick_open_p = format!("{PRIMARY} P");
     let quick_open_k = format!("{PRIMARY} K");
     let new_query_keys = format!("{PRIMARY} N");
+    let refresh_tab_keys = format!("{PRIMARY} R");
     let run_query_keys = format!("{PRIMARY} Enter");
     let run_script_keys = format!("{PRIMARY} Shift Enter");
     let open_settings_keys = format!("{PRIMARY} ,");
@@ -170,6 +171,8 @@ async fn settings_shows_general_keyboard_and_about_only(cx: &mut TestAppContext)
             quick_open_k.as_str(),
             "New query",
             new_query_keys.as_str(),
+            "Refresh tab",
+            refresh_tab_keys.as_str(),
             "Run query",
             run_query_keys.as_str(),
             "Run script",
@@ -191,6 +194,10 @@ async fn settings_shows_general_keyboard_and_about_only(cx: &mut TestAppContext)
         assert_eq!(
             label(window, "shortcut-new-query"),
             format!("New query: {new_query_keys}")
+        );
+        assert_eq!(
+            label(window, "shortcut-refresh-tab"),
+            format!("Refresh tab: {refresh_tab_keys}")
         );
         assert_eq!(
             label(window, "shortcut-run-query"),

@@ -12,4 +12,5 @@ mod settings;
 mod sql_editor;
 mod ssh_tunnels;
 mod table_browser;
+mod table_ux;
 mod update_check;

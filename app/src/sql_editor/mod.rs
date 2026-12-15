@@ -19,7 +19,7 @@ use std::{
 use gpui_kit::{
     base::input::{Diagnostic, DiagnosticSeverity},
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
         input::{
@@ -1522,6 +1522,7 @@ impl SqlEditor {
                         div().flex_1().min_h_0().relative().child(
                             div().absolute().inset_0().child(
                                 DataTable::new(table)
+                                    .focus_ring(false)
                                     .with_size(px(28.))
                                     .bordered(false)
                                     .accessibility_label(current.tab_label()),
