@@ -31,7 +31,9 @@ use self::{
 use crate::{
     AppState,
     connections::{ConnectionDialog, DialogEvent, host_key, open_connection_dialog},
-    palette::{EntryKind, PaletteEntry, QuickOpen, QuickOpenEvent, open_quick_open},
+    palette::{
+        EntryKind, LoadingProgress, PaletteEntry, QuickOpen, QuickOpenEvent, open_quick_open,
+    },
     redis::{
         ConsoleEvent, NewKeyDialog, NewKeyEvent, RedisKeyEvent, RedisKeyTree, RedisTreeEvent,
         open_new_key_dialog,
@@ -89,6 +91,11 @@ impl SidebarTree {
     }
 }
 
+struct QuickOpenSession {
+    view: Entity<QuickOpen>,
+    _subscriptions: Vec<Subscription>,
+}
+
 pub struct Shell {
     state: AppState,
     focus_handle: FocusHandle,
@@ -104,7 +111,7 @@ pub struct Shell {
     /// after it closes, so its Saved or Deleted event still arrives.
     dialog: Option<(Entity<ConnectionDialog>, Subscription)>,
     new_key_dialog: Option<(Entity<NewKeyDialog>, Subscription)>,
-    quick_open_dialog: Option<(Entity<QuickOpen>, Subscription)>,
+    quick_open_dialog: Option<QuickOpenSession>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -409,25 +416,68 @@ impl Shell {
         if window.has_active_dialog(cx) {
             return;
         }
-        let entries = self.palette_entries(cx);
-        let palette = open_quick_open(entries, window, cx);
-        let events = cx.subscribe_in(&palette, window, |this, _, event, window, cx| {
-            let QuickOpenEvent::Open(target) = event;
-            this.open_tab(target.clone(), window, cx);
+        let sql_trees: Vec<Entity<ObjectTree>> = self
+            .trees
+            .values()
+            .filter_map(|tree| match tree {
+                SidebarTree::Sql(tree) => Some(tree.clone()),
+                SidebarTree::Redis(_) => None,
+            })
+            .collect();
+        for tree in &sql_trees {
+            tree.update(cx, |tree, cx| tree.load_visible_schemas(cx));
+        }
+        let (entries, loading) = self.palette_snapshot(cx);
+        let palette = open_quick_open(entries, loading, window, cx);
+        let mut subscriptions = Vec::with_capacity(sql_trees.len() + 1);
+        subscriptions.push(
+            cx.subscribe_in(&palette, window, |this, _, event, window, cx| match event {
+                QuickOpenEvent::Open(target) => {
+                    this.quick_open_dialog = None;
+                    this.open_tab(target.clone(), window, cx);
+                }
+                QuickOpenEvent::Closed => {
+                    this.quick_open_dialog = None;
+                }
+            }),
+        );
+        for tree in sql_trees {
+            subscriptions.push(cx.observe(&tree, |this, _, cx| this.sync_quick_open(cx)));
+        }
+        self.quick_open_dialog = Some(QuickOpenSession {
+            view: palette,
+            _subscriptions: subscriptions,
         });
-        self.quick_open_dialog = Some((palette, events));
     }
 
-    fn palette_entries(&self, cx: &App) -> Vec<PaletteEntry> {
+    fn sync_quick_open(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .quick_open_dialog
+            .as_ref()
+            .map(|session| session.view.clone())
+        else {
+            return;
+        };
+        let (entries, loading) = self.palette_snapshot(cx);
+        view.update(cx, |palette, cx| palette.set_entries(entries, loading, cx));
+    }
+
+    fn palette_snapshot(&self, cx: &App) -> (Vec<PaletteEntry>, LoadingProgress) {
         let connections = self.state.connections.read(cx);
         let mut entries = Vec::new();
+        let mut loading = LoadingProgress::default();
         for connection in connections.list() {
             let Some(tree) = self.trees.get(&connection.id) else {
                 continue;
             };
             match tree {
                 SidebarTree::Sql(tree) => {
-                    for (table, kind) in tree.read(cx).loaded_tables() {
+                    let tree = tree.read(cx);
+                    if tree.is_loading_schemas() {
+                        loading.connections += 1;
+                    }
+                    loading.databases += tree.loading_visible_schemas();
+                    for (table, kind) in tree.loaded_tables() {
                         let entry_kind = match kind {
                             TableKind::Table | TableKind::ForeignTable => EntryKind::Table,
                             TableKind::View | TableKind::MaterializedView => EntryKind::View,
@@ -478,7 +528,7 @@ impl Shell {
                 }
             }
         }
-        entries
+        (entries, loading)
     }
 
     /// Opens a new SQL query tab for the active connection when its SQL session is open.

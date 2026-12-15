@@ -113,6 +113,24 @@ pub fn filter_entries(entries: &[PaletteEntry], query: &str) -> Vec<usize> {
     ranked.into_iter().map(|(_, _, index)| index).collect()
 }
 
+pub fn select_after_refresh(
+    entries: &[PaletteEntry],
+    matches: &[usize],
+    selected_target: Option<&TabTarget>,
+) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    if let Some(target) = selected_target
+        && let Some(row_index) = matches
+            .iter()
+            .position(|&entry_index| &entries[entry_index].target == target)
+    {
+        return Some(row_index);
+    }
+    Some(0)
+}
+
 fn score_against_needle(name: &str, needle: &[char]) -> Option<MatchRank> {
     let candidate: Vec<char> = name.to_lowercase().chars().collect();
     if needle.is_empty() {
@@ -173,7 +191,9 @@ mod tests {
         sql::TableRef,
     };
 
-    use super::{EntryKind, MatchRank, PaletteEntry, filter_entries, match_name};
+    use super::{
+        EntryKind, MatchRank, PaletteEntry, filter_entries, match_name, select_after_refresh,
+    };
     use crate::shell::tabs::TabTarget;
 
     fn table_entry(connection: &str, schema: &str, name: &str) -> PaletteEntry {
@@ -297,5 +317,32 @@ mod tests {
         assert_eq!(entries[0].aria_label(), "users · primary · public");
         assert_eq!(entries[1].aria_label(), "users · analytics · billing");
         assert_eq!(entries[2].aria_label(), "users:count · cache · DB 2");
+    }
+
+    #[test]
+    fn select_after_refresh_preserves_selected_entry_by_identity() {
+        let initial = [
+            table_entry("pg", "public", "big_table"),
+            table_entry("pg", "public", "type_matrix"),
+        ];
+        let chosen = initial[1].target.clone();
+
+        let expanded = vec![
+            table_entry("pg", "alpha", "alpha_table"),
+            table_entry("pg", "public", "big_table"),
+            table_entry("pg", "public", "type_matrix"),
+        ];
+        let matches = filter_entries(&expanded, "");
+        assert_eq!(
+            select_after_refresh(&expanded, &matches, Some(&chosen)),
+            Some(2)
+        );
+
+        let closed_matches = filter_entries(&expanded, "alpha");
+        assert_eq!(
+            select_after_refresh(&expanded, &closed_matches, None),
+            Some(0)
+        );
+        assert_eq!(select_after_refresh(&expanded, &[], Some(&chosen)), None);
     }
 }

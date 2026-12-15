@@ -12,7 +12,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-pub use self::matcher::{EntryKind, MatchRank, PaletteEntry, filter_entries, match_name};
+pub use self::matcher::{
+    EntryKind, MatchRank, PaletteEntry, filter_entries, match_name, select_after_refresh,
+};
 use crate::{
     shell::{production_tag, tabs::TabTarget},
     theme::{Palette, connection_color, lucide},
@@ -32,9 +34,34 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadingProgress {
+    pub databases: usize,
+    pub connections: usize,
+}
+
+impl LoadingProgress {
+    pub const fn is_loading(self) -> bool {
+        self.databases > 0 || self.connections > 0
+    }
+
+    pub fn footer_label(self) -> Option<String> {
+        if self.databases == 1 {
+            Some("Loading tables from 1 database…".into())
+        } else if self.databases > 1 {
+            Some(format!("Loading tables from {} databases…", self.databases))
+        } else if self.connections > 0 {
+            Some("Loading tables…".into())
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickOpenEvent {
     Open(TabTarget),
+    Closed,
 }
 
 pub struct QuickOpen {
@@ -43,6 +70,7 @@ pub struct QuickOpen {
     entries: Vec<PaletteEntry>,
     matches: Vec<usize>,
     selected: Option<usize>,
+    loading: LoadingProgress,
     scroll: UniformListScrollHandle,
     _query_events: Subscription,
 }
@@ -51,29 +79,45 @@ impl EventEmitter<QuickOpenEvent> for QuickOpen {}
 
 pub fn open_quick_open(
     entries: Vec<PaletteEntry>,
+    loading: LoadingProgress,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<QuickOpen> {
-    let palette = cx.new(|cx| QuickOpen::new(entries, window, cx));
+    let palette = cx.new(|cx| QuickOpen::new(entries, loading, window, cx));
     let content = palette.clone();
+    let on_close_palette = palette.downgrade();
     let first_build = std::cell::Cell::new(true);
     window.open_dialog(cx, move |surface, window, cx| {
         if first_build.replace(false) {
             let input = content.read(cx).query_input.clone();
             input.update(cx, |input, cx| input.focus(window, cx));
         }
+        let on_close_palette = on_close_palette.clone();
         surface
             .w(px(560.))
             .p_0()
             .close_button(false)
             .on_ok(|_, _, _| false)
+            .on_close(move |_, window, cx| {
+                let palette = on_close_palette.clone();
+                window.defer(cx, move |_, cx| {
+                    palette
+                        .update(cx, |_, cx| cx.emit(QuickOpenEvent::Closed))
+                        .ok();
+                });
+            })
             .child(content.clone())
     });
     palette
 }
 
 impl QuickOpen {
-    fn new(entries: Vec<PaletteEntry>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        entries: Vec<PaletteEntry>,
+        loading: LoadingProgress,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let query_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Open a table or key"));
         let query_events = cx.subscribe(&query_input, |this, _, event: &InputEvent, cx| {
@@ -89,9 +133,33 @@ impl QuickOpen {
             entries,
             matches,
             selected,
+            loading,
             scroll: UniformListScrollHandle::new(),
             _query_events: query_events,
         }
+    }
+
+    pub fn set_entries(
+        &mut self,
+        entries: Vec<PaletteEntry>,
+        loading: LoadingProgress,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_target = self
+            .selected
+            .and_then(|row| self.matches.get(row))
+            .map(|&entry_index| self.entries[entry_index].target.clone());
+        let query = self.query_input.read(cx).value();
+        self.entries = entries;
+        self.loading = loading;
+        self.matches = filter_entries(&self.entries, query.as_ref());
+        self.selected =
+            select_after_refresh(&self.entries, &self.matches, selected_target.as_ref());
+        if let Some(row_index) = self.selected {
+            self.scroll
+                .scroll_to_item(row_index, ScrollStrategy::Nearest);
+        }
+        cx.notify();
     }
 
     fn recompute_matches(&mut self, cx: &mut Context<Self>) {
@@ -127,8 +195,8 @@ impl QuickOpen {
             return;
         };
         let target = self.entries[entry_index].target.clone();
-        window.close_dialog(cx);
         cx.emit(QuickOpenEvent::Open(target));
+        window.close_dialog(cx);
     }
 
     fn render_row(
@@ -215,11 +283,14 @@ impl Render for QuickOpen {
         let palette = Palette::of(cx);
         let count = self.matches.len();
         let list_height = ROW_HEIGHT * (count.min(MAX_VISIBLE_ROWS) as f32);
-        let empty_text = if self.entries.is_empty() {
+        let empty_text = if self.loading.is_loading() {
+            "Loading tables…"
+        } else if self.entries.is_empty() {
             "No loaded tables or keys"
         } else {
             "No matches"
         };
+        let loading_text = self.loading.footer_label();
         let count_text = format!("{count} {}", if count == 1 { "match" } else { "matches" });
 
         v_flex()
@@ -240,6 +311,7 @@ impl Render for QuickOpen {
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(|_, _: &Escape, window, cx| {
+                cx.emit(QuickOpenEvent::Closed);
                 window.close_dialog(cx);
                 cx.stop_propagation();
             }))
@@ -341,6 +413,19 @@ impl Render for QuickOpen {
                             .text_color(palette.muted),
                     )
                     .child(div().flex_1())
+                    .when_some(loading_text, |footer, text| {
+                        footer.child(
+                            div()
+                                .id("quick-open-loading")
+                                .test_support()
+                                .aria_label(text.clone())
+                                .child(
+                                    Label::new(text)
+                                        .text_size(px(11.))
+                                        .text_color(palette.muted),
+                                ),
+                        )
+                    })
                     .child(
                         Label::new(count_text)
                             .text_size(px(11.))
@@ -354,6 +439,8 @@ impl Render for QuickOpen {
 mod tests {
     use gpui_kit::{AssetSource as _, assets::AllAssets};
 
+    use super::LoadingProgress;
+
     #[test]
     fn bundled_icons_used_by_palette_exist() {
         for name in ["search", "table", "eye", "key-round"] {
@@ -363,5 +450,37 @@ mod tests {
                 "missing bundled icon {path}"
             );
         }
+    }
+
+    #[test]
+    fn loading_progress_formats_plain_word_footer_labels() {
+        assert_eq!(LoadingProgress::default().footer_label(), None);
+        assert_eq!(
+            LoadingProgress {
+                databases: 1,
+                connections: 0,
+            }
+            .footer_label()
+            .as_deref(),
+            Some("Loading tables from 1 database…")
+        );
+        assert_eq!(
+            LoadingProgress {
+                databases: 3,
+                connections: 0,
+            }
+            .footer_label()
+            .as_deref(),
+            Some("Loading tables from 3 databases…")
+        );
+        assert_eq!(
+            LoadingProgress {
+                databases: 0,
+                connections: 1,
+            }
+            .footer_label()
+            .as_deref(),
+            Some("Loading tables…")
+        );
     }
 }
