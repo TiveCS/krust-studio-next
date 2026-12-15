@@ -19,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
     model::{Connection, ConnectionConfig, ConnectionId},
+    sql::TableKind,
     ssh::{HostKey, KNOWN_HOSTS_ENV, KnownHosts},
 };
 
@@ -30,6 +31,9 @@ use self::{
 use crate::{
     AppState,
     connections::{ConnectionDialog, DialogEvent, host_key, open_connection_dialog},
+    palette::{
+        EntryKind, LoadingProgress, PaletteEntry, QuickOpen, QuickOpenEvent, open_quick_open,
+    },
     redis::{
         ConsoleEvent, NewKeyDialog, NewKeyEvent, RedisKeyEvent, RedisKeyTree, RedisTreeEvent,
         open_new_key_dialog,
@@ -40,7 +44,7 @@ use crate::{
     theme::{Palette, connection_color, lucide},
 };
 
-actions!(shell, [NewQuery, OpenSettings]);
+actions!(shell, [NewQuery, OpenSettings, OpenQuickOpen]);
 
 const CONTEXT: &str = "Shell";
 
@@ -54,6 +58,14 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-,", OpenSettings, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-,", OpenSettings, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-p", OpenQuickOpen, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-p", OpenQuickOpen, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-k", OpenQuickOpen, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-k", OpenQuickOpen, Some(CONTEXT)),
     ]);
 }
 
@@ -79,6 +91,11 @@ impl SidebarTree {
     }
 }
 
+struct QuickOpenSession {
+    view: Entity<QuickOpen>,
+    _subscriptions: Vec<Subscription>,
+}
+
 pub struct Shell {
     state: AppState,
     focus_handle: FocusHandle,
@@ -94,6 +111,7 @@ pub struct Shell {
     /// after it closes, so its Saved or Deleted event still arrives.
     dialog: Option<(Entity<ConnectionDialog>, Subscription)>,
     new_key_dialog: Option<(Entity<NewKeyDialog>, Subscription)>,
+    quick_open_dialog: Option<QuickOpenSession>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -167,6 +185,7 @@ impl Shell {
             last_query_number: HashMap::new(),
             dialog: None,
             new_key_dialog: None,
+            quick_open_dialog: None,
             _subscriptions: subscriptions,
         }
     }
@@ -390,6 +409,126 @@ impl Shell {
             return;
         }
         open_settings_dialog(&self.state, window, cx);
+    }
+
+    /// Opens the quick-open palette when no other dialog is active.
+    pub fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let sql_trees: Vec<Entity<ObjectTree>> = self
+            .trees
+            .values()
+            .filter_map(|tree| match tree {
+                SidebarTree::Sql(tree) => Some(tree.clone()),
+                SidebarTree::Redis(_) => None,
+            })
+            .collect();
+        for tree in &sql_trees {
+            tree.update(cx, |tree, cx| tree.load_visible_schemas(cx));
+        }
+        let (entries, loading) = self.palette_snapshot(cx);
+        let palette = open_quick_open(entries, loading, window, cx);
+        let mut subscriptions = Vec::with_capacity(sql_trees.len() + 1);
+        subscriptions.push(
+            cx.subscribe_in(&palette, window, |this, _, event, window, cx| match event {
+                QuickOpenEvent::Open(target) => {
+                    this.quick_open_dialog = None;
+                    this.open_tab(target.clone(), window, cx);
+                }
+                QuickOpenEvent::Closed => {
+                    this.quick_open_dialog = None;
+                }
+            }),
+        );
+        for tree in sql_trees {
+            subscriptions.push(cx.observe(&tree, |this, _, cx| this.sync_quick_open(cx)));
+        }
+        self.quick_open_dialog = Some(QuickOpenSession {
+            view: palette,
+            _subscriptions: subscriptions,
+        });
+    }
+
+    fn sync_quick_open(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .quick_open_dialog
+            .as_ref()
+            .map(|session| session.view.clone())
+        else {
+            return;
+        };
+        let (entries, loading) = self.palette_snapshot(cx);
+        view.update(cx, |palette, cx| palette.set_entries(entries, loading, cx));
+    }
+
+    fn palette_snapshot(&self, cx: &App) -> (Vec<PaletteEntry>, LoadingProgress) {
+        let connections = self.state.connections.read(cx);
+        let mut entries = Vec::new();
+        let mut loading = LoadingProgress::default();
+        for connection in connections.list() {
+            let Some(tree) = self.trees.get(&connection.id) else {
+                continue;
+            };
+            match tree {
+                SidebarTree::Sql(tree) => {
+                    let tree = tree.read(cx);
+                    if tree.is_loading_schemas() {
+                        loading.connections += 1;
+                    }
+                    loading.databases += tree.loading_visible_schemas();
+                    for (table, kind) in tree.loaded_tables() {
+                        let entry_kind = match kind {
+                            TableKind::Table | TableKind::ForeignTable => EntryKind::Table,
+                            TableKind::View | TableKind::MaterializedView => EntryKind::View,
+                        };
+                        entries.push(PaletteEntry {
+                            kind: entry_kind,
+                            name: table.name.clone(),
+                            database: table.schema.clone(),
+                            connection_name: connection.name.clone(),
+                            connection_color: connection.color,
+                            production: connection.production,
+                            target: TabTarget::Table {
+                                connection: connection.id.clone(),
+                                table,
+                            },
+                        });
+                    }
+                }
+                SidebarTree::Redis(tree) => {
+                    let tree = tree.read(cx);
+                    let database = tree.database();
+                    let db_label = format!("DB {database}");
+                    let mut keys: Vec<_> = tree
+                        .loaded_keys()
+                        .iter()
+                        .map(|key| (key.display().into_owned(), key.clone()))
+                        .collect();
+                    keys.sort_by(|(left, _), (right, _)| {
+                        left.to_lowercase()
+                            .cmp(&right.to_lowercase())
+                            .then_with(|| left.cmp(right))
+                    });
+                    for (name, key) in keys {
+                        entries.push(PaletteEntry {
+                            kind: EntryKind::RedisKey,
+                            name,
+                            database: db_label.clone(),
+                            connection_name: connection.name.clone(),
+                            connection_color: connection.color,
+                            production: connection.production,
+                            target: TabTarget::RedisKey {
+                                connection: connection.id.clone(),
+                                database,
+                                key,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        (entries, loading)
     }
 
     /// Opens a new SQL query tab for the active connection when its SQL session is open.
@@ -697,6 +836,9 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &OpenQuickOpen, window, cx| this.open_quick_open(window, cx)),
+            )
             .size_full()
             .bg(palette.background)
             .text_color(palette.text)
@@ -881,6 +1023,18 @@ impl Shell {
                     ),
             )
             .child(div().flex_1())
+            .child({
+                #[cfg(target_os = "macos")]
+                let tip = "Quick open (Cmd+P)";
+                #[cfg(not(target_os = "macos"))]
+                let tip = "Quick open (Ctrl+P)";
+                Button::new("open-quick-open")
+                    .ghost()
+                    .icon(lucide("search"))
+                    .tooltip(tip)
+                    .accessibility_label("Quick open")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_quick_open(window, cx)))
+            })
             .child({
                 #[cfg(target_os = "macos")]
                 let tip = "Settings (Cmd+,)";

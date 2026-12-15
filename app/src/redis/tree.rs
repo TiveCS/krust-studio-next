@@ -126,6 +126,10 @@ impl RedisKeyTree {
         self.database
     }
 
+    pub fn loaded_keys(&self) -> &[RedisKey] {
+        &self.keys
+    }
+
     /// Syncs the sidebar when the database changed externally (for example via
     /// `SELECT` in the command console).
     pub fn sync_database(&mut self, database: u16, cx: &mut Context<Self>) {
