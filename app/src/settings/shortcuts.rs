@@ -115,6 +115,15 @@ impl Shortcut {
 /// Every keyboard shortcut bound in the app today.
 pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut::new(
+        "shortcut-quick-open",
+        ShortcutGroup::General,
+        "Quick open",
+        &[
+            &[Key::Primary, Key::Literal("P")],
+            &[Key::Primary, Key::Literal("K")],
+        ],
+    ),
+    Shortcut::new(
         "shortcut-new-query",
         ShortcutGroup::General,
         "New query",
@@ -217,6 +226,14 @@ mod tests {
         );
         assert_eq!(find("Open settings").format_keys(Platform::Other), "Ctrl ,");
         assert_eq!(find("Open settings").format_keys(Platform::MacOs), "Cmd ,");
+        assert_eq!(
+            find("Quick open").format_keys(Platform::Other),
+            "Ctrl P / Ctrl K"
+        );
+        assert_eq!(
+            find("Quick open").format_keys(Platform::MacOs),
+            "Cmd P / Cmd K"
+        );
     }
 
     #[test]
