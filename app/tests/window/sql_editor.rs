@@ -80,6 +80,7 @@ fn non_live_sql_editor_completion_and_result_grid_render(cx: &mut TestAppContext
                 comment: Some("buyer contact".into()),
             }],
         }],
+        focused_schema: Some("public".into()),
     }));
 
     let mut set = ResultSet::new(vec![
@@ -754,12 +755,15 @@ fn completion_labels(
     sql: &str,
 ) -> Vec<String> {
     let editor = cx.read(|cx| sql_editor.read(cx).editor().clone());
-    let len = sql.len();
-    let sql = sql.to_owned();
+    // A `|` marks the caret; without one it goes at the end.
+    let (sql, caret) = match sql.find('|') {
+        Some(at) => (sql.replacen('|', "", 1), at),
+        None => (sql.to_owned(), sql.len()),
+    };
     cx.update_window(window, |_, window, cx| {
         editor.update(cx, |state, cx| {
             state.set_value(sql, window, cx);
-            state.set_selected_range(len..len, cx);
+            state.set_selected_range(caret..caret, cx);
             state.focus(window, cx);
         });
         window.render_frame(cx);
@@ -997,7 +1001,7 @@ fn postgres_editor_switches_database_and_schema_and_filters_schemas(cx: &mut Tes
             .any(|l| l == &format!("{s_hidden}.secret_pg")),
         "hidden schema must stay out of completions: {hidden_labels:?}"
     );
-    let col_labels = completion_labels(cx, window, &sql_editor, "SELECT o.f8_ FROM orders_pg o");
+    let col_labels = completion_labels(cx, window, &sql_editor, "SELECT o.f8_| FROM orders_pg o");
     assert!(
         col_labels
             .iter()
@@ -1048,4 +1052,220 @@ fn postgres_editor_switches_database_and_schema_and_filters_schemas(cx: &mut Tes
             && label(window, result_cell_id(0, 0)) == db_other
             && label(window, result_cell_id(0, 1)) == "from_other_db"
     });
+}
+
+/// Focuses the query editor with the caret at the end and types `text` key
+/// by key, as a person would.
+fn type_into_editor(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    sql_editor: &Entity<SqlEditor>,
+    text: &str,
+) {
+    let editor = cx.read(|cx| sql_editor.read(cx).editor().clone());
+    cx.update_window(window, |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            let end = state.text().len();
+            state.set_selected_range(end..end, cx);
+            state.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.input(text, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn wait_for_open_menu_with(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    sql_editor: &Entity<SqlEditor>,
+    expected_label: &str,
+) {
+    let editor = cx.read(|cx| sql_editor.read(cx).editor().clone());
+    settle(cx, window, LIVE_WAIT, |_, cx| {
+        let menu = editor.read(cx).completion_menu_state();
+        menu.open && menu.items.iter().any(|item| item.label == expected_label)
+    });
+}
+
+fn editor_value(cx: &mut TestAppContext, sql_editor: &Entity<SqlEditor>) -> String {
+    cx.read(|cx| sql_editor.read(cx).editor().read(cx).value().to_string())
+}
+
+fn press_keys(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &[&str]) {
+    for key in keys {
+        cx.update_window(window, |_, window, cx| window.press(key, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn postgres_tab_and_enter_accept_completions_from_the_keyboard(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, sql_editor) = open_connected_query_tab(cx, dir.path(), Store::Postgres);
+    let window = fixture.window;
+
+    type_into_editor(cx, window, &sql_editor, "SELECT * FROM type_matr");
+    wait_for_open_menu_with(cx, window, &sql_editor, "public.type_matrix");
+    press_keys(cx, window, &["enter"]);
+    assert_eq!(editor_value(cx, &sql_editor), "SELECT * FROM type_matrix");
+
+    type_into_editor(cx, window, &sql_editor, " WHERE c_bigi");
+    wait_for_open_menu_with(cx, window, &sql_editor, "public.type_matrix.c_bigint");
+    press_keys(cx, window, &["tab"]);
+    assert_eq!(
+        editor_value(cx, &sql_editor),
+        "SELECT * FROM type_matrix WHERE c_bigint"
+    );
+
+    // With the menu closed, Tab still indents and Enter still breaks the line.
+    press_keys(cx, window, &["escape", "enter", "tab"]);
+    assert_eq!(
+        editor_value(cx, &sql_editor),
+        "SELECT * FROM type_matrix WHERE c_bigint\n  "
+    );
+}
+
+#[gpui_kit::test]
+fn mariadb_table_completion_inserts_bare_name_only_in_the_focused_database(
+    cx: &mut TestAppContext,
+) {
+    if !live() {
+        return;
+    }
+    let scratch = MariaDbScratch::create(&["a", "b"]);
+    let (db_a, db_b) = (scratch.names[0].clone(), scratch.names[1].clone());
+    let (qa, qb) = (scratch.quote(&db_a), scratch.quote(&db_b));
+    scratch.run(&format!("CREATE TABLE {qa}.orders_a (id INT PRIMARY KEY)"));
+    scratch.run(&format!(
+        "CREATE TABLE {qb}.items_b (id INT PRIMARY KEY, label VARCHAR(32))"
+    ));
+    scratch.run(&format!("INSERT INTO {qb}.items_b VALUES (1, 'from_b')"));
+
+    let shown = BTreeSet::from([db_a.clone(), db_b.clone()]);
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, sql_editor) = open_query_tab_with_config(
+        cx,
+        dir.path(),
+        ConnectionConfig::MariaDb(mariadb_root_config(None, Some(shown))),
+        "krust-dev-root",
+    );
+    let window = fixture.window;
+
+    // No database selected: the table goes in as db.table.
+    set_editor_sql(cx, window, &sql_editor, "");
+    type_into_editor(cx, window, &sql_editor, "SELECT * FROM orders_");
+    wait_for_open_menu_with(cx, window, &sql_editor, &format!("{db_a}.orders_a"));
+    press_keys(cx, window, &["enter"]);
+    assert_eq!(
+        editor_value(cx, &sql_editor),
+        format!("SELECT * FROM {db_a}.orders_a")
+    );
+
+    // With db_a focused, its table goes in bare; db_b's stays qualified.
+    pick_context_item(cx, window, "sql-db-select", &db_a, None);
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-db-select") == db_a && label(window, "sql-status") == "Ready"
+    });
+    set_editor_sql(cx, window, &sql_editor, "");
+    type_into_editor(cx, window, &sql_editor, "SELECT * FROM orders_");
+    wait_for_open_menu_with(cx, window, &sql_editor, &format!("{db_a}.orders_a"));
+    press_keys(cx, window, &["tab"]);
+    assert_eq!(editor_value(cx, &sql_editor), "SELECT * FROM orders_a");
+
+    set_editor_sql(cx, window, &sql_editor, "");
+    type_into_editor(cx, window, &sql_editor, "SELECT label FROM items_");
+    wait_for_open_menu_with(cx, window, &sql_editor, &format!("{db_b}.items_b"));
+    press_keys(cx, window, &["enter"]);
+    assert_eq!(
+        editor_value(cx, &sql_editor),
+        format!("SELECT label FROM {db_b}.items_b")
+    );
+    // The inserted name runs from db_a without switching databases.
+    cx.update_window(window, |_, window, cx| window.click("sql-run", cx))
+        .unwrap();
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-status") == "Ready" && label(window, result_cell_id(0, 0)) == "from_b"
+    });
+}
+
+#[gpui_kit::test]
+fn postgres_editor_offers_statement_keywords_uppercases_keywords_and_toggles_comments(
+    cx: &mut TestAppContext,
+) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, sql_editor) = open_connected_query_tab(cx, dir.path(), Store::Postgres);
+    let window = fixture.window;
+
+    // An empty editor offers statement keywords, not columns.
+    wait_for_completion_label(cx, window, &sql_editor, "", "SELECT");
+    let labels = completion_labels(cx, window, &sql_editor, "");
+    for kw in ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "CREATE"] {
+        assert!(labels.iter().any(|l| l == kw), "{kw} missing: {labels:?}");
+    }
+    assert!(
+        labels
+            .iter()
+            .all(|l| l.chars().all(|c| c.is_ascii_uppercase())),
+        "only keywords at statement start: {labels:?}"
+    );
+
+    // Keywords turn upper case as they are typed; strings, and the column
+    // and table names, stay as typed.
+    set_editor_sql(cx, window, &sql_editor, "");
+    type_into_editor(
+        cx,
+        window,
+        &sql_editor,
+        "select c_text from type_matrix where c_text = 'select from' and id = 1",
+    );
+    press_keys(cx, window, &["escape"]);
+    assert_eq!(
+        editor_value(cx, &sql_editor),
+        "SELECT c_text FROM type_matrix WHERE c_text = 'select from' AND id = 1"
+    );
+    let menu_open = cx.read(|cx| {
+        sql_editor
+            .read(cx)
+            .editor()
+            .read(cx)
+            .completion_menu_state()
+            .open
+    });
+    assert!(!menu_open, "upper-casing must not leave a menu open");
+
+    // Ctrl+/ comments the caret's line and uncomments it again.
+    #[cfg(target_os = "macos")]
+    const TOGGLE: &str = "cmd-/";
+    #[cfg(not(target_os = "macos"))]
+    const TOGGLE: &str = "ctrl-/";
+    set_editor_sql(cx, window, &sql_editor, "SELECT 1;\n  SELECT 2;");
+    type_into_editor(cx, window, &sql_editor, "");
+    press_keys(cx, window, &[TOGGLE]);
+    assert_eq!(editor_value(cx, &sql_editor), "SELECT 1;\n  -- SELECT 2;");
+    press_keys(cx, window, &[TOGGLE]);
+    assert_eq!(editor_value(cx, &sql_editor), "SELECT 1;\n  SELECT 2;");
+
+    // A selection across both lines comments both.
+    let editor = cx.read(|cx| sql_editor.read(cx).editor().clone());
+    cx.update_window(window, |_, _, cx| {
+        editor.update(cx, |state, cx| {
+            let end = state.text().len();
+            state.set_selected_range(0..end, cx);
+        })
+    })
+    .unwrap();
+    press_keys(cx, window, &[TOGGLE]);
+    assert_eq!(
+        editor_value(cx, &sql_editor),
+        "-- SELECT 1;\n--   SELECT 2;"
+    );
 }

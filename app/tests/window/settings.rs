@@ -203,6 +203,14 @@ async fn settings_shows_general_keyboard_and_about_only(cx: &mut TestAppContext)
             label(window, "shortcut-run-query"),
             format!("Run query: {run_query_keys}")
         );
+        assert_eq!(
+            label(window, "shortcut-accept-completion"),
+            "Accept completion: Tab / Enter"
+        );
+        assert_eq!(
+            label(window, "shortcut-toggle-line-comment"),
+            format!("Toggle line comment: {PRIMARY} /")
+        );
     })
     .unwrap();
 

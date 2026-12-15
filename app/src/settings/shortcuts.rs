@@ -172,6 +172,18 @@ pub const SHORTCUTS: &[Shortcut] = &[
         &[&[Key::Ctrl, Key::Literal("Space")]],
     ),
     Shortcut::new(
+        "shortcut-accept-completion",
+        ShortcutGroup::SqlEditor,
+        "Accept completion",
+        &[&[Key::Literal("Tab")], &[Key::Literal("Enter")]],
+    ),
+    Shortcut::new(
+        "shortcut-toggle-line-comment",
+        ShortcutGroup::SqlEditor,
+        "Toggle line comment",
+        &[&[Key::Primary, Key::Literal("/")]],
+    ),
+    Shortcut::new(
         "shortcut-copy-result-cell",
         ShortcutGroup::SqlEditor,
         "Copy result cell",
@@ -233,6 +245,18 @@ mod tests {
             "Cmd Shift Enter"
         );
         assert_eq!(find("Open settings").format_keys(Platform::Other), "Ctrl ,");
+        assert_eq!(
+            find("Toggle line comment").format_keys(Platform::Other),
+            "Ctrl /"
+        );
+        assert_eq!(
+            find("Toggle line comment").format_keys(Platform::MacOs),
+            "Cmd /"
+        );
+        assert_eq!(
+            find("Accept completion").format_keys(Platform::MacOs),
+            "Tab / Enter"
+        );
         assert_eq!(find("Open settings").format_keys(Platform::MacOs), "Cmd ,");
         assert_eq!(
             find("Quick open").format_keys(Platform::Other),

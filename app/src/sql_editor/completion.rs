@@ -1,7 +1,9 @@
 //! Bridges `krust_core::sql::query::suggest` onto gpui-kit's `CompletionProvider`.
 
 use std::{
+    cell::Cell,
     ops::Range,
+    rc::Rc,
     sync::{Arc, RwLock},
 };
 
@@ -22,11 +24,23 @@ use lsp_types::{
 pub struct SqlCompletionProvider {
     dialect: Dialect,
     catalog: Arc<RwLock<SchemaCatalog>>,
+    muted: Rc<Cell<bool>>,
 }
 
 impl SqlCompletionProvider {
     pub fn new(dialect: Dialect, catalog: Arc<RwLock<SchemaCatalog>>) -> Self {
-        Self { dialect, catalog }
+        Self {
+            dialect,
+            catalog,
+            muted: Rc::default(),
+        }
+    }
+
+    /// While `muted` is set, edits do not open the menu. The editor sets it
+    /// around its own rewrites, such as upper-casing a keyword.
+    pub fn with_mute(mut self, muted: Rc<Cell<bool>>) -> Self {
+        self.muted = muted;
+        self
     }
 }
 
@@ -94,10 +108,11 @@ impl CompletionProvider for SqlCompletionProvider {
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        new_text
-            .chars()
-            .last()
-            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
+        !self.muted.get()
+            && new_text
+                .chars()
+                .last()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
     }
 }
 
@@ -145,6 +160,7 @@ mod tests {
                     },
                 ],
             }],
+            focused_schema: Some("public".into()),
         }
     }
 
