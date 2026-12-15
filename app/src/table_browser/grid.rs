@@ -716,7 +716,7 @@ impl TableDelegate for Grid {
         if let Some(editor) = &self.editing
             && self.is_editing(editor, row, column)
         {
-            return editor.render(&palette, cx);
+            return editor.render(row, &palette, cx);
         }
         let kind = self.columns[column].column.kind;
         let (shown, changed) = self.shown(row, column);

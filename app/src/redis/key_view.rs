@@ -970,16 +970,20 @@ impl Render for RedisKeyView {
                 )
             })
             .when(production, |bar| bar.child(production_tag(&palette)))
-            .child(
+            .child({
+                #[cfg(target_os = "macos")]
+                let reload_tip = "Reload key (Cmd+R)";
+                #[cfg(not(target_os = "macos"))]
+                let reload_tip = "Reload key (Ctrl+R)";
                 Button::new("redis-key-reload")
                     .ghost()
                     .xsmall()
                     .icon(lucide("refresh-cw"))
-                    .tooltip("Reload key")
+                    .tooltip(reload_tip)
                     .accessibility_label("Reload key")
                     .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
-            )
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
+            })
             .child(
                 Button::new("redis-delete-key")
                     .xsmall()

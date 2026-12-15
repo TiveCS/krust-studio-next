@@ -8,7 +8,7 @@ mod grid;
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::component::{
-    Disableable as _, Selectable as _, Sizable as _,
+    Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -123,6 +123,13 @@ impl TableBrowser {
                 grid.delegate().edits().map_or(0, |edits| edits.len())
             }
             Load::Loading | Load::Failed(_) => 0,
+        }
+    }
+
+    /// Reloads rows from the database when the table is ready.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Load::Ready(browser) = &self.state {
+            browser.update(cx, |browser, cx| browser.grid.update(cx, Grid::reload));
         }
     }
 }
@@ -501,6 +508,7 @@ impl Render for Browser {
                     .on_action(cx.listener(Self::delete_row))
                     .child(
                         DataTable::new(&grid)
+                            .focus_ring(false)
                             .with_size(px(28.))
                             .bordered(false)
                             .accessibility_label(self.title.clone()),
@@ -631,17 +639,21 @@ impl Browser {
                     )
                 },
             )
-            .child(
+            .child({
+                #[cfg(target_os = "macos")]
+                let reload_tip = "Reload rows (Cmd+R)";
+                #[cfg(not(target_os = "macos"))]
+                let reload_tip = "Reload rows (Ctrl+R)";
                 Button::new("reload-rows")
                     .ghost()
                     .xsmall()
                     .icon(lucide("refresh-cw"))
-                    .tooltip("Reload rows")
+                    .tooltip(reload_tip)
                     .accessibility_label("Reload rows")
                     .on_click(cx.listener(move |_, _, _, cx| {
                         grid.update(cx, Grid::reload);
-                    })),
-            )
+                    }))
+            })
             .child(self.render_edit_controls(palette, cx))
     }
 
