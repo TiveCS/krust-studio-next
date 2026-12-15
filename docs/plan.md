@@ -976,6 +976,7 @@ Built on the `claude/f10-auto-reconnect` branch from `main`, on a headless Linux
   - `docs/screens/f10-reconnected.png`: the editor ran on backend 4271 after 4241 was killed, with the notice, and the `type_matrix` tab still open.
   - `docs/screens/f10-cut-off-statement.png`: a `DO … pg_sleep(10)` killed mid-run, reported and not run again.
   - `docs/screens/f10-table-tab-after-drop.png`: Refresh on the table tab after its shared session was killed, read through a new backend, 4346.
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 316 tests and 309 passed: `49` app lib, `67/70` app window, `146` core lib, `4` connections, `4/5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `0/2` ssh_tunnel and `1/2` update. All 7 failures are environmental and the same as on the F9 branch. Docker Hub answered 429 for the bastion image, so the 5 SSH tests had no bastion. `api.github.com` answered 403. The TLS verify window test failed on this container's trust store.
 - **Open**:
   - A dropped SSH tunnel is not reopened. The new session goes through the same local tunnel address, so if the SSH session itself died, reconnecting fails and the user still has to disconnect.
   - Table tabs show no notice: their reads hold no session state, and `apply` is one transaction.
