@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20) and `F4a` (PR #21) merged. `F5` and `F4c` are the last PRs for `v0.2.0`; this release PR bumps the workspace to 0.2.0 and merges after them. `F3`, `F4b` and `P11` move to the next round. See "Handover" under "0.1.0 feedback".
+MVP status, 2026-12-14: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. `F5b`, `F4b`, `F3`, and `P11` remain open from the 0.1.0 round, and the operator's feedback on `v0.2.0` is planned in "0.2.0 feedback" (`F6` to `F10`, and `P12`). See "Handover" under "0.1.0 feedback" and "0.2.0 feedback".
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -260,14 +260,22 @@ MVP fixes, 2026-12-13 (`mvp-fixes` branch, Windows 11, Postgres 17.12 and MariaD
 | `P9` S3 | `P3` |
 | `P10` packaging | all |
 | `F1` 0.1.0 bug fixes (merged, PR #16) | nothing; land first |
+| `F1b` Redis non-UTF-8 key names (merged, PR #20) | `F1` |
 | `F2` connection dialog (done in `F1`) | nothing |
 | `F3` value editor dialog with JSON | `F1` |
-| `F4a` database filter | nothing |
+| `F4a` database filter (merged, PR #21) | nothing |
 | `F4b` right-click menus | nothing |
-| `F4c` quick open | nothing |
-| `F4d` settings dialog | nothing |
-| `F5` key column colors and foreign keys | nothing |
+| `F4c` quick open (merged, PR #24) | nothing |
+| `F4d` settings dialog (merged, PR #19) | nothing |
+| `F5` key column colors and foreign keys (merged, PR #23) | nothing |
+| `F5b` key column colors on cell values | `F5` |
+| `F6` 0.2.0 table browser UX and refresh shortcut | nothing |
+| `F7` grid copy, multi-cell selection, and paste | `P6` |
+| `F8` SQL editor focused database/schema and catalog filtering | `F4a`, `P5` |
+| `F9` SQL editor autocomplete and writing ergonomics | `F8` |
+| `F10` auto-reconnect on dropped SQL connections | `P5` |
 | `P11` table management | `F5` |
+| `P12` workspace persistence | nothing |
 
 - After `P3` lands, `P3b`, `P4`, `P5`, `P8`, and `P9` are independent. They touch disjoint folders: `core/src/ssh`, `core/src/sql/browse`, `core/src/sql/query`, `core/src/redis`, `core/src/s3`, and the matching `app/src/<feature>` folders.
 - `P6` waits for `P4`, because it edits rows in the grid that `P4` builds.
@@ -661,13 +669,14 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 
 For the next agent picking up this work:
 
-- `main` has `F1` (PR #16), `F4d` (PR #19), `F1b` (PR #20) and `F4a` (PR #21). Branch each PR from `main`, open it against `main`, one PR per section below. Follow `AGENTS.md` for checks, live tests and screenshots.
-- `v0.2.0` (operator's call, 2026-12-15): `F4a`, `F4d`, `F1b`, `F5` and `F4c`. After `F5` and `F4c` merge, the release PR (version 0.2.0) merges, then `v0.2.0` is tagged on `main` and the Release workflow builds a draft for the operator to publish.
-- Next round, in this order: `F5b` (key colors on cell values), `F4b` (right-click menus), `F3` (value editor), then `P11`. `P11` needs the operator's UI decision before any code.
+- `main` has `F1` (PR #16), `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22). Branch each PR from `main`, open it against `main`, one PR per section below. Follow `AGENTS.md` for checks, live tests and screenshots.
+- `v0.2.0` shipped (`F4a`, `F4d`, `F1b`, `F5`, `F4c`, tagged `v0.2.0` and published as Latest on GitHub).
+- Remaining `0.1.0` round items: `F5b` (key colors on cell values), `F4b` (right-click menus), `F3` (value editor), then `P11`. `P11` needs the operator's UI decision before any code.
+- New `0.2.0` feedback items are tracked under `## 0.2.0 feedback`: `F6` (table browser UX and `Ctrl+R` refresh), `F7` (grid copy, multi-cell selection, and paste), `F8` (SQL editor focused DB/schema and catalog filtering), `F9` (SQL editor autocomplete and writing ergonomics), `F10` (auto-reconnect on dropped SQL connections), and `P12` (workspace persistence).
 - `F5b`: `F5` colored the grid header, but the operator meant the cell values. Their words: "primary key i think we need like other color rather than just same color as white. the goal is easily distinct its primary key or no, foreign key too (but different color with primary key)". `F5b` colors the values in primary key columns amber and in foreign key columns blue (the `F5` colors), and keeps the `F5` header tint. The operator then uses both for a while as an A/B test: if the header tint distracts, a later small PR removes it and only the value colors stay.
 - Decided by the operator: no paid code-signing certificates; slow reads on unindexed sorts and searches are the database's cost, not krust's; Redis "connect anyway" when the server has no password is not wanted (`F2`).
 - Still open with the operator: whether the clipped left edge in one 0.1.0 screenshot ("Expiry" and "Field" cut off in the Redis key view) is real or only a crop. If it is real, it is a bug for the next PR.
-- Releases: `v0.1.0` is a draft GitHub release from `main` at `e723434`; the operator may publish `v0.2.0` instead and delete it. Never push tags or publish without the operator's go.
+- Releases: `v0.2.0` is published as Latest; `v0.1.0` is still a draft GitHub release from `main` at `e723434`. Never push tags or publish without the operator's go.
 
 ### F1: 0.1.0 bug fixes
 
@@ -842,6 +851,58 @@ F5 findings, 2026-12-15 (`f5-key-columns` branch, Windows 11, Postgres 17.12 and
 - [ ] Change: DDL compiles through the dialect, with identifiers through its quoting function and no user value inside a SQL string except where DDL has no parameters (defaults and comments are escaped by the dialect, with tests that include injection attempts).
 - [ ] Live: the conformance suite creates a scratch table, alters it in each way and drops it, on both stores.
 - [ ] To design first: the UI (a structure tab next to the data tab, or a dialog). Ask the operator before building.
+
+## 0.2.0 feedback
+
+The operator ran `v0.2.0` on Windows against MariaDB 12.3.4 (`LenO Dev Audit`, including a 636-table database `lenodb_dev_audit_improvement` on a multi-database server). Their feedback is split into the PRs below (`F6` to `F10`, plus `P12`). Each PR branches from `main` and targets `main`, with ticked boxes, a findings block, and screenshots under `docs/screens/<pr>-*.png`.
+
+### F6: 0.2.0 table browser UX and refresh shortcut
+
+- [ ] Depends on: nothing.
+- [ ] Shortcut: `Ctrl+R` (`Cmd+R` on macOS) refreshes any refreshable active tab (SQL table browser reloads rows via `Grid::reload`; Redis key tab reloads the key). Register in `app/src/settings/shortcuts.rs`.
+- [ ] Bug: moving cells with arrow keys, pressing `Delete` on a row, or other keyboard actions draw the Krust `"ring"` (`#F07A3A` in `app/src/krust-theme.json`) border around the entire `DataTable`. Remove the whole-table orange focus outline while keeping selected-cell styling clear, and audit other views (SQL editor result grid, sidebar tree, Redis key list) for the same focus-ring issue.
+- [ ] Bug: cell right-click menu disappears in edit mode. `Grid::render_td` (`app/src/table_browser/grid.rs`) returns `CellEditor` early before attaching `.context_menu(edit::cell_menu)`, so gpui-kit `Input`'s default menu (`Cut`, `Copy`, `Paste`, `Select All`) replaces it. Operator decision: keep `Cut / Copy / Paste / Select All` and append the cell actions (`Set NULL`, `Revert cell`, etc.) below a separator while editing.
+- [ ] Live: window tests covering `Ctrl+R` reload on active SQL and Redis tabs, no whole-table focus border after arrow keys or `Delete`, and cell actions present in the edit-mode context menu.
+
+### F7: grid copy, multi-cell selection, and paste
+
+- [ ] Depends on: `P6`.
+- [ ] Bug: single-cell `Ctrl+C` fails on the real Windows build when a cell is selected (not editing), despite `ctrl_c_copies_the_selected_cell` passing in headless tests (`app/src/table_browser/mod.rs` binds `ctrl-c` under `"TableBrowser > DataTable"`). Diagnose focus / keybinding precedence and fix it.
+- [ ] Change: row copy & context menu. Selecting or clicking the `#` row-number column currently selects `Cell(row, 0)` where `cell_text` returns `""`; support selecting and copying whole rows, and add `Copy`, `Copy row`, and `Paste` items to the cell right-click menu.
+- [ ] Change: multi-cell and multi-row ("block") selection. Support drag, `Shift+click`, and `Shift+arrow` rectangular cell ranges and multi-row selection (beyond gpui-kit's single-cell `TableSelection`), copying as TSV.
+- [ ] Change: grid paste (`Ctrl+V`). Paste a single value or multi-cell/multi-row TSV block into existing cells or new rows. Operator decision: when pasted rows overflow past the bottom of the table, auto-create draft rows (`Add row`) for the extra rows.
+- [ ] Live: window tests covering single-cell copy, row copy, multi-cell block copy, and multi-row paste with auto-created draft rows.
+
+### F8: SQL editor focused database/schema and catalog filtering
+
+- [ ] Depends on: `F4a`, `P5`.
+- [ ] Bug: filtered databases still show in SQL editor autocomplete. `SchemaCatalog::load` (`core/src/sql/query/complete.rs`, called from `app/src/sql_editor/mod.rs`) calls `driver.schemas()` without applying `SqlConfig.shown_schemas`. Respect `shown_schemas` (and the tree's session "Show all" state).
+- [ ] Bug: table columns/fields are missing from autocomplete on large servers. `SchemaCatalog::load` caps column loading at `MAX_DESCRIBED_TABLES = 200` via sequential one-by-one `describe()` calls, so hidden databases and large databases (e.g., 636 tables where `tasklist` starts with `t`) leave tables with zero columns. Replace the 200-table sequential cap with bulk column loading per shown schema (`information_schema.columns` / `pg_attribute`) and/or lazy on-demand `describe` for tables referenced in the query.
+- [ ] Change: focused database / schema toolbar selectors (operator decision).
+  - **MariaDB**: 1 dropdown listing shown databases (or all when "Show all" is active) that runs `USE <db>` on the query tab's `QuerySession`. Auto-select when the connection has a default `Database` or only 1 shown database, so unqualified queries (`SELECT * FROM tasklist;`) work without "No database selected".
+  - **Postgres**: 2 dropdowns — **Database + Schema**. Switching Database lists `pg_database` and reopens the query tab's `QuerySession` on that database; switching Schema runs `SET search_path` inside that database.
+- [ ] Live: window tests on both Postgres and MariaDB covering `shown_schemas` filtering in completions, column completions on tables past #200, MariaDB database switching (`USE`), and Postgres database + schema switching.
+
+### F9: SQL editor autocomplete and writing ergonomics
+
+- [ ] Depends on: `F8`.
+- [ ] Bug: `Tab` and `Enter` do nothing on the autocomplete popup (`app/tests/window/sql_editor.rs` tested `state.insert_completion(...)` directly and never pressed `Tab` or `Enter`). Fix both `Tab` and `Enter` to confirm the selected completion and add real key-press window tests.
+- [ ] Bug: click/accept completion text mismatch. `push_table_candidate` displays `db.table_name` in `label` but always inserts bare `table_name`. Operator rule: insert bare `table_name` when a focused DB/schema matches the table's DB/schema; insert full `db.table_name` when no DB is selected (or the table belongs to another DB/schema).
+- [ ] Change: context-aware SQL autocomplete (including statement start). Today `suggest()` at empty statement start (`before_tokens.is_empty()`) ranks unreferenced columns at priority 1 and keywords at priority 4, so `MAX_COMPLETIONS = 100` drops all keywords and shows random columns on line 1. Make completion clause-aware: suggest statement-starter keywords (`SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`, `SHOW`, `DESCRIBE`, `EXPLAIN`, …) first on an empty statement, and clause-appropriate keywords, columns, and tables in `SELECT`, `FROM`, `JOIN`, `WHERE`, `GROUP BY`, `ORDER BY`, etc. to help avoid syntax errors.
+- [ ] Change: editor shortcuts and helpers. Add toggle line comment (`Ctrl+/` / `Cmd+/`) and auto-uppercase SQL keywords (auto-closing quotes/brackets and `Tab` indentation already work per operator). Register new shortcuts in `app/src/settings/shortcuts.rs`.
+- [ ] Unit and live: tests covering statement-start keyword completions, `Tab` and `Enter` confirmation, bare vs. qualified table insertion, toggle comment, and keyword auto-uppercase.
+
+### F10: auto-reconnect on dropped SQL connections
+
+- [ ] Depends on: `P5`.
+- [ ] Bug: dropped TCP connections (`os error 10054` / `Connection to the server is closed.`) leave `SqlEditor` (and table browser) holding a dead `Conn`/`Client` socket with no recovery except manually disconnecting the whole connection (which triggers `close_tabs_of` in `app/src/shell/mod.rs` and loses open tabs and unsaved SQL).
+- [ ] Change (operator decision): auto-reconnect transparently when a query or read hits a closed connection (reopen the dead `QuerySession` / `SqlDriver` and retry where safe, showing a clear notice if session state or an open transaction was reset, plus a manual Reconnect button if auto-reconnect fails), keeping all open tabs intact.
+- [ ] Live: window tests simulating a server-killed or dropped connection on MariaDB and Postgres and verifying automatic recovery without closing open tabs.
+
+### P12: workspace persistence
+
+- [ ] Depends on: nothing.
+- [ ] Change: preserve open tabs (table tabs, SQL editor tabs including unsaved SQL drafts, Redis tabs) across disconnect/reconnect and app restarts, separate from `F10`'s connection recovery.
 
 ## What stays unproven
 
