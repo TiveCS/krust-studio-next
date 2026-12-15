@@ -1,9 +1,12 @@
 use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use crate::{
-    model::{Cell, ConnectionConfig, Secret, SshTunnel, StoreKind},
+    model::{Cell, ConnectionConfig, Secret, SqlConfig, SshTunnel, StoreKind},
     redis::{RedisDriver, RedisError},
-    sql::{Outcome, SqlDriver, SqlError, mariadb::MariaDbDriver, postgres::PgDriver},
+    sql::{
+        Outcome, SqlDriver, SqlError, mariadb::MariaDbDriver, postgres::PgDriver,
+        reconnect::ReconnectingDriver,
+    },
     ssh::{KNOWN_HOSTS_ENV, KnownHosts, SshError, Tunnel},
 };
 
@@ -17,13 +20,25 @@ pub enum Session {
 /// browser session while keeping any backing SSH tunnel alive.
 #[derive(Clone)]
 pub struct QuerySession {
-    driver: Arc<dyn SqlDriver>,
+    driver: Arc<ReconnectingDriver>,
     _tunnel: Option<Arc<Tunnel>>,
 }
 
 impl QuerySession {
     pub fn driver(&self) -> Arc<dyn SqlDriver> {
         self.driver.clone()
+    }
+
+    /// How many times the session's connection dropped and was opened
+    /// again. Each time, `SET` values, temporary tables and an open
+    /// transaction were lost.
+    pub fn reconnects(&self) -> u64 {
+        self.driver.reconnects()
+    }
+
+    /// Opens the session's connection again now.
+    pub async fn reconnect(&self) -> Result<(), SqlError> {
+        self.driver.reconnect().await
     }
 }
 
@@ -51,21 +66,16 @@ impl Connected {
         password: Option<&Secret>,
     ) -> Result<QuerySession, ConnectError> {
         let tunnel_addr = self.tunnel_addr();
-        let driver: Arc<dyn SqlDriver> = match config {
-            ConnectionConfig::Postgres(sql) => Arc::new(
-                PgDriver::connect_via(sql, password, tunnel_addr)
-                    .await
-                    .map_err(ConnectError::Sql)?,
-            ),
-            ConnectionConfig::MariaDb(sql) => Arc::new(
-                MariaDbDriver::connect_via(sql, password, tunnel_addr)
-                    .await
-                    .map_err(ConnectError::Sql)?,
-            ),
+        let (kind, sql) = match config {
+            ConnectionConfig::Postgres(sql) => (SqlKind::Postgres, sql),
+            ConnectionConfig::MariaDb(sql) => (SqlKind::MariaDb, sql),
             other => return Err(ConnectError::ComingSoon(other.kind())),
         };
+        let first = open_sql(kind, sql, password, tunnel_addr)
+            .await
+            .map_err(ConnectError::Sql)?;
         Ok(QuerySession {
-            driver,
+            driver: reconnecting(kind, sql, password, tunnel_addr, first),
             _tunnel: self.tunnel.clone(),
         })
     }
@@ -135,16 +145,17 @@ pub async fn connect(
             )
             .await?;
             let tunnel_addr = tunnel.as_ref().map(Tunnel::local_addr);
-            let driver = PgDriver::connect_via(sql, password, tunnel_addr)
+            let driver = open_sql(SqlKind::Postgres, sql, password, tunnel_addr)
                 .await
                 .map_err(ConnectError::Sql)?;
-            let version = server_version(&driver, "SHOW server_version")
+            let version = server_version(&*driver, "SHOW server_version")
                 .await
                 .map_err(ConnectError::Sql)?;
             // Such as `17.12 (Debian 17.12-1.pgdg120+1)`.
             let version = version.split_whitespace().next().unwrap_or_default();
+            let driver = reconnecting(SqlKind::Postgres, sql, password, tunnel_addr, driver);
             Ok(Connected {
-                session: Session::Sql(Arc::new(driver)),
+                session: Session::Sql(driver),
                 server: format!("PostgreSQL {version}"),
                 tunnel: tunnel.map(Arc::new),
             })
@@ -159,14 +170,15 @@ pub async fn connect(
             )
             .await?;
             let tunnel_addr = tunnel.as_ref().map(Tunnel::local_addr);
-            let driver = MariaDbDriver::connect_via(sql, password, tunnel_addr)
+            let driver = open_sql(SqlKind::MariaDb, sql, password, tunnel_addr)
                 .await
                 .map_err(ConnectError::Sql)?;
-            let version = server_version(&driver, "SELECT VERSION()")
+            let version = server_version(&*driver, "SELECT VERSION()")
                 .await
                 .map_err(ConnectError::Sql)?;
+            let driver = reconnecting(SqlKind::MariaDb, sql, password, tunnel_addr, driver);
             Ok(Connected {
-                session: Session::Sql(Arc::new(driver)),
+                session: Session::Sql(driver),
                 server: mariadb_server(&version),
                 tunnel: tunnel.map(Arc::new),
             })
@@ -193,6 +205,46 @@ pub async fn connect(
         }
         other => Err(ConnectError::ComingSoon(other.kind())),
     }
+}
+
+#[derive(Clone, Copy)]
+enum SqlKind {
+    Postgres,
+    MariaDb,
+}
+
+async fn open_sql(
+    kind: SqlKind,
+    sql: &SqlConfig,
+    password: Option<&Secret>,
+    tunnel_addr: Option<SocketAddr>,
+) -> Result<Arc<dyn SqlDriver>, SqlError> {
+    Ok(match kind {
+        SqlKind::Postgres => Arc::new(PgDriver::connect_via(sql, password, tunnel_addr).await?),
+        SqlKind::MariaDb => Arc::new(MariaDbDriver::connect_via(sql, password, tunnel_addr).await?),
+    })
+}
+
+/// Wraps `first` so that a dropped connection is opened again with the same
+/// settings, password and SSH tunnel. The password stays in memory, never on
+/// disk, for as long as the session lives.
+fn reconnecting(
+    kind: SqlKind,
+    sql: &SqlConfig,
+    password: Option<&Secret>,
+    tunnel_addr: Option<SocketAddr>,
+    first: Arc<dyn SqlDriver>,
+) -> Arc<ReconnectingDriver> {
+    let sql = Arc::new(sql.clone());
+    let password = password.cloned();
+    Arc::new(ReconnectingDriver::new(
+        first,
+        Box::new(move || {
+            let sql = sql.clone();
+            let password = password.clone();
+            Box::pin(async move { open_sql(kind, &sql, password.as_ref(), tunnel_addr).await })
+        }),
+    ))
 }
 
 async fn open_tunnel(
