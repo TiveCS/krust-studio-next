@@ -830,7 +830,7 @@ Built on `claude/laughing-newton-mg8kfl` from `main` at `efcaabe`, on a headless
   - `docs/screens/f4b-delete-connection.png`: the Delete confirm, with "Its 3 open tabs close".
   - `docs/screens/f4b-redis-key-menu.png`: the Redis key menu.
   - `docs/screens/f4b-redis-key-delete.png`: the review dialog on a non-Production connection. Apply then removed `f4b:demo:greeting`, and the tree showed 2 keys.
-- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed, and so did `cargo test -p app --lib` (49). `KRUST_LIVE=1 cargo test -p app --test window context_menus:: quick_open::` passed 6 of 6, twice. The full workspace suite result follows below.
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed, and so did `cargo test -p app --lib` (49). `KRUST_LIVE=1 cargo test -p app --test window context_menus:: quick_open::` passed 6 of 6, twice. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 338 tests and 331 passed: `49` app lib, `73/76` app window, `156` core lib, `4` connections, `4/5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `0/2` ssh_tunnel and `1/2` update. All 7 failures are environmental and the same as on `F9` and `F10`: the 5 SSH tests have no bastion (Docker Hub 429), `api.github.com` answered 403, and the TLS verify window test fails on this container's trust store. All 3 `context_menus::` tests passed.
 - **Open**:
   - The tab menu's split and window items wait for `P3c`.
   - Menus for schemas, views, Redis folders and S3 objects were not in scope.
