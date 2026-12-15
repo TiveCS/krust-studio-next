@@ -150,6 +150,8 @@ async fn settings_shows_general_keyboard_and_about_only(cx: &mut TestAppContext)
     })
     .await;
 
+    let quick_open_p = format!("{PRIMARY} P");
+    let quick_open_k = format!("{PRIMARY} K");
     let new_query_keys = format!("{PRIMARY} N");
     let run_query_keys = format!("{PRIMARY} Enter");
     let run_script_keys = format!("{PRIMARY} Shift Enter");
@@ -163,6 +165,9 @@ async fn settings_shows_general_keyboard_and_about_only(cx: &mut TestAppContext)
             .map(|t| t.text().to_owned())
             .collect();
         for expected in [
+            "Quick open",
+            quick_open_p.as_str(),
+            quick_open_k.as_str(),
             "New query",
             new_query_keys.as_str(),
             "Run query",
@@ -179,6 +184,10 @@ async fn settings_shows_general_keyboard_and_about_only(cx: &mut TestAppContext)
                 "Keyboard section did not paint {expected:?}: {painted:?}"
             );
         }
+        assert_eq!(
+            label(window, "shortcut-quick-open"),
+            format!("Quick open: {quick_open_p} / {quick_open_k}")
+        );
         assert_eq!(
             label(window, "shortcut-new-query"),
             format!("New query: {new_query_keys}")

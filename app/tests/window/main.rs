@@ -4,6 +4,7 @@ mod common;
 mod connections_ui;
 mod database_filter;
 mod main_window;
+mod quick_open;
 mod redis;
 mod row_editing;
 mod settings;
