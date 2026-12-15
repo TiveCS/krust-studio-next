@@ -205,6 +205,30 @@ fn next_step(sql: &str, i: usize, dialect: Dialect) -> Step {
     }
 }
 
+/// Whether `offset` sits in plain SQL rather than inside a string literal,
+/// comment, or quoted identifier.
+pub(crate) fn code_at(sql: &str, offset: usize, dialect: Dialect) -> bool {
+    let offset = offset.min(sql.len());
+    let mut i = 0;
+    while i < offset {
+        let (end, opaque) = match next_step(sql, i, dialect) {
+            Step::Comment(end) => (end, true),
+            Step::Semicolon(end) | Step::Whitespace(end) => (end, false),
+            // Strings and quoted identifiers are the only multi-character
+            // tokens.
+            Step::Token(end) => (
+                end,
+                end - i > sql[i..].chars().next().map_or(1, char::len_utf8),
+            ),
+        };
+        if opaque && end > offset {
+            return false;
+        }
+        i = end;
+    }
+    true
+}
+
 pub(crate) fn prev_is_ident_char(sql: &str, idx: usize) -> bool {
     sql[..idx]
         .chars()

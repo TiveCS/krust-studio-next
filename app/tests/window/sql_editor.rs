@@ -80,6 +80,7 @@ fn non_live_sql_editor_completion_and_result_grid_render(cx: &mut TestAppContext
                 comment: Some("buyer contact".into()),
             }],
         }],
+        focused_schema: Some("public".into()),
     }));
 
     let mut set = ResultSet::new(vec![

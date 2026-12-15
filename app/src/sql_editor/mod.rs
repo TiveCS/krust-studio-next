@@ -598,7 +598,7 @@ impl SqlEditor {
                             *selected = Some(db.clone());
                         }
                         if let Ok(mut guard) = this.catalog.write() {
-                            guard.prioritize_schema(&db);
+                            guard.focus_schema(&db);
                         }
                     }
                     Ok(Err(error)) => {
@@ -658,7 +658,7 @@ impl SqlEditor {
                             *selected_schema = Some(schema.clone());
                         }
                         if let Ok(mut guard) = this.catalog.write() {
-                            guard.prioritize_schema(&schema);
+                            guard.focus_schema(&schema);
                         }
                     }
                     Ok(Err(error)) => {

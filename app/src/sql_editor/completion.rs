@@ -145,6 +145,7 @@ mod tests {
                     },
                 ],
             }],
+            focused_schema: Some("public".into()),
         }
     }
 
