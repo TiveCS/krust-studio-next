@@ -120,6 +120,8 @@ pub struct ObjectTree {
     /// The user clicked "Show all": list every schema while the tree lives.
     show_all: bool,
     schemas: Load<Vec<Schema>>,
+    generation: u64,
+    load_visible_when_ready: bool,
     filter: Entity<InputState>,
     selected: Option<TableRef>,
     scroll: UniformListScrollHandle,
@@ -155,6 +157,8 @@ impl ObjectTree {
             shown,
             show_all: false,
             schemas: Load::Loading,
+            generation: 0,
+            load_visible_when_ready: false,
             filter,
             selected: None,
             scroll: UniformListScrollHandle::new(),
@@ -171,9 +175,37 @@ impl ObjectTree {
         loaded_tables_from(schemas, self.shown.as_ref(), self.show_all)
     }
 
+    pub fn load_visible_schemas(&mut self, cx: &mut Context<Self>) {
+        match &self.schemas {
+            Load::Loading => {
+                self.load_visible_when_ready = true;
+            }
+            Load::Failed(_) => {}
+            Load::Ready(schemas) => {
+                let indices = unloaded_visible_schemas(schemas, self.shown.as_ref(), self.show_all);
+                for index in indices {
+                    self.load_schema(index, cx);
+                }
+            }
+        }
+    }
+
+    pub fn loading_visible_schemas(&self) -> usize {
+        let Load::Ready(schemas) = &self.schemas else {
+            return 0;
+        };
+        loading_visible_schema_count(schemas, self.shown.as_ref(), self.show_all)
+    }
+
+    pub fn is_loading_schemas(&self) -> bool {
+        matches!(self.schemas, Load::Loading)
+    }
+
     /// Reads the schemas again. Opens the schema the tree was made to open,
     /// or the only schema.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
         self.schemas = Load::Loading;
         cx.notify();
         let driver = self.driver.clone();
@@ -181,13 +213,16 @@ impl ObjectTree {
         cx.spawn(async move |this, cx| {
             let result = loading.await;
             this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
                 this.schemas = match result {
                     Ok(Ok(names)) => {
                         let first = names
                             .iter()
                             .position(|name| Some(name) == this.open.as_ref())
                             .or((names.len() == 1).then_some(0));
-                        let schemas = names
+                        let schemas: Vec<Schema> = names
                             .into_iter()
                             .map(|name| Schema {
                                 name,
@@ -197,20 +232,67 @@ impl ObjectTree {
                                 views_open: false,
                             })
                             .collect();
+                        let first = first.filter(|&index| {
+                            object_filter(&schemas[index], this.shown.as_ref(), this.show_all, "")
+                                .is_some()
+                        });
                         this.schemas = Load::Ready(schemas);
                         if let Some(first) = first {
                             this.toggle_schema(first, cx);
                         }
+                        if std::mem::take(&mut this.load_visible_when_ready) {
+                            this.load_visible_schemas(cx);
+                        }
+                        cx.notify();
                         return;
                     }
                     Ok(Err(error)) => Load::Failed(error.to_string().into()),
                     Err(error) => Load::Failed(error.to_string().into()),
                 };
+                this.load_visible_when_ready = false;
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn load_schema(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Load::Ready(schemas) = &mut self.schemas else {
+            return;
+        };
+        let Some(schema) = schemas.get_mut(index) else {
+            return;
+        };
+        if matches!(schema.objects, Some(Load::Loading | Load::Ready(_))) {
+            return;
+        }
+        schema.objects = Some(Load::Loading);
+        let generation = self.generation;
+        let driver = self.driver.clone();
+        let name = schema.name.clone();
+        let loading = krust_core::spawn(async move { driver.tables(&name).await });
+        cx.spawn(async move |this, cx| {
+            let result = loading.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                if let Load::Ready(schemas) = &mut this.schemas
+                    && let Some(schema) = schemas.get_mut(index)
+                {
+                    schema.objects = Some(match result {
+                        Ok(Ok(objects)) => Load::Ready(objects),
+                        Ok(Err(error)) => Load::Failed(error.to_string().into()),
+                        Err(error) => Load::Failed(error.to_string().into()),
+                    });
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     fn toggle_schema(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -219,30 +301,12 @@ impl ObjectTree {
         };
         let schema = &mut schemas[index];
         schema.open = !schema.open;
-        if schema.open && !matches!(schema.objects, Some(Load::Loading | Load::Ready(_))) {
-            schema.objects = Some(Load::Loading);
-            let driver = self.driver.clone();
-            let name = schema.name.clone();
-            let loading = krust_core::spawn(async move { driver.tables(&name).await });
-            cx.spawn(async move |this, cx| {
-                let result = loading.await;
-                this.update(cx, |this, cx| {
-                    if let Load::Ready(schemas) = &mut this.schemas
-                        && let Some(schema) = schemas.get_mut(index)
-                    {
-                        schema.objects = Some(match result {
-                            Ok(Ok(objects)) => Load::Ready(objects),
-                            Ok(Err(error)) => Load::Failed(error.to_string().into()),
-                            Err(error) => Load::Failed(error.to_string().into()),
-                        });
-                    }
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
+        let should_load = schema.open;
+        if should_load {
+            self.load_schema(index, cx);
+        } else {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn toggle_group(&mut self, index: usize, group: Group, cx: &mut Context<Self>) {
@@ -515,6 +579,35 @@ fn loaded_tables_from(
         .collect()
 }
 
+fn unloaded_visible_schemas(
+    schemas: &[Schema],
+    shown: Option<&BTreeSet<String>>,
+    show_all: bool,
+) -> Vec<usize> {
+    schemas
+        .iter()
+        .enumerate()
+        .filter(|(_, schema)| {
+            schema.objects.is_none() && object_filter(schema, shown, show_all, "").is_some()
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn loading_visible_schema_count(
+    schemas: &[Schema],
+    shown: Option<&BTreeSet<String>>,
+    show_all: bool,
+) -> usize {
+    schemas
+        .iter()
+        .filter(|schema| {
+            matches!(schema.objects, Some(Load::Loading))
+                && object_filter(schema, shown, show_all, "").is_some()
+        })
+        .count()
+}
+
 /// What the tree's top level is called: a MariaDB schema is a database.
 fn schemas_word(dialect: Dialect) -> &'static str {
     match dialect {
@@ -639,7 +732,9 @@ mod tests {
 
     use krust_core::sql::{TableInfo, TableKind, TableRef};
 
-    use super::{Load, Schema, loaded_tables_from};
+    use super::{
+        Load, Schema, loaded_tables_from, loading_visible_schema_count, unloaded_visible_schemas,
+    };
 
     fn ready_schema(name: &str, open: bool, objects: Vec<(&str, TableKind)>) -> Schema {
         Schema {
@@ -713,6 +808,72 @@ mod tests {
         assert_eq!(
             tables,
             vec![(TableRef::new("public", "big_table"), TableKind::Table)]
+        );
+    }
+
+    #[test]
+    fn unloaded_visible_schemas_skips_hidden_loading_ready_and_failed() {
+        let schemas = vec![
+            ready_schema("ready_db", true, vec![("a", TableKind::Table)]),
+            Schema {
+                name: "closed_visible".into(),
+                open: false,
+                objects: None,
+                tables_open: true,
+                views_open: false,
+            },
+            Schema {
+                name: "loading_visible".into(),
+                open: false,
+                objects: Some(Load::Loading),
+                tables_open: true,
+                views_open: false,
+            },
+            Schema {
+                name: "failed_visible".into(),
+                open: false,
+                objects: Some(Load::Failed("permission denied".into())),
+                tables_open: true,
+                views_open: false,
+            },
+            Schema {
+                name: "hidden_unloaded".into(),
+                open: false,
+                objects: None,
+                tables_open: true,
+                views_open: false,
+            },
+            Schema {
+                name: "hidden_loading".into(),
+                open: false,
+                objects: Some(Load::Loading),
+                tables_open: true,
+                views_open: false,
+            },
+        ];
+        let shown = BTreeSet::from([
+            "ready_db".to_owned(),
+            "closed_visible".to_owned(),
+            "loading_visible".to_owned(),
+            "failed_visible".to_owned(),
+        ]);
+
+        assert_eq!(
+            unloaded_visible_schemas(&schemas, Some(&shown), false),
+            vec![1]
+        );
+        assert_eq!(
+            loading_visible_schema_count(&schemas, Some(&shown), false),
+            1
+        );
+
+        assert_eq!(
+            unloaded_visible_schemas(&schemas, Some(&shown), true),
+            vec![1, 4]
+        );
+        assert_eq!(
+            loading_visible_schema_count(&schemas, Some(&shown), true),
+            2
         );
     }
 }
