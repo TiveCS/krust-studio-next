@@ -931,7 +931,18 @@ F5b findings, 2026-12-15 (`f5b-key-cell-colors` branch, headless Linux VM, Postg
 - [ ] Change: create a table, drop a table (Production asks with a typed confirmation), rename it. Manage columns: add, edit (name, type, nullable, default, comment) and remove. Add and remove foreign keys and indexes. Every change previews its DDL in a review dialog before it runs, like Review & apply.
 - [ ] Change: DDL compiles through the dialect, with identifiers through its quoting function and no user value inside a SQL string except where DDL has no parameters (defaults and comments are escaped by the dialect, with tests that include injection attempts).
 - [ ] Live: the conformance suite creates a scratch table, alters it in each way and drops it, on both stores.
-- [ ] To design first: the UI (a structure tab next to the data tab, or a dialog). Ask the operator before building.
+- [x] Design approved by the operator, 2026-12-15 (canvas row "P11 v2: Structure tab for big tables", frames `P11 v2 / 1 Columns`, `P11 v2 / 2 Foreign keys and relations`, `P11 v2 / 3 Add foreign key`). The `P11 / B Dialog` and `P11 / C Side panel` frames were rejected.
+  - A "Data | Structure" switch in each table tab. Structure has a left menu: Columns, Indexes, Foreign keys, Used by other tables, each with its count, each section using the whole pane so nothing sits under a long column list.
+  - One filter box in the tab's top bar (Ctrl F) filters whichever section is open, with "Keys only" and "Changed" toggles and "Add column" beside it. Lists are virtual like the data grid, so tables with hundreds of columns stay fast.
+  - Columns list: Name, Type, Can be empty, Default, Key, Comment. Edits happen in place and are drafts (edited row tinted orange, new row green) until Review SQL in the top bar shows the DDL.
+  - Foreign keys: two aligned tables. "Points to other tables": this table's column, their table . column, "If that row is deleted", "If its key changes" (plain words, not CASCADE / RESTRICT), Open (opens that table's Structure tab). "Used by other tables": the reverse, read only. No relation map.
+  - Long names are cut in the middle (start and end stay readable), hovering shows the full name and target, and column widths drag like the data grid.
+  - Add foreign key: an inline card with our column (and type), their table (search across all databases; a table whose name matches the column and whose key has the same type is suggested first, a type mismatch is flagged), their column (defaults to their primary key), and the two rules. Before the key is added, krust counts rows whose value has no match in the other table and shows "N rows ... Show the N rows" in the card's footer. The count runs automatically; on a Production connection it waits for a "Check data" click.
+  - A new table opens as a "New table" tab in Structure with one `id` column; nothing is created until Review SQL.
+  - Delete and rename go through right-click (F4b menus): on a column row Rename, Move, Delete column; on a table in the sidebar Rename table, Delete table. A deleted column stays struck through in red until Review SQL. On Production, deleting a table asks for its typed name.
+  - Column reorder only where the engine supports it: MariaDB (`MODIFY ... AFTER`, a table rewrite, shown with a warning in the review). Postgres has no reorder at all, so no Move item there.
+  - No explanatory notes in the UI; controls must speak for themselves.
+- [ ] Later, separate PR (operator, 2026-12-15): Ctrl P quick open also searches column names.
 
 ## 0.2.0 feedback
 
