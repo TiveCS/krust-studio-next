@@ -1,6 +1,7 @@
 //! The krust desktop app: GPUI views over `krust_core`.
 
 pub mod connections;
+pub mod palette;
 pub mod redis;
 pub mod sessions;
 pub mod settings;
@@ -24,6 +25,7 @@ pub fn init(cx: &mut App) {
     gpui_kit::init(cx);
     theme::install(cx);
     shell::init(cx);
+    palette::init(cx);
     table_browser::init(cx);
     sql_editor::init(cx);
 }
