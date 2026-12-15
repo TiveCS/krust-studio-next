@@ -4,15 +4,17 @@ A lightweight desktop data studio built with Rust and GPUI. It is planned to rep
 
 ## Status
 
-The MVP covers Postgres and MariaDB, directly or through an SSH tunnel. You can:
+krust currently supports Postgres, MariaDB (directly or through an SSH tunnel), and Redis. You can:
 
 - create, edit, test and delete connections; passwords go to the OS keychain, never the config file;
 - mark a connection as Production, which adds extra guards;
-- browse schemas and tables, and open a table in a tab;
-- scroll a million-row table, sort, filter per column type, search text columns, and count rows;
-- edit cells, add rows, and mark rows for delete, then review the SQL and apply it in one transaction.
+- browse schemas, databases and tables (with per-connection database filtering and Quick Open via `Ctrl+P` / `Ctrl+K`);
+- scroll a million-row table, sort, filter per column type, search text columns, count rows, and refresh with `Ctrl+R`;
+- edit cells, add rows, and mark rows for delete, then review the SQL and apply it in one transaction;
+- run queries and scripts in the SQL editor with focused database/schema selectors and catalog completions;
+- browse, inspect, edit, and run commands against Redis keys (including binary values and non-UTF-8 key names).
 
-Redis and S3 appear in the connection dialog as "Soon". The "MVP status" section of the plan lists what is deferred and the known issues.
+S3 appears in the connection dialog as "Soon". The "MVP status" and "Handover" sections of [docs/plan.md](docs/plan.md) list what is deferred and the open items.
 
 ## Run it
 
@@ -66,8 +68,8 @@ The installers land in `target/packages`. `.github/workflows/release.yml` builds
 
 | Path | What it holds |
 | --- | --- |
-| `core/` | Package `krust-core`: data types, the Postgres driver, SQL building, the connection store. No UI. |
-| `app/` | Package `app`, binary `krust`: the GPUI window, shell, connection dialog, table browser and row editing. |
+| `core/` | Package `krust-core`: data types, Postgres/MariaDB/Redis drivers, SQL building, the connection store. No UI. |
+| `app/` | Package `app`, binary `krust`: the GPUI window, shell, connection dialog, table browser, row editing, SQL editor, and Redis view. |
 | `dev/` | Compose file, seed SQL and check scripts for the dev databases. |
 | `docs/` | The plan and screenshots of each step. |
 | `spikes/s0/` | The throwaway GPUI spike that proved the stack. Nothing in it ships. |
