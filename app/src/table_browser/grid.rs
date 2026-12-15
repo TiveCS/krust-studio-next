@@ -124,7 +124,7 @@ impl ColumnKey {
         matches!(self, Self::Primary | Self::PrimaryAndForeign)
     }
 
-    fn header_color(self, palette: &Palette, fk_color: Hsla) -> Option<Hsla> {
+    fn color(self, palette: &Palette, fk_color: Hsla) -> Option<Hsla> {
         match self {
             Self::Plain => None,
             Self::Primary | Self::PrimaryAndForeign => Some(palette.warning),
@@ -592,7 +592,7 @@ impl TableDelegate for Grid {
         let palette = Palette::of(cx);
         let name = &self.columns[col - 1].column.name;
         self.column_key(name)
-            .header_color(&palette, cx.theme().info)
+            .color(&palette, cx.theme().info)
             .map(|color| color.opacity(0.10).into())
     }
 
@@ -625,9 +625,7 @@ impl TableDelegate for Grid {
         let info = &self.columns[col - 1];
         let name = info.column.name.clone();
         let key_kind = self.column_key(&name);
-        let name_color = key_kind
-            .header_color(&palette, fk_color)
-            .unwrap_or(palette.text);
+        let name_color = key_kind.color(&palette, fk_color).unwrap_or(palette.text);
         let fk_hint = fk_hint(&self.foreign_keys, &name);
         let sorted = self
             .query
@@ -718,35 +716,11 @@ impl TableDelegate for Grid {
         {
             return editor.render(&palette, cx);
         }
+        let fk_color = cx.theme().info;
         let kind = self.columns[column].column.kind;
+        let key_kind = self.column_key(&self.columns[column].column.name);
         let (shown, changed) = self.shown(row, column);
-        let content = match shown {
-            Shown::Loading => div()
-                .text_color(palette.muted)
-                .child("…")
-                .into_any_element(),
-            // A muted mono token, so it does not read as the text "NULL".
-            Shown::Null => token("null", "NULL", &palette, mono),
-            Shown::Default => token("default", "DEFAULT", &palette, mono),
-            Shown::Bytes { len, preview } => h_flex()
-                .gap_2()
-                .overflow_hidden()
-                .font_family(mono)
-                .child(div().truncate().child(hex(preview, len)))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.))
-                        .text_color(palette.muted)
-                        .child(byte_size(len)),
-                )
-                .into_any_element(),
-            Shown::Text(text) => div()
-                .truncate()
-                .when(mono_kind(kind), |cell| cell.font_family(mono))
-                .child(one_line(text))
-                .into_any_element(),
-        };
+        let content = render_value_element(shown, kind, key_kind, &palette, fk_color, mono);
         let layer = cell_layer()
             .id("cell")
             .when(changed, |cell| {
@@ -911,12 +885,12 @@ fn marker(id: &'static str, color: Hsla) -> impl IntoElement {
 }
 
 /// A muted mono word, such as `NULL`, that cannot be mistaken for text.
-fn token(
+fn token_div(
     id: &'static str,
     word: &'static str,
     palette: &Palette,
     mono: SharedString,
-) -> AnyElement {
+) -> impl IntoElement + Styled {
     div()
         .id(id)
         .test_support()
@@ -924,7 +898,85 @@ fn token(
         .text_size(px(11.))
         .text_color(palette.muted.opacity(0.7))
         .child(word)
-        .into_any_element()
+}
+
+fn token(
+    id: &'static str,
+    word: &'static str,
+    palette: &Palette,
+    mono: SharedString,
+) -> AnyElement {
+    token_div(id, word, palette, mono).into_any_element()
+}
+
+fn render_loading_value(palette: &Palette) -> Div {
+    div().text_color(palette.muted).child("…")
+}
+
+fn render_text_value(
+    text: &str,
+    kind: ColumnKind,
+    key: ColumnKey,
+    palette: &Palette,
+    fk_color: Hsla,
+    mono: SharedString,
+) -> Div {
+    div()
+        .truncate()
+        .when(mono_kind(kind), |cell| cell.font_family(mono))
+        .when_some(key.color(palette, fk_color), |cell, color| {
+            cell.text_color(color)
+        })
+        .child(one_line(text))
+}
+
+fn render_bytes_hex(
+    preview: &[u8],
+    len: u64,
+    key: ColumnKey,
+    palette: &Palette,
+    fk_color: Hsla,
+) -> Div {
+    div()
+        .truncate()
+        .when_some(key.color(palette, fk_color), |cell, color| {
+            cell.text_color(color)
+        })
+        .child(hex(preview, len))
+}
+
+fn render_bytes_size(len: u64, palette: &Palette) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(11.))
+        .text_color(palette.muted)
+        .child(byte_size(len))
+}
+
+fn render_value_element(
+    shown: Shown<'_>,
+    kind: ColumnKind,
+    key: ColumnKey,
+    palette: &Palette,
+    fk_color: Hsla,
+    mono: SharedString,
+) -> AnyElement {
+    match shown {
+        Shown::Loading => render_loading_value(palette).into_any_element(),
+        // A muted mono token, so it does not read as the text "NULL".
+        Shown::Null => token("null", "NULL", palette, mono),
+        Shown::Default => token("default", "DEFAULT", palette, mono),
+        Shown::Bytes { len, preview } => h_flex()
+            .gap_2()
+            .overflow_hidden()
+            .font_family(mono)
+            .child(render_bytes_hex(preview, len, key, palette, fk_color))
+            .child(render_bytes_size(len, palette))
+            .into_any_element(),
+        Shown::Text(text) => {
+            render_text_value(text, kind, key, palette, fk_color, mono).into_any_element()
+        }
+    }
 }
 
 /// The outcome of a core call that ran on tokio, with its error as text.
@@ -1109,7 +1161,7 @@ fn byte_size(len: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Hsla, rgb};
+    use gpui_kit::{Hsla, SharedString, Styled as _, rgb};
     use krust_core::{
         model::{Column, ColumnKind},
         sql::{ColumnInfo, ForeignKey, TableRef},
@@ -1118,7 +1170,8 @@ mod tests {
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
     use super::{
         ColumnKey, SHOWN_CHARS, byte_size, column_hint, default_width, digits, fk_hint, hex,
-        one_line, short_type,
+        one_line, render_bytes_hex, render_bytes_size, render_loading_value, render_text_value,
+        short_type, token_div,
     };
     use crate::theme::Palette;
 
@@ -1180,16 +1233,16 @@ mod tests {
     fn pk_and_fk_use_distinct_non_danger_colors() {
         let (palette, fk_color) = sample_palette();
         let pk = ColumnKey::from_flags(true, false)
-            .header_color(&palette, fk_color)
+            .color(&palette, fk_color)
             .unwrap();
         let fk = ColumnKey::from_flags(false, true)
-            .header_color(&palette, fk_color)
+            .color(&palette, fk_color)
             .unwrap();
         let both = ColumnKey::from_flags(true, true)
-            .header_color(&palette, fk_color)
+            .color(&palette, fk_color)
             .unwrap();
         assert_eq!(
-            ColumnKey::from_flags(false, false).header_color(&palette, fk_color),
+            ColumnKey::from_flags(false, false).color(&palette, fk_color),
             None
         );
         assert_ne!(pk, fk);
@@ -1200,6 +1253,113 @@ mod tests {
         assert_eq!(ColumnKey::Primary.tag_count(), 1);
         assert_eq!(ColumnKey::Foreign.tag_count(), 1);
         assert_eq!(ColumnKey::PrimaryAndForeign.tag_count(), 2);
+    }
+
+    #[test]
+    fn key_cell_value_elements_color_pk_and_fk_while_keeping_tokens_muted() {
+        let (palette, fk_color) = sample_palette();
+        let mono = SharedString::from("JetBrains Mono");
+
+        assert_eq!(
+            render_text_value(
+                "1",
+                ColumnKind::Integer,
+                ColumnKey::Primary,
+                &palette,
+                fk_color,
+                mono.clone()
+            )
+            .style()
+            .text
+            .color,
+            Some(palette.warning)
+        );
+        assert_eq!(
+            render_text_value(
+                "42",
+                ColumnKind::Integer,
+                ColumnKey::PrimaryAndForeign,
+                &palette,
+                fk_color,
+                mono.clone()
+            )
+            .style()
+            .text
+            .color,
+            Some(palette.warning)
+        );
+        assert_eq!(
+            render_text_value(
+                "10",
+                ColumnKind::Integer,
+                ColumnKey::Foreign,
+                &palette,
+                fk_color,
+                mono.clone()
+            )
+            .style()
+            .text
+            .color,
+            Some(fk_color)
+        );
+        assert_eq!(
+            render_text_value(
+                "rush",
+                ColumnKind::Text,
+                ColumnKey::Plain,
+                &palette,
+                fk_color,
+                mono.clone()
+            )
+            .style()
+            .text
+            .color,
+            None
+        );
+
+        assert_eq!(
+            render_bytes_hex(&[0xde, 0xad], 2, ColumnKey::Primary, &palette, fk_color)
+                .style()
+                .text
+                .color,
+            Some(palette.warning)
+        );
+        assert_eq!(
+            render_bytes_hex(&[0xde, 0xad], 2, ColumnKey::Foreign, &palette, fk_color)
+                .style()
+                .text
+                .color,
+            Some(fk_color)
+        );
+        assert_eq!(
+            render_bytes_hex(&[0xde, 0xad], 2, ColumnKey::Plain, &palette, fk_color)
+                .style()
+                .text
+                .color,
+            None
+        );
+        assert_eq!(
+            render_bytes_size(2, &palette).style().text.color,
+            Some(palette.muted)
+        );
+        assert_eq!(
+            token_div("null", "NULL", &palette, mono.clone())
+                .style()
+                .text
+                .color,
+            Some(palette.muted.opacity(0.7))
+        );
+        assert_eq!(
+            token_div("default", "DEFAULT", &palette, mono)
+                .style()
+                .text
+                .color,
+            Some(palette.muted.opacity(0.7))
+        );
+        assert_eq!(
+            render_loading_value(&palette).style().text.color,
+            Some(palette.muted)
+        );
     }
 
     #[test]

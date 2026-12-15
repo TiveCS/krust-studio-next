@@ -31,7 +31,7 @@ fn check_key_columns(cx: &mut TestAppContext, store: Store) {
     let child_columns = format!(
         "order_id integer NOT NULL, \
          line_no integer NOT NULL, \
-         account_id integer NOT NULL, \
+         account_id integer, \
          note varchar(32), \
          PRIMARY KEY (order_id, line_no), \
          FOREIGN KEY (order_id) REFERENCES {schema}.{} (id), \
@@ -42,7 +42,8 @@ fn check_key_columns(cx: &mut TestAppContext, store: Store) {
         store,
         "f5_win_child",
         &child_columns,
-        "INSERT INTO {table} (order_id, line_no, account_id, note) VALUES (1, 1, 10, 'rush')",
+        "INSERT INTO {table} (order_id, line_no, account_id, note) VALUES \
+         (1, 1, 10, 'rush'), (1, 2, NULL, 'pending')",
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -52,6 +53,22 @@ fn check_key_columns(cx: &mut TestAppContext, store: Store) {
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
+
+        assert_eq!(common::cell(window, 0, 1).as_deref(), Some("1"));
+        assert_eq!(common::cell(window, 0, 2).as_deref(), Some("1"));
+        assert_eq!(common::cell(window, 0, 3).as_deref(), Some("10"));
+        assert_eq!(common::cell(window, 0, 4).as_deref(), Some("rush"));
+        assert_eq!(common::cell(window, 1, 1).as_deref(), Some("1"));
+        assert_eq!(common::cell(window, 1, 2).as_deref(), Some("2"));
+        assert_eq!(common::cell(window, 1, 3).as_deref(), Some("NULL"));
+        assert_eq!(common::cell(window, 1, 4).as_deref(), Some("pending"));
+        assert!(
+            window
+                .within(common::cell_id(1, 3))
+                .try_find("null")
+                .is_some(),
+            "NULL FK cell should keep its NULL token"
+        );
 
         let pk_on_both = window
             .within(("th", 1usize))
