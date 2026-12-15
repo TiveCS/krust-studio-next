@@ -6,6 +6,7 @@ pub mod completion;
 pub mod results;
 
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     path::PathBuf,
     rc::Rc,
@@ -23,8 +24,8 @@ use gpui_kit::{
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
         input::{
-            Editor, EditorState, Escape as InputEscape, Position, ShowCompletions,
-            highlight_contains,
+            Editor, EditorState, Enter as InputEnter, Escape as InputEscape, IndentInline,
+            InputEditsEvent, Position, ShowCompletions, highlight_contains,
         },
         label::Label,
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -41,8 +42,9 @@ use krust_core::{
     sql::{
         Dialect, Outcome, SqlDriver, SqlError,
         query::{
-            HistoryStatus, QueryError, QueryHistory, SchemaCatalog, SourceLocation, locate_error,
-            split_statements, statement_at, statements_in_range,
+            HistoryStatus, QueryError, QueryHistory, SchemaCatalog, SourceLocation,
+            keyword_to_uppercase, locate_error, split_statements, statement_at,
+            statements_in_range, toggle_line_comment,
         },
     },
 };
@@ -57,7 +59,16 @@ use crate::{
     theme::{Palette, lucide},
 };
 
-actions!(sql_editor, [RunQuery, RunScript, CancelQuery, CopyCell]);
+actions!(
+    sql_editor,
+    [
+        RunQuery,
+        RunScript,
+        CancelQuery,
+        CopyCell,
+        ToggleLineComment
+    ]
+);
 
 const CONTEXT: &str = "SqlEditor";
 
@@ -86,6 +97,10 @@ pub fn init(cx: &mut App) {
             ShowCompletions,
             Some("Input && mode == editor"),
         ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-/", ToggleLineComment, Some("SqlEditor > Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-/", ToggleLineComment, Some("SqlEditor > Input")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-c", CopyCell, Some("SqlEditor > DataTable")),
         #[cfg(not(target_os = "macos"))]
@@ -257,6 +272,9 @@ pub struct SqlEditor {
     connected: Connected,
     dialect: Dialect,
     editor: Entity<EditorState>,
+    /// Set while the editor rewrites its own text, so the rewrite does not
+    /// open the completion menu.
+    completion_muted: Rc<Cell<bool>>,
     catalog: Arc<RwLock<SchemaCatalog>>,
     scope: FocusScope,
     last_show_all: bool,
@@ -289,14 +307,15 @@ impl SqlEditor {
         };
         let dialect = catalog_driver.dialect();
         let catalog = Arc::new(RwLock::new(SchemaCatalog::default()));
+        let completion_muted = Rc::new(Cell::new(false));
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
                 .placeholder("Write SQL…");
-            state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletionProvider::new(
-                dialect,
-                catalog.clone(),
-            )));
+            state.lsp_mut().completion_provider = Some(Rc::new(
+                SqlCompletionProvider::new(dialect, catalog.clone())
+                    .with_mute(completion_muted.clone()),
+            ));
             state.lsp_mut().completion_menu.max_width = px(520.);
             state
                 .lsp_mut()
@@ -319,7 +338,7 @@ impl SqlEditor {
         let init_show_all = sql_tree
             .as_ref()
             .is_some_and(|tree| tree.read(cx).show_all());
-        let mut subscriptions = Vec::new();
+        let mut subscriptions = vec![cx.subscribe_in(&editor, window, Self::on_editor_edits)];
         if let Some(tree) = &sql_tree {
             subscriptions.push(cx.observe(tree, Self::on_tree_changed));
         }
@@ -392,6 +411,7 @@ impl SqlEditor {
             connected,
             dialect,
             editor,
+            completion_muted,
             catalog,
             scope: FocusScope::empty(dialect),
             last_show_all: init_show_all,
@@ -756,6 +776,128 @@ impl SqlEditor {
             .ok();
         })
         .detach();
+    }
+
+    /// Tab confirms the selected completion while the menu is open, like
+    /// Enter; otherwise it indents as usual.
+    fn tab_accepts_completion(
+        &mut self,
+        _: &IndentInline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.accept_completion(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Enter confirms the selected completion while the menu is open. The
+    /// editor does this itself too; handling it here, before the editor sees
+    /// the key, keeps it working whatever else routes Enter.
+    fn enter_accepts_completion(
+        &mut self,
+        action: &InputEnter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !action.secondary && self.accept_completion(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.editor.update(cx, |state, cx| {
+            if !state.completion_menu_state().open {
+                return false;
+            }
+            let confirm = InputEnter {
+                secondary: false,
+                shift: false,
+            };
+            state.route_overlay_action(Box::new(confirm), window, cx)
+        })
+    }
+
+    fn toggle_line_comment(
+        &mut self,
+        _: &ToggleLineComment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, selection) = {
+            let state = self.editor.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        let edit = toggle_line_comment(&text, selection);
+        self.rewrite(
+            edit.range,
+            edit.replacement,
+            Some(edit.selection),
+            window,
+            cx,
+        );
+    }
+
+    /// Upper-cases a keyword once the space, newline or punctuation after it
+    /// is typed.
+    fn on_editor_edits(
+        &mut self,
+        editor: &Entity<EditorState>,
+        event: &InputEditsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let [(edit, after)] = event.edits() else {
+            return;
+        };
+        if edit.old_end_byte != edit.start_byte || edit.new_end_byte <= edit.start_byte {
+            return;
+        }
+        let text = after.to_string();
+        let Some(inserted) = text.get(edit.start_byte..edit.new_end_byte) else {
+            return;
+        };
+        let typed_delimiter = inserted
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '(' | ')' | ',' | ';'))
+            && !inserted
+                .chars()
+                .any(|ch| ch.is_alphanumeric() || ch == '_' || ch == '\'' || ch == '"');
+        if !typed_delimiter {
+            return;
+        }
+        let Some((range, upper)) = keyword_to_uppercase(&text, edit.start_byte, self.dialect)
+        else {
+            return;
+        };
+        // Act only if the text still matches: the edit may be stale.
+        let current = editor.read(cx).text().to_string();
+        if current.get(range.clone()) != text.get(range.clone()) {
+            return;
+        }
+        self.rewrite(range, upper, None, window, cx);
+    }
+
+    /// Replaces `range` with `replacement` without opening the completion
+    /// menu, then selects `selection`, or restores the selection when the
+    /// text before it kept its length.
+    fn rewrite(
+        &mut self,
+        range: std::ops::Range<usize>,
+        replacement: String,
+        selection: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.completion_muted.set(true);
+        self.editor.update(cx, |state, cx| {
+            let restore = selection.unwrap_or_else(|| state.selected_range());
+            state.set_selected_range(range, cx);
+            state.replace(replacement, window, cx);
+            state.set_selected_range(restore, cx);
+        });
+        self.completion_muted.set(false);
     }
 
     fn run_query(&mut self, _: &RunQuery, window: &mut Window, cx: &mut Context<Self>) {
@@ -1140,6 +1282,9 @@ impl Render for SqlEditor {
             .on_action(cx.listener(Self::cancel_action))
             .on_action(cx.listener(Self::cancel_on_input_escape))
             .on_action(cx.listener(Self::copy_result_cell))
+            .on_action(cx.listener(Self::toggle_line_comment))
+            .capture_action(cx.listener(Self::tab_accepts_completion))
+            .capture_action(cx.listener(Self::enter_accepts_completion))
             .size_full()
             .bg(palette.background)
             .text_size(px(13.))
