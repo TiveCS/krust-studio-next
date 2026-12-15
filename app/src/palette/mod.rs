@@ -162,6 +162,7 @@ impl QuickOpen {
             .role(Role::ListBoxOption)
             .aria_label(entry.aria_label())
             .aria_selected(selected)
+            .w_full()
             .h(ROW_HEIGHT)
             .px_2()
             .gap_2()
