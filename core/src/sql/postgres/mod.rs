@@ -503,10 +503,17 @@ impl SqlDriver for PgDriver {
     async fn apply_ddl(&self, statements: &[String]) -> Result<()> {
         let mut client = self.client.lock().await;
         let transaction = client.transaction().await.map_err(sql_error)?;
-        for statement in statements {
+        let timeout = format!(
+            "SET LOCAL lock_timeout = '{}s'",
+            super::DDL_LOCK_TIMEOUT.as_secs()
+        );
+        for statement in std::iter::once(&timeout).chain(statements) {
             if let Err(error) = transaction.execute(statement.as_str(), &[]).await {
                 transaction.rollback().await.ok();
-                return Err(sql_error(error));
+                return Err(match error.code() {
+                    Some(&SqlState::LOCK_NOT_AVAILABLE) => SqlError::LockTimeout,
+                    _ => sql_error(error),
+                });
             }
         }
         transaction.commit().await.map_err(sql_error)

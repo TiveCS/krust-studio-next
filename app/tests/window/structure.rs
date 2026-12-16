@@ -710,6 +710,86 @@ fn a_text_column_becomes_a_number_or_nothing_changes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_change_to_a_busy_table_gives_up(cx: &mut TestAppContext) {
+    busy_table(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_change_to_a_busy_table_gives_up(cx: &mut TestAppContext) {
+    busy_table(cx, Store::MariaDb);
+}
+
+/// Another session reads the table inside an open transaction, so an added
+/// column waits for its lock. The change gives up after a few seconds with
+/// a plain message, and goes through once the other session ends.
+fn busy_table(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = Scratch::create_in(
+        store,
+        "p11c_busy",
+        "id integer PRIMARY KEY, name varchar(20)",
+        "INSERT INTO {table} (id, name) VALUES (1, 'one')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, false);
+    let window = fixture.window;
+    // Declared after the scratch table, so it lets go of the table before
+    // the table is dropped, even when an assertion fails.
+    let holder = store.driver();
+    let read = format!("SELECT * FROM {}", quoted(store, &scratch.name));
+    let session = holder.clone();
+    common::block(async move {
+        session.execute("BEGIN").await?;
+        session.execute(&read).await
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click("structure-add-column", cx)
+    });
+    type_and_enter(cx, window, "extra");
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review-error").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        let error = label(window, "structure-review-error");
+        let first = match store {
+            Store::Postgres => "Nothing was changed: the transaction rolled back.",
+            Store::MariaDb => "Nothing was changed.",
+        };
+        assert_eq!(
+            error,
+            format!(
+                "{first} The table is busy: another session holds a lock on it, so the \
+                 change stopped after waiting 5 seconds."
+            )
+        );
+        assert_eq!(review_cards(window), ["Add column extra"]);
+    })
+    .unwrap();
+
+    let session = holder.clone();
+    common::block(async move { session.execute("ROLLBACK").await }).unwrap();
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    let names: Vec<String> = describe(store, &scratch.name)
+        .columns
+        .into_iter()
+        .map(|info| info.column.name)
+        .collect();
+    assert_eq!(names, ["id", "name", "extra"]);
+}
+
+#[gpui_kit::test]
 fn a_production_delete_waits_for_the_typed_table_name(cx: &mut TestAppContext) {
     if !common::live() {
         return;

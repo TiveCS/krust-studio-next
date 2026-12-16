@@ -414,7 +414,7 @@ async fn run(
 /// The server's message with its code, detail and hint.
 fn error_text(error: &SqlError) -> String {
     let SqlError::Server(server) = error else {
-        return error.to_string();
+        return sentence(&error.to_string());
     };
     let mut text = format!("{} ({})", server.message, server.code);
     for extra in [&server.detail, &server.hint].into_iter().flatten() {
@@ -422,6 +422,21 @@ fn error_text(error: &SqlError) -> String {
         text.push_str(extra);
     }
     text
+}
+
+/// An error's own text, which starts in lower case, as a sentence.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .collect();
+    out.push_str(chars.as_str());
+    if !out.ends_with('.') {
+        out.push('.');
+    }
+    out
 }
 
 fn changes_word(count: usize) -> &'static str {

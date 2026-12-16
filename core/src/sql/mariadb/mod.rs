@@ -33,6 +33,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `max_execution_time`.
 const CANCELED: [u16; 3] = [1317, 1969, 3024];
 
+/// `ER_LOCK_WAIT_TIMEOUT`: a statement waited `lock_wait_timeout` for a
+/// metadata lock, or `innodb_lock_wait_timeout` for a row lock.
+const LOCK_WAIT_TIMEOUT: u16 = 1205;
+
 pub struct MariaDbDriver {
     /// Held for the length of each call, so a transaction in [`apply`] owns
     /// the session until it ends.
@@ -591,14 +595,40 @@ impl SqlDriver for MariaDbDriver {
         Ok(counts)
     }
 
+    /// Sets the session's `lock_wait_timeout` for the changes, and puts the
+    /// session's own value back after them.
     async fn apply_ddl(&self, statements: &[String]) -> Result<()> {
         let mut conn = self.conn.lock().await;
+        let before: Option<u64> = conn
+            .query_first("SELECT @@SESSION.lock_wait_timeout")
+            .await
+            .map_err(sql_error)?;
+        conn.query_drop(format!(
+            "SET SESSION lock_wait_timeout = {}",
+            super::DDL_LOCK_TIMEOUT.as_secs()
+        ))
+        .await
+        .map_err(sql_error)?;
+        let mut ran = Ok(());
         for statement in statements {
-            conn.exec_drop(statement.as_str(), ())
-                .await
-                .map_err(sql_error)?;
+            if let Err(error) = conn.exec_drop(statement.as_str(), ()).await {
+                ran = Err(match error {
+                    mysql_async::Error::Server(error) if error.code == LOCK_WAIT_TIMEOUT => {
+                        SqlError::LockTimeout
+                    }
+                    error => sql_error(error),
+                });
+                break;
+            }
         }
-        Ok(())
+        let restored = match before {
+            Some(before) => conn
+                .query_drop(format!("SET SESSION lock_wait_timeout = {before}"))
+                .await
+                .map_err(sql_error),
+            None => Ok(()),
+        };
+        ran.and(restored)
     }
 
     async fn cancel(&self) -> Result<()> {

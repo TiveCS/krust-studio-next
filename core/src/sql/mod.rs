@@ -77,7 +77,10 @@ pub trait SqlDriver: Send + Sync {
     /// Postgres they run in one transaction, and a failure undoes all of
     /// them. MariaDB commits each DDL statement as it runs, so the ones
     /// before a failure stay: there, pass one change at a time
-    /// ([`Dialect::transactional_ddl`]).
+    /// ([`Dialect::transactional_ddl`]). A statement that waits longer than
+    /// [`DDL_LOCK_TIMEOUT`] for a lock another session holds fails with
+    /// [`SqlError::LockTimeout`]: a change waiting for an exclusive lock
+    /// holds up every later read of the table.
     async fn apply_ddl(&self, statements: &[String]) -> Result<()>;
 
     /// The type to cast a column's values to when its type changes from
@@ -161,6 +164,10 @@ pub trait SqlDriver: Send + Sync {
 
 /// How long [`SqlDriver::ping`] waits for an answer.
 pub const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a structure change waits for a lock on a table that another
+/// session uses ([`SqlDriver::apply_ddl`]).
+pub const DDL_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn no_rows_counted(sql: &str) -> SqlError {
     SqlError::Connection(format!("the count returned no number: {sql}"))
@@ -379,6 +386,9 @@ pub enum SqlError {
     /// The statement at this index of [`SqlDriver::apply`] changed no row:
     /// the row its key names is gone, or its key changed.
     NoRow { statement: usize },
+    /// A structure change waited [`DDL_LOCK_TIMEOUT`] for a lock another
+    /// session holds, and stopped.
+    LockTimeout,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -402,6 +412,12 @@ impl fmt::Display for SqlError {
             Self::NoRow { statement } => {
                 write!(f, "statement {} matched no row", statement + 1)
             }
+            Self::LockTimeout => write!(
+                f,
+                "the table is busy: another session holds a lock on it, so the change stopped \
+                 after waiting {} seconds",
+                DDL_LOCK_TIMEOUT.as_secs()
+            ),
         }
     }
 }

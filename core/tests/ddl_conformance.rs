@@ -11,14 +11,14 @@ use std::{
     env,
     future::Future,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use krust_core::{
     model::{Cell, RowChange, Secret, SqlConfig, TlsMode},
     sql::{
-        ColumnDefault, ColumnInfo, ForeignKey, ForeignKeyColumn, Outcome, ReferencingKey,
-        ReferentialAction, SqlDriver, SqlError, TableRef,
+        ColumnDefault, ColumnInfo, DDL_LOCK_TIMEOUT, ForeignKey, ForeignKeyColumn, Outcome,
+        ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableRef,
         ddl::{ColumnDef, SchemaChange},
         mariadb::MariaDbDriver,
         postgres::PgDriver,
@@ -861,13 +861,7 @@ async fn a_type_change_converts_every_value_or_none(store: Store) {
                 assert_eq!(db.type_cast("text", "integer").await.unwrap(), None);
                 // Without strict mode MariaDB would store 0 and the first 5
                 // characters, with a warning.
-                let mode = db.execute("SELECT @@SESSION.sql_mode").await.unwrap();
-                let Some(Outcome::Rows(set)) = mode.first() else {
-                    panic!("no sql_mode: {mode:?}");
-                };
-                let Cell::Text(mode) = &set.rows().next().unwrap()[0] else {
-                    panic!("no sql_mode: {set:?}");
-                };
+                let mode = value(&db, "SELECT @@SESSION.sql_mode").await;
                 assert!(mode.contains("STRICT_TRANS_TABLES"), "{mode}");
                 ("1292", "1265")
             }
@@ -905,6 +899,68 @@ async fn a_type_change_converts_every_value_or_none(store: Store) {
     .await;
 }
 
+/// The text of the first value `sql` returns.
+async fn value(db: &Arc<dyn SqlDriver>, sql: &str) -> String {
+    let outcomes = db.execute(sql).await.unwrap();
+    let Some(Outcome::Rows(set)) = outcomes.first() else {
+        panic!("no rows from {sql}: {outcomes:?}");
+    };
+    match &set.rows().next().unwrap()[0] {
+        Cell::Text(text) => text.clone(),
+        other => panic!("no text from {sql}: {other:?}"),
+    }
+}
+
+/// A change that waits for a table another session holds stops after
+/// `DDL_LOCK_TIMEOUT`: while it waits for its exclusive lock, every later
+/// read of the table queues behind it. The session's own timeout is left as
+/// it was, and the change goes through once the table is free.
+async fn a_change_waiting_on_a_held_lock_gives_up(store: Store) {
+    let table = store.table(&unique("p11c_lock"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let t = db.dialect().quote_table(&table);
+        db.execute(&format!("CREATE TABLE {t} (id integer PRIMARY KEY)"))
+            .await
+            .unwrap();
+        let timeout = match store {
+            Store::Postgres => "SHOW lock_timeout",
+            Store::MariaDb => "SELECT @@SESSION.lock_wait_timeout",
+        };
+        let before = value(&db, timeout).await;
+
+        let holder = store.connect().await;
+        holder.execute("BEGIN").await.unwrap();
+        holder.execute(&format!("SELECT * FROM {t}")).await.unwrap();
+        let add = db
+            .dialect()
+            .schema_change(
+                &table,
+                &SchemaChange::AddColumn(ColumnDef::new("note", "text")),
+            )
+            .unwrap();
+        let started = Instant::now();
+        let waited =
+            tokio::time::timeout(DDL_LOCK_TIMEOUT * 6, db.apply_ddl(&add.statements)).await;
+        let elapsed = started.elapsed();
+        eprintln!("{store:?}: the change gave up after {elapsed:?}");
+        assert!(
+            matches!(waited, Ok(Err(SqlError::LockTimeout))),
+            "{waited:?} after {elapsed:?}"
+        );
+        assert!(
+            elapsed >= DDL_LOCK_TIMEOUT && elapsed < DDL_LOCK_TIMEOUT + Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+        assert_eq!(value(&db, timeout).await, before);
+
+        holder.execute("ROLLBACK").await.unwrap();
+        db.apply_ddl(&add.statements).await.unwrap();
+        let details = db.describe(&table).await.unwrap();
+        find(&details.columns, "note");
+    })
+    .await;
+}
+
 /// One test per check and store, such as `mariadb::create_alter_and_drop_a_table`.
 macro_rules! for_each_store {
     ($($check:ident),* $(,)?) => {
@@ -937,4 +993,5 @@ for_each_store!(
     one_statement_cannot_carry_another,
     rows_without_a_match_are_counted_before_a_key_is_added,
     a_type_change_converts_every_value_or_none,
+    a_change_waiting_on_a_held_lock_gives_up,
 );
