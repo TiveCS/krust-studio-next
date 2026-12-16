@@ -211,6 +211,9 @@ async fn settings_shows_general_keyboard_and_about_only(cx: &mut TestAppContext)
             label(window, "shortcut-toggle-line-comment"),
             format!("Toggle line comment: {PRIMARY} /")
         );
+        // Commands with no keys run from the palette only.
+        assert!(window.try_find("shortcut-new-connection").is_none());
+        assert!(window.try_find("shortcut-close-tab").is_none());
     })
     .unwrap();
 

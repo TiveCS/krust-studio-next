@@ -6,6 +6,7 @@ mod context_menus;
 mod database_filter;
 mod key_columns;
 mod main_window;
+mod palette_actions;
 mod quick_open;
 mod reconnect;
 mod redis;

@@ -186,6 +186,20 @@ impl ObjectTree {
         loaded_tables_from(schemas, self.shown.as_ref(), self.show_all)
     }
 
+    /// The schema a new table goes in when nothing else picks one: the
+    /// schema the tree opened, or else the first it lists.
+    pub fn default_schema(&self) -> Option<String> {
+        let Load::Ready(schemas) = &self.schemas else {
+            return None;
+        };
+        default_schema_from(
+            schemas,
+            self.open.as_deref(),
+            self.shown.as_ref(),
+            self.show_all,
+        )
+    }
+
     pub fn load_visible_schemas(&mut self, cx: &mut Context<Self>) {
         match &self.schemas {
             Load::Loading => {
@@ -608,6 +622,22 @@ impl ObjectTree {
     }
 }
 
+fn default_schema_from(
+    schemas: &[Schema],
+    open: Option<&str>,
+    shown: Option<&BTreeSet<String>>,
+    show_all: bool,
+) -> Option<String> {
+    let mut visible = schemas
+        .iter()
+        .filter(|schema| object_filter(schema, shown, show_all, "").is_some());
+    let first = visible.clone().next();
+    visible
+        .find(|schema| Some(schema.name.as_str()) == open)
+        .or(first)
+        .map(|schema| schema.name.clone())
+}
+
 fn loaded_tables_from(
     schemas: &[Schema],
     shown: Option<&BTreeSet<String>>,
@@ -829,7 +859,8 @@ mod tests {
     use krust_core::sql::{TableInfo, TableKind, TableRef};
 
     use super::{
-        Load, Schema, loaded_tables_from, loading_visible_schema_count, unloaded_visible_schemas,
+        Load, Schema, default_schema_from, loaded_tables_from, loading_visible_schema_count,
+        unloaded_visible_schemas,
     };
 
     fn ready_schema(name: &str, open: bool, objects: Vec<(&str, TableKind)>) -> Schema {
@@ -971,5 +1002,33 @@ mod tests {
             loading_visible_schema_count(&schemas, Some(&shown), true),
             2
         );
+    }
+
+    #[test]
+    fn default_schema_is_the_opened_one_or_the_first_shown() {
+        let schemas = vec![
+            ready_schema("analytics", false, vec![]),
+            ready_schema("billing", false, vec![]),
+            ready_schema("public", true, vec![]),
+        ];
+        let shown = BTreeSet::from(["billing".to_owned(), "public".to_owned()]);
+
+        assert_eq!(
+            default_schema_from(&schemas, Some("public"), None, false).as_deref(),
+            Some("public")
+        );
+        assert_eq!(
+            default_schema_from(&schemas, None, None, false).as_deref(),
+            Some("analytics")
+        );
+        assert_eq!(
+            default_schema_from(&schemas, None, Some(&shown), false).as_deref(),
+            Some("billing")
+        );
+        assert_eq!(
+            default_schema_from(&schemas, Some("analytics"), Some(&shown), false).as_deref(),
+            Some("billing")
+        );
+        assert_eq!(default_schema_from(&[], Some("public"), None, false), None);
     }
 }

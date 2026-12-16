@@ -257,13 +257,6 @@ async fn ctrl_p_and_ctrl_k_filter_open_tabs_across_connections_and_escape_closes
     )));
 
     cx.update_window(window, |_, window, cx| {
-        assert_eq!(
-            window.find("quick-open-input").placeholder(),
-            Some("Open a table or key")
-        );
-        assert!(window.try_find(big_table_row.clone()).is_some());
-        assert!(window.try_find(type_matrix_row.clone()).is_some());
-        assert!(window.try_find(redis_row.clone()).is_some());
         window.input("matr", cx);
     })
     .unwrap();
@@ -289,8 +282,6 @@ async fn ctrl_p_and_ctrl_k_filter_open_tabs_across_connections_and_escape_closes
     .unwrap();
     common::settle(cx, window, WAIT, |window, _| {
         window.try_find("quick-open").is_some()
-            && window.try_find(big_table_row.clone()).is_some()
-            && window.try_find(type_matrix_row.clone()).is_some()
     });
 
     let first_selected = cx

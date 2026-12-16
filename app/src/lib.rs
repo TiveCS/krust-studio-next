@@ -1,5 +1,6 @@
 //! The krust desktop app: GPUI views over `krust_core`.
 
+pub mod commands;
 pub mod connections;
 pub mod palette;
 pub mod redis;
