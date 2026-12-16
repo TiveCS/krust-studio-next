@@ -236,6 +236,22 @@ impl SqlDriver for ReconnectingDriver {
         }
     }
 
+    async fn apply_ddl(&self, statements: &[String]) -> Result<()> {
+        let session = self.live().await?;
+        match session.apply_ddl(statements).await {
+            Err(SqlError::Connection(lost)) => {
+                self.after_lost_write(
+                    &session,
+                    lost,
+                    "the structure changes may not have been applied: refresh to check",
+                    None,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
     async fn databases(&self) -> Result<Vec<String>> {
         read_with_retry!(self, |session| session.databases())
     }
@@ -396,6 +412,9 @@ mod tests {
         async fn apply(&self, _: &[Statement]) -> Result<Vec<u64>> {
             self.check("apply").map(|()| vec![1])
         }
+        async fn apply_ddl(&self, _: &[String]) -> Result<()> {
+            unimplemented!()
+        }
         async fn use_schema(&self, schema: &str) -> Result<()> {
             self.check(&format!("use {schema}"))
         }
@@ -520,6 +539,9 @@ mod tests {
                 "connection reset (os error 10054)".into(),
             ))
         }
+        async fn apply_ddl(&self, _: &[String]) -> Result<()> {
+            unimplemented!()
+        }
         async fn cancel(&self) -> Result<()> {
             Ok(())
         }
@@ -609,6 +631,9 @@ mod tests {
                 unimplemented!()
             }
             async fn apply(&self, _: &[Statement]) -> Result<Vec<u64>> {
+                unimplemented!()
+            }
+            async fn apply_ddl(&self, _: &[String]) -> Result<()> {
                 unimplemented!()
             }
             async fn cancel(&self) -> Result<()> {

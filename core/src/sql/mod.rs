@@ -71,6 +71,15 @@ pub trait SqlDriver: Send + Sync {
     /// rolls back every statement.
     async fn apply(&self, statements: &[Statement]) -> Result<Vec<u64>>;
 
+    /// Runs structure changes: the statements of [`Dialect::schema_change`],
+    /// in order. Each goes on its own through the extended protocol, which
+    /// takes one statement, so no text inside one can start another. On
+    /// Postgres they run in one transaction, and a failure undoes all of
+    /// them. MariaDB commits each DDL statement as it runs, so the ones
+    /// before a failure stay: there, pass one change at a time
+    /// ([`Dialect::transactional_ddl`]).
+    async fn apply_ddl(&self, statements: &[String]) -> Result<()>;
+
     /// Databases selectable on this server. On MariaDB a database is a schema.
     async fn databases(&self) -> Result<Vec<String>> {
         self.schemas().await

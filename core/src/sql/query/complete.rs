@@ -2138,6 +2138,9 @@ mod tests {
         async fn apply(&self, _: &[Statement]) -> Result<Vec<u64>, SqlError> {
             unimplemented!()
         }
+        async fn apply_ddl(&self, _: &[String]) -> Result<(), SqlError> {
+            unimplemented!()
+        }
         async fn cancel(&self) -> Result<(), SqlError> {
             unimplemented!()
         }

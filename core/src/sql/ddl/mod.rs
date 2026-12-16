@@ -5,7 +5,10 @@
 //! parameters, so a default value and a comment become string literals that
 //! the dialect escapes. A column type and a default expression are SQL that
 //! krust cannot quote, so each must be self-contained ([`term`]): it cannot
-//! end its clause and start another.
+//! end its clause and start another. [`SqlDriver::apply_ddl`] sends each
+//! statement on its own, so no text inside one can start a second.
+//!
+//! [`SqlDriver::apply_ddl`]: super::SqlDriver::apply_ddl
 
 mod term;
 #[cfg(test)]

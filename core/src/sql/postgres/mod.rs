@@ -500,6 +500,18 @@ impl SqlDriver for PgDriver {
         Ok(counts)
     }
 
+    async fn apply_ddl(&self, statements: &[String]) -> Result<()> {
+        let mut client = self.client.lock().await;
+        let transaction = client.transaction().await.map_err(sql_error)?;
+        for statement in statements {
+            if let Err(error) = transaction.execute(statement.as_str(), &[]).await {
+                transaction.rollback().await.ok();
+                return Err(sql_error(error));
+            }
+        }
+        transaction.commit().await.map_err(sql_error)
+    }
+
     async fn cancel(&self) -> Result<()> {
         self.cancel
             .cancel_query(self.tls.clone())

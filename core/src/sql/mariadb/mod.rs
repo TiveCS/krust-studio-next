@@ -591,6 +591,16 @@ impl SqlDriver for MariaDbDriver {
         Ok(counts)
     }
 
+    async fn apply_ddl(&self, statements: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().await;
+        for statement in statements {
+            conn.exec_drop(statement.as_str(), ())
+                .await
+                .map_err(sql_error)?;
+        }
+        Ok(())
+    }
+
     async fn cancel(&self) -> Result<()> {
         let (mut killer, _) = open(self.opts.clone()).await.map_err(sql_error)?;
         killer
