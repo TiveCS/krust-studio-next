@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups, the SSH tunnel reopen and `P12` are built and waiting for review. `F3`, `F7` and `P11` are designed and approved, not built. See "Handover" and "0.2.0 feedback".
+MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups, the SSH tunnel reopen and `P12` are built and waiting for review. `P11a`, the `core` half of table structure editing, is built on `p11a-ddl` and waiting for review. `F3`, `F7` and `P11b` (the Structure tab) are designed and approved, not built. See "Handover" and "0.2.0 feedback".
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -676,11 +676,11 @@ For the next agent picking up this work:
     - row "Value editor: long text and JSON", y=14300;
     - row "Grid: select, copy, paste", y=15600.
   - The operator approved building all three.
-  - Nothing is in progress: no branch, PR or agent is open for them. A `P11a` agent was started and stopped before it wrote anything, and its branch was never pushed.
+  - `P11a` (the `core` half of `P11`) is built on the `p11a-ddl` branch and waiting for review; see "P11a findings". Nothing else is in progress for these three.
   - Built on 2026-12-16 and waiting for review, each with its own findings: the F9 follow-ups (`f9-follow-ups`: completion after an alias, and an "Uppercase SQL keywords as you type" setting in a new `preferences.json`), the SSH tunnel reopen (`ssh-tunnel-reopen`, findings under `F10`), and `P12` reopening tabs after a reconnect or restart (`p12-workspace`, stacked on `f9-follow-ups`).
   - Dev setup: Docker Hub may answer 429 for the bastion's `alpine:3.22`. A stand-in built from the local `postgres:17` image with the same `sshd_config`, tagged `localhost/krust-dev-bastion` and started with `docker compose … up -d --no-build`, runs the SSH tests.
   - Next PRs, one at a time, each branched from `main`:
-    1. `P11a`: the DDL compiler in `core`, with unit tests (golden SQL, injection attempts) and live conformance tests on both stores.
+    1. `P11a`: the DDL compiler in `core`, with unit tests (golden SQL, injection attempts) and live conformance tests on both stores. Built on `p11a-ddl`, waiting for review.
     2. `F7`: grid copy and paste.
     3. `F3`: the value editor. It also touches the grid's double-click and cell menu, so build it after `F7`.
     4. `P11b`: the Structure tab UI, on top of `P11a`.
@@ -936,7 +936,7 @@ F5 findings, 2026-12-15 (`f5-key-columns` branch, Windows 11, Postgres 17.12 and
 - Negative checks: returning an empty `foreign_keys` vector in both SQL drivers failed both conformance tests; removing `.tooltip(...)` on `key_tag` failed both window tests on the hover hint assertion; mapping `ColumnKey::Foreign` to `palette.warning` failed both the color unit test and both window tests (`FK header tint was not painted`).
 - Checks: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `KRUST_LIVE=1 cargo test --workspace -j 2` passed (**279 passed, 0 failed**: 38 `app` unit, 57 `window`, 137 `krust-core` unit, 4 `connections`, 5 `redis_live`, 28 `sql_conformance`, 6 `sql_query`, 2 `ssh_tunnel`, 2 `update`).
 - Real app: release build `target/release/krust.exe` launched with a temporary `KRUST_CONFIG_DIR` and a temporary Windows Credential Manager entry for dev Postgres (`127.0.0.1:15432`). Against scratch tables `f5_customers`, `f5_orders`, and `f5_order_items`, `order_id` showed amber header styling with both `PK` and `FK` tags, `line_no` showed amber with `PK`, `customer_id` showed blue with `FK`, and hovering `customer_id`'s `FK` tag painted `References public.f5_customers(id)` (`docs/screens/f5-key-columns.png`). Scratch tables, keychain entry, process, and temp folder were removed afterward, and `dev/check.sh` passed all 14 checks.
-- Still open: `ForeignKey` omits constraint names and `ON UPDATE`/`ON DELETE` actions, which `P11` can add when DDL management is built. Clicking an `FK` tag does not yet jump to the referenced table.
+- Still open: `ForeignKey` omits constraint names and `ON UPDATE`/`ON DELETE` actions, which `P11` can add when DDL management is built (`P11a` reads both). Clicking an `FK` tag does not yet jump to the referenced table.
 
 ### F5b: key column colors on cell values
 
@@ -955,10 +955,10 @@ F5b findings, 2026-12-15 (`f5b-key-cell-colors` branch, headless Linux VM, Postg
 
 ### P11: table management
 
-- [ ] Depends on: `F5` (foreign key metadata).
-- [ ] Change: create a table, drop a table (Production asks with a typed confirmation), rename it. Manage columns: add, edit (name, type, nullable, default, comment) and remove. Add and remove foreign keys and indexes. Every change previews its DDL in a review dialog before it runs, like Review & apply.
-- [ ] Change: DDL compiles through the dialect, with identifiers through its quoting function and no user value inside a SQL string except where DDL has no parameters (defaults and comments are escaped by the dialect, with tests that include injection attempts).
-- [ ] Live: the conformance suite creates a scratch table, alters it in each way and drops it, on both stores.
+- [x] Depends on: `F5` (foreign key metadata).
+- [ ] Change: create a table, drop a table (Production asks with a typed confirmation), rename it. Manage columns: add, edit (name, type, nullable, default, comment) and remove. Add and remove foreign keys and indexes. Every change previews its DDL in a review dialog before it runs, like Review & apply. (`P11a` compiles and applies every one of these changes in `core`; the tab, the review dialog and the typed confirmation are `P11b`.)
+- [x] Change: DDL compiles through the dialect, with identifiers through its quoting function and no user value inside a SQL string except where DDL has no parameters (defaults and comments are escaped by the dialect, with tests that include injection attempts).
+- [x] Live: the conformance suite creates a scratch table, alters it in each way and drops it, on both stores.
 - [x] Design approved by the operator, 2026-12-15 (canvas row "P11 v2: Structure tab for big tables", frames `P11 v2 / 1 Columns`, `P11 v2 / 2 Foreign keys and relations`, `P11 v2 / 3 Add foreign key`). The `P11 / B Dialog` and `P11 / C Side panel` frames were rejected.
   - A "Data | Structure" switch in each table tab. Structure has a left menu: Columns, Indexes, Foreign keys, Used by other tables, each with its count, each section using the whole pane so nothing sits under a long column list.
   - One filter box in the tab's top bar (Ctrl F) filters whichever section is open, with "Keys only" and "Changed" toggles and "Add column" beside it. Lists are virtual like the data grid, so tables with hundreds of columns stay fast.
@@ -975,6 +975,82 @@ F5b findings, 2026-12-15 (`f5b-key-cell-colors` branch, headless Linux VM, Postg
   - New table tab (canvas `P11 v2 / 5`): Name input, schema picker, Add column, Discard, Review SQL; Data is disabled until the table exists.
 - [x] Build approved by the operator, 2026-12-16. Two PRs: first the DDL compiler in `core` with the live conformance tests on both stores, then the Structure tab UI on top of it.
 - [ ] Later, separate PR (operator, 2026-12-15): Ctrl P quick open also searches column names.
+
+#### P11a findings, 2026-12-16
+
+Built on the `p11a-ddl` branch, on a headless Linux VM with Postgres 17.12 and MariaDB 11.8.10 in Docker. This is the `core` half of `P11`: no UI.
+
+- **Reading the structure** (`core/src/sql/mod.rs`, both drivers):
+  - `ForeignKey { name, columns: Vec<ForeignKeyColumn { column, referenced_column }>, referenced_table, on_delete, on_update }` is one entry per constraint, its columns in key order. `F5`'s one entry per column is gone; the grid's `FK` tag and hint read the column pairs.
+  - `ReferentialAction`: `NoAction`, `Restrict`, `Cascade`, `SetNull`, `SetDefault`. The Structure tab words them ("If that row is deleted").
+  - `SqlDriver::referenced_by(table)` returns `ReferencingKey { table, key }` for "Used by other tables": keys in other tables that point at this one. A table's keys to itself are left out. It is separate from `describe` because on MariaDB it reads every table's keys.
+  - `ColumnInfo.default` is `Option<ColumnDefault>`: `Value(text)` is what the Structure tab writes, `Expression(sql)` is what the catalog returns, and `AutoIncrement` is a Postgres identity column or MariaDB `AUTO_INCREMENT`. Before, MariaDB's was the text `auto_increment` and a Postgres identity column had no default. The grid hint reads as before.
+  - MariaDB only: `ColumnInfo.collation` (only when it differs from the table's) and `ColumnInfo.on_update`.
+  - `IndexInfo.constraint`: the index belongs to a primary key, unique or exclusion constraint, so Postgres drops it as a constraint. Indexes and column comments were already read.
+- **Changing the structure** (`core/src/sql/ddl/`):
+  - `SchemaChange` is one card in Review SQL: `CreateTable { columns, primary_key }`, `DropTable`, `RenameTable { to }`, `AddColumn`, `AlterColumn { from, to }`, `DropColumn`, `MoveColumn { column, after }`, `AddForeignKey`, `DropForeignKey`, `AddIndex { name, columns, unique }`, `DropIndex`. `deletes_data()` is true for `DropTable` and `DropColumn`, the two that ask for the typed name on Production.
+  - `ColumnDef { name, data_type, nullable, default, comment, collation, on_update }`, made from a read column with `ColumnDef::from(&ColumnInfo)`.
+  - `Dialect::schema_change(table, change)` returns `ChangeSql { statements, warnings }` or a `DdlError`:
+    - `DdlWarning::MayRewriteTable` on a MariaDB move.
+    - `DdlError::CannotMoveColumns` on Postgres.
+    - `DdlError::UnsupportedRule` for `SET DEFAULT` on MariaDB.
+    - `DdlError::NotSelfContained { column, text }` for a type or expression that could leave its clause.
+  - What each store offers: `Dialect::transactional_ddl()` (Postgres, "Run as one transaction"), `Dialect::moves_columns()` (MariaDB, the Move item), `Dialect::referential_actions()` (the rules each store keeps).
+  - `SqlDriver::apply_ddl(statements)`: Postgres runs them in one transaction; MariaDB commits each as it runs. After a lost connection the reconnecting driver does not retry and says "the structure changes may not have been applied: refresh to check".
+- **No SQL from user text**:
+  - Names go through `quote_ident` and `quote_table`.
+  - A default value and a comment become string literals. Postgres doubles `'`, and writes `E'…'` with `\` doubled when the text holds a backslash, as libpq's `PQescapeLiteral` does. MariaDB doubles `'` and `\`, and writes NUL as `\0`.
+  - A type, a default expression and an `ON UPDATE` expression are SQL that krust cannot quote. Each must be self-contained under every way the server may read quotes: Postgres with `standard_conforming_strings` on and off, MariaDB with and without `NO_BACKSLASH_ESCAPES`, and with `ANSI_QUOTES`. No `;`, comment, `$` (Postgres), `#` (MariaDB), or comma or closing bracket outside its own brackets, and nothing left open. Text such as `'\'' , DROP COLUMN x , '\''` is two strings to one reading and a second action to another.
+  - `apply_ddl` sends each statement through the extended protocol (Postgres) or as a prepared statement (MariaDB), which take one statement, so a mistake in that check still cannot start a second statement. Through `mysql_async`'s text protocol, MariaDB ran two `CREATE TABLE`s from one string.
+- **Per-store differences**, measured on the dev stores:
+  - Postgres edits a column with one `ALTER TABLE` holding only the parts that changed, in order: drop the identity or default, type, `NULL`, then the new identity or default. A comment change follows, and a rename comes last so the statements before it use the old name.
+  - Postgres refuses a text to number type change without `USING` ("cannot be cast automatically", 42804), even on an empty table. krust writes no `USING`, because an explicit cast to `varchar(n)` cuts text without an error.
+  - MariaDB edits a column with `CHANGE COLUMN old <whole definition>`. `MODIFY` or `CHANGE` without `COLLATE` resets the column to the table's collation, and without `ON UPDATE` drops it, so `describe` reads both and the edit writes them back. A generated column refuses `CHANGE` without its expression (error 1907); krust does not read the expression, so the server refuses rather than losing it.
+  - MariaDB needs a default expression in parentheses (`DEFAULT 1 + 1` is a syntax error) and reads it back simplified (`(0)` as `0`).
+  - MariaDB moves a column with `MODIFY COLUMN <definition> FIRST` or `AFTER x`. On 11.8 it ran with `ALGORITHM=INSTANT`, so the "table rewrite" in the approved design is not what MariaDB 10.4+ does (MySQL rebuilds the table). The warning is named `MayRewriteTable`; the review's words for it are open.
+  - MariaDB takes `SET DEFAULT` rules without an error and stores `RESTRICT`. A rule left out reads as `NO ACTION` on Postgres and `RESTRICT` on MariaDB. InnoDB refuses `SET NULL` on a `NOT NULL` column.
+  - MariaDB keeps the index InnoDB made for a foreign key after the key is dropped.
+  - `RENAME TO` names the schema on MariaDB; a bare name moves the table to the session's database.
+  - MariaDB's `information_schema.columns.extra` holds one attribute at a time (`auto_increment`, `on update …`, `VIRTUAL GENERATED`, `INVISIBLE`).
+- **Tests**:
+  - 16 unit tests in `core/src/sql/ddl/tests.rs`: SQL for every change on both dialects; names with quotes, backticks and `; DROP TABLE`; nine nasty values (quotes, backslashes, `\'`, `*/`, `--`, `#`, `$$`, `;`, NUL, line breaks) decoded back from each literal under each reading; types and expressions that pass or fail the self-contained check, including texts that only one reading splits.
+  - 13 live tests in `core/tests/ddl_conformance.rs`, 6 on each store and 1 on MariaDB only, each on scratch tables it drops even when it fails:
+    1. `create_alter_and_drop_a_table`: a table named with `"`, a backtick and `; DROP TABLE type_matrix; --`, a column named with `"` and a backtick, and a default and comment holding quotes, backslashes, `;`, `--` and `*/`. Adds, edits (rename, type, default, comment, `NULL`) and drops columns, renames and drops the table, and reads names, types, comments and the inserted default back. `type_matrix` is still there.
+    2. `defaults_identity_and_type_change_together`: a column becomes an identity (`AUTO_INCREMENT`) and back, and a type and default change in one edit.
+    3. `foreign_keys_and_indexes_come_and_go`: an index, a unique constraint and a foreign key, read back by `describe` and `referenced_by`, then dropped.
+    4. `every_offered_rule_reads_back`: a key with each rule in `referential_actions`.
+    5. `a_failed_change_set_undoes_what_it_can`: Postgres keeps nothing, MariaDB keeps the first change.
+    6. `one_statement_cannot_carry_another`: two `CREATE TABLE`s in one string fail, and neither table exists.
+    7. `mariadb_column_edits_keep_collation_and_on_update_and_move_columns`.
+  - `core/tests/sql_conformance.rs` (28, as before): the `F5` key test now reads names, rules, a composite key and a key to the same table, and `referenced_by`. The catalog test reads `IndexInfo.constraint`, and the apply test reads a `serial` default as `nextval(…)` on Postgres and `AutoIncrement` on MariaDB.
+- **Negative checks**, each restored afterwards:
+  - Unit:
+    - Postgres literals without `E`, and backslashes not doubled: both literal tests failed.
+    - Quotes not doubled: 4 tests failed.
+    - One reading per dialect, a `)` allowed outside brackets, or no `ANSI_QUOTES` reading: `types_and_expressions_must_be_self_contained` failed.
+    - The check skipped: `a_column_that_could_leave_its_clause_does_not_compile` failed.
+    - `SET DEFAULT` allowed on MariaDB: `only_postgres_keeps_a_set_default_rule` failed.
+  - Live:
+    - Postgres committing each statement: `postgres::a_failed_change_set_undoes_what_it_can` failed.
+    - Postgres sending through the simple query protocol, or MariaDB through the text protocol: `one_statement_cannot_carry_another` failed on that store.
+    - MariaDB edits without `COLLATE`, or without `ON UPDATE`: the MariaDB column edit test failed.
+    - Postgres reading `CASCADE` as `RESTRICT`: `postgres::foreign_keys_and_indexes_come_and_go` failed.
+    - Postgres identity not read: `postgres::create_alter_and_drop_a_table` and `postgres::defaults_identity_and_type_change_together` failed.
+    - Postgres `referenced_by` returning nothing: `postgres::foreign_keys_and_indexes_come_and_go` and `postgres::describe_reads_single_and_composite_foreign_keys` failed.
+    - MariaDB `referenced_by` keeping a table's keys to itself: `mariadb::describe_reads_single_and_composite_foreign_keys` failed.
+    - `SET DEFAULT` offered on MariaDB: `mariadb::every_offered_rule_reads_back` failed, reading `RESTRICT`.
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 387 tests and 385 passed: `49` app lib, `83/84` app window, `183` core lib, `4` connections, `13` ddl_conformance, `5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `1` ssh_reopen, `2` ssh_tunnel and `1/2` update. The 2 failures are environmental, as in `P12`: `api.github.com` answered 403, and the TLS verify window test fails on this container's trust store.
+- **Open, for `P11b` and later**:
+  - The Structure tab and Review SQL (`P11b`). On MariaDB, pass one change per `apply_ddl` call, so the review can say which changes ran before a failure.
+  - Naming new keys and indexes. Postgres cuts names at 63 bytes and MariaDB refuses names over 64 characters.
+  - The count of rows with no match before a foreign key is added (design frame 3) has no `core` query yet.
+  - A text to number type change on Postgres needs `USING`; offer it or show the server's error.
+  - On a big table, `CREATE INDEX` blocks writes on Postgres until it ends, and no lock timeout is set. `CONCURRENTLY` cannot run in a transaction.
+  - Not read, so not kept by an edit: Postgres column collation (a type change resets it), MariaDB invisible, compressed and system-versioned columns and column `CHECK` constraints, index order (`DESC`), partial and expression index details. A Postgres generated column's expression reads as its default; the server refuses a default change on it.
+  - MariaDB warnings after DDL (`SHOW WARNINGS`) are not read. The dev server runs in strict mode.
+  - On a MariaDB server with `NO_BACKSLASH_ESCAPES`, a backslash in a default or comment is written doubled and stays doubled; the string still ends where it should. The unit tests model this; it has not run live.
+  - `referenced_by` on a MariaDB server with many tables is not timed.
+  - After a MariaDB key is dropped, its index stays and shows under Indexes.
 
 ## 0.2.0 feedback
 
