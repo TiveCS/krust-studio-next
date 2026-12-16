@@ -1,0 +1,188 @@
+//! `P12`: each connection's open tabs, saved with
+//! [`krust_core::workspace`] and reopened when the connection opens again,
+//! after a disconnect or a restart.
+//!
+//! [`Shell::save_workspace`] is the one place that writes a workspace.
+//! Opening and closing a tab save at once and SQL edits after a pause. A
+//! disconnect and closing the window save what is open before the tabs go,
+//! so they do not count as the user closing tabs.
+
+use std::{collections::BTreeSet, time::Duration};
+
+use gpui_kit::{App, Context, Window};
+use krust_core::{
+    model::ConnectionId,
+    sql::TableRef,
+    workspace::{SavedTab, Workspace},
+};
+
+use super::{
+    Shell,
+    tabs::{Tab, TabBody, TabTarget},
+};
+use crate::settings::config_folder;
+
+/// How long SQL edits wait for a pause in typing before they are saved.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
+
+impl Shell {
+    /// The workspace of connection `id`, from its open tabs.
+    fn workspace_of(&self, id: &ConnectionId, cx: &App) -> Workspace {
+        let tabs: Vec<&Tab> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.target.connection() == id)
+            .collect();
+        let active = self
+            .last_active
+            .get(id)
+            .and_then(|target| tabs.iter().position(|tab| &tab.target == target));
+        Workspace {
+            tabs: tabs.iter().map(|tab| saved_tab(tab, cx)).collect(),
+            active,
+        }
+    }
+
+    /// Writes the workspace of connection `id` from its open tabs, or
+    /// removes it once the connection is deleted, and drops a save that
+    /// waits. A failed write keeps the last file; the tabs stay open.
+    pub(super) fn save_workspace(&mut self, id: &ConnectionId, cx: &App) {
+        self.pending_saves.remove(id);
+        let connections = self.state.connections.read(cx);
+        let Some(dir) = config_folder(connections) else {
+            return;
+        };
+        let _ = if connections.get(id).is_some() {
+            self.workspace_of(id, cx).save(&dir, id)
+        } else {
+            Workspace::delete(&dir, id)
+        };
+    }
+
+    /// Saves the workspace of connection `id` once SQL edits pause for
+    /// [`SAVE_DELAY`]. Each edit starts the wait again.
+    pub(super) fn save_workspace_soon(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+        let connection = id.clone();
+        let save = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            this.update(cx, |this, cx| this.save_workspace(&connection, cx))
+                .ok();
+        });
+        self.pending_saves.insert(id.clone(), save);
+    }
+
+    /// Saves the workspace of every connection with open tabs, as the
+    /// window closes.
+    pub(super) fn save_all_workspaces(&mut self, cx: &App) {
+        let ids: BTreeSet<ConnectionId> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.target.connection().clone())
+            .collect();
+        for id in &ids {
+            self.save_workspace(id, cx);
+        }
+    }
+
+    /// Reopens the tabs connection `id` had open last time, in order, with
+    /// their SQL and the same tab active, unless it has tabs open already.
+    pub(super) fn restore_workspace(
+        &mut self,
+        id: &ConnectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.iter().any(|tab| tab.target.connection() == id) {
+            return;
+        }
+        let Some(dir) = config_folder(self.state.connections.read(cx)) else {
+            return;
+        };
+        let workspace = Workspace::load(&dir, id);
+        let sql_session = self.state.sessions.read(cx).sql(id).is_some();
+        let mut active = None;
+        for (index, saved) in workspace.tabs.into_iter().enumerate() {
+            let Some((target, sql)) = restored_tab(id, saved, sql_session) else {
+                continue;
+            };
+            if let TabTarget::Query { number, .. } = target {
+                let last = self.last_query_number.entry(id.clone()).or_insert(0);
+                *last = (*last).max(number);
+            }
+            let Some(shown) = self.show_tab(target, window, cx) else {
+                continue;
+            };
+            if let (Some(sql), TabBody::Query(editor)) = (sql, &self.tabs[shown].body) {
+                let input = editor.read(cx).editor().clone();
+                input.update(cx, |input, cx| input.set_value(sql, window, cx));
+            }
+            if workspace.active == Some(index) {
+                active = Some(shown);
+            }
+        }
+        if let Some(index) = active {
+            self.focus_tab(index);
+        }
+    }
+}
+
+fn saved_tab(tab: &Tab, cx: &App) -> SavedTab {
+    match &tab.target {
+        TabTarget::Table { table, .. } => SavedTab::Table {
+            schema: table.schema.clone(),
+            name: table.name.clone(),
+        },
+        TabTarget::Query { number, .. } => SavedTab::Query {
+            number: *number,
+            sql: match &tab.body {
+                TabBody::Query(editor) => editor.read(cx).editor().read(cx).text().to_string(),
+                TabBody::Table(_) | TabBody::RedisKey(_) | TabBody::RedisConsole(_) => {
+                    String::new()
+                }
+            },
+        },
+        TabTarget::RedisKey { database, key, .. } => SavedTab::RedisKey {
+            database: *database,
+            key: key.clone(),
+        },
+        TabTarget::RedisConsole { .. } => SavedTab::RedisConsole,
+    }
+}
+
+/// The tab that `saved` reopens on connection `id`, and the SQL a query tab
+/// starts with. `None` for a tab its session cannot show: a SQL tab on a
+/// Redis connection, or the other way round.
+fn restored_tab(
+    id: &ConnectionId,
+    saved: SavedTab,
+    sql_session: bool,
+) -> Option<(TabTarget, Option<String>)> {
+    let connection = id.clone();
+    match saved {
+        SavedTab::Table { schema, name } if sql_session => Some((
+            TabTarget::Table {
+                connection,
+                table: TableRef::new(schema, name),
+            },
+            None,
+        )),
+        SavedTab::Query { number, sql } if sql_session => {
+            Some((TabTarget::Query { connection, number }, Some(sql)))
+        }
+        SavedTab::RedisKey { database, key } if !sql_session => Some((
+            TabTarget::RedisKey {
+                connection,
+                database,
+                key,
+            },
+            None,
+        )),
+        SavedTab::RedisConsole if !sql_session => {
+            Some((TabTarget::RedisConsole { connection }, None))
+        }
+        SavedTab::Table { .. }
+        | SavedTab::Query { .. }
+        | SavedTab::RedisKey { .. }
+        | SavedTab::RedisConsole => None,
+    }
+}

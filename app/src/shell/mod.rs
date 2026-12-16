@@ -7,6 +7,7 @@ mod menus;
 mod rename;
 pub mod tabs;
 pub mod tree;
+mod workspace;
 
 use std::{collections::HashMap, path::PathBuf};
 
@@ -45,7 +46,7 @@ use crate::{
     },
     sessions::{SessionEvent, SessionState},
     settings::open_settings_dialog,
-    sql_editor::SqlEditor,
+    sql_editor::{SqlEditor, SqlEditorEvent},
     theme::{Palette, connection_color, lucide},
 };
 
@@ -116,6 +117,12 @@ pub struct Shell {
     /// Scrolls the tab strip so the active tab is in view.
     tab_scroll: ScrollHandle,
     last_query_number: HashMap<ConnectionId, u32>,
+    /// The tab each connection showed last, kept in its saved workspace
+    /// while another connection's tab is active.
+    last_active: HashMap<ConnectionId, TabTarget>,
+    /// A workspace save that waits for a pause in SQL edits, per connection.
+    /// Replacing or removing one cancels it.
+    pending_saves: HashMap<ConnectionId, Task<()>>,
     /// The last connection dialog opened. Holding it keeps the view alive
     /// after it closes, so its Saved or Deleted event still arrives.
     dialog: Option<(Entity<ConnectionDialog>, Subscription)>,
@@ -154,6 +161,7 @@ impl Shell {
                 .update(cx, |shell, cx| {
                     let close = shell.may_close(&Closing::Window, window, cx);
                     if close {
+                        shell.save_all_workspaces(cx);
                         shell.cancel_all_tabs(cx);
                     }
                     close
@@ -194,6 +202,8 @@ impl Shell {
             active_tab: None,
             tab_scroll: ScrollHandle::new(),
             last_query_number: HashMap::new(),
+            last_active: HashMap::new(),
+            pending_saves: HashMap::new(),
             dialog: None,
             new_key_dialog: None,
             quick_open_dialog: None,
@@ -273,6 +283,7 @@ impl Shell {
                     .detach();
                     self.trees.insert(id.clone(), SidebarTree::Redis(tree));
                 }
+                self.restore_workspace(id, window, cx);
             }
             SessionEvent::UnknownHostKey(id, key) => {
                 self.prompt_host_key(id.clone(), key.clone(), window, cx);
@@ -602,6 +613,7 @@ impl Shell {
         if let Some(editor) = self.active_sql_editor() {
             let editor = editor.read(cx).editor().clone();
             editor.update(cx, |state, cx| state.set_value(sql, window, cx));
+            self.save_workspace(id, cx);
         }
     }
 
@@ -726,6 +738,7 @@ impl Shell {
         self.active_tab = active
             .and_then(|target| self.tabs.iter().position(|tab| tab.target == target))
             .or((!self.tabs.is_empty()).then_some(0));
+        self.save_workspace(id, cx);
         cx.notify();
     }
 
@@ -743,14 +756,35 @@ impl Shell {
         }
     }
 
+    /// Shows the tab of `target`, opening it if needed, and saves the
+    /// workspace when it opened.
     fn open_tab(&mut self, target: TabTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.tabs.len();
+        let connection = target.connection().clone();
+        self.show_tab(target, window, cx);
+        if self.tabs.len() > open {
+            self.save_workspace(&connection, cx);
+        }
+        cx.notify();
+    }
+
+    /// Makes the tab of `target` active, opening it when it is not open,
+    /// and returns its index. `None` when its connection is not open.
+    fn show_tab(
+        &mut self,
+        target: TabTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
         if let Some(index) = self.tabs.iter().position(|tab| tab.target == target) {
             self.focus_tab(index);
+            Some(index)
         } else {
-            let Some(connected) = self.state.sessions.read(cx).connected(target.connection())
-            else {
-                return;
-            };
+            let connected = self
+                .state
+                .sessions
+                .read(cx)
+                .connected(target.connection())?;
             let sql_tree = match self.trees.get(target.connection()) {
                 Some(SidebarTree::Sql(tree)) => Some(tree.clone()),
                 _ => None,
@@ -791,16 +825,24 @@ impl Shell {
                         }),
                     )
                 }
-                TabBody::Table(_) | TabBody::Query(_) => None,
+                TabBody::Query(editor) => {
+                    let connection = target.connection().clone();
+                    Some(cx.subscribe(editor, move |this, _, event, cx| {
+                        let SqlEditorEvent::SqlChanged = event;
+                        this.save_workspace_soon(&connection, cx);
+                    }))
+                }
+                TabBody::Table(_) => None,
             };
             self.tabs.push(Tab {
                 target,
                 body,
                 _subscription: subscription,
             });
-            self.focus_tab(self.tabs.len() - 1);
+            let index = self.tabs.len() - 1;
+            self.focus_tab(index);
+            Some(index)
         }
-        cx.notify();
     }
 
     /// Makes tab `index` active, and its connection with it, so the
@@ -810,6 +852,8 @@ impl Shell {
         self.tab_scroll.scroll_to_item(index);
         if let Some(tab) = self.tabs.get(index) {
             self.active = Some(tab.target.connection().clone());
+            self.last_active
+                .insert(tab.target.connection().clone(), tab.target.clone());
         }
     }
 
@@ -900,6 +944,7 @@ impl Shell {
             }
             Closing::Connection(id) => self.disconnect(&id, cx),
             Closing::Window => {
+                self.save_all_workspaces(cx);
                 self.cancel_all_tabs(cx);
                 window.remove_window();
             }
@@ -924,10 +969,15 @@ impl Shell {
             Some(active) => self.focus_tab(active.min(self.tabs.len() - 1)),
             None => {}
         }
+        self.save_workspace(tab.target.connection(), cx);
         cx.notify();
     }
 
+    /// Closes the tabs of connection `id` as it disconnects or is deleted.
+    /// It saves them first, so they reopen on the next connect; a deleted
+    /// connection's workspace is removed instead.
     fn close_tabs_of(&mut self, id: &ConnectionId, cx: &mut App) {
+        self.save_workspace(id, cx);
         for tab in &self.tabs {
             if tab.target.connection() == id {
                 tab.body.cancel_running(cx);

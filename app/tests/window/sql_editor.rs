@@ -1057,7 +1057,7 @@ fn postgres_editor_switches_database_and_schema_and_filters_schemas(cx: &mut Tes
 
 /// Focuses the query editor with the caret at the end and types `text` key
 /// by key, as a person would.
-fn type_into_editor(
+pub(crate) fn type_into_editor(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     sql_editor: &Entity<SqlEditor>,
