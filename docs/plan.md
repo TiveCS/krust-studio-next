@@ -1059,7 +1059,37 @@ F6 findings, 2026-12-15 (`f6-table-ux-refresh` branch, headless Linux VM, Postgr
   - `Ctrl+/` on a three-line selection (`docs/screens/f9-toggle-comment.png`).
   - Windows was not run.
 - **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran against Postgres, MariaDB and Redis in Docker: `49` app lib, `67/70` app window, `149` core lib, `4` connections, `4/5` redis_live, `28` sql_conformance, `8` sql_query, `0/2` ssh_tunnel, `1/2` update. Every failure is environmental. Docker Hub answered `429 Too Many Requests` for the bastion image, so the five SSH tests could not reach `127.0.0.1:12222`. GitHub answered `403` to the unauthenticated update check. `connections_ui::verify_checks_the_certificate_and_takes_a_ca_file` showed `the server's certificate failed the check: BadSignature` instead of "not signed by a trusted authority": this container's trust store differs, and F9 changes no TLS code. CI reruns all of these on Linux and Windows.
-- **Still open**: there is no setting to turn off keyword upper-casing. Recheck `Enter` and `Tab` on the Windows build.
+- **Still open**: ~~there is no setting to turn off keyword upper-casing~~ (closed by the F9 follow-ups below). Recheck `Enter` and `Tab` on the Windows build.
+
+#### F9 follow-ups findings, 2026-12-16
+
+Built on the `f9-follow-ups` branch from `main` at `eec06fc`, on a headless Linux VM with Postgres 17.12 and MariaDB 11.8.10 in Docker.
+
+- **Completion after an alias**:
+  - **Root cause**: in `classify` (`core/src/sql/query/complete.rs`), `AS` was in the same "only a keyword can follow" group as `IS` and `LEFT`. So while an alias was typed after `AS`, the menu offered every keyword that matched, for example `CREATE` and `DATABASE` for `AS at`. A quoted alias (`AS "at`) even offered columns.
+  - **Fix**: a new `classify_as` looks at what comes before `AS`. After a select-list expression (including `RETURNING`) or after a `FROM`, `JOIN`, `UPDATE` or `INTO` table reference, it returns `Clause::Alias`, which suggests nothing. Elsewhere (`WITH x AS`, `CAST(x AS`, `CREATE VIEW … AS`) keywords stay. Once a space follows the alias, the usual lists come back.
+- **Setting to turn off keyword upper-casing**:
+  - **Where**: an "Uppercase SQL keywords as you type" switch (`settings-uppercase-keywords`) in Settings > General, on by default.
+  - **Saved in** `<config_dir>/preferences.json` by the new `krust_core::preferences::Preferences { uppercase_keywords }`. It has serde defaults, so later fields load from an older file. A missing or corrupt file gives the defaults.
+  - **One source of truth**: `AppState.preferences` (an `Entity<Preferences>`). The editor reads it when it would rewrite a keyword, and a failed save shows a red line under the switch.
+  - **One atomic write**: connections, query history and preferences now share `core/src/atomic_write.rs`. The `.tmp` names are the same as before.
+- **Tests**:
+  - Unit test `an_alias_after_as_gets_no_suggestions_until_it_is_finished`.
+  - Four `preferences::tests`: missing file, save and load back, corrupt file, and an empty object with unknown fields.
+  - Live window test `sql_editor::postgres_keyword_uppercasing_turns_off_in_settings_and_stays_off`. It types `select `, turns the switch off, types again and checks the text stays lower case, then reads `false` from a fresh `AppState` on the same folder.
+- **Negative checks**, each restored afterwards:
+  1. `AS` back in the keyword group: the alias test failed on `SELECT email AS `.
+  2. The default set to `false`, `load` ignoring the file, or `load` panicking on bad JSON: the matching preferences tests failed.
+  3. The editor ignoring the flag: the window test failed at the lower-case check.
+  4. Settings not saving, or `AppState` not loading: the window test failed at the fresh-load check.
+- **Real app** (Xvfb, `KRUST_CONFIG_DIR` in a temp folder):
+  - `docs/screens/f9b-settings-uppercase.png`: the switch in Settings > General.
+  - `docs/screens/f9b-lowercase-alias.png`: after the switch was turned off (the file then read `"uppercase_keywords": false`), `select email as e` stayed lower case, and no menu opened while the alias was typed.
+- **Verification**: VERIFICATION
+- **Open**:
+  - A derived-table or function alias (`FROM (SELECT …) AS x`, `FROM f() AS g`) still offers keywords, as before.
+  - A quoted alias (`AS "x`) still gets suggestions, because the tokens can't show that the quote is still open.
+  - With no config folder at all, the switch lasts only until the app closes.
 
 ### F10: auto-reconnect on dropped SQL connections
 
