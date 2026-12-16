@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups (PR #37), the SSH tunnel reopen (PR #38) and `P12` (PR #39, with a fix for an `F10` reconnect race) merged to `main` after `v0.3.0`. `P11a`, the `core` half of table structure editing, is built on `p11a-ddl` and waiting for review (PR #41). `P11b`, the Structure tab, is built on `p11b-structure`, stacked on `p11a-ddl`, and waiting for review. `F3` and `F7` are designed and approved, not built. `F11` and `F12`, from the operator's `0.3.0` feedback, are noted and not designed yet, except the small part of `F12`: the text default (`F12a`) and the column search (`F12b`), merged in PR #40. See "Handover" and "0.2.0 feedback".
+MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups (PR #37), the SSH tunnel reopen (PR #38) and `P12` (PR #39, with a fix for an `F10` reconnect race) merged to `main` after `v0.3.0`. Table structure editing merged to `main`: `P11a`, its `core` half (PR #41), and `P11b`, the Structure tab (PR #42). The P11 follow-ups (composite foreign keys, a rename carrying into drafted indexes and keys, value conversion on a Postgres type change, and a lock timeout for structure changes) are built on `structure-followups` and waiting for review. `F3` and `F7` are designed and approved, not built. `F11` and `F12`, from the operator's `0.3.0` feedback, are noted and not designed yet, except the small part of `F12`: the text default (`F12a`) and the column search (`F12b`), merged in PR #40. See "Handover" and "0.2.0 feedback".
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -678,16 +678,16 @@ For the next agent picking up this work:
     - row "Value editor: long text and JSON", y=14300;
     - row "Grid: select, copy, paste", y=15600.
   - The operator approved building all three.
-  - `P11a` (the `core` half of `P11`) is built on the `p11a-ddl` branch and waiting for review (PR #41); see "P11a findings".
-  - `P11b`, the Structure tab, is built on `p11b-structure`, stacked on `p11a-ddl`, and waiting for review; see "P11b findings". `F3` and `F7` are not started.
+  - `P11a` (the `core` half of `P11`) merged in PR #41 and `P11b` (the Structure tab) in PR #42; see "P11a findings" and "P11b findings".
+  - The P11 follow-ups are built on `structure-followups`, from `main` at `50dc104`, and waiting for review; see "P11 follow-ups findings". `F3` and `F7` are not started.
   - Merged after `v0.3.0`, each with its own findings: the F9 follow-ups (PR #37: completion after an alias, and an "Uppercase SQL keywords as you type" setting in a new `preferences.json`), the SSH tunnel reopen (PR #38, findings under `F10`), and `P12` reopening tabs after a reconnect or restart (PR #39, which also fixes an `F10` reconnect race; see "P12 findings"). They are not released yet; the next release bump covers them.
   - Noted on 2026-12-16, not designed: `F11` (foreign key peek and picker) and `F12` (filter bar), under "0.3.0 feedback". The small part of `F12` (text columns start on "contains", and a search box in the column list) needs no design and is built and merged in PR #40 (`F12a` and `F12b`). The rest waits for the operator's design approval.
   - Dev setup: Docker Hub may answer 429 for the bastion's `alpine:3.22`. A stand-in built from the local `postgres:17` image with the same `sshd_config`, tagged `localhost/krust-dev-bastion` and started with `docker compose … up -d --no-build`, runs the SSH tests.
   - Next PRs, one at a time, each branched from `main`:
-    1. `P11a`: the DDL compiler in `core`, with unit tests (golden SQL, injection attempts) and live conformance tests on both stores. Built on `p11a-ddl`, waiting for review.
+    1. `P11a`: the DDL compiler in `core`, with unit tests (golden SQL, injection attempts) and live conformance tests on both stores. Merged in PR #41.
     2. `F7`: grid copy and paste.
     3. `F3`: the value editor. It also touches the grid's double-click and cell menu, so build it after `F7`.
-    4. `P11b`: the Structure tab UI, on top of `P11a`. Built on `p11b-structure` (stacked on `p11a-ddl`), waiting for review.
+    4. `P11b`: the Structure tab UI, on top of `P11a`. Merged in PR #42. Its follow-ups are on `structure-followups`, waiting for review.
   - Later, separate PRs: Ctrl P searching column names (`P11`), and a "Copy as" CSV / JSON / SQL INSERT menu (`F7`).
   - Talk to the operator in feature names ("table structure editing", "value editor", "grid copy and paste"), not bare codes like `P11`.
   - Ask before anything public: tags, releases, publishing.
@@ -977,6 +977,7 @@ F5b findings, 2026-12-15 (`f5b-key-cell-colors` branch, headless Linux VM, Postg
   - Review SQL dialog (canvas `P11 v2 / 4`): one card per change with Undo, collapsible "SQL that will run" with Copy SQL, Cancel / Apply N changes. "Run as one transaction" shows on Postgres only; MariaDB says changes run one at a time. Production asks for a typed name only on deletes, not on other applies. An unchecked foreign key on Production keeps its warning and "Check data" link but does not block Apply (the database rejects a bad key anyway).
   - New table tab (canvas `P11 v2 / 5`): Name input, schema picker, Add column, Discard, Review SQL; Data is disabled until the table exists.
 - [x] Build approved by the operator, 2026-12-16. Two PRs: first the DDL compiler in `core` with the live conformance tests on both stores, then the Structure tab UI on top of it.
+- [x] Follow-ups before `0.4.0` (`structure-followups`), verified in "P11 follow-ups findings": composite foreign keys in the Add foreign key card, a rename carrying into drafted indexes and keys, a Postgres type change converting existing values (`USING` only when needed), and a 5 s lock timeout for structure changes on both stores.
 - [ ] Later, separate PR (operator, 2026-12-15): Ctrl P quick open also searches column names.
 
 #### P11a findings, 2026-12-16
@@ -1047,8 +1048,8 @@ Built on the `p11a-ddl` branch, on a headless Linux VM with Postgres 17.12 and M
   - The Structure tab and Review SQL (`P11b`). On MariaDB, pass one change per `apply_ddl` call, so the review can say which changes ran before a failure.
   - Naming new keys and indexes. Postgres cuts names at 63 bytes and MariaDB refuses names over 64 characters.
   - The count of rows with no match before a foreign key is added (design frame 3) has no `core` query yet.
-  - A text to number type change on Postgres needs `USING`; offer it or show the server's error.
-  - On a big table, `CREATE INDEX` blocks writes on Postgres until it ends, and no lock timeout is set. `CONCURRENTLY` cannot run in a transaction.
+  - ~~A text to number type change on Postgres needs `USING`; offer it or show the server's error.~~ (closed by the P11 follow-ups below: krust writes `USING` only when Postgres has no assignment cast)
+  - On a big table, `CREATE INDEX` blocks writes on Postgres until it ends, ~~and no lock timeout is set~~ (a 5 s lock timeout is set by the P11 follow-ups below). `CONCURRENTLY` cannot run in a transaction.
   - Not read, so not kept by an edit: Postgres column collation (a type change resets it), MariaDB invisible, compressed and system-versioned columns and column `CHECK` constraints, index order (`DESC`), partial and expression index details. A Postgres generated column's expression reads as its default; the server refuses a default change on it.
   - MariaDB warnings after DDL (`SHOW WARNINGS`) are not read. The dev server runs in strict mode.
   - On a MariaDB server with `NO_BACKSLASH_ESCAPES`, a backslash in a default or comment is written doubled and stays doubled; the string still ends where it should. The unit tests model this; it has not run live.
@@ -1084,14 +1085,94 @@ Built on the `p11b-structure` branch, stacked on `p11a-ddl` (part 1 is not merge
   - The MariaDB move warning reads "Older MariaDB versions rebuild the table for this." Say if you would rather show nothing on 11.x.
   - A number default (`0`) is kept as a value and written quoted (`DEFAULT '0'`), which both stores cast; an expression such as `now()` goes in as SQL.
 - **Open**:
-  - Add foreign key offers one column; a composite key cannot be added from the card (it reads and deletes fine).
-  - Renaming a new column does not rename it inside a drafted index or key that names it; the server then refuses the index or key.
+  - ~~Add foreign key offers one column; a composite key cannot be added from the card (it reads and deletes fine).~~ (closed by the P11 follow-ups below)
+  - ~~Renaming a new column does not rename it inside a drafted index or key that names it; the server then refuses the index or key.~~ (closed by the P11 follow-ups below)
   - "Rename table" and "Delete table" from the tree drop drafts open in that table's tab without asking.
   - The New table name box does not always have the keyboard when the tab opens; click it.
   - Long lines in the SQL preview are cut at the dialog's edge; Copy SQL copies them whole.
   - At 1440 px with the sidebar open, Comment, the last column of the Columns list, is past the right edge; scroll or narrow the other columns.
-  - From `P11a`, still open: `USING` for a text to number change on Postgres (the server's error shows), no lock timeout for `CREATE INDEX` on a big table, MariaDB `SHOW WARNINGS` not read, and a dropped MariaDB key's index stays under Indexes.
+  - From `P11a`, still open: ~~`USING` for a text to number change on Postgres (the server's error shows), no lock timeout for `CREATE INDEX` on a big table~~ (both closed by the P11 follow-ups below), MariaDB `SHOW WARNINGS` not read, and a dropped MariaDB key's index stays under Indexes.
   - Later, separate PR: Ctrl P searching column names.
+
+#### P11 follow-ups findings, 2026-12-16
+
+Built on the `structure-followups` branch from `main` at `50dc104` (after PR #41 and PR #42), on a headless Linux VM with Postgres 17.12 and MariaDB 11.8.10 in Docker. It closes four open items of `P11a` and `P11b` before `0.4.0`.
+
+- **A drafted index or key follows a rename** (`core/src/sql/ddl/draft.rs`):
+  - Cause: `Pending::AddIndex` and `Pending::AddForeignKey` held the column names they were drafted with. Renaming a new column left them naming a column that does not exist, and the server refused the index or key.
+  - Change: they hold draft keys, as `MoveColumn` already did: `AddIndex { name, columns: Vec<ColumnKey>, unique }` and `AddForeignKey(NewForeignKey { name, columns: Vec<(ColumnKey, String)>, referenced_table, on_delete, on_update })`, where each pair is our column's key and their column's name. Names are looked up only when the changes are listed (`Draft::changes`, `Draft::added_indexes`, `Draft::added_keys`), so a draft cannot keep an old name.
+  - Deleting a column, or undoing its Add column card, also removes the drafted indexes, keys and moves that name it.
+  - After a partial apply (MariaDB runs one card at a time), the cards that are left point at the columns as the table now has them: an added column becomes `Read(name)`, and a renamed one `Read(new name)`.
+- **Composite foreign keys** (`app/src/table_browser/structure/add_key.rs`):
+  - The approved card now holds column pairs: Our column → Their table, Their column, and the two rules. There is always at least one pair.
+  - Picking a table whose primary key has several columns makes one pair per key column, with their columns in key order. Our column is filled in where one has the same name.
+  - "Add column pair" adds a pair. With two or more pairs, each has a remove button ("Remove this pair").
+  - The no-match count runs once every pair has both columns. `count_unmatched` already took several columns: a row with a `NULL` in any key column is not checked, as the key does not check it.
+  - A type difference shows on its own pair: "Types differ: integer and bigint" with one pair, "Types differ: zone_id integer and id bigint" with several.
+  - The key is named `<table>_<our columns>_fkey`. Review SQL and the list show `zone_id, region  →  zones . (id, region)`.
+- **A Postgres type change converts the values** (`SqlDriver::type_cast`, `SchemaChange::AlterColumn { from, to, cast }`):
+  - Decision: write `USING "col"::type` only when Postgres has no assignment cast for the change. The cast names the type without its modifier, so the column's own assignment still checks the length.
+  - How krust asks: `ALTER COLUMN TYPE` without `USING` and `EXECUTE`'s parameters both convert with assignment coercion. So `PREPARE krust_type_cast (<new type>) AS SELECT $1`, then `EXECUTE krust_type_cast (NULL::<old type>)`, fails with 42804 exactly when the change would. The types are named by `format_type(oid, -1)`, for example `integer`, `character varying` or `"bit"`. MariaDB converts on its own, so `type_cast` answers `None` there.
+  - Measured on Postgres 17.12:
+    - text → integer fails with 42804 without `USING`. integer → bigint and text → varchar(5) have assignment casts, so no `USING` is written.
+    - An explicit cast with the modifier cuts data without an error: `USING b::varchar(5)` stored `abcde` from `abcdefgh`, and `USING a::bit(3)` stored `101` from `10101`.
+    - Without the modifier nothing is cut. text → varchar(5) fails with "value too long for type character varying(5)" (22001). `USING a::"bit"` into `bit(3)` fails with "bit string length 5 does not match type bit(3)" (22026).
+    - A value that is not a number fails the whole change with the server's "invalid input syntax for type integer: "x2"" (22P02), and the transaction rolls back.
+  - Review SQL asks once when it opens, once for each different type change, and keeps Apply off until the answer arrives ("Checking how values convert…"). The card then says "Existing values are converted to integer", and the SQL shows `ALTER COLUMN "qty" TYPE integer USING "qty"::integer`.
+  - MariaDB, measured on 11.8.10 with the dev server's `sql_mode` (`STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION`, the same for the session and global):
+    - `x2` in a `varchar` → `int` fails with 1292 "Truncated incorrect INTEGER value: 'x2'".
+    - A value too long for `varchar(5)` fails with 1265 "Data truncated for column 'b' at row 1".
+    - In both cases the table is unchanged, and good values convert.
+    - With `sql_mode=''`, the same changes succeed with only warnings: `x2` becomes `0`, and `abcdefgh` becomes `abcde`. krust does not change `sql_mode`.
+- **Lock timeout for structure changes** (`DDL_LOCK_TIMEOUT`, 5 s; `SqlError::LockTimeout`):
+  - Why: a change that waits for an exclusive lock makes every later read and write of the table wait behind it. The timeout bounds the wait, not the work: a change that gets its lock runs to its end.
+  - Postgres: `apply_ddl` runs `SET LOCAL lock_timeout = '5s'` as the first statement of its transaction, so the setting ends with the transaction.
+  - MariaDB: `apply_ddl` reads `@@SESSION.lock_wait_timeout`, sets it to 5, runs the statements, and then sets it back (86400 on the dev server), also after a failure.
+  - A wait over 5 s (Postgres 55P03, MariaDB 1205) becomes `SqlError::LockTimeout`. Review SQL says "Nothing was changed: the transaction rolled back. The table is busy: another session holds a lock on it, so the change stopped after waiting 5 seconds." On MariaDB it starts "Nothing was changed." instead. Review now also starts other errors that are not the server's own, such as a lost connection, with a capital letter and ends them with a period.
+  - Measured with a second session holding the table (`BEGIN; SELECT * FROM t`): an added column gave up after 5.002 s on Postgres and 5.004 s on MariaDB. Without the timeout, both were still waiting when the test's 30 s guard ended them.
+  - Index builds, measured on 2,000,000-row scratch tables with an index on a `varchar(40)` column of md5 text:
+    - Postgres: `CREATE INDEX` took 2.12 s. An `INSERT` started 0.2 s into the build waited 1.93 s, until the build ended. The lock timeout does not change this, because the build already holds its lock and is not waiting for one.
+    - MariaDB: `CREATE INDEX` took 2.10 s on its own. During the build, 300 single-row `INSERT`s each took at most 2 ms. With `ALGORITHM=INPLACE, LOCK=NONE` each took at most 1 ms. With `LOCK=SHARED`, one waited 1.98 s, which shows the measurement catches a block.
+    - InnoDB already builds a secondary index online by default, so krust does not add the clause. It would only turn the rare build that needs a table copy into an error.
+- **Tests**:
+  - `core` unit tests, 196 (was 192):
+    - `a_rename_carries_into_drafted_indexes_and_keys`
+    - `deleting_a_column_takes_the_indexes_and_keys_that_name_it`
+    - `what_is_left_after_a_partial_apply_names_the_columns_as_they_are`
+    - `a_type_change_casts_values_only_when_told_to`
+  - `ddl_conformance`, 19 (was 15), each new test on both stores:
+    - `a_type_change_converts_every_value_or_none`: the probe's answers; a bad number and a too-long value fail with the server's code and leave every row as it was; after the row is fixed the change converts, with `USING` only on Postgres. On MariaDB it also asserts that `STRICT_TRANS_TABLES` is set.
+    - `a_change_waiting_on_a_held_lock_gives_up`: a held table; `LockTimeout` after 5 to 7 s; the session's own timeout read back unchanged; the change goes through once the table is free.
+  - Window tests in `structure.rs`, 23 (was 16):
+    - `a_rename_carries_into_drafted_indexes_and_keys` (both stores): an index on a new column and an existing one, and a key from the new column. Both columns are renamed, and the lists, Review SQL and the applied table show the new names.
+    - `a_composite_key_is_checked_and_added` (both stores): a two-column primary key fills two pairs and counts 1 row without a match, leaving out a row with a `NULL`. A type difference shows on its pair. A third pair is added and removed. The card in Review SQL is checked, and the key applies and reads back with both pairs.
+    - `a_text_column_becomes_a_number_or_nothing_changes` (Postgres): the card says the values are converted and the SQL has `USING`. `x2` rolls the change back with the server's message. Once the row is fixed, the change converts every value.
+    - `a_change_to_a_busy_table_gives_up` (both stores): the exact message with a second session holding the table, then the apply goes through once that session ends.
+- **Negative checks**, each fix removed, the test seen failing, and the fix put back:
+  - Rename carry: with the `main` draft model and Structure files, both window rename tests failed, because the index list still read `tag, name` instead of `zone_id, title`. Names that ignore a rename failed the rename unit test. A delete that keeps the indexes and keys failed `deleting_a_column_takes_the_indexes_and_keys_that_name_it`. `applied` without re-keying failed `a_new_table_is_one_create_with_every_column_and_its_key` and `what_is_left_after_a_partial_apply_names_the_columns_as_they_are`.
+  - Composite: a key built from the first pair only, and a type check on the first pair only, each failed both composite window tests.
+  - Type change:
+    - Review not filling in the cast failed `a_text_column_becomes_a_number_or_nothing_changes`.
+    - A probe that answers the type with its modifier failed `postgres::a_type_change_converts_every_value_or_none` at the probe's answer. With that assertion skipped, the change applied `TYPE bit(3) USING "bits"::bit(3)` and cut the value, and the test failed with "expected a server error, got Ok(…)".
+    - A compiler that ignores the cast failed the unit test and the Postgres live test.
+  - Lock timeout:
+    - No `SET LOCAL` on Postgres and no session `lock_wait_timeout` on MariaDB: both conformance tests hit the 30 s guard. Both window tests were still waiting when their 20 s wait ran out.
+    - Errors not mapped: the conformance tests got `Server { code: "55P03", message: "canceling statement due to lock timeout" }` and `Server { code: "1205", message: "Lock wait timeout exceeded; try restarting transaction" }`.
+    - The MariaDB session value not put back: the conformance test read `5` for `86400`.
+    - Review without the capital letter: the Postgres window test failed on "… rolled back. the table is busy …".
+- **Real app** (Xvfb, `KRUST_CONFIG_DIR` in a temp folder, a throwaway Secret Service keyring, and demo tables `p11c_warehouses` (key `id, region`) and `p11c_shipments`, created and dropped):
+  - Picking `warehouse_id`, then `p11c_warehouses`, made two pairs (`warehouse_id → id`, `region → region`) and counted 1 row without a match, the `(3, us)` row (`docs/screens/p11c-composite-key.png`).
+  - Review SQL showed `warehouse_id, region → p11c_warehouses . (id, region)`, and Apply failed with the server's 23503 message and rolled back.
+  - After `psql` fixed the row, Apply added the key and the list read it back.
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 435 tests and 433 passed: `53` app lib, `108/109` app window, `196` core lib, `4` connections, `19` ddl_conformance, `5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `1` ssh_reopen, `2` ssh_tunnel and `1/2` update. The 2 failures are environmental, as in `P11b`: `api.github.com` answered 403, and the TLS verify window test fails on this container's trust store.
+- **Open**:
+  - The name of a drafted index or key is made when it is drafted and keeps the old column name after a rename. The name is still valid; type another one to change it.
+  - On a MariaDB server without strict mode, a type change turns a bad number into `0` and cuts long text with only a warning. krust does not read `SHOW WARNINGS` (from `P11a`).
+  - Postgres `CREATE INDEX` blocks writes while it builds (1.93 s of 2.12 s on 2 million rows). `CONCURRENTLY` would need its own statement outside the transaction, and it cannot be rolled back with the rest.
+  - "SQL that will run" and Copy SQL leave out the lock timeout that apply sets around the statements.
+  - The 5 s timeout is fixed, not a setting.
+  - The conversion check has run only with base types, not with domains or arrays.
+  - Not changed here, waiting on the operator: the MariaDB move warning's words, the typed name for a Production column delete, asking before a tree rename or delete drops drafts, the focus of the New table name box, and long lines in the SQL preview.
 
 ## 0.2.0 feedback
 
