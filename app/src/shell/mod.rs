@@ -759,6 +759,7 @@ impl Shell {
                 &target,
                 connected,
                 self.state.connections.clone(),
+                self.state.preferences.clone(),
                 sql_tree,
                 window,
                 cx,

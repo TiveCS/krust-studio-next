@@ -262,6 +262,7 @@ fn complete_unqualified(before: &[SqlToken], referenced: &HashSet<usize>, out: &
             out.all_keywords(3);
             out.columns(referenced, 4, 4);
         }
+        Clause::Alias => {}
         Clause::Keywords => out.all_keywords(3),
         Clause::Unknown => {
             out.columns(referenced, 0, 1);
@@ -929,7 +930,9 @@ enum Clause {
     Operand(Section),
     /// After a complete expression.
     AfterOperand(Section),
-    /// Only a keyword fits, such as after `AS`, `IS` or `LEFT`.
+    /// A new name, such as an alias after `AS`, where nothing fits.
+    Alias,
+    /// Only a keyword fits, such as after `IS` or `LEFT`.
     Keywords,
     Unknown,
 }
@@ -943,9 +946,10 @@ fn classify(before: &[SqlToken]) -> Clause {
         match upper.as_str() {
             "USE" if before.len() == 1 => return Clause::Schema,
             "EXPLAIN" if before.len() == 1 => return Clause::StatementStart,
-            "UNION" | "INTERSECT" | "EXCEPT" | "AS" | "IS" | "LEFT" | "RIGHT" | "FULL"
-            | "INNER" | "CROSS" | "OUTER" | "NATURAL" | "INSERT" | "DELETE" | "CREATE" | "DROP"
-            | "ALTER" | "PRIMARY" | "FOREIGN" | "IF" => return Clause::Keywords,
+            "AS" => return classify_as(&before[..before.len() - 1]),
+            "UNION" | "INTERSECT" | "EXCEPT" | "IS" | "LEFT" | "RIGHT" | "FULL" | "INNER"
+            | "CROSS" | "OUTER" | "NATURAL" | "INSERT" | "DELETE" | "CREATE" | "DROP" | "ALTER"
+            | "PRIMARY" | "FOREIGN" | "IF" => return Clause::Keywords,
             _ => {}
         }
     }
@@ -980,6 +984,20 @@ fn classify(before: &[SqlToken]) -> Clause {
         }
     }
     Clause::Unknown
+}
+
+/// The cursor follows `AS`, and `before_as` is what came before it. After a
+/// select-list expression or a table reference, `AS` starts an alias.
+/// Elsewhere (`WITH x AS`, `CAST(x AS`, `CREATE VIEW v AS`) a keyword or
+/// type follows.
+fn classify_as(before_as: &[SqlToken]) -> Clause {
+    match classify(before_as) {
+        Clause::AfterOperand(Section::Select)
+        | Clause::AfterTableRef(
+            TableKeyword::From | TableKeyword::Join | TableKeyword::Update | TableKeyword::Into,
+        ) => Clause::Alias,
+        _ => Clause::Keywords,
+    }
 }
 
 /// `before[open]` is a `(` that is still open at the cursor.
@@ -2023,6 +2041,46 @@ mod tests {
         // MariaDB USE wants a database.
         let res = suggest("USE ", 4, Dialect::MariaDb, &catalog);
         assert_eq!(labels(&res), ["analytics", "public"]);
+    }
+
+    #[test]
+    fn an_alias_after_as_gets_no_suggestions_until_it_is_finished() {
+        let catalog = sample_catalog();
+        let at_end = |sql: &str| suggest(sql, sql.len(), Dialect::Postgres, &catalog);
+
+        // The word after AS names something new: nothing fits while it is typed.
+        for sql in [
+            "SELECT email AS ",
+            "SELECT email AS e",
+            "SELECT u.email as mail",
+            "SELECT count(*) AS n",
+            "SELECT * FROM public.users AS ",
+            "SELECT * FROM public.users AS u",
+            "SELECT * FROM users u JOIN analytics.orders AS o",
+            "SELECT * FROM users WHERE id IN (SELECT id AS i",
+            "UPDATE public.users AS u",
+            "DELETE FROM public.users RETURNING id AS i",
+        ] {
+            assert_eq!(labels(&at_end(sql)), Vec::<&str>::new(), "{sql}");
+        }
+
+        // Once the alias is done, what can follow it comes back.
+        assert_eq!(labels(&at_end("SELECT email AS e "))[0], "FROM");
+        assert!(labels(&at_end("SELECT email AS e, ")).contains(&"public.users.bio"));
+        assert_eq!(
+            labels(&at_end("SELECT * FROM public.users AS u "))[0],
+            "WHERE"
+        );
+
+        // Where AS leads to a keyword, keywords stay.
+        for (sql, keyword) in [
+            ("WITH recent AS ", "MATERIALIZED"),
+            ("SELECT CAST(email AS ", "JSONB"),
+            ("CREATE VIEW v AS ", "SELECT"),
+            ("CREATE TABLE t AS ", "SELECT"),
+        ] {
+            assert!(labels(&at_end(sql)).contains(&keyword), "{sql}");
+        }
     }
 
     struct MockDriver {

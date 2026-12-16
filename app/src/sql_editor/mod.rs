@@ -39,6 +39,7 @@ use gpui_kit::{
 use krust_core::{
     connections::{Connected, QuerySession, Session},
     model::{ConnectionConfig, SqlConfig},
+    preferences::Preferences,
     sql::{
         Dialect, Outcome, SqlDriver, SqlError,
         query::{
@@ -288,6 +289,8 @@ pub struct SqlEditor {
     /// Set while the editor rewrites its own text, so the rewrite does not
     /// open the completion menu.
     completion_muted: Rc<Cell<bool>>,
+    /// Read when a keyword could be upper-cased.
+    preferences: Entity<Preferences>,
     catalog: Arc<RwLock<SchemaCatalog>>,
     scope: FocusScope,
     last_show_all: bool,
@@ -314,6 +317,7 @@ impl SqlEditor {
     pub fn new(
         connected: Connected,
         owner: Owner,
+        preferences: Entity<Preferences>,
         sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -428,6 +432,7 @@ impl SqlEditor {
             dialect,
             editor,
             completion_muted,
+            preferences,
             catalog,
             scope: FocusScope::empty(dialect),
             last_show_all: init_show_all,
@@ -901,7 +906,7 @@ impl SqlEditor {
     }
 
     /// Upper-cases a keyword once the space, newline or punctuation after it
-    /// is typed.
+    /// is typed, unless Settings turned that off.
     fn on_editor_edits(
         &mut self,
         editor: &Entity<EditorState>,
@@ -909,6 +914,9 @@ impl SqlEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.preferences.read(cx).uppercase_keywords {
+            return;
+        }
         let [(edit, after)] = event.edits() else {
             return;
         };

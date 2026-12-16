@@ -8,6 +8,7 @@ use gpui_kit::{AnyView, App, AppContext as _, Entity, SharedString, Subscription
 use krust_core::{
     connections::{Connected, Session},
     model::ConnectionId,
+    preferences::Preferences,
     redis::RedisKey,
     sql::TableRef,
 };
@@ -139,6 +140,7 @@ pub fn tab_body(
     target: &TabTarget,
     connected: Connected,
     connections: Entity<Connections>,
+    preferences: Entity<Preferences>,
     sql_tree: Option<Entity<ObjectTree>>,
     window: &mut Window,
     cx: &mut App,
@@ -159,7 +161,9 @@ pub fn tab_body(
                 connections,
                 id: connection.clone(),
             };
-            TabBody::Query(cx.new(|cx| SqlEditor::new(connected, owner, sql_tree, window, cx)))
+            TabBody::Query(
+                cx.new(|cx| SqlEditor::new(connected, owner, preferences, sql_tree, window, cx)),
+            )
         }
         TabTarget::RedisKey {
             connection,

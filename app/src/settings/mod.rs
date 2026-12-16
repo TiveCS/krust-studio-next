@@ -10,11 +10,15 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputState},
     label::Label,
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use krust_core::connections::{CONFIG_DIR_ENV, FILE_NAME, StoreError, config_dir};
+use krust_core::{
+    connections::{CONFIG_DIR_ENV, FILE_NAME, StoreError, config_dir},
+    preferences::{self, Preferences},
+};
 
 use self::shortcuts::{Platform, SHORTCUTS, Shortcut, ShortcutGroup};
 use crate::{
@@ -85,7 +89,10 @@ pub fn workspace_license() -> Option<&'static str> {
 pub struct SettingsDialog {
     section: Section,
     config_dir_input: Entity<InputState>,
-    has_config_dir: bool,
+    /// Where preferences are saved; `None` keeps changes for this run only.
+    config_dir: Option<PathBuf>,
+    preferences: Entity<Preferences>,
+    save_error: Option<SharedString>,
     body_scroll: ScrollHandle,
 }
 
@@ -96,7 +103,8 @@ pub fn open_settings_dialog(
     cx: &mut App,
 ) -> Entity<SettingsDialog> {
     let folder = config_folder(state.connections.read(cx));
-    let dialog = cx.new(|cx| SettingsDialog::new(folder, window, cx));
+    let preferences = state.preferences.clone();
+    let dialog = cx.new(|cx| SettingsDialog::new(folder, preferences, window, cx));
     let content = dialog.clone();
     window.open_dialog(cx, move |surface, _, _| {
         surface
@@ -110,9 +118,13 @@ pub fn open_settings_dialog(
 }
 
 impl SettingsDialog {
-    fn new(folder: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let has_config_dir = folder.is_some();
-        let path_text = folder.map_or_else(
+    fn new(
+        folder: Option<PathBuf>,
+        preferences: Entity<Preferences>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let path_text = folder.as_ref().map_or_else(
             || format!("Not configured (set {CONFIG_DIR_ENV})"),
             |path| path.display().to_string(),
         );
@@ -120,9 +132,25 @@ impl SettingsDialog {
         Self {
             section: Section::General,
             config_dir_input,
-            has_config_dir,
+            config_dir: folder,
+            preferences,
+            save_error: None,
             body_scroll: ScrollHandle::new(),
         }
+    }
+
+    fn set_uppercase_keywords(&mut self, on: bool, cx: &mut Context<Self>) {
+        let updated = self.preferences.update(cx, |preferences, cx| {
+            preferences.uppercase_keywords = on;
+            cx.notify();
+            *preferences
+        });
+        self.save_error = self
+            .config_dir
+            .as_deref()
+            .and_then(|dir| updated.save(dir).err())
+            .map(|error| format!("Could not save {}: {error}", preferences::FILE_NAME).into());
+        cx.notify();
     }
 
     fn select(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -151,7 +179,7 @@ impl Render for SettingsDialog {
                     .h(px(552.))
                     .items_start()
                     .child(self.render_menu(&palette, cx))
-                    .child(self.render_content(&palette, mono)),
+                    .child(self.render_content(&palette, mono, cx)),
             )
     }
 }
@@ -233,9 +261,14 @@ impl SettingsDialog {
             }))
     }
 
-    fn render_content(&self, palette: &Palette, mono: SharedString) -> impl IntoElement {
+    fn render_content(
+        &self,
+        palette: &Palette,
+        mono: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let body = match self.section {
-            Section::General => self.render_general(palette, mono).into_any_element(),
+            Section::General => self.render_general(palette, mono, cx).into_any_element(),
             Section::Keyboard => self.render_keyboard(palette, mono).into_any_element(),
             Section::About => self.render_about(palette, mono).into_any_element(),
         };
@@ -251,12 +284,21 @@ impl SettingsDialog {
             .child(body)
     }
 
-    fn render_general(&self, palette: &Palette, mono: SharedString) -> impl IntoElement {
-        let hint = if self.has_config_dir {
-            format!("Holds {FILE_NAME} and query history. Set {CONFIG_DIR_ENV} to override.")
+    fn render_general(
+        &self,
+        palette: &Palette,
+        mono: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hint = if self.config_dir.is_some() {
+            format!(
+                "Holds {FILE_NAME}, {} and query history. Set {CONFIG_DIR_ENV} to override.",
+                preferences::FILE_NAME
+            )
         } else {
             format!("Set {CONFIG_DIR_ENV} to choose where {FILE_NAME} is stored.")
         };
+        let uppercase_keywords = self.preferences.read(cx).uppercase_keywords;
         v_flex()
             .id("settings-general")
             .test_support()
@@ -290,6 +332,50 @@ impl SettingsDialog {
                                 .small()
                                 .font_family(mono),
                         ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .p_4()
+                    .gap_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.panel)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                Label::new("Uppercase SQL keywords as you type")
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text),
+                            )
+                            .child(
+                                Label::new(
+                                    "In the query editor, select becomes SELECT once you type \
+                                     the space after it.",
+                                )
+                                .text_size(px(12.))
+                                .text_color(palette.muted),
+                            )
+                            .when_some(self.save_error.clone(), |text, error| {
+                                text.child(
+                                    Label::new(error)
+                                        .text_size(px(12.))
+                                        .text_color(palette.danger),
+                                )
+                            }),
+                    )
+                    .child(
+                        Switch::new("settings-uppercase-keywords")
+                            .checked(uppercase_keywords)
+                            .accessibility_label("Uppercase SQL keywords as you type")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.set_uppercase_keywords(*checked, cx);
+                            })),
                     ),
             )
     }
