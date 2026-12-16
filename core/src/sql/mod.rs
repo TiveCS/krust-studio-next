@@ -18,7 +18,7 @@ use async_trait::async_trait;
 
 pub use dialect::Dialect;
 
-use crate::model::{Column, Filter, ResultSet, Sort};
+use crate::model::{Cell, Column, Filter, ResultSet, Sort};
 
 pub type Result<T, E = SqlError> = std::result::Result<T, E>;
 
@@ -80,6 +80,23 @@ pub trait SqlDriver: Send + Sync {
     /// ([`Dialect::transactional_ddl`]).
     async fn apply_ddl(&self, statements: &[String]) -> Result<()>;
 
+    /// Counts the rows of `table` that the foreign key `key` would refuse:
+    /// rows whose values match no row of the table it points at
+    /// ([`Dialect::count_unmatched`]). The server reads every row of
+    /// `table`, so on a big table this takes a while.
+    async fn count_unmatched(&self, table: &TableRef, key: &ForeignKey) -> Result<u64> {
+        let sql = self.dialect().count_unmatched(table, key);
+        let outcomes = self.execute(&sql).await?;
+        let count = match outcomes.first() {
+            Some(Outcome::Rows(rows)) => rows.rows().next().and_then(|row| match row.first() {
+                Some(Cell::Text(text)) => text.parse().ok(),
+                _ => None,
+            }),
+            _ => None,
+        };
+        count.ok_or_else(|| no_rows_counted(&sql))
+    }
+
     /// Databases selectable on this server. On MariaDB a database is a schema.
     async fn databases(&self) -> Result<Vec<String>> {
         self.schemas().await
@@ -131,6 +148,10 @@ pub trait SqlDriver: Send + Sync {
 
 /// How long [`SqlDriver::ping`] waits for an answer.
 pub const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn no_rows_counted(sql: &str) -> SqlError {
+    SqlError::Connection(format!("the count returned no number: {sql}"))
+}
 
 fn ping_timed_out() -> SqlError {
     SqlError::Connection(format!(
