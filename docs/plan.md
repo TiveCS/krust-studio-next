@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) also bumps the workspace to `0.3.0`; once it merges, `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) can be tagged on `main` with the operator's go. `F3` and `P11` remain open from the 0.1.0 round, and `F7` and `P12` remain open from the 0.2.0 round. See "Handover" and "0.2.0 feedback".
+MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups, the SSH tunnel reopen and `P12` are built and waiting for review. `F3`, `F7` and `P11` are designed and approved, not built. See "Handover" and "0.2.0 feedback".
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -677,6 +677,8 @@ For the next agent picking up this work:
     - row "Grid: select, copy, paste", y=15600.
   - The operator approved building all three.
   - Nothing is in progress: no branch, PR or agent is open for them. A `P11a` agent was started and stopped before it wrote anything, and its branch was never pushed.
+  - Built on 2026-12-16 and waiting for review, each with its own findings: the F9 follow-ups (`f9-follow-ups`: completion after an alias, and an "Uppercase SQL keywords as you type" setting in a new `preferences.json`), the SSH tunnel reopen (`ssh-tunnel-reopen`, findings under `F10`), and `P12` reopening tabs after a reconnect or restart (`p12-workspace`, stacked on `f9-follow-ups`).
+  - Dev setup: Docker Hub may answer 429 for the bastion's `alpine:3.22`. A stand-in built from the local `postgres:17` image with the same `sshd_config`, tagged `localhost/krust-dev-bastion` and started with `docker compose … up -d --no-build`, runs the SSH tests.
   - Next PRs, one at a time, each branched from `main`:
     1. `P11a`: the DDL compiler in `core`, with unit tests (golden SQL, injection attempts) and live conformance tests on both stores.
     2. `F7`: grid copy and paste.
@@ -1146,8 +1148,59 @@ Built on the `claude/f10-auto-reconnect` branch from `main`, on a headless Linux
 
 ### P12: workspace persistence
 
-- [ ] Depends on: nothing.
-- [ ] Change: preserve open tabs (table tabs, SQL editor tabs including unsaved SQL drafts, Redis tabs) across disconnect/reconnect and app restarts, separate from `F10`'s connection recovery.
+- [x] Depends on: nothing. Built on top of the F9 follow-ups branch, because both change the SQL editor.
+- [x] Change: preserve open tabs (table tabs, SQL editor tabs including unsaved SQL drafts, Redis tabs) across disconnect/reconnect and app restarts, separate from `F10`'s connection recovery.
+
+#### P12 findings, 2026-12-16
+
+Built on the `p12-workspace` branch, stacked on `f9-follow-ups`, on a headless Linux VM with Postgres 17.12, MariaDB 11.8.10 and Redis in Docker.
+
+- **Behavior**:
+  - Each connection's tabs come back when it opens again, after a disconnect or a restart. They keep their order, the active tab, the SQL in editor tabs (never-run drafts included) and the `Query N` numbers.
+  - Closing a tab yourself (the close button, the `F4b` menu items, a deleted key) removes it from the saved list. A disconnect or closing the window does not.
+  - Tabs are restored only when the connection has no tabs open. Pending row edits and grid results are not saved: tables reload, and the discard prompt still guards pending edits before a tab closes.
+- **Data shape** (`core/src/workspace.rs`):
+  - `Workspace { tabs: Vec<SavedTab>, active: Option<usize> }`, where `SavedTab` is `Table { schema, name }`, `Query { number, sql }`, `RedisKey { database, key }` or `RedisConsole`.
+  - One file per connection, `<config_dir>/workspace/<connection_id>.json`, with `"version": 1`, written with the shared atomic write.
+  - A Redis key is a JSON string when it is UTF-8 and a byte array otherwise.
+  - A missing, corrupt or other-version file restores nothing, and an active index past the end is dropped.
+  - Only names, SQL text and key bytes are stored, never secrets.
+- **Saving** (`app/src/shell/workspace.rs`):
+  - `workspace_of` is the one place that builds a connection's workspace from its open tabs, and `save_workspace` the one place that writes it.
+  - Opening and closing a tab save at once. SQL edits save 1 s after typing pauses, through a new `SqlEditorEvent::SqlChanged`, which also fires when a history entry is loaded. Closing the window saves every connection.
+  - A disconnect does not wipe the list because `close_tabs_of` saves the open tabs before it closes them.
+  - When the connection no longer exists, `save_workspace` deletes its file instead, which covers Delete and any save still waiting.
+- **Bug found while building**: right after a restore, `Ctrl+N` did nothing. Each restored editor took the focus as it opened, so the keyboard could end up in a hidden one. The restore now gives the focus to the active tab.
+- **Tests**:
+  - 5 core unit tests: round trip, non-UTF-8 key, missing or corrupt file, active index past the end, and delete.
+  - 6 window tests in `app/tests/window/workspace.rs`:
+    1. Reconnect, live: a table tab and a query tab with SQL typed but not run, then disconnect and connect.
+    2. Restart: relying once on the 1 s save and once on the window close, with `Query 2` numbering after the restore.
+    3. A closed tab stays closed, through the close button and "Close tabs to the right".
+    4. A Redis non-UTF-8 key tab and the Console, with the key tab active.
+    5. Deleting a connection deletes its file.
+    6. A saved table that was dropped opens on its normal error.
+- **Negative checks**, each restored afterwards:
+  - **Reconnect test** failed with:
+    - no restore;
+    - the disconnect not saving first;
+    - the disconnect saving after closing, which wiped the list;
+    - the active tab not restored;
+    - the focus fix removed.
+  - **Restart test** failed with no 1 s save, with no save on window close, and with restored numbers not counted.
+  - **Closed-tab test** failed with no save on tab close.
+  - **Redis test** failed with no restore, and with the key saved as its display text.
+  - **Delete test** failed with the file left in place.
+  - **Core tests**: each failed under its matching fault.
+  - **Dropped-table test**: no negative check, because it covers behavior that already existed.
+- **Real app** (Xvfb, `KRUST_CONFIG_DIR` in a temp folder):
+  - `docs/screens/p12-before-crash.png`: a `type_matrix` tab and `Query 1` with SQL that was typed but not run. The workspace file already held both tabs, the SQL and `"active": 1`.
+  - `docs/screens/p12-after-restart.png`: krust was then ended with `kill -9`, started again and connected. The same tabs, the unrun SQL and the active `Query 1` came back.
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 355 tests and 353 passed: `49` app lib, `82/83` app window (the 6 `workspace::` tests included), `166` core lib, `4` connections, `5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `2` ssh_tunnel and `1/2` update. The 2 failures are environmental: `api.github.com` answered 403, and the TLS verify window test fails on this container's trust store.
+- **Open**:
+  - After a crash, up to 1 s of typing is lost, and so is a tab switch made since the last save.
+  - A restored Redis key tab keeps its saved database even when the key tree shows another. Switching the tree's database closes it, as it does for other key tabs.
+  - Query history files are not deleted with their connection, as before.
 
 ## What stays unproven
 
