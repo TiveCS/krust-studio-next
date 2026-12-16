@@ -4,10 +4,11 @@
 use krust_core::sql::{ColumnDefault, Dialect, ForeignKey, ReferentialAction, TableRef};
 
 /// What a column's default reads as in the list and its editor: `'gold'` for
-/// a value, the SQL of an expression, `Next number` for an identity or
+/// a value, `0` for a number value, the SQL of an expression, `Next number` for an identity or
 /// `AUTO_INCREMENT`, and `NULL` or `none` without one.
 pub fn default_text(default: Option<&ColumnDefault>, nullable: bool) -> String {
     match default {
+        Some(ColumnDefault::Value(value)) if is_number(value) => value.clone(),
         Some(ColumnDefault::Value(value)) => format!("'{}'", value.replace('\'', "''")),
         Some(ColumnDefault::Expression(sql)) => sql.clone(),
         Some(ColumnDefault::AutoIncrement) => NEXT_NUMBER.into(),
@@ -37,10 +38,18 @@ pub fn parse_default(text: &str) -> Option<ColumnDefault> {
     {
         return Some(ColumnDefault::Value(inner.replace("''", "'")));
     }
-    if text.parse::<f64>().is_ok() {
+    if is_number(text) {
         return Some(ColumnDefault::Value(text.to_owned()));
     }
     Some(ColumnDefault::Expression(text.to_owned()))
+}
+
+/// Whether `text` is a plain number such as `0`, `-1.5` or `2e3`.
+fn is_number(text: &str) -> bool {
+    text.parse::<f64>().is_ok()
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E'))
 }
 
 /// Whether every `'` in `text` is one of a doubled pair, so that `'text'`
@@ -180,7 +189,8 @@ mod tests {
             (Some(ColumnDefault::Value("gold".into())), "'gold'"),
             (Some(ColumnDefault::Value("it's".into())), "'it''s'"),
             (Some(ColumnDefault::Value(String::new())), "''"),
-            (Some(ColumnDefault::Value("0".into())), "'0'"),
+            (Some(ColumnDefault::Value("0".into())), "0"),
+            (Some(ColumnDefault::Value("-1.5".into())), "-1.5"),
             (Some(ColumnDefault::Expression("now()".into())), "now()"),
             (Some(ColumnDefault::AutoIncrement), "Next number"),
             (None, "NULL"),
@@ -195,6 +205,12 @@ mod tests {
         assert_eq!(
             parse_default("12.5"),
             Some(ColumnDefault::Value("12.5".into()))
+        );
+        // A quoted number stays a value; `inf` is not a plain number.
+        assert_eq!(parse_default("'7'"), Some(ColumnDefault::Value("7".into())));
+        assert_eq!(
+            parse_default("inf"),
+            Some(ColumnDefault::Expression("inf".into()))
         );
         // Quotes that do not hold one value are SQL.
         assert_eq!(

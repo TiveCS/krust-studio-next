@@ -247,8 +247,8 @@ impl TableDelegate for List {
         match self.lines.get(row).map_or(Mark::None, |line| line.mark) {
             Mark::None => tr,
             Mark::Changed => tr.bg(palette.accent.opacity(0.10)),
-            Mark::New => tr.bg(palette.success.opacity(0.08)),
-            Mark::Deleted => tr.bg(palette.danger.opacity(0.09)),
+            Mark::New => tr.bg(palette.success.opacity(0.14)),
+            Mark::Deleted => tr.bg(palette.danger.opacity(0.10)),
         }
     }
 
@@ -282,6 +282,7 @@ impl TableDelegate for List {
                 .test_support()
                 .role(Role::Button)
                 .aria_label(label.clone())
+                .h_full()
                 .flex()
                 .items_center()
                 .gap_1()
@@ -332,8 +333,9 @@ impl TableDelegate for List {
             .text_size(px(13.))
             .child(
                 div()
-                    .flex_shrink(1.)
-                    .min_w_0()
+                    // The value keeps its room; "was …" gives way first.
+                    .flex_none()
+                    .max_w(relative(if cell.was.is_some() { 0.7 } else { 1. }))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     // Long names keep their start and end.
@@ -348,8 +350,8 @@ impl TableDelegate for List {
             .when_some(cell.was.clone(), |content, was| {
                 content.child(
                     div()
-                        .flex_none()
-                        .max_w(px(160.))
+                        .flex_1()
+                        .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis_middle()

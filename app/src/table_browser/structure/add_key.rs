@@ -570,12 +570,38 @@ impl Render for AddKey {
                                                     let shown =
                                                         table_name(table, &self.table.schema);
                                                     let table = table.clone();
-                                                    Button::new(("structure-key-table", i))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .label(shown)
-                                                        .when(*named, |button| {
-                                                            button.icon(lucide("sparkles"))
+                                                    h_flex()
+                                                        .id(("structure-key-table", i))
+                                                        .test_support()
+                                                        .role(Role::Button)
+                                                        .aria_label(SharedString::from(
+                                                            shown.clone(),
+                                                        ))
+                                                        .h(px(24.))
+                                                        .px_2()
+                                                        .gap_2()
+                                                        .rounded(px(4.))
+                                                        .cursor_pointer()
+                                                        .hover(|row| row.bg(palette.hover))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_ellipsis_middle()
+                                                                .text_size(px(13.))
+                                                                .child(
+                                                                    Label::new(shown)
+                                                                        .text_color(palette.text),
+                                                                ),
+                                                        )
+                                                        .when(*named, |row| {
+                                                            row.child(
+                                                                lucide("sparkles")
+                                                                    .size(px(12.))
+                                                                    .text_color(palette.accent),
+                                                            )
                                                         })
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
