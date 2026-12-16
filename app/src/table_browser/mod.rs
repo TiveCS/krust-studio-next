@@ -90,6 +90,8 @@ pub enum TableTabEvent {
     StructureChanged(TableRef),
     /// Open a query tab holding this SQL.
     ShowSql(String),
+    /// A New table tab's table now exists: the tab becomes its table tab.
+    Created(TableRef),
 }
 
 pub struct TableBrowser {
@@ -100,9 +102,10 @@ pub struct TableBrowser {
     state: Load<Views>,
 }
 
-/// The two views of a table tab, once its columns are known.
+/// The two views of a table tab, once its columns are known. A New table
+/// tab has no Data until the table exists.
 struct Views {
-    data: Entity<Browser>,
+    data: Option<Entity<Browser>>,
     structure: Entity<Structure>,
 }
 
@@ -127,6 +130,48 @@ impl TableBrowser {
         browser
     }
 
+    /// A New table tab: a table in `schema` that does not exist yet, in
+    /// Structure, with Data off until Review SQL creates it.
+    pub fn new_table(
+        driver: Arc<dyn SqlDriver>,
+        owner: Owner,
+        schema: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let parent = cx.entity().downgrade();
+        let structure = {
+            let (driver, owner) = (driver.clone(), owner.clone());
+            let schema = schema.clone();
+            cx.new(|cx| Structure::new_table(driver, owner, parent, schema, window, cx))
+        };
+        Self {
+            driver,
+            owner,
+            table: TableRef::new(schema, ""),
+            view: View::Structure,
+            state: Load::Ready(Views {
+                data: None,
+                structure,
+            }),
+        }
+    }
+
+    /// Whether the table does not exist yet.
+    pub fn is_new(&self) -> bool {
+        matches!(&self.state, Load::Ready(views) if views.data.is_none())
+    }
+
+    pub fn table(&self) -> &TableRef {
+        &self.table
+    }
+
+    /// The table was renamed: the tab reads it again under `table`.
+    pub fn retarget(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.table = table;
+        self.load(window, cx);
+    }
+
     /// Reads the table's columns, then builds both views.
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state = Load::Loading;
@@ -146,7 +191,7 @@ impl TableBrowser {
                         let (driver, owner, table) =
                             (this.driver.clone(), this.owner.clone(), this.table.clone());
                         let parent = cx.entity().downgrade();
-                        let data = cx.new(|cx| {
+                        let data = Some(cx.new(|cx| {
                             Browser::new(
                                 driver.clone(),
                                 owner.clone(),
@@ -156,7 +201,7 @@ impl TableBrowser {
                                 window,
                                 cx,
                             )
-                        });
+                        }));
                         let structure = cx.new(|cx| {
                             Structure::new(driver, owner, parent, table, details, window, cx)
                         });
@@ -176,39 +221,50 @@ impl TableBrowser {
     pub fn pending_edits(&self, cx: &App) -> usize {
         match &self.state {
             Load::Ready(views) => {
-                let grid = views.data.read(cx).grid.read(cx);
-                let rows = grid.delegate().edits().map_or(0, |edits| edits.len());
+                let rows = views.data.as_ref().map_or(0, |data| {
+                    let grid = data.read(cx).grid.read(cx);
+                    grid.delegate().edits().map_or(0, |edits| edits.len())
+                });
                 rows + views.structure.read(cx).pending()
             }
             Load::Loading | Load::Failed(_) => 0,
         }
     }
 
-    /// The structure changed: the Data view reads the new columns, and the
-    /// sidebar reads the schema again.
+    /// The structure of `table` changed: the Data view reads the new
+    /// columns, and the sidebar reads the schema again. A New table tab
+    /// becomes the table's tab.
     fn structure_changed(
         &mut self,
+        table: TableRef,
         details: TableDetails,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let created = self.is_new();
+        self.table = table.clone();
         if let Load::Ready(views) = &mut self.state {
             let parent = cx.entity().downgrade();
-            let (driver, owner, table) =
-                (self.driver.clone(), self.owner.clone(), self.table.clone());
+            let (driver, owner) = (self.driver.clone(), self.owner.clone());
             views.data =
-                cx.new(|cx| Browser::new(driver, owner, parent, table, details, window, cx));
+                Some(cx.new(|cx| {
+                    Browser::new(driver, owner, parent, table.clone(), details, window, cx)
+                }));
         }
-        cx.emit(TableTabEvent::StructureChanged(self.table.clone()));
+        if created {
+            cx.emit(TableTabEvent::Created(table.clone()));
+        }
+        cx.emit(TableTabEvent::StructureChanged(table));
         cx.notify();
     }
 
     /// Reloads rows from the database when the table is ready.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if let Load::Ready(views) = &self.state {
-            views
-                .data
-                .update(cx, |browser, cx| browser.grid.update(cx, Grid::reload));
+        if let Load::Ready(Views {
+            data: Some(data), ..
+        }) = &self.state
+        {
+            data.update(cx, |browser, cx| browser.grid.update(cx, Grid::reload));
         }
     }
 
@@ -237,9 +293,9 @@ impl Render for TableBrowser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
         match &self.state {
-            Load::Ready(views) => match self.view {
-                View::Data => views.data.clone().into_any_element(),
-                View::Structure => views.structure.clone().into_any_element(),
+            Load::Ready(views) => match (self.view, &views.data) {
+                (View::Data, Some(data)) => data.clone().into_any_element(),
+                (View::Data | View::Structure, _) => views.structure.clone().into_any_element(),
             },
             Load::Loading => note("Reading columns…", palette.muted).into_any_element(),
             Load::Failed(error) => div()

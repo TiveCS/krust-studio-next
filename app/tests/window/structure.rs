@@ -1059,3 +1059,271 @@ fn a_production_key_is_checked_only_when_asked(cx: &mut TestAppContext) {
             .is_some_and(|text| text == format!("1 row has no match in {}", zones.name))
     });
 }
+
+/// Right-clicks tree row `row`, then clicks the menu item labelled `item`.
+fn tree_menu(cx: &mut TestAppContext, window: AnyWindowHandle, row: String, item: &str) {
+    let row = ElementId::from(SharedString::from(row));
+    step(cx, window, |window, cx| window.right_click(row, cx));
+    step(cx, window, |window, cx| {
+        let found = window.within("popup-menu").find_by_label(item);
+        let id = found.path().last().cloned().expect("the item has an id");
+        window.within("popup-menu").click(id, cx);
+    });
+}
+
+fn tab_titles(cx: &mut TestAppContext, fixture: &Fixture) -> Vec<String> {
+    cx.read(|cx| {
+        fixture
+            .shell
+            .read(cx)
+            .tab_targets()
+            .iter()
+            .map(|target| target.title().to_string())
+            .collect()
+    })
+}
+
+/// The tables the connection's saved workspace reopens.
+fn saved_tables(dir: &Path) -> Vec<String> {
+    let id = krust_core::model::ConnectionId::new("c-local-dev");
+    krust_core::workspace::Workspace::load(dir, &id)
+        .tabs
+        .into_iter()
+        .filter_map(|tab| match tab {
+            krust_core::workspace::SavedTab::Table { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Drops table `name` when the test ends, however it ends.
+struct DropTable(Store, String);
+
+impl Drop for DropTable {
+    fn drop(&mut self) {
+        let sql = format!("DROP TABLE IF EXISTS {}", quoted(self.0, &self.1));
+        let driver = self.0.driver();
+        if let Err(error) = common::block(async move { driver.execute(&sql).await }) {
+            eprintln!("could not drop {}: {error}", self.1);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_new_table_is_created_from_its_tab(cx: &mut TestAppContext) {
+    new_table(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_new_table_is_created_from_its_tab(cx: &mut TestAppContext) {
+    new_table(cx, Store::MariaDb);
+}
+
+fn new_table(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(store, "p11b_host");
+    let name = format!("{}_new", scratch.name);
+    let _drop = DropTable(store, name.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, false);
+    let window = fixture.window;
+
+    tree_menu(
+        cx,
+        window,
+        format!("schema:{}", store.schema()),
+        "New table",
+    );
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(column_in(window, "structure-columns", 0), ["id"]);
+        assert_eq!(
+            cell_in(window, "structure-columns", 0, DEFAULT).as_deref(),
+            Some("Next number")
+        );
+        assert_eq!(
+            cell_in(window, "structure-columns", 0, 4).as_deref(),
+            Some("Primary key")
+        );
+        assert_eq!(window.find("view-data").disabled(), Some(true));
+        assert_eq!(
+            window.find("structure-review-open").disabled(),
+            Some(true),
+            "Review SQL waits for a name"
+        );
+    })
+    .unwrap();
+    assert_eq!(
+        tab_titles(cx, &fixture),
+        [scratch.name.clone(), "New table".into()]
+    );
+    assert_eq!(
+        saved_tables(dir.path()),
+        std::slice::from_ref(&scratch.name)
+    );
+
+    step(cx, window, |window, cx| {
+        window.click("structure-add-column", cx)
+    });
+    type_and_enter(cx, window, "title");
+    step(cx, window, |window, cx| {
+        window.click("structure-table-name", cx);
+        window.input(&name, cx);
+    });
+    step(cx, window, |window, cx| window.click("section-indexes", cx));
+    step(cx, window, |window, cx| {
+        window.click("structure-add-index", cx)
+    });
+    step(cx, window, |window, cx| {
+        window.click(ElementId::from(("structure-index-column", 1usize)), cx)
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-index-add", cx)
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            [
+                format!("Create table {name}"),
+                format!("Add index {name}_title_idx")
+            ]
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-table-name").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+
+    // The tab is the table's now, Data reads it, and the workspace keeps it.
+    assert_eq!(
+        tab_titles(cx, &fixture),
+        [scratch.name.clone(), name.clone()]
+    );
+    assert_eq!(
+        saved_tables(dir.path()),
+        [scratch.name.clone(), name.clone()]
+    );
+    let details = describe(store, &name);
+    let columns: Vec<&str> = details
+        .columns
+        .iter()
+        .map(|info| info.column.name.as_str())
+        .collect();
+    assert_eq!(columns, ["id", "title"]);
+    assert_eq!(details.primary_key, ["id"]);
+    assert!(
+        details
+            .indexes
+            .iter()
+            .any(|index| index.name == format!("{name}_title_idx"))
+    );
+    cx.update_window(window, |_, window, _| {
+        assert_ne!(window.find("view-data").disabled(), Some(true));
+    })
+    .unwrap();
+    step(cx, window, |window, cx| window.click("view-data", cx));
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("structure").is_none(), "Data shows");
+    })
+    .unwrap();
+    let item = format!("table:{}.{name}", store.schema());
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window
+            .try_find(ElementId::from(SharedString::from(item.clone())))
+            .is_some()
+    });
+}
+
+#[gpui_kit::test]
+fn a_table_is_renamed_and_deleted_from_the_tree(cx: &mut TestAppContext) {
+    rename_and_delete(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_table_is_renamed_and_deleted_from_the_tree(cx: &mut TestAppContext) {
+    rename_and_delete(cx, Store::MariaDb);
+}
+
+/// On a Production connection: a rename applies at once, a delete waits
+/// for the table's typed name. The open tab follows the rename and closes
+/// with the delete.
+fn rename_and_delete(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(store, "p11b_ren");
+    let renamed = format!("{}_b", scratch.name);
+    let _drop = DropTable(store, renamed.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, true);
+    let window = fixture.window;
+    let schema = store.schema();
+
+    tree_menu(
+        cx,
+        window,
+        format!("table:{schema}.{}", scratch.name),
+        "Rename table",
+    );
+    step(cx, window, |window, cx| {
+        window.click("structure-rename", cx);
+        window.press("ctrl-a", cx);
+        window.input(&renamed, cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            [format!("Rename table {}  →  {renamed}", scratch.name)]
+        );
+        assert!(window.try_find("structure-review-confirm").is_none());
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    let item = |name: &str| ElementId::from(SharedString::from(format!("table:{schema}.{name}")));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none() && window.try_find(item(&renamed)).is_some()
+    });
+    assert_eq!(tab_titles(cx, &fixture), std::slice::from_ref(&renamed));
+    assert_eq!(saved_tables(dir.path()), std::slice::from_ref(&renamed));
+    assert_eq!(describe(store, &renamed).columns.len(), 4);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        column_in(window, "structure-columns", 0) == ["id", "name", "note", "qty"]
+    });
+
+    tree_menu(
+        cx,
+        window,
+        format!("table:{schema}.{renamed}"),
+        "Delete table",
+    );
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(review_cards(window), [format!("Delete table {renamed}")]);
+        assert!(window.try_find("structure-review-confirm").is_some());
+        assert_eq!(window.find("structure-review-apply").disabled(), Some(true));
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-typed", cx);
+        window.input(&renamed, cx);
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none() && window.try_find(item(&renamed)).is_none()
+    });
+    assert!(tab_titles(cx, &fixture).is_empty());
+    assert!(saved_tables(dir.path()).is_empty());
+    assert!(describe(store, &renamed).columns.is_empty());
+}

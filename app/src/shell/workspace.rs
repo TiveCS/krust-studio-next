@@ -28,17 +28,19 @@ const SAVE_DELAY: Duration = Duration::from_secs(1);
 impl Shell {
     /// The workspace of connection `id`, from its open tabs.
     fn workspace_of(&self, id: &ConnectionId, cx: &App) -> Workspace {
-        let tabs: Vec<&Tab> = self
+        // A New table tab is not kept: its table does not exist yet.
+        let tabs: Vec<(&Tab, SavedTab)> = self
             .tabs
             .iter()
             .filter(|tab| tab.target.connection() == id)
+            .filter_map(|tab| Some((tab, saved_tab(tab, cx)?)))
             .collect();
         let active = self
             .last_active
             .get(id)
-            .and_then(|target| tabs.iter().position(|tab| &tab.target == target));
+            .and_then(|target| tabs.iter().position(|(tab, _)| &tab.target == target));
         Workspace {
-            tabs: tabs.iter().map(|tab| saved_tab(tab, cx)).collect(),
+            tabs: tabs.into_iter().map(|(_, saved)| saved).collect(),
             active,
         }
     }
@@ -140,8 +142,8 @@ impl Shell {
     }
 }
 
-fn saved_tab(tab: &Tab, cx: &App) -> SavedTab {
-    match &tab.target {
+fn saved_tab(tab: &Tab, cx: &App) -> Option<SavedTab> {
+    Some(match &tab.target {
         TabTarget::Table { table, .. } => SavedTab::Table {
             schema: table.schema.clone(),
             name: table.name.clone(),
@@ -160,7 +162,8 @@ fn saved_tab(tab: &Tab, cx: &App) -> SavedTab {
             key: key.clone(),
         },
         TabTarget::RedisConsole { .. } => SavedTab::RedisConsole,
-    }
+        TabTarget::NewTable { .. } => return None,
+    })
 }
 
 /// The tab that `saved` reopens on connection `id`, and the SQL a query tab

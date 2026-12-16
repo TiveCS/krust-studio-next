@@ -24,7 +24,7 @@ use gpui_kit::*;
 use krust_core::{
     connections::PasswordChange,
     model::{Connection, ConnectionConfig, ConnectionId},
-    sql::TableKind,
+    sql::{TableKind, TableRef, ddl::SchemaChange},
     ssh::{HostKey, KNOWN_HOSTS_ENV, KnownHosts},
 };
 
@@ -47,7 +47,10 @@ use crate::{
     sessions::{SessionEvent, SessionState},
     settings::open_settings_dialog,
     sql_editor::{SqlEditor, SqlEditorEvent},
-    table_browser::{TableTabEvent, View},
+    table_browser::{
+        TableBrowser, TableTabEvent, View,
+        structure::review::{ReviewEvent, ReviewSql, Source, open_review_sql},
+    },
     theme::{Palette, connection_color, lucide},
 };
 
@@ -131,6 +134,8 @@ pub struct Shell {
     quick_open_dialog: Option<QuickOpenSession>,
     rename_dialog: Option<Entity<RenameDialog>>,
     key_delete_dialog: Option<(Entity<ProdDeleteDialog>, Subscription)>,
+    /// The last Review SQL that renames or deletes a table from the tree.
+    table_review: Option<(Entity<ReviewSql>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -209,6 +214,7 @@ impl Shell {
             new_key_dialog: None,
             quick_open_dialog: None,
             rename_dialog: None,
+            table_review: None,
             key_delete_dialog: None,
             _subscriptions: subscriptions,
         }
@@ -252,6 +258,15 @@ impl Shell {
                             ),
                             TreeEvent::OpenInEditor(table) => {
                                 this.open_table_in_editor(&connection, table, window, cx)
+                            }
+                            TreeEvent::NewTable(schema) => {
+                                this.open_new_table(&connection, schema.clone(), window, cx)
+                            }
+                            TreeEvent::RenameTable(table) => {
+                                this.review_table_change(&connection, table, true, window, cx)
+                            }
+                            TreeEvent::DeleteTable(table) => {
+                                this.review_table_change(&connection, table, false, window, cx)
                             }
                         },
                     )
@@ -629,6 +644,156 @@ impl Shell {
         }
     }
 
+    /// Opens a New table tab on connection `id`, drafting a table in
+    /// `schema`.
+    fn open_new_table(
+        &mut self,
+        id: &ConnectionId,
+        schema: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let number = self
+            .tabs
+            .iter()
+            .filter_map(|tab| match &tab.target {
+                TabTarget::NewTable {
+                    connection, number, ..
+                } if connection == id => Some(*number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let target = TabTarget::NewTable {
+            connection: id.clone(),
+            schema,
+            number,
+        };
+        self.open_tab(target, window, cx);
+    }
+
+    /// A New table tab's table now exists: the tab becomes its table tab,
+    /// and the workspace keeps it.
+    fn table_created(
+        &mut self,
+        id: &ConnectionId,
+        browser: &Entity<TableBrowser>,
+        table: &TableRef,
+        cx: &mut Context<Self>,
+    ) {
+        let target = TabTarget::Table {
+            connection: id.clone(),
+            table: table.clone(),
+        };
+        if let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| matches!(&tab.body, TabBody::Table(body) if body == browser))
+        {
+            let old = std::mem::replace(&mut tab.target, target.clone());
+            for active in self.last_active.values_mut() {
+                if *active == old {
+                    *active = target.clone();
+                }
+            }
+        }
+        self.save_workspace(id, cx);
+        cx.notify();
+    }
+
+    /// Reviews renaming (`rename`) or deleting `table` from the tree's
+    /// menu. On Production a delete waits for the table's typed name.
+    fn review_table_change(
+        &mut self,
+        id: &ConnectionId,
+        table: &TableRef,
+        rename: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(driver) = self.state.sessions.read(cx).sql(id) else {
+            return;
+        };
+        let Some(connection) = self.state.connections.read(cx).get(id) else {
+            return;
+        };
+        let (name, production) = (connection.name.clone().into(), connection.production);
+        let source = if rename {
+            let current = table.name.clone();
+            Source::Rename(cx.new(|cx| {
+                gpui_kit::component::input::InputState::new(window, cx)
+                    .placeholder("New name")
+                    .default_value(current)
+            }))
+        } else {
+            Source::Drop
+        };
+        let review = open_review_sql(source, driver, table.clone(), name, production, window, cx);
+        let (connection, table) = (id.clone(), table.clone());
+        let applied = cx.subscribe_in(
+            &review,
+            window,
+            move |this, _, event: &ReviewEvent, window, cx| {
+                let ReviewEvent::Applied(changes) = event;
+                this.table_changed(&connection, &table, changes, window, cx);
+            },
+        );
+        self.table_review = Some((review, applied));
+    }
+
+    /// `changes` ran on `table`: a renamed table's tabs follow it, a deleted
+    /// table's tabs close, and the tree reads the schema again.
+    fn table_changed(
+        &mut self,
+        id: &ConnectionId,
+        table: &TableRef,
+        changes: &[SchemaChange],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old = TabTarget::Table {
+            connection: id.clone(),
+            table: table.clone(),
+        };
+        for change in changes {
+            match change {
+                SchemaChange::RenameTable { to } => {
+                    let renamed = TableRef::new(table.schema.clone(), to.clone());
+                    let target = TabTarget::Table {
+                        connection: id.clone(),
+                        table: renamed.clone(),
+                    };
+                    for tab in &mut self.tabs {
+                        if tab.target == old {
+                            tab.target = target.clone();
+                            if let TabBody::Table(browser) = &tab.body {
+                                browser.update(cx, |browser, cx| {
+                                    browser.retarget(renamed.clone(), window, cx)
+                                });
+                            }
+                        }
+                    }
+                    for active in self.last_active.values_mut() {
+                        if *active == old {
+                            *active = target.clone();
+                        }
+                    }
+                }
+                SchemaChange::DropTable => self.remove_tab(&old, cx),
+                _ => {}
+            }
+        }
+        if let Some(SidebarTree::Sql(tree)) = self.trees.get(id) {
+            tree.update(cx, |tree, cx| tree.reload_schema(&table.schema, cx));
+        }
+        self.save_workspace(id, cx);
+        cx.notify();
+    }
+
     /// Opens the tab of `table` on connection `id` in Structure.
     fn open_structure(
         &mut self,
@@ -871,7 +1036,7 @@ impl Shell {
                     Some(cx.subscribe_in(
                         browser,
                         window,
-                        move |this, _, event: &TableTabEvent, window, cx| match event {
+                        move |this, browser, event: &TableTabEvent, window, cx| match event {
                             TableTabEvent::OpenStructure(table) => {
                                 this.open_structure(&connection, table, window, cx)
                             }
@@ -884,6 +1049,9 @@ impl Shell {
                             }
                             TableTabEvent::ShowSql(sql) => {
                                 this.open_sql_in_editor(&connection, sql.clone(), window, cx)
+                            }
+                            TableTabEvent::Created(table) => {
+                                this.table_created(&connection, browser, table, cx)
                             }
                         },
                     ))

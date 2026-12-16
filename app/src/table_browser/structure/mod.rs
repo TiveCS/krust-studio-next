@@ -17,14 +17,14 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
-    menu::{PopupMenu, PopupMenuItem},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     table::{DataTable, TableEvent, TableState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::sql::{
-    ReferencingKey, SqlDriver, TableDetails, TableRef,
+    ColumnDefault, ReferencingKey, SqlDriver, TableDetails, TableRef,
     ddl::{
         ColumnDef,
         draft::{CardId, ColumnKey, ColumnState, Draft, Pending},
@@ -124,6 +124,23 @@ enum Adding {
     },
 }
 
+/// The name and schema of a table that does not exist yet.
+struct Naming {
+    name: Entity<InputState>,
+    /// The schemas it can go in, once read.
+    schemas: Vec<String>,
+    _typing: Subscription,
+}
+
+/// A new table's draft: one column, `id`, a number the database counts
+/// up, as its primary key.
+fn first_draft() -> Draft {
+    let mut id = ColumnDef::new("id", "bigint");
+    id.nullable = false;
+    id.default = Some(ColumnDefault::AutoIncrement);
+    Draft::new_table(id)
+}
+
 /// What a column menu item does to the structure.
 type RunOnStructure = dyn Fn(&mut Structure, &mut Window, &mut Context<Structure>);
 
@@ -158,6 +175,8 @@ pub struct Structure {
     review: Option<Entity<ReviewSql>>,
     /// Why the structure could not be read again after an apply.
     notice: Option<SharedString>,
+    /// `Some` in a New table tab until the table exists.
+    naming: Option<Naming>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -228,11 +247,74 @@ impl Structure {
             checks: HashMap::new(),
             review: None,
             notice: None,
+            naming: None,
             _subscriptions: subscriptions,
         };
-        structure.load_used_by(cx);
+        if structure.table.name.is_empty() {
+            structure.used_by = Load::Ready(Vec::new());
+        } else {
+            structure.load_used_by(cx);
+        }
         structure.refresh(cx);
         structure
+    }
+
+    /// A table in `schema` that does not exist yet, with one column: `id`,
+    /// a number the database counts up, as its primary key.
+    pub fn new_table(
+        driver: Arc<dyn SqlDriver>,
+        owner: Owner,
+        parent: WeakEntity<TableBrowser>,
+        schema: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let details = TableDetails {
+            columns: Vec::new(),
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            estimated_rows: None,
+        };
+        let table = TableRef::new(schema.clone(), "");
+        let mut structure = Self::new(driver.clone(), owner, parent, table, details, window, cx);
+        structure.draft = first_draft();
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Table name"));
+        let typing = cx.subscribe(&name, |_, _, _: &InputEvent, cx| cx.notify());
+        structure.naming = Some(Naming {
+            name: name.clone(),
+            schemas: vec![schema],
+            _typing: typing,
+        });
+        let reading = krust_core::spawn(async move { driver.schemas().await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(schemas)) = reading.await {
+                this.update(cx, |this, cx| {
+                    if let Some(naming) = &mut this.naming
+                        && !schemas.is_empty()
+                    {
+                        naming.schemas = schemas;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+        name.update(cx, |name, cx| name.focus(window, cx));
+        structure.refresh(cx);
+        structure
+    }
+
+    /// The name typed for a new table.
+    fn new_name(&self, cx: &App) -> Option<String> {
+        let naming = self.naming.as_ref()?;
+        Some(naming.name.read(cx).value().trim().to_owned())
+    }
+
+    fn set_schema(&mut self, schema: String, cx: &mut Context<Self>) {
+        self.table.schema = schema;
+        cx.notify();
     }
 
     /// Reads the keys of other tables that point here.
@@ -474,7 +556,8 @@ impl Structure {
     fn open_add_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit(window, cx);
         self.set_section(Section::Indexes, window, cx);
-        let (table, offered) = (self.table.name.clone(), self.live_columns());
+        let table = self.new_name(cx).unwrap_or_else(|| self.table.name.clone());
+        let offered = self.live_columns();
         let card = cx.new(|cx| AddIndex::new(table, offered, window, cx));
         let events = cx.subscribe(&card, |this, _, event: &AddIndexEvent, cx| {
             if let AddIndexEvent::Add {
@@ -513,7 +596,11 @@ impl Structure {
             })
             .collect();
         let (_, production) = self.owner.name_and_production(cx);
-        let (driver, table) = (self.driver.clone(), self.table.clone());
+        let mut table = self.table.clone();
+        if let Some(name) = self.new_name(cx) {
+            table.name = name;
+        }
+        let driver = self.driver.clone();
         let card = cx.new(|cx| AddKey::new(driver, table, production, columns, window, cx));
         let events = cx.subscribe(&card, |this, _, event: &AddKeyEvent, cx| {
             match event {
@@ -594,7 +681,11 @@ impl Structure {
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_editor(window, cx);
         self.adding = None;
-        self.draft = Draft::of(&self.details);
+        self.draft = if self.draft.is_new_table() {
+            first_draft()
+        } else {
+            Draft::of(&self.details)
+        };
         self.checks.clear();
         self.refresh(cx);
     }
@@ -609,6 +700,17 @@ impl Structure {
         self.commit_edit(window, cx);
         if self.draft.is_empty() {
             return;
+        }
+        if self.draft.is_new_table() {
+            match self.new_name(cx) {
+                Some(name) if !name.is_empty() => self.table.name = name,
+                _ => {
+                    if let Some(naming) = &self.naming {
+                        naming.name.update(cx, |name, cx| name.focus(window, cx));
+                    }
+                    return;
+                }
+            }
         }
         let (name, production) = self.owner.name_and_production(cx);
         self.review = Some(open_review_sql(
@@ -646,10 +748,14 @@ impl Structure {
                         this.notice = None;
                         this.draft.rebase(&details);
                         this.details = details.clone();
+                        if !this.draft.is_new_table() {
+                            this.naming = None;
+                        }
                         this.load_used_by(cx);
+                        let table = this.table.clone();
                         this.parent
                             .update(cx, |parent, cx| {
-                                parent.structure_changed(details, window, cx)
+                                parent.structure_changed(table, details, window, cx)
                             })
                             .ok();
                     }
@@ -1233,9 +1339,44 @@ impl Structure {
             .child(view_switch(
                 self.parent.clone(),
                 View::Structure,
-                true,
+                !self.draft.is_new_table(),
                 palette,
             ))
+            .when_some(self.naming.as_ref(), |toolbar, naming| {
+                let this = cx.entity().downgrade();
+                let schemas = naming.schemas.clone();
+                let current = self.table.schema.clone();
+                toolbar
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .child(Input::new(&naming.name).id("structure-table-name").small()),
+                    )
+                    .child(
+                        Button::new("structure-table-schema")
+                            .ghost()
+                            .small()
+                            .label(format!("in {current}"))
+                            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                schemas.iter().fold(
+                                    menu.scrollable(true).max_h(px(360.)),
+                                    |menu, schema| {
+                                        let (this, schema) = (this.clone(), schema.clone());
+                                        menu.item(
+                                            PopupMenuItem::new(schema.clone())
+                                                .checked(schema == current)
+                                                .on_click(move |_, _, cx| {
+                                                    this.update(cx, |this, cx| {
+                                                        this.set_schema(schema.clone(), cx)
+                                                    })
+                                                    .ok();
+                                                }),
+                                        )
+                                    },
+                                )
+                            }),
+                    )
+            })
             .child(
                 div().w(px(280.)).child(
                     Input::new(&self.filter)
@@ -1349,7 +1490,7 @@ impl Structure {
                     .primary()
                     .xsmall()
                     .label("Review SQL")
-                    .disabled(pending == 0)
+                    .disabled(pending == 0 || self.new_name(cx).is_some_and(|name| name.is_empty()))
                     .on_click(cx.listener(|this, _, window, cx| this.open_review(window, cx))),
             )
     }

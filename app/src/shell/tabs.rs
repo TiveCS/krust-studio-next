@@ -41,6 +41,13 @@ pub enum TabTarget {
     RedisConsole {
         connection: ConnectionId,
     },
+    /// A table that does not exist yet, drafted in `schema`. Once Review
+    /// SQL creates it, the tab becomes its [`TabTarget::Table`].
+    NewTable {
+        connection: ConnectionId,
+        schema: String,
+        number: u32,
+    },
 }
 
 impl TabTarget {
@@ -49,7 +56,8 @@ impl TabTarget {
             Self::Table { connection, .. }
             | Self::Query { connection, .. }
             | Self::RedisKey { connection, .. }
-            | Self::RedisConsole { connection } => connection,
+            | Self::RedisConsole { connection }
+            | Self::NewTable { connection, .. } => connection,
         }
     }
 
@@ -59,6 +67,8 @@ impl TabTarget {
             Self::Query { number, .. } => format!("Query {number}").into(),
             Self::RedisKey { key, .. } => key.to_string().into(),
             Self::RedisConsole { .. } => "Console".into(),
+            Self::NewTable { number: 1, .. } => "New table".into(),
+            Self::NewTable { number, .. } => format!("New table {number}").into(),
         }
     }
 
@@ -69,13 +79,14 @@ impl TabTarget {
             Self::Query { number, .. } => format!("Query {number}").into(),
             Self::RedisKey { database, key, .. } => format!("db{database}:{key}").into(),
             Self::RedisConsole { .. } => "Console".into(),
+            Self::NewTable { .. } => self.title(),
         }
     }
 
     /// A lucide icon name.
     pub fn icon(&self) -> &'static str {
         match self {
-            Self::Table { .. } => "table",
+            Self::Table { .. } | Self::NewTable { .. } => "table",
             Self::Query { .. } | Self::RedisConsole { .. } => "terminal",
             Self::RedisKey { .. } => "key-round",
         }
@@ -155,6 +166,20 @@ pub fn tab_body(
                 id: connection.clone(),
             };
             TabBody::Table(cx.new(|cx| TableBrowser::new(driver, owner, table.clone(), window, cx)))
+        }
+        TabTarget::NewTable {
+            connection, schema, ..
+        } => {
+            let Session::Sql(driver) = connected.session else {
+                unreachable!("table tab requires a SQL session");
+            };
+            let owner = Owner {
+                connections,
+                id: connection.clone(),
+            };
+            TabBody::Table(
+                cx.new(|cx| TableBrowser::new_table(driver, owner, schema.clone(), window, cx)),
+            )
         }
         TabTarget::Query { connection, .. } => {
             let owner = Owner {
