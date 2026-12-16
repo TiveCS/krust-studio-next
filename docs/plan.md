@@ -1266,6 +1266,7 @@ The operator's feedback after `v0.3.0`, on a MariaDB table with foreign keys (`s
 - Change: `filters::op_for_new_column(op, from, to)` in `app/src/table_browser/filters.rs`, used by `set_draft_column`. The old column's usual operator gives way to the new column's. An operator the user picked stays while the new column takes it (`=` on one text column stays `=` on the next), and one the new column lacks becomes its usual one, as before.
 - Tests: a unit test for the rule, and the Postgres and MariaDB window tests `a_filter_built_from_menus_…` now check that the builder starts on `=` for `id` and shows "contains" after `c_text` is picked, without opening the operator menu.
 - Negative check: with the old rule (keep the operator when the new column takes it), both window tests failed with `Some("=")` against `Some("contains")`. Restored afterwards.
+- Verification: `cargo fmt --all --check` and clippy passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 359 tests and 357 passed; the 2 failures are the environmental ones from the `P12` findings (`api.github.com` answered 403, and the TLS verify test on this container's trust store).
 - Open: the column search box, mixed AND/OR, and the horizontal layout (the rest of `F12`).
 
 ## What stays unproven
