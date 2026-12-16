@@ -370,9 +370,12 @@ fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
     settle_rows(cx, window, "3 rows");
     let c_text = c_text(store);
 
-    // Filter > column c_text > operator "contains" > value "plain".
+    // Filter > column c_text > value "plain". The builder starts on `id`
+    // with `=`, and a text column then starts on "contains" by itself.
     cx.update_window(window, |_, window, cx| {
         window.click("filter-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find(("filter-op", 0usize)).label(), Some("="));
         window.click(("filter-column", 0usize), cx);
         window.within("popup-menu").find_by_label("c_text");
         window.within("popup-menu").click(c_text - 1, cx);
@@ -385,9 +388,7 @@ fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
             window.find(("filter-column", 0usize)).label(),
             Some("c_text")
         );
-        window.click(("filter-op", 0usize), cx);
-        window.within("popup-menu").find_by_label("contains");
-        window.within("popup-menu").click(0usize, cx);
+        assert_eq!(window.find(("filter-op", 0usize)).label(), Some("contains"));
     })
     .unwrap();
     cx.run_until_parked();

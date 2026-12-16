@@ -333,12 +333,17 @@ impl Browser {
     }
 
     fn set_draft_column(&mut self, index: usize, column: usize, cx: &mut Context<Self>) {
-        let ops = OpKind::for_kind(self.kind(column, cx));
+        let to = self.kind(column, cx);
+        let Some(from) = self
+            .drafts
+            .get(index)
+            .map(|draft| self.kind(draft.column, cx))
+        else {
+            return;
+        };
         if let Some(draft) = self.drafts.get_mut(index) {
             draft.column = column;
-            if !ops.contains(&draft.op) {
-                draft.op = ops[0];
-            }
+            draft.op = filters::op_for_new_column(draft.op, from, to);
         }
         cx.notify();
     }

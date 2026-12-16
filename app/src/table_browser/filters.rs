@@ -1,6 +1,9 @@
 //! The conditions of the filter builder, and the filter they compile to.
 
-use krust_core::{model::Filter, sql::browse::OpKind};
+use krust_core::{
+    model::{ColumnKind, Filter},
+    sql::browse::OpKind,
+};
 
 /// One applied condition, shown as a chip in the toolbar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +28,19 @@ impl Condition {
         } else {
             format!("{} {}", self.column, self.op.label())
         }
+    }
+}
+
+/// The operator a condition takes when its column changes from `from` to
+/// `to`. An operator the user chose stays when the new column takes it, but
+/// the old column's usual one gives way to the new column's, so moving from
+/// `id` (`=`) to a text column starts on "contains".
+pub fn op_for_new_column(op: OpKind, from: ColumnKind, to: ColumnKind) -> OpKind {
+    let usual = OpKind::for_kind(to);
+    if op == OpKind::for_kind(from)[0] || !usual.contains(&op) {
+        usual[0]
+    } else {
+        op
     }
 }
 
@@ -71,6 +87,32 @@ mod tests {
             column: column.into(),
             op,
         }
+    }
+
+    #[test]
+    fn a_text_column_starts_on_contains_and_a_number_column_on_equals() {
+        use ColumnKind::{Integer, Text};
+        // The usual operator follows the column.
+        assert_eq!(
+            op_for_new_column(OpKind::Eq, Integer, Text),
+            OpKind::Contains
+        );
+        assert_eq!(
+            op_for_new_column(OpKind::Contains, Text, Integer),
+            OpKind::Eq
+        );
+        // A chosen operator stays while the new column takes it.
+        assert_eq!(op_for_new_column(OpKind::Eq, Text, Text), OpKind::Eq);
+        assert_eq!(op_for_new_column(OpKind::Gt, Integer, Integer), OpKind::Gt);
+        assert_eq!(
+            op_for_new_column(OpKind::IsNull, Integer, Text),
+            OpKind::IsNull
+        );
+        // One the new column lacks gives way to its usual one.
+        assert_eq!(
+            op_for_new_column(OpKind::StartsWith, Text, Integer),
+            OpKind::Eq
+        );
     }
 
     #[test]
