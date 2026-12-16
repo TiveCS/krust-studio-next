@@ -6,7 +6,7 @@ use std::{
 };
 
 use russh::{
-    Disconnect, Preferred,
+    Channel, Disconnect, Preferred,
     client::{self, Config},
     keys::{Algorithm, PublicKeyOrCertificate},
 };
@@ -22,6 +22,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// An open SSH local port-forwarding tunnel.
+///
+/// When the SSH session ends (the server restarts it, or the network drops
+/// it), the next connection to the local port opens a new session with the
+/// same settings and the same host key check. The local port stays the same,
+/// so connections that reconnect through it reach the target again.
 ///
 /// Dropping `Tunnel` signals the accept loop to stop, closes the local port,
 /// aborts active forwarding tasks, and disconnects the SSH session.
@@ -41,52 +46,7 @@ impl Tunnel {
         target_port: u16,
         known_hosts: &KnownHosts,
     ) -> Result<Self, SshError> {
-        let ssh_config = client_config(&config.host, config.port, known_hosts);
-        let host_key_error = Arc::new(Mutex::new(None));
-        let handler = ClientHandler {
-            host: config.host.clone(),
-            port: config.port,
-            known_hosts: known_hosts.clone(),
-            host_key_error: Arc::clone(&host_key_error),
-        };
-
-        let mut handle = match tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            client::connect(
-                Arc::new(ssh_config),
-                (config.host.as_str(), config.port),
-                handler,
-            ),
-        )
-        .await
-        {
-            Ok(Ok(handle)) => handle,
-            Ok(Err(err)) => {
-                if let Some(host_err) = host_key_error.lock().expect("lock host key error").take() {
-                    return Err(host_err);
-                }
-                return Err(SshError::Connect(format!(
-                    "could not reach {}:{}: {err}",
-                    config.host, config.port
-                )));
-            }
-            Err(_) => {
-                return Err(SshError::Connect(format!(
-                    "{}:{} did not answer within {} s",
-                    config.host,
-                    config.port,
-                    CONNECT_TIMEOUT.as_secs()
-                )));
-            }
-        };
-
-        if let Err(err) = auth::authenticate(&mut handle, &config.user, &config.auth, secret).await
-        {
-            let _ = handle
-                .disconnect(Disconnect::ByApplication, "authentication failed", "en")
-                .await;
-            return Err(err);
-        }
+        let session = open_session(config, secret, known_hosts).await?;
 
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -96,8 +56,14 @@ impl Tunnel {
         })?;
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let handle = Arc::new(handle);
-        let target_host = target_host.to_owned();
+        let forwarder = Arc::new(Forwarder {
+            config: config.clone(),
+            secret: secret.cloned(),
+            known_hosts: known_hosts.clone(),
+            target_host: target_host.to_owned(),
+            target_port,
+            session: tokio::sync::Mutex::new(Arc::new(session)),
+        });
 
         tokio::spawn(async move {
             let mut tasks = JoinSet::new();
@@ -111,21 +77,15 @@ impl Tunnel {
                             break;
                         };
                         let _ = stream.set_nodelay(true);
-                        let handle = Arc::clone(&handle);
-                        let target_host = target_host.clone();
+                        let forwarder = Arc::clone(&forwarder);
                         let mut task_shutdown = shutdown_rx.clone();
                         tasks.spawn(async move {
                             let channel = tokio::select! {
                                 biased;
                                 _ = task_shutdown.changed() => return,
-                                opened = handle.channel_open_direct_tcpip(
-                                    target_host,
-                                    u32::from(target_port),
-                                    peer.ip().to_string(),
-                                    u32::from(peer.port()),
-                                ) => match opened {
-                                    Ok(channel) => channel,
-                                    Err(_) => return,
+                                channel = forwarder.channel(peer) => match channel {
+                                    Some(channel) => channel,
+                                    None => return,
                                 }
                             };
                             let mut channel_stream = channel.into_stream();
@@ -141,7 +101,8 @@ impl Tunnel {
             drop(listener);
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
-            let _ = handle
+            let session = Arc::clone(&*forwarder.session.lock().await);
+            let _ = session
                 .disconnect(Disconnect::ByApplication, "tunnel closed", "en")
                 .await;
         });
@@ -159,6 +120,121 @@ impl Tunnel {
     pub fn local_port(&self) -> u16 {
         self.local_addr.port()
     }
+}
+
+/// Forwards the tunnel's connections over one SSH session, and opens a new
+/// session when that one is gone.
+struct Forwarder {
+    config: SshTunnel,
+    secret: Option<Secret>,
+    known_hosts: KnownHosts,
+    target_host: String,
+    target_port: u16,
+    /// The SSH session in use. Connections that find it gone at the same
+    /// time wait on this lock, and the first one replaces it for all of them.
+    session: tokio::sync::Mutex<Arc<client::Handle<ClientHandler>>>,
+}
+
+impl Forwarder {
+    /// Opens a channel to the target for a connection from `peer`. When the
+    /// SSH session is gone, opens a new one and tries once more.
+    async fn channel(&self, peer: SocketAddr) -> Option<Channel<client::Msg>> {
+        let session = Arc::clone(&*self.session.lock().await);
+        match self.open_channel(&session, peer).await {
+            Ok(channel) => return Some(channel),
+            // The session is gone.
+            Err(russh::Error::SendError | russh::Error::Disconnect) => {}
+            // The server answered but did not open the channel, for example
+            // because it cannot reach the target.
+            Err(_) => return None,
+        }
+        let session = self.reopen(&session).await.ok()?;
+        self.open_channel(&session, peer).await.ok()
+    }
+
+    /// Replaces the session `gone` with a new one, unless another connection
+    /// already did while this one waited for the lock.
+    async fn reopen(
+        &self,
+        gone: &Arc<client::Handle<ClientHandler>>,
+    ) -> Result<Arc<client::Handle<ClientHandler>>, SshError> {
+        let mut session = self.session.lock().await;
+        if Arc::ptr_eq(&session, gone) {
+            let fresh = open_session(&self.config, self.secret.as_ref(), &self.known_hosts).await?;
+            *session = Arc::new(fresh);
+        }
+        Ok(Arc::clone(&session))
+    }
+
+    async fn open_channel(
+        &self,
+        session: &client::Handle<ClientHandler>,
+        peer: SocketAddr,
+    ) -> Result<Channel<client::Msg>, russh::Error> {
+        session
+            .channel_open_direct_tcpip(
+                self.target_host.clone(),
+                u32::from(self.target_port),
+                peer.ip().to_string(),
+                u32::from(peer.port()),
+            )
+            .await
+    }
+}
+
+/// Connects to the SSH server, verifies its host key against `known_hosts`
+/// before sending any credentials, and authenticates.
+async fn open_session(
+    config: &SshTunnel,
+    secret: Option<&Secret>,
+    known_hosts: &KnownHosts,
+) -> Result<client::Handle<ClientHandler>, SshError> {
+    let ssh_config = client_config(&config.host, config.port, known_hosts);
+    let host_key_error = Arc::new(Mutex::new(None));
+    let handler = ClientHandler {
+        host: config.host.clone(),
+        port: config.port,
+        known_hosts: known_hosts.clone(),
+        host_key_error: Arc::clone(&host_key_error),
+    };
+
+    let mut handle = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        client::connect(
+            Arc::new(ssh_config),
+            (config.host.as_str(), config.port),
+            handler,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(err)) => {
+            if let Some(host_err) = host_key_error.lock().expect("lock host key error").take() {
+                return Err(host_err);
+            }
+            return Err(SshError::Connect(format!(
+                "could not reach {}:{}: {err}",
+                config.host, config.port
+            )));
+        }
+        Err(_) => {
+            return Err(SshError::Connect(format!(
+                "{}:{} did not answer within {} s",
+                config.host,
+                config.port,
+                CONNECT_TIMEOUT.as_secs()
+            )));
+        }
+    };
+
+    if let Err(err) = auth::authenticate(&mut handle, &config.user, &config.auth, secret).await {
+        let _ = handle
+            .disconnect(Disconnect::ByApplication, "authentication failed", "en")
+            .await;
+        return Err(err);
+    }
+    Ok(handle)
 }
 
 impl Drop for Tunnel {
@@ -268,7 +344,10 @@ impl client::Handler for ClientHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use russh::{
         Channel,
@@ -297,6 +376,24 @@ sJWR7W+cGvJ/vLsw==\n\
         allowed_user: String,
         allowed_password: String,
         allowed_pubkey: PublicKey,
+        /// How many times a client sent a password.
+        passwords: Arc<AtomicUsize>,
+        /// The sessions that opened a forwarding channel, to end them.
+        sessions: Arc<Mutex<Vec<server::Handle>>>,
+    }
+
+    impl TestSshServer {
+        /// Ends every session from the server side, as a restart would.
+        async fn end_sessions(&self) {
+            let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
+            for session in sessions {
+                let _ = session
+                    .disconnect(Disconnect::ByApplication, "ended".into(), "en".into())
+                    .await;
+            }
+            // Give the client a moment to see the session end.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     impl server::Server for TestSshServer {
@@ -311,6 +408,7 @@ sJWR7W+cGvJ/vLsw==\n\
         type Error = russh::Error;
 
         async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+            self.passwords.fetch_add(1, Ordering::SeqCst);
             if user == self.allowed_user && password == self.allowed_password {
                 Ok(Auth::Accept)
             } else {
@@ -340,8 +438,9 @@ sJWR7W+cGvJ/vLsw==\n\
             _originator_address: &str,
             _originator_port: u32,
             reply: ChannelOpenHandle,
-            _session: &mut server::Session,
+            session: &mut server::Session,
         ) -> Result<(), Self::Error> {
+            self.sessions.lock().unwrap().push(session.handle());
             let Ok(mut upstream) =
                 TcpStream::connect((host_to_connect, port_to_connect as u16)).await
             else {
@@ -378,7 +477,7 @@ sJWR7W+cGvJ/vLsw==\n\
     async fn spawn_ssh_server(
         host_seed: u8,
         allowed_pubkey: PublicKey,
-    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    ) -> (SocketAddr, TestSshServer, tokio::task::JoinHandle<()>) {
         let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[host_seed; 32]));
         let config = Arc::new(server::Config {
             auth_rejection_time: Duration::from_millis(10),
@@ -387,15 +486,37 @@ sJWR7W+cGvJ/vLsw==\n\
         });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut ssh_server = TestSshServer {
+        let ssh_server = TestSshServer {
             allowed_user: "krust".into(),
             allowed_password: "secret".into(),
             allowed_pubkey,
+            passwords: Arc::default(),
+            sessions: Arc::default(),
         };
+        let mut running = ssh_server.clone();
         let task = tokio::spawn(async move {
-            let _ = ssh_server.run_on_socket(config, &listener).await;
+            let _ = running.run_on_socket(config, &listener).await;
         });
-        (addr, task)
+        (addr, ssh_server, task)
+    }
+
+    /// The `known_hosts` entry for a test server on `port` whose host key
+    /// comes from `seed`.
+    fn ed25519_host_key(seed: u8, port: u16) -> HostKey {
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]));
+        HostKey::from_public_key("127.0.0.1", port, key.public_key()).unwrap()
+    }
+
+    /// Asserts that the tunnel closes a connection to `addr` without
+    /// forwarding it.
+    async fn assert_no_echo(addr: SocketAddr) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let _ = stream.write_all(b"ping").await;
+        let mut reply = [0u8; 4];
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut reply))
+            .await
+            .expect("the tunnel should close the connection");
+        assert!(read.is_err(), "the connection was forwarded");
     }
 
     async fn assert_echo(addr: SocketAddr, payload: &[u8]) {
@@ -424,7 +545,7 @@ sJWR7W+cGvJ/vLsw==\n\
             .clone();
 
         let (echo_addr, echo_task) = spawn_echo_server().await;
-        let (ssh_addr, ssh_task) = spawn_ssh_server(77, client_pub.clone()).await;
+        let (ssh_addr, _, ssh_task) = spawn_ssh_server(77, client_pub.clone()).await;
 
         let password_cfg = SshTunnel {
             host: "127.0.0.1".into(),
@@ -501,7 +622,7 @@ sJWR7W+cGvJ/vLsw==\n\
         assert_echo(key_tunnel.local_addr(), b"hello over key tunnel").await;
         drop(key_tunnel);
 
-        let (ssh_addr2, ssh_task2) = spawn_ssh_server(88, client_pub).await;
+        let (ssh_addr2, _, ssh_task2) = spawn_ssh_server(88, client_pub).await;
         let stale_key = HostKey {
             port: ssh_addr2.port(),
             ..host_key.clone()
@@ -528,6 +649,64 @@ sJWR7W+cGvJ/vLsw==\n\
 
         ssh_task.abort();
         ssh_task2.abort();
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_session_is_opened_again_once_with_its_host_key_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let kh = KnownHosts::new(dir.path().join("known_hosts"));
+        let (echo_addr, echo_task) = spawn_echo_server().await;
+        let unused_key = PrivateKey::from(Ed25519Keypair::from_seed(&[1; 32]));
+        let (ssh_addr, server, ssh_task) =
+            spawn_ssh_server(77, unused_key.public_key().clone()).await;
+        let host_key = ed25519_host_key(77, ssh_addr.port());
+        kh.trust(&host_key).unwrap();
+        let config = SshTunnel {
+            host: "127.0.0.1".into(),
+            port: ssh_addr.port(),
+            user: "krust".into(),
+            auth: SshAuth::Password,
+        };
+        let tunnel = Tunnel::open(
+            &config,
+            Some(&Secret::new("secret")),
+            "127.0.0.1",
+            echo_addr.port(),
+            &kh,
+        )
+        .await
+        .unwrap();
+        let addr = tunnel.local_addr();
+        assert_echo(addr, b"first session").await;
+        assert_eq!(server.passwords.load(Ordering::SeqCst), 1);
+
+        // Connections that find the session gone together open one new session.
+        server.end_sessions().await;
+        tokio::join!(
+            assert_echo(addr, b"one"),
+            assert_echo(addr, b"two"),
+            assert_echo(addr, b"three"),
+            assert_echo(addr, b"four"),
+        );
+        assert_eq!(server.passwords.load(Ordering::SeqCst), 2);
+
+        // A new session checks the host key again, and a changed key is
+        // refused before the password is sent.
+        fs::write(kh.path(), "").unwrap();
+        kh.trust(&ed25519_host_key(99, ssh_addr.port())).unwrap();
+        server.end_sessions().await;
+        assert_no_echo(addr).await;
+        assert_eq!(server.passwords.load(Ordering::SeqCst), 2);
+
+        // A failed attempt does not stop the next connection from trying again.
+        fs::write(kh.path(), "").unwrap();
+        kh.trust(&host_key).unwrap();
+        assert_echo(addr, b"after the key is trusted again").await;
+        assert_eq!(server.passwords.load(Ordering::SeqCst), 3);
+
+        drop(tunnel);
+        ssh_task.abort();
         echo_task.abort();
     }
 }
