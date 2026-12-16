@@ -281,6 +281,13 @@ async fn load_sql_context(
     }
 }
 
+/// Tells the shell that the SQL changed, typed or loaded from history, so
+/// it saves the connection's workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlEditorEvent {
+    SqlChanged,
+}
+
 pub struct SqlEditor {
     owner: Owner,
     connected: Connected,
@@ -455,6 +462,14 @@ impl SqlEditor {
         }
     }
 
+    /// How many times this tab's session was replaced since it opened.
+    pub fn reconnects(&self) -> u64 {
+        match &self.session {
+            EditorSession::Ready(qs) => qs.reconnects(),
+            _ => 0,
+        }
+    }
+
     pub fn editor(&self) -> &Entity<EditorState> {
         &self.editor
     }
@@ -506,6 +521,11 @@ impl SqlEditor {
         let EditorSession::Ready(qs) = &self.session else {
             return;
         };
+        // A manual Reconnect reports its own result, and until then the
+        // status stays "Reconnecting…" and Run waits.
+        if matches!(self.link, Link::Reconnecting) {
+            return;
+        }
         let count = qs.reconnects();
         if count > self.seen_reconnects {
             self.link = Link::Reset;
@@ -905,8 +925,9 @@ impl SqlEditor {
         );
     }
 
-    /// Upper-cases a keyword once the space, newline or punctuation after it
-    /// is typed, unless Settings turned that off.
+    /// Reports the change, then upper-cases a keyword once the space,
+    /// newline or punctuation after it is typed, unless Settings turned
+    /// that off.
     fn on_editor_edits(
         &mut self,
         editor: &Entity<EditorState>,
@@ -914,6 +935,7 @@ impl SqlEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.emit(SqlEditorEvent::SqlChanged);
         if !self.preferences.read(cx).uppercase_keywords {
             return;
         }
@@ -1310,6 +1332,7 @@ impl SqlEditor {
             editor.set_value(sql, window, cx);
             editor.focus(window, cx);
         });
+        cx.emit(SqlEditorEvent::SqlChanged);
         cx.notify();
     }
 
@@ -1318,6 +1341,8 @@ impl SqlEditor {
         cx.notify();
     }
 }
+
+impl EventEmitter<SqlEditorEvent> for SqlEditor {}
 
 impl Focusable for SqlEditor {
     fn focus_handle(&self, _: &App) -> FocusHandle {
