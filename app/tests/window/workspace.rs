@@ -175,6 +175,12 @@ fn tabs_and_unsaved_sql_come_back_after_a_reconnect(cx: &mut TestAppContext) {
     settle(cx, window, LIVE_WAIT, |window, _| {
         cell(window, 0, 1).as_deref() == Some("1")
     });
+    // The keyboard reaches the window's shortcuts at once.
+    step(cx, window, |window, cx| window.press("ctrl-n", cx));
+    assert_eq!(
+        titles(cx, &fixture),
+        [scratch.name.as_str(), "Query 1", "Query 2"]
+    );
     step(cx, window, |window, cx| window.click(tab_id("Query 1"), cx));
     assert_eq!(active_sql(cx, &fixture), "SELECT 42 AS draft");
 }

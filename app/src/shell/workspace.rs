@@ -100,6 +100,7 @@ impl Shell {
         };
         let workspace = Workspace::load(&dir, id);
         let sql_session = self.state.sessions.read(cx).sql(id).is_some();
+        let mut shown_any = false;
         let mut active = None;
         for (index, saved) in workspace.tabs.into_iter().enumerate() {
             let Some((target, sql)) = restored_tab(id, saved, sql_session) else {
@@ -112,6 +113,7 @@ impl Shell {
             let Some(shown) = self.show_tab(target, window, cx) else {
                 continue;
             };
+            shown_any = true;
             if let (Some(sql), TabBody::Query(editor)) = (sql, &self.tabs[shown].body) {
                 let input = editor.read(cx).editor().clone();
                 input.update(cx, |input, cx| input.set_value(sql, window, cx));
@@ -120,8 +122,20 @@ impl Shell {
                 active = Some(shown);
             }
         }
+        if !shown_any {
+            return;
+        }
         if let Some(index) = active {
             self.focus_tab(index);
+        }
+        // Each query tab took the focus as it opened, so the keyboard may
+        // sit in one that is now hidden, out of reach of the shortcuts.
+        match self.active_sql_editor() {
+            Some(editor) => {
+                let input = editor.read(cx).editor().clone();
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+            None => window.focus(&self.focus_handle, cx),
         }
     }
 }
