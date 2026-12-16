@@ -1085,7 +1085,7 @@ Built on the `f9-follow-ups` branch from `main` at `eec06fc`, on a headless Linu
 - **Real app** (Xvfb, `KRUST_CONFIG_DIR` in a temp folder):
   - `docs/screens/f9b-settings-uppercase.png`: the switch in Settings > General.
   - `docs/screens/f9b-lowercase-alias.png`: after the switch was turned off (the file then read `"uppercase_keywords": false`), `select email as e` stayed lower case, and no menu opened while the alias was typed.
-- **Verification**: VERIFICATION
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 344 tests and 342 passed: `49` app lib, `76/77` app window, `161` core lib, `4` connections, `5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `2` ssh_tunnel and `1/2` update. The 2 failures are environmental: `api.github.com` answered 403, and the TLS verify window test fails on this container's trust store. The SSH tests ran against a stand-in bastion built from the local `postgres:17` image, because Docker Hub answered 429 for `alpine:3.22`.
 - **Open**:
   - A derived-table or function alias (`FROM (SELECT …) AS x`, `FROM f() AS g`) still offers keywords, as before.
   - A quoted alias (`AS "x`) still gets suggestions, because the tokens can't show that the quote is still open.
