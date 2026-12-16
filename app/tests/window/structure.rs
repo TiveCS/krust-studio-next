@@ -809,7 +809,13 @@ fn indexes(cx: &mut TestAppContext, store: Store) {
 }
 
 /// Clicks dropdown button `button`, then the menu item labelled `item`.
-fn pick(cx: &mut TestAppContext, window: AnyWindowHandle, button: &'static str, item: &str) {
+fn pick(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    button: impl Into<ElementId>,
+    item: &str,
+) {
+    let button = button.into();
     step(cx, window, |window, cx| window.click(button, cx));
     step(cx, window, |window, cx| {
         let found = window.within("popup-menu").find_by_label(item);
@@ -850,7 +856,7 @@ fn draft_key(cx: &mut TestAppContext, window: AnyWindowHandle, ours: &str, their
     step(cx, window, |window, cx| {
         window.click("structure-add-key", cx)
     });
-    pick(cx, window, "structure-key-ours", ours);
+    pick(cx, window, ("structure-key-ours", 0usize), ours);
     let zones = theirs;
     step(cx, window, |window, cx| {
         window.click("structure-key-table-search", cx);
@@ -867,7 +873,7 @@ fn draft_key(cx: &mut TestAppContext, window: AnyWindowHandle, ours: &str, their
     step(cx, window, |window, cx| window.click(first.clone(), cx));
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         window
-            .try_find("structure-key-their-column")
+            .try_find(("structure-key-their-column", 0usize))
             .and_then(|found| found.label().map(str::to_owned))
             .is_some_and(|shown| shown.starts_with("id"))
     });
@@ -1015,6 +1021,151 @@ fn foreign_keys(cx: &mut TestAppContext, store: Store) {
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "sql-result-tab:0").contains("1 row")
     });
+}
+
+#[gpui_kit::test]
+fn a_composite_key_is_checked_and_added(cx: &mut TestAppContext) {
+    composite_key(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_composite_key_is_checked_and_added(cx: &mut TestAppContext) {
+    composite_key(cx, Store::MariaDb);
+}
+
+/// The label of the element `id`, or `None` while it is not drawn.
+fn shown(window: &mut Window, id: impl Into<ElementId>) -> Option<String> {
+    window
+        .try_find(id.into())
+        .and_then(|found| found.label().map(str::to_owned))
+}
+
+/// A key of two columns to a table whose primary key has two: picking the
+/// table offers the second pair, the count covers both, a type difference is
+/// flagged on its pair, and the key applies once the row without a match is
+/// gone.
+fn composite_key(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let zones = Scratch::create_in(
+        store,
+        "p11c_czone",
+        "id integer, region integer, label varchar(20), PRIMARY KEY (id, region)",
+        "INSERT INTO {table} (id, region, label) VALUES (1, 10, 'north'), (2, 20, 'south')",
+    );
+    // Row 2 has no zone (2, 99); row 3 has a NULL, which a key does not check.
+    let items = Scratch::create_in(
+        store,
+        "p11c_citem",
+        "id integer PRIMARY KEY, zone_id integer, region integer, note varchar(20)",
+        "INSERT INTO {table} (id, zone_id, region, note) VALUES \
+         (1, 1, 10, 'a'), (2, 2, 99, 'b'), (3, 1, NULL, 'c')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &items.name, false);
+    let window = fixture.window;
+
+    draft_key(cx, window, "zone_id", &zones.name);
+    let ours = |pair: usize| ElementId::from(("structure-key-ours", pair));
+    let theirs = |pair: usize| ElementId::from(("structure-key-their-column", pair));
+    let one_row = format!("1 row has no match in {}", zones.name);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        shown(window, theirs(1)).is_some_and(|text| text.starts_with("region"))
+            && shown(window, "structure-key-check-result")
+                == Some(format!("Checked just now: {one_row}"))
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            shown(window, ours(1)).is_some_and(|text| text.starts_with("region")),
+            "our column of the same name fills the second pair"
+        );
+        assert!(
+            window
+                .try_find(("structure-key-mismatch", 0usize))
+                .is_none()
+        );
+    })
+    .unwrap();
+
+    // A type difference shows on its pair.
+    pick(cx, window, ours(1), "note");
+    cx.update_window(window, |_, window, _| {
+        let mismatch = label(window, ("structure-key-mismatch", 0usize));
+        assert!(
+            mismatch.starts_with("Types differ: note ") && mismatch.contains(" and region "),
+            "{mismatch}"
+        );
+    })
+    .unwrap();
+    pick(cx, window, ours(1), "region");
+
+    // A third pair comes and goes.
+    step(cx, window, |window, cx| {
+        window.click("structure-key-add-pair", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(shown(window, ours(2)).as_deref(), Some("Pick a column"));
+        assert_eq!(shown(window, theirs(2)).as_deref(), Some("Pick a column"));
+        assert_eq!(label(window, "structure-key-check-result"), "");
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click(ElementId::from(("structure-key-remove-pair", 2usize)), cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(ours(2)).is_none()
+            && shown(window, "structure-key-check-result")
+                == Some(format!("Checked just now: {one_row}"))
+    });
+
+    step(cx, window, |window, cx| {
+        window.click("structure-key-add", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            column_in(window, "structure-points-to", 0),
+            ["zone_id, region"]
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            [format!(
+                "Add foreign key zone_id, region  →  {} . (id, region)",
+                zones.name
+            )]
+        );
+        assert_eq!(
+            label(window, ("structure-review-check-line", 0usize)),
+            one_row
+        );
+    })
+    .unwrap();
+    items.run("DELETE FROM {table} WHERE id = 2");
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    let [key] = describe(store, &items.name)
+        .foreign_keys
+        .try_into()
+        .unwrap();
+    assert_eq!(key.name, format!("{}_zone_id_region_fkey", items.name));
+    let pairs: Vec<(&str, &str)> = key
+        .columns
+        .iter()
+        .map(|pair| (pair.column.as_str(), pair.referenced_column.as_str()))
+        .collect();
+    assert_eq!(pairs, [("zone_id", "id"), ("region", "region")]);
+    assert_eq!(key.referenced_table.name, zones.name);
 }
 
 #[gpui_kit::test]
