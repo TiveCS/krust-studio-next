@@ -16,7 +16,9 @@ mod tests;
 
 use std::fmt;
 
-use super::{ColumnDefault, ColumnInfo, Dialect, ForeignKey, IndexInfo, TableRef};
+use super::{
+    ColumnDefault, ColumnInfo, Dialect, ForeignKey, IndexInfo, ReferentialAction, TableRef,
+};
 
 /// A column as a create or an alter writes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +134,9 @@ pub enum DdlWarning {
 pub enum DdlError {
     /// Postgres keeps columns in the order they were added.
     CannotMoveColumns,
+    /// A foreign key rule the store does not keep
+    /// ([`Dialect::referential_actions`]).
+    UnsupportedRule(ReferentialAction),
     /// A column's type, default expression, or `ON UPDATE` expression could
     /// end its clause: it holds `;`, a comment, a comma or a closing bracket
     /// outside its own brackets, an unclosed quote or bracket, or nothing.
@@ -142,6 +147,9 @@ impl fmt::Display for DdlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CannotMoveColumns => f.write_str("Postgres cannot move a column"),
+            Self::UnsupportedRule(rule) => {
+                write!(f, "MariaDB does not keep the rule {}", rule.sql())
+            }
             Self::NotSelfContained { column, text } => write!(
                 f,
                 "{text:?} on column {column:?} is not one piece of SQL: it must not hold `;`, a \
@@ -165,6 +173,16 @@ impl Dialect {
     /// order they were added.
     pub fn moves_columns(self) -> bool {
         self == Self::MariaDb
+    }
+
+    /// The foreign key rules the store keeps. MariaDB takes `SET DEFAULT`
+    /// without an error and stores `RESTRICT`.
+    pub fn referential_actions(self) -> &'static [ReferentialAction] {
+        use ReferentialAction::*;
+        match self {
+            Self::Postgres => &[NoAction, Restrict, Cascade, SetNull, SetDefault],
+            Self::MariaDb => &[NoAction, Restrict, Cascade, SetNull],
+        }
     }
 
     /// The statements of one change to `table`.
@@ -239,6 +257,11 @@ impl Dialect {
                 out.warnings.push(DdlWarning::MayRewriteTable);
             }
             SchemaChange::AddForeignKey(key) => {
+                for rule in [key.on_delete, key.on_update] {
+                    if !self.referential_actions().contains(&rule) {
+                        return Err(DdlError::UnsupportedRule(rule));
+                    }
+                }
                 let (columns, referenced): (Vec<_>, Vec<_>) = key
                     .columns
                     .iter()

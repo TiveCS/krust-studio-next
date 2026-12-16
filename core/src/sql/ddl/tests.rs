@@ -438,6 +438,29 @@ fn only_mariadb_moves_a_column_and_warns_about_a_rewrite() {
 }
 
 #[test]
+fn only_postgres_keeps_a_set_default_rule() {
+    let key = ForeignKey {
+        on_update: ReferentialAction::SetDefault,
+        ..customer_key()
+    };
+    let add = SchemaChange::AddForeignKey(key);
+    assert!(PG.schema_change(&orders(), &add).is_ok());
+    assert_eq!(
+        MARIADB.schema_change(&orders(), &add),
+        Err(DdlError::UnsupportedRule(ReferentialAction::SetDefault))
+    );
+    assert!(
+        PG.referential_actions()
+            .contains(&ReferentialAction::SetDefault)
+    );
+    assert!(
+        !MARIADB
+            .referential_actions()
+            .contains(&ReferentialAction::SetDefault)
+    );
+}
+
+#[test]
 fn only_postgres_runs_changes_in_one_transaction() {
     assert!(PG.transactional_ddl());
     assert!(!MARIADB.transactional_ddl());

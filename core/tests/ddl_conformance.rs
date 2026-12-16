@@ -497,6 +497,47 @@ async fn foreign_keys_and_indexes_come_and_go(store: Store) {
     .await;
 }
 
+/// Each foreign key rule the dialect offers is the rule the store keeps.
+async fn every_offered_rule_reads_back(store: Store) {
+    let suffix = unique("p11a_rules");
+    let parent = store.table(&format!("{suffix}_parent"));
+    let child = store.table(&format!("{suffix}_child"));
+    let scratch = vec![child.clone(), parent.clone()];
+    with_scratch(store, scratch, move |db| async move {
+        let id = ColumnDef {
+            nullable: false,
+            ..ColumnDef::new("id", "integer")
+        };
+        let create_parent = SchemaChange::CreateTable {
+            columns: vec![id.clone()],
+            primary_key: vec!["id".into()],
+        };
+        change(&db, &parent, create_parent).await;
+        let create_child = SchemaChange::CreateTable {
+            columns: vec![id, ColumnDef::new("parent_id", "integer")],
+            primary_key: vec!["id".into()],
+        };
+        change(&db, &child, create_child).await;
+        for &rule in db.dialect().referential_actions() {
+            let key = ForeignKey {
+                name: format!("{suffix}_fk"),
+                columns: vec![ForeignKeyColumn {
+                    column: "parent_id".into(),
+                    referenced_column: "id".into(),
+                }],
+                referenced_table: parent.clone(),
+                on_delete: rule,
+                on_update: rule,
+            };
+            change(&db, &child, SchemaChange::AddForeignKey(key.clone())).await;
+            let details = db.describe(&child).await.unwrap();
+            assert_eq!(details.foreign_keys, std::slice::from_ref(&key));
+            change(&db, &child, SchemaChange::DropForeignKey(key)).await;
+        }
+    })
+    .await;
+}
+
 async fn a_failed_change_set_undoes_what_it_can(store: Store) {
     let table = store.table(&unique("p11a_fail"));
     with_scratch(store, vec![table.clone()], move |db| async move {
@@ -663,6 +704,7 @@ for_each_store!(
     create_alter_and_drop_a_table,
     defaults_identity_and_type_change_together,
     foreign_keys_and_indexes_come_and_go,
+    every_offered_rule_reads_back,
     a_failed_change_set_undoes_what_it_can,
     one_statement_cannot_carry_another,
 );
