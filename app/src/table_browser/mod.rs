@@ -1,9 +1,11 @@
-//! A table tab: a toolbar, the grid of rows, and a status line. See "Table
-//! browser" in the UI spec.
+//! A table tab: a "Data | Structure" switch over the grid of rows (Data)
+//! and the table's columns, indexes and keys (Structure). See "Table
+//! browser" in the UI spec and "P11: table management" in `docs/plan.md`.
 
 mod edit;
 mod filters;
 mod grid;
+pub mod structure;
 
 use std::{sync::Arc, time::Duration};
 
@@ -33,6 +35,7 @@ use krust_core::{
 use self::edit::{DeleteRow, EditCell, Review, open_review};
 use self::filters::{Condition, Match, combine};
 pub use self::grid::Grid;
+use self::structure::Structure;
 use crate::{
     connections::Connections,
     shell::tree::Load,
@@ -51,6 +54,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-c", CopyCell, Some("TableBrowser > DataTable")),
     ]);
     edit::bind_keys(cx);
+    structure::init(cx);
 }
 
 /// The saved connection a tab belongs to. The tab reads its name and its
@@ -72,10 +76,42 @@ impl Owner {
     }
 }
 
-pub struct TableBrowser {
-    table: TableRef,
-    state: Load<Entity<Browser>>,
+/// Which view a table tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Data,
+    Structure,
 }
+
+/// What a table tab asks of the shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableTabEvent {
+    /// Open this table's tab in Structure.
+    OpenStructure(TableRef),
+    /// The table's structure changed: the sidebar reads its schema again.
+    StructureChanged(TableRef),
+    /// Open a query tab holding this SQL.
+    ShowSql(String),
+    /// A New table tab's table now exists: the tab becomes its table tab.
+    Created(TableRef),
+}
+
+pub struct TableBrowser {
+    driver: Arc<dyn SqlDriver>,
+    owner: Owner,
+    table: TableRef,
+    view: View,
+    state: Load<Views>,
+}
+
+/// The two views of a table tab, once its columns are known. A New table
+/// tab has no Data until the table exists.
+struct Views {
+    data: Option<Entity<Browser>>,
+    structure: Entity<Structure>,
+}
+
+impl EventEmitter<TableTabEvent> for TableBrowser {}
 
 impl TableBrowser {
     pub fn new(
@@ -85,9 +121,65 @@ impl TableBrowser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut browser = Self {
+            driver,
+            owner,
+            table,
+            view: View::Data,
+            state: Load::Loading,
+        };
+        browser.load(window, cx);
+        browser
+    }
+
+    /// A New table tab: a table in `schema` that does not exist yet, in
+    /// Structure, with Data off until Review SQL creates it.
+    pub fn new_table(
+        driver: Arc<dyn SqlDriver>,
+        owner: Owner,
+        schema: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let parent = cx.entity().downgrade();
+        let structure = {
+            let (driver, owner) = (driver.clone(), owner.clone());
+            let schema = schema.clone();
+            cx.new(|cx| Structure::new_table(driver, owner, parent, schema, window, cx))
+        };
+        Self {
+            driver,
+            owner,
+            table: TableRef::new(schema, ""),
+            view: View::Structure,
+            state: Load::Ready(Views {
+                data: None,
+                structure,
+            }),
+        }
+    }
+
+    /// Whether the table does not exist yet.
+    pub fn is_new(&self) -> bool {
+        matches!(&self.state, Load::Ready(views) if views.data.is_none())
+    }
+
+    pub fn table(&self) -> &TableRef {
+        &self.table
+    }
+
+    /// The table was renamed: the tab reads it again under `table`.
+    pub fn retarget(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.table = table;
+        self.load(window, cx);
+    }
+
+    /// Reads the table's columns, then builds both views.
+    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state = Load::Loading;
         let describing = {
-            let driver = driver.clone();
-            let table = table.clone();
+            let driver = self.driver.clone();
+            let table = self.table.clone();
             krust_core::spawn(async move { driver.describe(&table).await })
         };
         cx.spawn_in(window, async move |this, cx| {
@@ -98,10 +190,24 @@ impl TableBrowser {
                         Load::Failed("The table has no columns, or it no longer exists.".into())
                     }
                     Ok(Ok(details)) => {
-                        let table = this.table.clone();
-                        Load::Ready(
-                            cx.new(|cx| Browser::new(driver, owner, table, details, window, cx)),
-                        )
+                        let (driver, owner, table) =
+                            (this.driver.clone(), this.owner.clone(), this.table.clone());
+                        let parent = cx.entity().downgrade();
+                        let data = Some(cx.new(|cx| {
+                            Browser::new(
+                                driver.clone(),
+                                owner.clone(),
+                                parent.clone(),
+                                table.clone(),
+                                details.clone(),
+                                window,
+                                cx,
+                            )
+                        }));
+                        let structure = cx.new(|cx| {
+                            Structure::new(driver, owner, parent, table, details, window, cx)
+                        });
+                        Load::Ready(Views { data, structure })
                     }
                     Ok(Err(error)) => Load::Failed(error.to_string().into()),
                     Err(error) => Load::Failed(format!("the call stopped: {error}").into()),
@@ -111,28 +217,77 @@ impl TableBrowser {
             .ok();
         })
         .detach();
-        Self {
-            table,
-            state: Load::Loading,
-        }
     }
 
-    /// How many edits wait for Review & apply.
+    /// How many edits wait for Review & apply or Review SQL.
     pub fn pending_edits(&self, cx: &App) -> usize {
         match &self.state {
-            Load::Ready(browser) => {
-                let grid = browser.read(cx).grid.read(cx);
-                grid.delegate().edits().map_or(0, |edits| edits.len())
+            Load::Ready(views) => {
+                let rows = views.data.as_ref().map_or(0, |data| {
+                    let grid = data.read(cx).grid.read(cx);
+                    grid.delegate().edits().map_or(0, |edits| edits.len())
+                });
+                rows + views.structure.read(cx).pending()
             }
             Load::Loading | Load::Failed(_) => 0,
         }
     }
 
+    /// The structure of `table` changed: the Data view reads the new
+    /// columns, and the sidebar reads the schema again. A New table tab
+    /// becomes the table's tab.
+    fn structure_changed(
+        &mut self,
+        table: TableRef,
+        details: TableDetails,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let created = self.is_new();
+        self.table = table.clone();
+        if let Load::Ready(views) = &mut self.state {
+            let parent = cx.entity().downgrade();
+            let (driver, owner) = (self.driver.clone(), self.owner.clone());
+            views.data =
+                Some(cx.new(|cx| {
+                    Browser::new(driver, owner, parent, table.clone(), details, window, cx)
+                }));
+        }
+        if created {
+            cx.emit(TableTabEvent::Created(table.clone()));
+        }
+        cx.emit(TableTabEvent::StructureChanged(table));
+        cx.notify();
+    }
+
     /// Reloads rows from the database when the table is ready.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if let Load::Ready(browser) = &self.state {
-            browser.update(cx, |browser, cx| browser.grid.update(cx, Grid::reload));
+        if let Load::Ready(Views {
+            data: Some(data), ..
+        }) = &self.state
+        {
+            data.update(cx, |browser, cx| browser.grid.update(cx, Grid::reload));
         }
+    }
+
+    pub fn view(&self) -> View {
+        self.view
+    }
+
+    /// Shows `view`.
+    pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        self.view = view;
+        cx.notify();
+    }
+
+    /// Asks the shell to open `table` in Structure.
+    fn open_structure(&mut self, table: TableRef, cx: &mut Context<Self>) {
+        cx.emit(TableTabEvent::OpenStructure(table));
+    }
+
+    /// Opens a query tab on this connection holding `sql`.
+    pub fn show_sql(&mut self, sql: String, cx: &mut Context<Self>) {
+        cx.emit(TableTabEvent::ShowSql(sql));
     }
 }
 
@@ -140,7 +295,10 @@ impl Render for TableBrowser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
         match &self.state {
-            Load::Ready(browser) => browser.clone().into_any_element(),
+            Load::Ready(views) => match (self.view, &views.data) {
+                (View::Data, Some(data)) => data.clone().into_any_element(),
+                (View::Data | View::Structure, _) => views.structure.clone().into_any_element(),
+            },
             Load::Loading => note("Reading columns…", palette.muted).into_any_element(),
             Load::Failed(error) => div()
                 .id("table-error")
@@ -152,6 +310,40 @@ impl Render for TableBrowser {
     }
 }
 
+/// The "Data | Structure" switch at the start of each view's top bar.
+/// Data is off while the table does not exist yet.
+fn view_switch(
+    parent: WeakEntity<TableBrowser>,
+    active: View,
+    data: bool,
+    palette: &Palette,
+) -> impl IntoElement {
+    let button = |id: &'static str, label: &'static str, view: View| {
+        let parent = parent.clone();
+        Button::new(id)
+            .xsmall()
+            .ghost()
+            .label(label)
+            .selected(active == view)
+            .on_click(move |_, _, cx| {
+                parent
+                    .update(cx, |parent, cx| parent.set_view(view, cx))
+                    .ok();
+            })
+    };
+    h_flex()
+        .id("view-switch")
+        .flex_none()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.background)
+        .child(button("view-data", "Data", View::Data).disabled(!data))
+        .child(button("view-structure", "Structure", View::Structure))
+}
+
 /// Typing in the search box applies after this pause; Enter applies at once.
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
 
@@ -159,6 +351,7 @@ const SEARCH_DELAY: Duration = Duration::from_millis(300);
 pub struct Browser {
     title: SharedString,
     owner: Owner,
+    parent: WeakEntity<TableBrowser>,
     grid: Entity<TableState<Grid>>,
     /// The last Review & apply; held so its events outlive the close.
     review: Option<Entity<Review>>,
@@ -218,6 +411,7 @@ impl Browser {
     fn new(
         driver: Arc<dyn SqlDriver>,
         owner: Owner,
+        parent: WeakEntity<TableBrowser>,
         table: TableRef,
         details: TableDetails,
         window: &mut Window,
@@ -280,6 +474,7 @@ impl Browser {
         Self {
             title,
             owner,
+            parent,
             grid,
             review: None,
             search,
@@ -623,6 +818,7 @@ impl Browser {
             .border_b_1()
             .border_color(palette.border)
             .bg(palette.panel)
+            .child(view_switch(self.parent.clone(), View::Data, true, palette))
             .when(
                 self.applied.len() > 1 && self.applied_how == Match::Any,
                 |toolbar| {

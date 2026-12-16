@@ -1,0 +1,852 @@
+//! The Structure tab's drafts: pending changes to one table over the
+//! structure read last. Each [`Card`] is one card in Review SQL with its own
+//! Undo, and [`Draft::changes`] lists their [`SchemaChange`]s in the order
+//! they run. See "P11: table management" in `docs/plan.md`.
+//!
+//! A column the table has is keyed by the name it was read with, so an edit
+//! follows it through a rename; a new column is keyed by its card.
+
+use super::{ColumnDef, SchemaChange};
+use crate::sql::{ForeignKey, IndexInfo, TableDetails};
+
+/// Names one card, for Undo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CardId(u32);
+
+impl CardId {
+    /// The one card of a new table: its `CREATE TABLE`, which holds every
+    /// column.
+    pub const CREATE_TABLE: Self = Self(0);
+}
+
+/// A column of the draft.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ColumnKey {
+    /// A column the table has, by the name it was read with.
+    Read(String),
+    /// A new column, by its Add column card.
+    New(CardId),
+}
+
+/// A pending change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pending {
+    AddColumn(ColumnDef),
+    /// `from` is the column as read; there is at most one per column.
+    AlterColumn {
+        from: ColumnDef,
+        to: ColumnDef,
+    },
+    DropColumn(ColumnDef),
+    /// Puts `column` right after `after`, or first. MariaDB only.
+    MoveColumn {
+        column: ColumnKey,
+        after: Option<ColumnKey>,
+    },
+    AddIndex {
+        name: String,
+        columns: Vec<String>,
+        unique: bool,
+    },
+    DropIndex(IndexInfo),
+    AddForeignKey(ForeignKey),
+    DropForeignKey(ForeignKey),
+}
+
+impl Pending {
+    /// The order changes run in: keys and indexes go before the columns
+    /// they name, and come back after them.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::DropForeignKey(_) => 0,
+            Self::DropIndex(_) => 1,
+            Self::DropColumn(_) => 2,
+            Self::AlterColumn { .. } => 3,
+            Self::AddColumn(_) => 4,
+            Self::MoveColumn { .. } => 5,
+            Self::AddIndex { .. } => 6,
+            Self::AddForeignKey(_) => 7,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Card {
+    pub id: CardId,
+    pub pending: Pending,
+}
+
+/// How a column differs from the table as read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnState {
+    Unchanged,
+    /// Edited or moved.
+    Changed,
+    New,
+    Deleted,
+}
+
+/// A column as the Columns list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftColumn {
+    pub key: ColumnKey,
+    /// The column as it will be, or as read when it is deleted.
+    pub column: ColumnDef,
+    /// The column as read; `None` for a new one.
+    pub read: Option<ColumnDef>,
+    pub state: ColumnState,
+}
+
+/// The pending changes to one table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Draft {
+    /// The columns as read, in table order. Empty for a new table.
+    read: Vec<ColumnDef>,
+    indexes: Vec<IndexInfo>,
+    foreign_keys: Vec<ForeignKey>,
+    /// `Some` while the table does not exist yet: its primary key.
+    new_table: Option<Vec<ColumnKey>>,
+    cards: Vec<Card>,
+    /// The id of the next card. `0` is [`CardId::CREATE_TABLE`].
+    next: u32,
+}
+
+impl Draft {
+    /// No changes yet to the table `details` describes.
+    pub fn of(details: &TableDetails) -> Self {
+        Self {
+            read: details.columns.iter().map(ColumnDef::from).collect(),
+            indexes: details.indexes.clone(),
+            foreign_keys: details.foreign_keys.clone(),
+            new_table: None,
+            cards: Vec::new(),
+            next: 1,
+        }
+    }
+
+    /// A table that does not exist yet, with `first` as its only column and
+    /// its primary key.
+    pub fn new_table(first: ColumnDef) -> Self {
+        let mut draft = Self {
+            new_table: Some(Vec::new()),
+            next: 1,
+            ..Self::default()
+        };
+        let key = draft.add_column(first);
+        draft.new_table = Some(vec![key]);
+        draft
+    }
+
+    /// Whether the table does not exist yet.
+    pub fn is_new_table(&self) -> bool {
+        self.new_table.is_some()
+    }
+
+    pub fn cards(&self) -> &[Card] {
+        &self.cards
+    }
+
+    /// The number of cards in Review SQL. A new table is one card with its
+    /// columns, plus its indexes and keys.
+    pub fn len(&self) -> usize {
+        match self.new_table {
+            Some(_) => 1 + self.cards.iter().filter(|card| !is_column(card)).count(),
+            None => self.cards.len(),
+        }
+    }
+
+    /// Whether nothing waits for Review SQL. A new table always waits.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The indexes and foreign keys as read.
+    pub fn indexes(&self) -> &[IndexInfo] {
+        &self.indexes
+    }
+
+    pub fn foreign_keys(&self) -> &[ForeignKey] {
+        &self.foreign_keys
+    }
+
+    /// The columns as the list shows them: the table's in their order, then
+    /// the new ones, each moved where a move puts it. A deleted column stays
+    /// in place.
+    pub fn columns(&self) -> Vec<DraftColumn> {
+        let mut columns: Vec<DraftColumn> = self
+            .read
+            .iter()
+            .map(|read| {
+                let key = ColumnKey::Read(read.name.clone());
+                let (column, state) = if self.dropped(&read.name).is_some() {
+                    (read.clone(), ColumnState::Deleted)
+                } else if let Some(to) = self.altered(&read.name) {
+                    (to.clone(), ColumnState::Changed)
+                } else if self.move_of(&key).is_some() {
+                    (read.clone(), ColumnState::Changed)
+                } else {
+                    (read.clone(), ColumnState::Unchanged)
+                };
+                DraftColumn {
+                    key,
+                    column,
+                    read: Some(read.clone()),
+                    state,
+                }
+            })
+            .collect();
+        columns.extend(self.cards.iter().filter_map(|card| match &card.pending {
+            Pending::AddColumn(column) => Some(DraftColumn {
+                key: ColumnKey::New(card.id),
+                column: column.clone(),
+                read: None,
+                state: ColumnState::New,
+            }),
+            _ => None,
+        }));
+        for card in &self.cards {
+            let Pending::MoveColumn { column, after } = &card.pending else {
+                continue;
+            };
+            let Some(from) = columns.iter().position(|c| &c.key == column) else {
+                continue;
+            };
+            let moved = columns.remove(from);
+            let to = match after {
+                None => 0,
+                Some(after) => columns
+                    .iter()
+                    .position(|c| &c.key == after)
+                    .map_or(columns.len(), |index| index + 1),
+            };
+            columns.insert(to, moved);
+        }
+        columns
+    }
+
+    /// The column `key` as it will be.
+    pub fn column(&self, key: &ColumnKey) -> Option<ColumnDef> {
+        match key {
+            ColumnKey::Read(name) => self
+                .altered(name)
+                .or_else(|| self.read.iter().find(|read| &read.name == name))
+                .cloned(),
+            ColumnKey::New(id) => match &self.card(*id)?.pending {
+                Pending::AddColumn(column) => Some(column.clone()),
+                _ => None,
+            },
+        }
+    }
+
+    /// Adds a column at the end and returns its key.
+    pub fn add_column(&mut self, column: ColumnDef) -> ColumnKey {
+        ColumnKey::New(self.push(Pending::AddColumn(column)))
+    }
+
+    /// Changes column `key` with `edit`. An edit that brings a column back
+    /// to how it was read drops its card. A deleted column does not change.
+    pub fn edit_column(&mut self, key: &ColumnKey, edit: impl FnOnce(&mut ColumnDef)) {
+        match key {
+            ColumnKey::New(id) => {
+                if let Some(Card {
+                    pending: Pending::AddColumn(column),
+                    ..
+                }) = self.card_mut(*id)
+                {
+                    edit(column);
+                }
+            }
+            ColumnKey::Read(name) => {
+                if self.dropped(name).is_some() {
+                    return;
+                }
+                let Some(read) = self.read.iter().find(|read| &read.name == name).cloned() else {
+                    return;
+                };
+                let mut to = self.altered(name).cloned().unwrap_or_else(|| read.clone());
+                edit(&mut to);
+                let index = self.cards.iter().position(
+                    |card| matches!(&card.pending, Pending::AlterColumn { from, .. } if &from.name == name),
+                );
+                match (index, to == read) {
+                    (Some(index), true) => {
+                        self.cards.remove(index);
+                    }
+                    (Some(index), false) => {
+                        self.cards[index].pending = Pending::AlterColumn { from: read, to };
+                    }
+                    (None, true) => {}
+                    (None, false) => {
+                        self.push(Pending::AlterColumn { from: read, to });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deletes column `key`: a column the table has gets a Delete card in
+    /// place of its edits and move, and a new one goes. Moves after it go
+    /// too.
+    pub fn delete_column(&mut self, key: &ColumnKey) {
+        self.cards.retain(|card| match &card.pending {
+            Pending::MoveColumn { column, after } => column != key && after.as_ref() != Some(key),
+            Pending::AlterColumn { from, .. } => {
+                !matches!(key, ColumnKey::Read(name) if &from.name == name)
+            }
+            _ => true,
+        });
+        if let Some(primary_key) = &mut self.new_table {
+            primary_key.retain(|column| column != key);
+        }
+        match key {
+            ColumnKey::New(id) => self.cards.retain(|card| card.id != *id),
+            ColumnKey::Read(name) => {
+                if self.dropped(name).is_some() {
+                    return;
+                }
+                if let Some(read) = self.read.iter().find(|read| &read.name == name).cloned() {
+                    self.push(Pending::DropColumn(read));
+                }
+            }
+        }
+    }
+
+    /// Takes back the delete of column `name`.
+    pub fn restore_column(&mut self, name: &str) {
+        self.cards.retain(
+            |card| !matches!(&card.pending, Pending::DropColumn(column) if column.name == name),
+        );
+    }
+
+    /// Puts column `key` right after `after`, or first.
+    pub fn move_column(&mut self, key: &ColumnKey, after: Option<ColumnKey>) {
+        if after.as_ref() == Some(key) {
+            return;
+        }
+        self.cards.retain(
+            |card| !matches!(&card.pending, Pending::MoveColumn { column, .. } if column == key),
+        );
+        self.push(Pending::MoveColumn {
+            column: key.clone(),
+            after,
+        });
+    }
+
+    /// Whether column `key` is in a new table's primary key.
+    pub fn in_primary_key(&self, key: &ColumnKey) -> bool {
+        self.new_table
+            .as_ref()
+            .is_some_and(|primary_key| primary_key.contains(key))
+    }
+
+    /// Adds column `key` of a new table to its primary key, or takes it out.
+    pub fn toggle_primary_key(&mut self, key: &ColumnKey) {
+        if let Some(primary_key) = &mut self.new_table {
+            match primary_key.iter().position(|column| column == key) {
+                Some(index) => {
+                    primary_key.remove(index);
+                }
+                None => primary_key.push(key.clone()),
+            }
+        }
+    }
+
+    pub fn add_index(&mut self, name: String, columns: Vec<String>, unique: bool) -> CardId {
+        self.push(Pending::AddIndex {
+            name,
+            columns,
+            unique,
+        })
+    }
+
+    /// Deletes index `name`: one the table has gets a card, a new one goes.
+    pub fn drop_index(&mut self, name: &str) {
+        let added = self.cards.iter().position(
+            |card| matches!(&card.pending, Pending::AddIndex { name: added, .. } if added == name),
+        );
+        if let Some(index) = added {
+            self.cards.remove(index);
+        } else if self.dropped_index(name).is_none()
+            && let Some(read) = self
+                .indexes
+                .iter()
+                .find(|index| index.name == name)
+                .cloned()
+        {
+            self.push(Pending::DropIndex(read));
+        }
+    }
+
+    pub fn add_foreign_key(&mut self, key: ForeignKey) -> CardId {
+        self.push(Pending::AddForeignKey(key))
+    }
+
+    /// Deletes foreign key `name`: one the table has gets a card, a new one
+    /// goes.
+    pub fn drop_foreign_key(&mut self, name: &str) {
+        let added = self.cards.iter().position(
+            |card| matches!(&card.pending, Pending::AddForeignKey(key) if key.name == name),
+        );
+        if let Some(index) = added {
+            self.cards.remove(index);
+        } else if self.dropped_key(name).is_none()
+            && let Some(read) = self
+                .foreign_keys
+                .iter()
+                .find(|key| key.name == name)
+                .cloned()
+        {
+            self.push(Pending::DropForeignKey(read));
+        }
+    }
+
+    /// The card that deletes index `name`.
+    pub fn dropped_index(&self, name: &str) -> Option<CardId> {
+        self.cards.iter().find_map(|card| match &card.pending {
+            Pending::DropIndex(index) if index.name == name => Some(card.id),
+            _ => None,
+        })
+    }
+
+    /// The card that deletes foreign key `name`.
+    pub fn dropped_key(&self, name: &str) -> Option<CardId> {
+        self.cards.iter().find_map(|card| match &card.pending {
+            Pending::DropForeignKey(key) if key.name == name => Some(card.id),
+            _ => None,
+        })
+    }
+
+    /// Drops card `id`. On a new table, [`CardId::CREATE_TABLE`] stays.
+    pub fn undo(&mut self, id: CardId) {
+        self.cards.retain(|card| card.id != id);
+        if let Some(primary_key) = &mut self.new_table {
+            primary_key.retain(|key| key != &ColumnKey::New(id));
+        }
+    }
+
+    /// The changes in the order they run, each with its card. A new table
+    /// runs one `CREATE TABLE` with every column, then its indexes and keys.
+    pub fn changes(&self) -> Vec<(CardId, SchemaChange)> {
+        let mut changes = Vec::new();
+        if let Some(primary_key) = &self.new_table {
+            let columns = self.columns();
+            let name = |key: &ColumnKey| {
+                columns
+                    .iter()
+                    .find(|column| &column.key == key)
+                    .map(|column| column.column.name.clone())
+            };
+            changes.push((
+                CardId::CREATE_TABLE,
+                SchemaChange::CreateTable {
+                    primary_key: primary_key.iter().filter_map(name).collect(),
+                    columns: columns.into_iter().map(|column| column.column).collect(),
+                },
+            ));
+        }
+        let mut cards: Vec<&Card> = self
+            .cards
+            .iter()
+            .filter(|card| self.new_table.is_none() || !is_column(card))
+            .collect();
+        cards.sort_by_key(|card| card.pending.rank());
+        changes.extend(cards.into_iter().filter_map(|card| {
+            let change = match &card.pending {
+                Pending::AddColumn(column) => SchemaChange::AddColumn(column.clone()),
+                Pending::AlterColumn { from, to } => SchemaChange::AlterColumn {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+                Pending::DropColumn(column) => SchemaChange::DropColumn {
+                    name: column.name.clone(),
+                },
+                Pending::MoveColumn { column, after } => SchemaChange::MoveColumn {
+                    column: self.column(column)?,
+                    after: match after {
+                        Some(after) => Some(self.column(after)?.name),
+                        None => None,
+                    },
+                },
+                Pending::AddIndex {
+                    name,
+                    columns,
+                    unique,
+                } => SchemaChange::AddIndex {
+                    name: name.clone(),
+                    columns: columns.clone(),
+                    unique: *unique,
+                },
+                Pending::DropIndex(index) => SchemaChange::DropIndex(index.clone()),
+                Pending::AddForeignKey(key) => SchemaChange::AddForeignKey(key.clone()),
+                Pending::DropForeignKey(key) => SchemaChange::DropForeignKey(key.clone()),
+            };
+            Some((card.id, change))
+        }));
+        changes
+    }
+
+    /// Drops the cards in `ran`, whose changes are in the table now. Once a
+    /// new table's `CREATE TABLE` ran, its columns are the table's.
+    pub fn applied(&mut self, ran: &[CardId]) {
+        if ran.contains(&CardId::CREATE_TABLE) {
+            self.new_table = None;
+            self.cards.retain(|card| !is_column(card));
+        }
+        self.cards.retain(|card| !ran.contains(&card.id));
+    }
+
+    /// Takes in the structure read again, and keeps each card that still
+    /// fits it: an edit or delete of a column, index or key the table still
+    /// has as it was, a move of a column that is there, and every addition.
+    pub fn rebase(&mut self, details: &TableDetails) {
+        if self.new_table.is_some() {
+            return;
+        }
+        self.read = details.columns.iter().map(ColumnDef::from).collect();
+        self.indexes = details.indexes.clone();
+        self.foreign_keys = details.foreign_keys.clone();
+        let cards = std::mem::take(&mut self.cards);
+        self.cards = cards
+            .into_iter()
+            .filter(|card| match &card.pending {
+                Pending::AlterColumn { from, .. } | Pending::DropColumn(from) => {
+                    self.read.contains(from)
+                }
+                Pending::DropIndex(index) => self.indexes.contains(index),
+                Pending::DropForeignKey(key) => self.foreign_keys.contains(key),
+                Pending::MoveColumn { .. } => true,
+                Pending::AddColumn(_) | Pending::AddIndex { .. } | Pending::AddForeignKey(_) => {
+                    true
+                }
+            })
+            .collect();
+        let keys: Vec<ColumnKey> = self.columns().into_iter().map(|c| c.key).collect();
+        self.cards.retain(|card| match &card.pending {
+            Pending::MoveColumn { column, after } => {
+                keys.contains(column) && after.as_ref().is_none_or(|after| keys.contains(after))
+            }
+            _ => true,
+        });
+    }
+
+    fn push(&mut self, pending: Pending) -> CardId {
+        let id = CardId(self.next);
+        self.next += 1;
+        self.cards.push(Card { id, pending });
+        id
+    }
+
+    fn card(&self, id: CardId) -> Option<&Card> {
+        self.cards.iter().find(|card| card.id == id)
+    }
+
+    fn card_mut(&mut self, id: CardId) -> Option<&mut Card> {
+        self.cards.iter_mut().find(|card| card.id == id)
+    }
+
+    fn altered(&self, name: &str) -> Option<&ColumnDef> {
+        self.cards.iter().find_map(|card| match &card.pending {
+            Pending::AlterColumn { from, to } if from.name == name => Some(to),
+            _ => None,
+        })
+    }
+
+    fn dropped(&self, name: &str) -> Option<CardId> {
+        self.cards.iter().find_map(|card| match &card.pending {
+            Pending::DropColumn(column) if column.name == name => Some(card.id),
+            _ => None,
+        })
+    }
+
+    fn move_of(&self, key: &ColumnKey) -> Option<CardId> {
+        self.cards.iter().find_map(|card| match &card.pending {
+            Pending::MoveColumn { column, .. } if column == key => Some(card.id),
+            _ => None,
+        })
+    }
+}
+
+/// Whether `card` adds or moves a column, which a new table's `CREATE TABLE`
+/// holds.
+fn is_column(card: &Card) -> bool {
+    matches!(
+        card.pending,
+        Pending::AddColumn(_) | Pending::MoveColumn { .. }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        model::{Column, ColumnKind},
+        sql::{ColumnDefault, ColumnInfo, ForeignKeyColumn, ReferentialAction, TableRef},
+    };
+
+    fn info(name: &str, db_type: &str, nullable: bool) -> ColumnInfo {
+        ColumnInfo {
+            column: Column {
+                name: name.into(),
+                db_type: db_type.into(),
+                kind: ColumnKind::Text,
+            },
+            nullable,
+            default: None,
+            comment: None,
+            collation: None,
+            on_update: None,
+        }
+    }
+
+    fn key(name: &str, column: &str) -> ForeignKey {
+        ForeignKey {
+            name: name.into(),
+            columns: vec![ForeignKeyColumn {
+                column: column.into(),
+                referenced_column: "id".into(),
+            }],
+            referenced_table: TableRef::new("public", "customers"),
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+        }
+    }
+
+    fn index(name: &str, column: &str) -> IndexInfo {
+        IndexInfo {
+            name: name.into(),
+            columns: vec![column.into()],
+            unique: false,
+            primary: false,
+            constraint: false,
+        }
+    }
+
+    /// `id bigint NOT NULL`, `customer_id bigint`, `note text`, with an
+    /// index and a foreign key on `customer_id`.
+    fn orders() -> TableDetails {
+        TableDetails {
+            columns: vec![
+                info("id", "bigint", false),
+                info("customer_id", "bigint", true),
+                info("note", "text", true),
+            ],
+            primary_key: vec!["id".into()],
+            foreign_keys: vec![key("orders_customer_fk", "customer_id")],
+            indexes: vec![index("orders_customer_idx", "customer_id")],
+            estimated_rows: None,
+        }
+    }
+
+    fn read(name: &str) -> ColumnKey {
+        ColumnKey::Read(name.into())
+    }
+
+    fn kinds(draft: &Draft) -> Vec<&'static str> {
+        draft
+            .changes()
+            .iter()
+            .map(|(_, change)| match change {
+                SchemaChange::CreateTable { .. } => "create",
+                SchemaChange::DropTable => "drop table",
+                SchemaChange::RenameTable { .. } => "rename table",
+                SchemaChange::AddColumn(_) => "add",
+                SchemaChange::AlterColumn { .. } => "alter",
+                SchemaChange::DropColumn { .. } => "drop",
+                SchemaChange::MoveColumn { .. } => "move",
+                SchemaChange::AddForeignKey(_) => "add key",
+                SchemaChange::DropForeignKey(_) => "drop key",
+                SchemaChange::AddIndex { .. } => "add index",
+                SchemaChange::DropIndex(_) => "drop index",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_edit_is_one_card_per_column_and_undoing_it_by_hand_drops_it() {
+        let mut draft = Draft::of(&orders());
+        draft.edit_column(&read("note"), |c| c.name = "remark".into());
+        draft.edit_column(&read("note"), |c| c.data_type = "varchar(200)".into());
+        draft.edit_column(&read("note"), |c| c.nullable = false);
+        assert_eq!(draft.len(), 1, "three edits of one column are one card");
+        let changes = draft.changes();
+        let SchemaChange::AlterColumn { from, to } = &changes[0].1 else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(from.name, "note");
+        assert_eq!(
+            (to.name.as_str(), to.data_type.as_str(), to.nullable),
+            ("remark", "varchar(200)", false)
+        );
+        // The list keeps the column where it was, as changed.
+        let columns = draft.columns();
+        assert_eq!(columns[2].column.name, "remark");
+        assert_eq!(columns[2].state, ColumnState::Changed);
+        assert_eq!(columns[2].read.as_ref().unwrap().name, "note");
+
+        // Typing each value back leaves nothing to review.
+        draft.edit_column(&read("note"), |c| {
+            c.name = "note".into();
+            c.data_type = "text".into();
+            c.nullable = true;
+        });
+        assert!(draft.is_empty());
+        assert_eq!(draft.columns()[2].state, ColumnState::Unchanged);
+    }
+
+    #[test]
+    fn a_new_column_is_edited_in_its_card_and_deleting_it_drops_the_card() {
+        let mut draft = Draft::of(&orders());
+        let added = draft.add_column(ColumnDef::new("column_4", "text"));
+        draft.edit_column(&added, |c| {
+            c.name = "tier".into();
+            c.default = Some(ColumnDefault::Value("gold".into()));
+        });
+        assert_eq!(draft.len(), 1);
+        let columns = draft.columns();
+        assert_eq!(columns.len(), 4);
+        assert_eq!(columns[3].column.name, "tier");
+        assert_eq!(columns[3].state, ColumnState::New);
+        assert_eq!(kinds(&draft), ["add"]);
+        draft.delete_column(&added);
+        assert!(draft.is_empty());
+        assert_eq!(draft.columns().len(), 3);
+    }
+
+    #[test]
+    fn a_deleted_column_drops_its_edit_stays_listed_and_comes_back() {
+        let mut draft = Draft::of(&orders());
+        draft.edit_column(&read("note"), |c| c.comment = Some("x".into()));
+        draft.delete_column(&read("note"));
+        assert_eq!(kinds(&draft), ["drop"], "the edit went with the delete");
+        assert_eq!(draft.columns()[2].state, ColumnState::Deleted);
+        assert_eq!(draft.columns()[2].column.comment, None);
+        // A deleted column takes no edits.
+        draft.edit_column(&read("note"), |c| c.name = "y".into());
+        assert_eq!(kinds(&draft), ["drop"]);
+        draft.restore_column("note");
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn changes_run_drops_first_and_additions_last() {
+        let mut draft = Draft::of(&orders());
+        let added = draft.add_column(ColumnDef::new("zone_id", "bigint"));
+        draft.add_foreign_key(key("orders_zone_fk", "zone_id"));
+        draft.add_index("orders_zone_idx".into(), vec!["zone_id".into()], false);
+        draft.move_column(&added, Some(read("id")));
+        draft.edit_column(&read("note"), |c| c.data_type = "varchar(10)".into());
+        draft.delete_column(&read("customer_id"));
+        draft.drop_index("orders_customer_idx");
+        draft.drop_foreign_key("orders_customer_fk");
+        assert_eq!(
+            kinds(&draft),
+            [
+                "drop key",
+                "drop index",
+                "drop",
+                "alter",
+                "add",
+                "move",
+                "add index",
+                "add key"
+            ]
+        );
+        // The move names the column after it by its name now.
+        let moved = draft
+            .changes()
+            .into_iter()
+            .find_map(|(_, change)| match change {
+                SchemaChange::MoveColumn { column, after } => Some((column.name, after)),
+                _ => None,
+            });
+        assert_eq!(moved, Some(("zone_id".into(), Some("id".into()))));
+        let names: Vec<String> = draft.columns().into_iter().map(|c| c.column.name).collect();
+        assert_eq!(names, ["id", "zone_id", "customer_id", "note"]);
+    }
+
+    #[test]
+    fn undo_drops_one_card() {
+        let mut draft = Draft::of(&orders());
+        draft.edit_column(&read("note"), |c| c.nullable = false);
+        draft.drop_index("orders_customer_idx");
+        let index_card = draft.dropped_index("orders_customer_idx").unwrap();
+        draft.undo(index_card);
+        assert_eq!(kinds(&draft), ["alter"]);
+        assert_eq!(draft.dropped_index("orders_customer_idx"), None);
+    }
+
+    #[test]
+    fn dropping_an_added_index_or_key_takes_it_back() {
+        let mut draft = Draft::of(&orders());
+        draft.add_index("new_idx".into(), vec!["note".into()], true);
+        draft.add_foreign_key(key("new_fk", "note"));
+        draft.drop_index("new_idx");
+        draft.drop_foreign_key("new_fk");
+        assert!(draft.is_empty());
+        // Neither exists as read nor as a draft: nothing to drop.
+        draft.drop_index("no_such_index");
+        draft.drop_foreign_key("no_such_key");
+        assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn a_new_table_is_one_create_with_every_column_and_its_key() {
+        let id = ColumnDef {
+            nullable: false,
+            default: Some(ColumnDefault::AutoIncrement),
+            ..ColumnDef::new("id", "bigint")
+        };
+        let mut draft = Draft::new_table(id.clone());
+        let name = draft.add_column(ColumnDef::new("column_2", "text"));
+        draft.edit_column(&name, |c| c.name = "name".into());
+        draft.add_index("t_name_idx".into(), vec!["name".into()], false);
+        // A move only orders the create.
+        draft.move_column(&name, None);
+        assert_eq!(draft.len(), 2, "the create and the index");
+        let changes = draft.changes();
+        assert_eq!(changes[0].0, CardId::CREATE_TABLE);
+        assert_eq!(
+            changes[0].1,
+            SchemaChange::CreateTable {
+                columns: vec![ColumnDef::new("name", "text"), id],
+                primary_key: vec!["id".into()],
+            }
+        );
+        assert_eq!(kinds(&draft), ["create", "add index"]);
+        // The key follows the columns it is made of.
+        draft.toggle_primary_key(&name);
+        assert!(draft.in_primary_key(&name));
+        draft.delete_column(&ColumnKey::New(CardId(1)));
+        let SchemaChange::CreateTable { primary_key, .. } = &draft.changes()[0].1 else {
+            unreachable!()
+        };
+        assert_eq!(primary_key, &["name".to_string()]);
+        // Once created, what is left is an ordinary draft of that table.
+        let ran = [CardId::CREATE_TABLE];
+        draft.applied(&ran);
+        assert!(!draft.is_new_table());
+        assert_eq!(kinds(&draft), ["add index"]);
+    }
+
+    #[test]
+    fn rebase_keeps_the_cards_that_still_fit() {
+        let mut draft = Draft::of(&orders());
+        draft.edit_column(&read("note"), |c| c.comment = Some("ran".into()));
+        let alter = draft.cards()[0].id;
+        draft.delete_column(&read("customer_id"));
+        draft.add_column(ColumnDef::new("extra", "text"));
+        draft.drop_index("orders_customer_idx");
+        // The alter ran; the rest did not.
+        draft.applied(&[alter]);
+        let mut details = orders();
+        details.columns[2].comment = Some("ran".into());
+        draft.rebase(&details);
+        assert_eq!(kinds(&draft), ["drop index", "drop", "add"]);
+        assert_eq!(draft.columns()[2].column.comment.as_deref(), Some("ran"));
+
+        // Someone dropped the index meanwhile: its delete goes.
+        details.indexes.clear();
+        draft.rebase(&details);
+        assert_eq!(kinds(&draft), ["drop", "add"]);
+    }
+}

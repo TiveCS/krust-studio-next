@@ -1,0 +1,1651 @@
+//! The Structure view of a table tab: a left menu of sections (Columns,
+//! Indexes, Foreign keys, Used by other tables) with counts, one filter box
+//! for the open section, and virtual lists. See "P11: table management" in
+//! `docs/plan.md`.
+
+mod add_index;
+mod add_key;
+mod list;
+pub mod review;
+pub mod words;
+
+use std::{collections::HashMap, sync::Arc};
+
+use gpui_kit::component::{
+    Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    label::Label,
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    table::{DataTable, TableEvent, TableState},
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use krust_core::sql::{
+    ColumnDefault, ReferencingKey, SqlDriver, TableDetails, TableRef,
+    ddl::{
+        ColumnDef,
+        draft::{CardId, ColumnKey, ColumnState, Draft, Pending},
+    },
+};
+
+use self::add_index::{AddIndex, AddIndexEvent};
+pub use self::add_key::Check;
+use self::add_key::{AddKey, AddKeyEvent, OurColumn};
+use self::list::{CellEditor, Line, List, ListKind, Mark, Style, Target, Text};
+use self::review::{ReviewSql, Source, open_review_sql};
+use self::words::{
+    Whose, default_text, key_columns, key_target, new_column_type, parse_default, rule_text,
+    table_name,
+};
+use super::{Owner, TableBrowser, View, view_switch};
+use crate::{
+    shell::tree::Load,
+    theme::{Palette, lucide},
+};
+
+actions!(structure, [FocusFilter, CancelStructureEdit]);
+
+const CONTEXT: &str = "Structure";
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", FocusFilter, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f", FocusFilter, Some(CONTEXT)),
+        // Bound after the input's own Escape, so it wins inside the editor.
+        KeyBinding::new(
+            "escape",
+            CancelStructureEdit,
+            Some("StructureEditor > Input"),
+        ),
+    ]);
+}
+
+/// A section of the left menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Columns,
+    Indexes,
+    ForeignKeys,
+    UsedBy,
+}
+
+impl Section {
+    const ALL: [Self; 4] = [
+        Self::Columns,
+        Self::Indexes,
+        Self::ForeignKeys,
+        Self::UsedBy,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Columns => "Columns",
+            Self::Indexes => "Indexes",
+            Self::ForeignKeys => "Foreign keys",
+            Self::UsedBy => "Used by other tables",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Columns => "section-columns",
+            Self::Indexes => "section-indexes",
+            Self::ForeignKeys => "section-foreign-keys",
+            Self::UsedBy => "section-used-by",
+        }
+    }
+}
+
+/// The cell the inline editor is open on.
+struct Editing {
+    key: ColumnKey,
+    /// The list column: Name, Type, Default or Comment.
+    col: usize,
+    input: Entity<InputState>,
+    /// The user typed. Until then the editor writes nothing.
+    touched: bool,
+    _events: Subscription,
+}
+
+/// The inline card open above a list.
+enum Adding {
+    Index {
+        card: Entity<AddIndex>,
+        _events: Subscription,
+    },
+    Key {
+        card: Entity<AddKey>,
+        _events: Subscription,
+    },
+}
+
+/// The name and schema of a table that does not exist yet.
+struct Naming {
+    name: Entity<InputState>,
+    /// The schemas it can go in, once read.
+    schemas: Vec<String>,
+    _typing: Subscription,
+}
+
+/// A new table's draft: one column, `id`, a number the database counts
+/// up, as its primary key.
+fn first_draft() -> Draft {
+    let mut id = ColumnDef::new("id", "bigint");
+    id.nullable = false;
+    id.default = Some(ColumnDefault::AutoIncrement);
+    Draft::new_table(id)
+}
+
+/// What a column menu item does to the structure.
+type RunOnStructure = dyn Fn(&mut Structure, &mut Window, &mut Context<Structure>);
+
+/// List columns of the Columns list.
+const NAME: usize = 0;
+const TYPE: usize = 1;
+const NULLABLE: usize = 2;
+const DEFAULT: usize = 3;
+const COMMENT: usize = 5;
+
+pub struct Structure {
+    driver: Arc<dyn SqlDriver>,
+    owner: Owner,
+    parent: WeakEntity<TableBrowser>,
+    table: TableRef,
+    details: TableDetails,
+    used_by: Load<Vec<ReferencingKey>>,
+    draft: Draft,
+    section: Section,
+    filter: Entity<InputState>,
+    keys_only: bool,
+    changed_only: bool,
+    columns: Entity<TableState<List>>,
+    indexes: Entity<TableState<List>>,
+    points_to: Entity<TableState<List>>,
+    used_by_list: Entity<TableState<List>>,
+    editing: Option<Editing>,
+    adding: Option<Adding>,
+    /// What is known about the rows each new foreign key would refuse.
+    checks: HashMap<CardId, Check>,
+    /// The last Review SQL; held so its apply outlives the close.
+    review: Option<Entity<ReviewSql>>,
+    /// Why the structure could not be read again after an apply.
+    notice: Option<SharedString>,
+    /// `Some` in a New table tab until the table exists.
+    naming: Option<Naming>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Structure {
+    pub fn new(
+        driver: Arc<dyn SqlDriver>,
+        owner: Owner,
+        parent: WeakEntity<TableBrowser>,
+        table: TableRef,
+        details: TableDetails,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let this = cx.entity().downgrade();
+        let mut list = |kind| {
+            cx.new(|cx| {
+                TableState::new(List::new(kind, this.clone()), window, cx)
+                    .cell_selectable(true)
+                    .row_header(false)
+                    .col_selectable(false)
+                    .col_movable(false)
+                    .sortable(false)
+            })
+        };
+        let columns = list(ListKind::Columns);
+        let indexes = list(ListKind::Indexes);
+        let points_to = list(ListKind::PointsTo);
+        let used_by_list = list(ListKind::UsedBy);
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter columns")
+                .clean_on_escape()
+        });
+        let subscriptions = vec![
+            cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh(cx);
+                }
+            }),
+            cx.subscribe_in(
+                &columns,
+                window,
+                |this, _, event: &TableEvent, window, cx| {
+                    if let &TableEvent::DoubleClickedCell(row, col) = event {
+                        this.begin_edit(row, col, window, cx);
+                    }
+                },
+            ),
+        ];
+        let mut structure = Self {
+            draft: Draft::of(&details),
+            driver,
+            owner,
+            parent,
+            table,
+            details,
+            used_by: Load::Loading,
+            section: Section::Columns,
+            filter,
+            keys_only: false,
+            changed_only: false,
+            columns,
+            indexes,
+            points_to,
+            used_by_list,
+            editing: None,
+            adding: None,
+            checks: HashMap::new(),
+            review: None,
+            notice: None,
+            naming: None,
+            _subscriptions: subscriptions,
+        };
+        if structure.table.name.is_empty() {
+            structure.used_by = Load::Ready(Vec::new());
+        } else {
+            structure.load_used_by(cx);
+        }
+        structure.refresh(cx);
+        structure
+    }
+
+    /// A table in `schema` that does not exist yet, with one column: `id`,
+    /// a number the database counts up, as its primary key.
+    pub fn new_table(
+        driver: Arc<dyn SqlDriver>,
+        owner: Owner,
+        parent: WeakEntity<TableBrowser>,
+        schema: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let details = TableDetails {
+            columns: Vec::new(),
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+            estimated_rows: None,
+        };
+        let table = TableRef::new(schema.clone(), "");
+        let mut structure = Self::new(driver.clone(), owner, parent, table, details, window, cx);
+        structure.draft = first_draft();
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Table name"));
+        let typing = cx.subscribe(&name, |_, _, _: &InputEvent, cx| cx.notify());
+        structure.naming = Some(Naming {
+            name: name.clone(),
+            schemas: vec![schema],
+            _typing: typing,
+        });
+        let reading = krust_core::spawn(async move { driver.schemas().await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(schemas)) = reading.await {
+                this.update(cx, |this, cx| {
+                    if let Some(naming) = &mut this.naming
+                        && !schemas.is_empty()
+                    {
+                        naming.schemas = schemas;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+        name.update(cx, |name, cx| name.focus(window, cx));
+        structure.refresh(cx);
+        structure
+    }
+
+    /// The name typed for a new table.
+    fn new_name(&self, cx: &App) -> Option<String> {
+        let naming = self.naming.as_ref()?;
+        Some(naming.name.read(cx).value().trim().to_owned())
+    }
+
+    fn set_schema(&mut self, schema: String, cx: &mut Context<Self>) {
+        self.table.schema = schema;
+        cx.notify();
+    }
+
+    /// Reads the keys of other tables that point here.
+    fn load_used_by(&mut self, cx: &mut Context<Self>) {
+        self.used_by = Load::Loading;
+        let driver = self.driver.clone();
+        let table = self.table.clone();
+        let reading = krust_core::spawn(async move { driver.referenced_by(&table).await });
+        cx.spawn(async move |this, cx| {
+            let result = reading.await;
+            this.update(cx, |this, cx| {
+                this.used_by = match result {
+                    Ok(Ok(keys)) => Load::Ready(keys),
+                    Ok(Err(error)) => Load::Failed(error.to_string().into()),
+                    Err(error) => Load::Failed(error.to_string().into()),
+                };
+                this.refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn section(&self) -> Section {
+        self.section
+    }
+
+    pub fn draft(&self) -> &Draft {
+        &self.draft
+    }
+
+    /// How many changes wait for Review SQL.
+    pub fn pending(&self) -> usize {
+        self.draft.len()
+    }
+
+    /// Opens the inline editor on list row `row`, column `col` of the
+    /// Columns list. "Can be empty" flips at once; Key does not edit.
+    fn begin_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(line) = self.columns.read(cx).delegate().lines().get(row) else {
+            return;
+        };
+        let (Target::Column(key), false) = (line.target.clone(), line.mark == Mark::Deleted) else {
+            return;
+        };
+        if col == NULLABLE {
+            self.commit_edit(window, cx);
+            self.draft
+                .edit_column(&key, |column| column.nullable = !column.nullable);
+            self.refresh(cx);
+            return;
+        }
+        if ![NAME, TYPE, DEFAULT, COMMENT].contains(&col) {
+            return;
+        }
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|editing| editing.key == key && editing.col == col)
+        {
+            return;
+        }
+        self.commit_edit(window, cx);
+        let Some(column) = self.draft.column(&key) else {
+            return;
+        };
+        let (text, placeholder) = match col {
+            NAME => (column.name, ""),
+            TYPE => (column.data_type, ""),
+            DEFAULT => (
+                column
+                    .default
+                    .as_ref()
+                    .map(|default| default_text(Some(default), column.nullable))
+                    .unwrap_or_default(),
+                "'text', 0 or now()",
+            ),
+            _ => (column.comment.unwrap_or_default(), "No comment"),
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(text)
+        });
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.commit_edit(window, cx),
+                InputEvent::Blur => {
+                    if !input.read(cx).has_selection_focus(window, cx) {
+                        this.commit_edit(window, cx);
+                    }
+                }
+                InputEvent::Change => {
+                    if let Some(editing) = &mut this.editing {
+                        editing.touched = true;
+                    }
+                }
+                InputEvent::Focus => {}
+            },
+        );
+        self.editing = Some(Editing {
+            key,
+            col,
+            input: input.clone(),
+            touched: false,
+            _events: events,
+        });
+        self.columns.update(cx, |list, cx| {
+            list.delegate_mut().editor = Some(CellEditor {
+                row,
+                col,
+                input: input.clone(),
+            });
+            list.set_selected_cell(row, col, cx);
+            list.scroll_to_row(row, cx);
+            cx.notify();
+        });
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Writes what the open editor holds, if the user typed, and closes it.
+    fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        if editing.touched {
+            let text = editing.input.read(cx).value().to_string();
+            let trimmed = text.trim().to_string();
+            self.draft
+                .edit_column(&editing.key, |column| match editing.col {
+                    NAME if !trimmed.is_empty() => column.name = trimmed,
+                    TYPE if !trimmed.is_empty() => column.data_type = trimmed,
+                    DEFAULT => column.default = parse_default(&text),
+                    COMMENT => column.comment = (!text.is_empty()).then_some(text),
+                    _ => {}
+                });
+        }
+        self.close_editor(window, cx);
+    }
+
+    /// Closes the editor without writing.
+    pub(super) fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.columns.update(cx, |list, cx| {
+            list.delegate_mut().editor = None;
+            list.focus_handle(cx).focus(window, cx);
+        });
+        self.refresh(cx);
+    }
+
+    /// Opens the editor on `key`'s cell in list column `col`, showing every
+    /// column first if the filter hides it.
+    fn edit_cell(
+        &mut self,
+        key: &ColumnKey,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row = |this: &Self, cx: &App| {
+            this.columns
+                .read(cx)
+                .delegate()
+                .lines()
+                .iter()
+                .position(|line| line.target == Target::Column(key.clone()))
+        };
+        let row = match row(self, cx) {
+            Some(row) => row,
+            None => {
+                self.keys_only = false;
+                self.changed_only = false;
+                self.filter
+                    .update(cx, |filter, cx| filter.set_value("", window, cx));
+                self.refresh(cx);
+                let Some(row) = row(self, cx) else {
+                    return;
+                };
+                row
+            }
+        };
+        self.begin_edit(row, col, window, cx);
+    }
+
+    /// Adds a column at the end and opens its name.
+    fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        let names: Vec<String> = self
+            .draft
+            .columns()
+            .into_iter()
+            .map(|column| column.column.name)
+            .collect();
+        let name = (names.len() + 1..)
+            .map(|n| format!("column_{n}"))
+            .find(|name| !names.contains(name))
+            .unwrap_or_default();
+        let column = ColumnDef::new(name, new_column_type(self.driver.dialect()));
+        let key = self.draft.add_column(column);
+        self.set_section(Section::Columns, window, cx);
+        self.refresh(cx);
+        self.edit_cell(&key, NAME, window, cx);
+    }
+
+    fn delete_column(&mut self, key: &ColumnKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_editor(window, cx);
+        self.draft.delete_column(key);
+        self.refresh(cx);
+    }
+
+    fn restore_column(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.draft.restore_column(name);
+        self.refresh(cx);
+    }
+
+    fn move_column(&mut self, key: &ColumnKey, after: Option<ColumnKey>, cx: &mut Context<Self>) {
+        self.draft.move_column(key, after);
+        self.refresh(cx);
+    }
+
+    /// The columns a new index or key can name: every column but the
+    /// deleted ones, in list order.
+    fn live_columns(&self) -> Vec<String> {
+        self.draft
+            .columns()
+            .into_iter()
+            .filter(|column| column.state != ColumnState::Deleted)
+            .map(|column| column.column.name)
+            .collect()
+    }
+
+    /// Opens the Add index card above the Indexes list.
+    fn open_add_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        self.set_section(Section::Indexes, window, cx);
+        let table = self.new_name(cx).unwrap_or_else(|| self.table.name.clone());
+        let offered = self.live_columns();
+        let card = cx.new(|cx| AddIndex::new(table, offered, window, cx));
+        let events = cx.subscribe(&card, |this, _, event: &AddIndexEvent, cx| {
+            if let AddIndexEvent::Add {
+                name,
+                columns,
+                unique,
+            } = event
+            {
+                this.draft.add_index(name.clone(), columns.clone(), *unique);
+            }
+            this.adding = None;
+            this.refresh(cx);
+        });
+        self.adding = Some(Adding::Index {
+            card,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Opens the Add foreign key card above "Points to other tables".
+    fn open_add_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        self.set_section(Section::ForeignKeys, window, cx);
+        let new_table = self.draft.is_new_table();
+        let columns: Vec<OurColumn> = self
+            .draft
+            .columns()
+            .into_iter()
+            .filter(|column| column.state != ColumnState::Deleted)
+            .map(|column| OurColumn {
+                exists: !new_table
+                    && matches!(&column.key, ColumnKey::Read(read) if *read == column.column.name),
+                name: column.column.name,
+                data_type: column.column.data_type,
+            })
+            .collect();
+        let (_, production) = self.owner.name_and_production(cx);
+        let mut table = self.table.clone();
+        if let Some(name) = self.new_name(cx) {
+            table.name = name;
+        }
+        let driver = self.driver.clone();
+        let card = cx.new(|cx| AddKey::new(driver, table, production, columns, window, cx));
+        let events = cx.subscribe(&card, |this, _, event: &AddKeyEvent, cx| {
+            match event {
+                AddKeyEvent::Add { key, check } => {
+                    let id = this.draft.add_foreign_key(key.clone());
+                    this.checks.insert(id, check.clone());
+                }
+                AddKeyEvent::ShowRows(sql) => {
+                    let sql = sql.clone();
+                    this.parent
+                        .update(cx, |parent, cx| parent.show_sql(sql, cx))
+                        .ok();
+                    return;
+                }
+                AddKeyEvent::Cancel => {}
+            }
+            this.adding = None;
+            this.refresh(cx);
+        });
+        self.adding = Some(Adding::Key {
+            card,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// What is known about the rows card `id`'s new key would refuse.
+    pub fn check(&self, id: CardId) -> Option<&Check> {
+        self.checks.get(&id)
+    }
+
+    /// Counts the rows card `id`'s new key would refuse.
+    pub(super) fn check_key(&mut self, id: CardId, cx: &mut Context<Self>) {
+        let Some(key) = self
+            .draft
+            .cards()
+            .iter()
+            .find_map(|card| match &card.pending {
+                Pending::AddForeignKey(key) if card.id == id => Some(key.clone()),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        self.checks.insert(id, Check::Checking);
+        let counting = add_key::count(self.driver.clone(), self.table.clone(), key);
+        cx.spawn(async move |this, cx| {
+            let check = counting.await;
+            this.update(cx, |this, cx| {
+                this.checks.insert(id, check);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn drop_key(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.draft.drop_foreign_key(name);
+        self.forget_checks();
+        self.refresh(cx);
+    }
+
+    /// Drops the checks of cards that are gone.
+    fn forget_checks(&mut self) {
+        let cards = self.draft.cards();
+        self.checks
+            .retain(|id, _| cards.iter().any(|card| card.id == *id));
+    }
+
+    fn drop_index(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.draft.drop_index(name);
+        self.refresh(cx);
+    }
+
+    /// Drops every pending change.
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_editor(window, cx);
+        self.adding = None;
+        self.draft = if self.draft.is_new_table() {
+            first_draft()
+        } else {
+            Draft::of(&self.details)
+        };
+        self.checks.clear();
+        self.refresh(cx);
+    }
+
+    pub(super) fn undo(&mut self, id: CardId, cx: &mut Context<Self>) {
+        self.draft.undo(id);
+        self.forget_checks();
+        self.refresh(cx);
+    }
+
+    fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        if self.draft.is_empty() {
+            return;
+        }
+        if self.draft.is_new_table() {
+            match self.new_name(cx) {
+                Some(name) if !name.is_empty() => self.table.name = name,
+                _ => {
+                    if let Some(naming) = &self.naming {
+                        naming.name.update(cx, |name, cx| name.focus(window, cx));
+                    }
+                    return;
+                }
+            }
+        }
+        let (name, production) = self.owner.name_and_production(cx);
+        self.review = Some(open_review_sql(
+            Source::Draft(cx.entity()),
+            self.driver.clone(),
+            self.table.clone(),
+            name,
+            production,
+            window,
+            cx,
+        ));
+    }
+
+    /// Takes in the changes that ran, then reads the structure again.
+    pub(super) fn applied(&mut self, ran: &[CardId], window: &mut Window, cx: &mut Context<Self>) {
+        if ran.is_empty() {
+            return;
+        }
+        self.draft.applied(ran);
+        self.forget_checks();
+        self.reload(window, cx);
+    }
+
+    /// Reads the table's structure again, keeps the drafts that still fit
+    /// it, and has the Data view follow.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let driver = self.driver.clone();
+        let table = self.table.clone();
+        let describing = krust_core::spawn(async move { driver.describe(&table).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = describing.await;
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(Ok(details)) if !details.columns.is_empty() => {
+                        this.notice = None;
+                        this.draft.rebase(&details);
+                        this.details = details.clone();
+                        if !this.draft.is_new_table() {
+                            this.naming = None;
+                        }
+                        this.load_used_by(cx);
+                        let table = this.table.clone();
+                        this.parent
+                            .update(cx, |parent, cx| {
+                                parent.structure_changed(table, details, window, cx)
+                            })
+                            .ok();
+                    }
+                    Ok(Ok(_)) => {
+                        this.notice =
+                            Some("The table has no columns, or it no longer exists.".into())
+                    }
+                    Ok(Err(error)) => this.notice = Some(error.to_string().into()),
+                    Err(error) => this.notice = Some(error.to_string().into()),
+                }
+                this.refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section == section {
+            return;
+        }
+        self.section = section;
+        let placeholder = match section {
+            Section::Columns => "Filter columns",
+            Section::Indexes => "Filter indexes",
+            Section::ForeignKeys => "Filter foreign keys",
+            Section::UsedBy => "Filter tables",
+        };
+        self.filter.update(cx, |filter, cx| {
+            filter.set_placeholder(placeholder, window, cx);
+        });
+        self.refresh(cx);
+    }
+
+    fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |filter, cx| {
+            filter.focus(window, cx);
+            filter.select_all(window, cx);
+        });
+    }
+
+    /// Opens `table`'s tab in Structure.
+    pub(super) fn open_table(&mut self, table: TableRef, cx: &mut Context<Self>) {
+        self.parent
+            .update(cx, |parent, cx| parent.open_structure(table, cx))
+            .ok();
+    }
+
+    /// The filter's text, lowercased.
+    fn needle(&self, cx: &App) -> String {
+        self.filter.read(cx).value().trim().to_lowercase()
+    }
+
+    /// Recomputes every list from the draft and the filter.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let needle = self.needle(cx);
+        let columns = self.column_lines(&needle);
+        let indexes = self.index_lines(&needle);
+        let points_to = self.key_lines(&needle);
+        let used_by = self.used_by_lines(&needle);
+        for (list, lines) in [
+            (&self.columns, columns),
+            (&self.indexes, indexes),
+            (&self.points_to, points_to),
+            (&self.used_by_list, used_by),
+        ] {
+            list.update(cx, |list, cx| {
+                list.delegate_mut().set_lines(lines);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    /// Whether a line passes "Changed" and the filter text.
+    fn shown(&self, mark: Mark, needle: &str, texts: &[&str]) -> bool {
+        (!self.changed_only || mark != Mark::None)
+            && (needle.is_empty()
+                || texts
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(needle)))
+    }
+
+    /// What the Key cell of column `name` says.
+    fn key_text(&self, key: &ColumnKey, name: &str) -> Text {
+        let details = &self.details;
+        if self.draft.in_primary_key(key)
+            || matches!(key, ColumnKey::Read(_)) && details.primary_key.iter().any(|c| c == name)
+        {
+            return Text::new("Primary key", Style::PrimaryKey);
+        }
+        if let ColumnKey::Read(read) = key {
+            if let Some(fk) = details
+                .foreign_keys
+                .iter()
+                .find(|fk| fk.columns.iter().any(|pair| &pair.column == read))
+            {
+                let pair = fk.columns.iter().find(|pair| &pair.column == read);
+                let target = format!(
+                    "FK → {}({})",
+                    table_name(&fk.referenced_table, &self.table.schema),
+                    pair.map_or("", |pair| pair.referenced_column.as_str())
+                );
+                return Text::new(target, Style::ForeignKey);
+            }
+            if details
+                .indexes
+                .iter()
+                .any(|index| index.columns.iter().any(|column| column == read))
+            {
+                return Text::new("Indexed", Style::Plain);
+            }
+            return Text::default();
+        }
+        Text::new("New column", Style::Muted)
+    }
+
+    fn column_lines(&self, needle: &str) -> Vec<Line> {
+        self.draft
+            .columns()
+            .into_iter()
+            .filter_map(|column| {
+                let mark = match column.state {
+                    ColumnState::Unchanged => Mark::None,
+                    ColumnState::Changed => Mark::Changed,
+                    ColumnState::New => Mark::New,
+                    ColumnState::Deleted => Mark::Deleted,
+                };
+                let def = &column.column;
+                let key = self.key_text(&column.key, &def.name);
+                if self.keys_only && key.text.is_empty() {
+                    return None;
+                }
+                let comment = def.comment.clone().unwrap_or_default();
+                if !self.shown(mark, needle, &[&def.name, &def.data_type, &comment]) {
+                    return None;
+                }
+                // What an edited column was, cell by cell.
+                let read = column.read.as_ref().filter(|_| mark == Mark::Changed);
+                let was = |now: String, then: Option<String>| then.filter(|then| *then != now);
+                let nullable = |nullable: bool| if nullable { "Yes" } else { "No" }.to_owned();
+                let default = default_text(def.default.as_ref(), def.nullable);
+                let default_style = if def.default.is_none() {
+                    Style::Muted
+                } else {
+                    Style::Code
+                };
+                Some(Line {
+                    cells: vec![
+                        Text::new(def.name.clone(), Style::Plain)
+                            .was(was(def.name.clone(), read.map(|r| r.name.clone()))),
+                        Text::new(def.data_type.clone(), Style::Code).was(was(
+                            def.data_type.clone(),
+                            read.map(|r| r.data_type.clone()),
+                        )),
+                        Text::new(nullable(def.nullable), Style::Plain).was(was(
+                            nullable(def.nullable),
+                            read.map(|r| nullable(r.nullable)),
+                        )),
+                        Text::new(default.clone(), default_style).was(was(
+                            default,
+                            read.map(|r| default_text(r.default.as_ref(), r.nullable)),
+                        )),
+                        key,
+                        Text::new(comment.clone(), Style::Plain).was(was(
+                            comment,
+                            read.map(|r| r.comment.clone().unwrap_or_default()),
+                        )),
+                    ],
+                    mark,
+                    target: Target::Column(column.key),
+                })
+            })
+            .collect()
+    }
+
+    fn index_lines(&self, needle: &str) -> Vec<Line> {
+        let kind = |primary: bool, unique: bool| match (primary, unique) {
+            (true, _) => "Primary key",
+            (false, true) => "Unique",
+            (false, false) => "Index",
+        };
+        let read = self.draft.indexes().iter().map(|index| {
+            let mark = if self.draft.dropped_index(&index.name).is_some() {
+                Mark::Deleted
+            } else {
+                Mark::None
+            };
+            let kind = kind(index.primary, index.unique);
+            (index.name.clone(), index.columns.join(", "), kind, mark)
+        });
+        let added = self
+            .draft
+            .cards()
+            .iter()
+            .filter_map(|card| match &card.pending {
+                Pending::AddIndex {
+                    name,
+                    columns,
+                    unique,
+                } => Some((
+                    name.clone(),
+                    columns.join(", "),
+                    kind(false, *unique),
+                    Mark::New,
+                )),
+                _ => None,
+            });
+        read.chain(added)
+            .filter(|(name, columns, _, mark)| self.shown(*mark, needle, &[name, columns]))
+            .map(|(name, columns, kind, mark)| Line {
+                cells: vec![
+                    Text::new(name.clone(), Style::Plain),
+                    Text::new(columns, Style::Plain),
+                    Text::new(kind, Style::Plain),
+                ],
+                mark,
+                target: Target::Index(name),
+            })
+            .collect()
+    }
+
+    fn key_lines(&self, needle: &str) -> Vec<Line> {
+        let schema = &self.table.schema;
+        let read = self.draft.foreign_keys().iter().map(|key| {
+            let mark = if self.draft.dropped_key(&key.name).is_some() {
+                Mark::Deleted
+            } else {
+                Mark::None
+            };
+            (key, mark)
+        });
+        let added = self
+            .draft
+            .cards()
+            .iter()
+            .filter_map(|card| match &card.pending {
+                Pending::AddForeignKey(key) => Some((key, Mark::New)),
+                _ => None,
+            });
+        read.chain(added)
+            .filter_map(|(key, mark)| {
+                let columns = key_columns(key);
+                let target = key_target(key, schema);
+                if !self.shown(mark, needle, &[&columns, &target, &key.name]) {
+                    return None;
+                }
+                Some(Line {
+                    cells: vec![
+                        Text::new(columns, Style::Plain),
+                        Text::new("→", Style::Muted),
+                        Text::new(target, Style::Plain),
+                        Text::new(rule_text(key.on_delete, true, Whose::Ours), Style::Plain),
+                        Text::new(rule_text(key.on_update, false, Whose::Ours), Style::Plain),
+                        Text::new("", Style::Open),
+                    ],
+                    mark,
+                    target: Target::Key {
+                        name: key.name.clone(),
+                        table: key.referenced_table.clone(),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    fn used_by_lines(&self, needle: &str) -> Vec<Line> {
+        let Load::Ready(keys) = &self.used_by else {
+            return Vec::new();
+        };
+        let schema = &self.table.schema;
+        keys.iter()
+            .filter_map(|ReferencingKey { table, key }| {
+                let theirs = format!("{} . {}", table_name(table, schema), key_columns(key));
+                let ours = key_target(key, schema);
+                if !self.shown(Mark::None, needle, &[&theirs, &key.name]) {
+                    return None;
+                }
+                Some(Line {
+                    cells: vec![
+                        Text::new(theirs, Style::Plain),
+                        Text::new("→", Style::Muted),
+                        Text::new(ours, Style::Plain),
+                        Text::new(rule_text(key.on_delete, true, Whose::Theirs), Style::Plain),
+                        Text::new(rule_text(key.on_update, false, Whose::Theirs), Style::Plain),
+                        Text::new("", Style::Open),
+                    ],
+                    mark: Mark::None,
+                    target: Target::UsedBy(table.clone()),
+                })
+            })
+            .collect()
+    }
+
+    /// The right-click menu of a line.
+    pub(super) fn line_menu(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        target: Target,
+        mark: Mark,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let weak = this.downgrade();
+        let (name, schema) = {
+            let structure = this.read(cx);
+            let name = match &target {
+                Target::Column(key) => structure.draft.column(key).map(|column| column.name),
+                Target::Index(name) | Target::Key { name, .. } => Some(name.clone()),
+                Target::UsedBy(table) => Some(table.name.clone()),
+            };
+            (name, structure.table.schema.clone())
+        };
+        let opens = match &target {
+            Target::Key { table, .. } | Target::UsedBy(table) => Some(table.clone()),
+            Target::Column(_) | Target::Index(_) => None,
+        };
+        let menu = match &target {
+            Target::Column(key) => Self::column_menu(this, menu, key, mark, window, cx),
+            Target::Index(name) => Self::index_menu(this, menu, name, mark, cx),
+            Target::Key { name, .. } => Self::key_menu(this, menu, name, mark, cx),
+            Target::UsedBy(_) => menu,
+        };
+        menu.when_some(opens, |menu, table| {
+            let label = format!("Open {}", table_name(&table, &schema));
+            let weak = weak.clone();
+            menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                weak.update(cx, |this, cx| this.open_table(table.clone(), cx))
+                    .ok();
+            }))
+        })
+        .when_some(name, |menu, name| {
+            menu.item(PopupMenuItem::new("Copy name").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
+            }))
+        })
+    }
+
+    /// Rename, Can be empty, Primary key (a new table), Move (where the
+    /// store moves columns), and Delete column, or Undo delete.
+    fn column_menu(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        key: &ColumnKey,
+        mark: Mark,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let weak = this.downgrade();
+        let structure = this.read(cx);
+        let column = structure.draft.column(key);
+        let new_table = structure.draft.is_new_table();
+        let in_key = structure.draft.in_primary_key(key);
+        let moves = new_table || structure.driver.dialect().moves_columns();
+        let others: Vec<(ColumnKey, String)> = structure
+            .draft
+            .columns()
+            .into_iter()
+            .filter(|other| &other.key != key && other.state != ColumnState::Deleted)
+            .map(|other| (other.key, other.column.name))
+            .collect();
+        let item = |label: &str, run: Box<RunOnStructure>| {
+            let weak = weak.clone();
+            PopupMenuItem::new(label.to_string()).on_click(move |_, window, cx| {
+                weak.update(cx, |this, cx| run(this, window, cx)).ok();
+            })
+        };
+        if mark == Mark::Deleted {
+            let name = column.map(|column| column.name).unwrap_or_default();
+            return menu
+                .item(item(
+                    "Undo delete",
+                    Box::new(move |this, _, cx| this.restore_column(&name, cx)),
+                ))
+                .separator();
+        }
+        let Some(column) = column else {
+            return menu;
+        };
+        let menu = {
+            let key = key.clone();
+            menu.item(item(
+                "Rename",
+                Box::new(move |this, window, cx| this.edit_cell(&key, NAME, window, cx)),
+            ))
+        };
+        let menu = {
+            let key = key.clone();
+            menu.item(
+                item(
+                    "Can be empty",
+                    Box::new(move |this, _, cx| {
+                        this.draft
+                            .edit_column(&key, |column| column.nullable = !column.nullable);
+                        this.refresh(cx);
+                    }),
+                )
+                .checked(column.nullable),
+            )
+        };
+        let menu = menu.when(new_table, |menu| {
+            let key = key.clone();
+            menu.item(
+                item(
+                    "Primary key",
+                    Box::new(move |this, _, cx| {
+                        this.draft.toggle_primary_key(&key);
+                        this.refresh(cx);
+                    }),
+                )
+                .checked(in_key),
+            )
+        });
+        let menu = if moves {
+            let (key, weak) = (key.clone(), weak.clone());
+            menu.submenu("Move", window, cx, move |menu, _, _| {
+                let entry = |label: String, after: Option<ColumnKey>| {
+                    let (key, weak) = (key.clone(), weak.clone());
+                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.move_column(&key, after.clone(), cx))
+                            .ok();
+                    })
+                };
+                let menu = menu
+                    .scrollable(true)
+                    .max_h(px(360.))
+                    .item(entry("First".into(), None));
+                others.iter().fold(menu, |menu, (other, name)| {
+                    menu.item(entry(format!("After {name}"), Some(other.clone())))
+                })
+            })
+        } else {
+            menu
+        };
+        let key = key.clone();
+        menu.separator()
+            .item(item(
+                "Delete column",
+                Box::new(move |this, window, cx| this.delete_column(&key, window, cx)),
+            ))
+            .separator()
+    }
+
+    /// Delete index, or Undo delete. The primary key's index stays.
+    fn index_menu(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        name: &str,
+        mark: Mark,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let weak = this.downgrade();
+        let draft = &this.read(cx).draft;
+        let primary = draft
+            .indexes()
+            .iter()
+            .any(|index| index.name == name && index.primary);
+        let name = name.to_owned();
+        match (mark, draft.dropped_index(&name)) {
+            (Mark::Deleted, Some(card)) => menu
+                .item(PopupMenuItem::new("Undo delete").on_click(move |_, _, cx| {
+                    weak.update(cx, |this, cx| this.undo(card, cx)).ok();
+                }))
+                .separator(),
+            _ if primary => menu,
+            _ => menu
+                .item(
+                    PopupMenuItem::new("Delete index").on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.drop_index(&name, cx)).ok();
+                    }),
+                )
+                .separator(),
+        }
+    }
+
+    /// Delete foreign key, or Undo delete.
+    fn key_menu(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        name: &str,
+        mark: Mark,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let weak = this.downgrade();
+        let name = name.to_owned();
+        match (mark, this.read(cx).draft.dropped_key(&name)) {
+            (Mark::Deleted, Some(card)) => menu
+                .item(PopupMenuItem::new("Undo delete").on_click(move |_, _, cx| {
+                    weak.update(cx, |this, cx| this.undo(card, cx)).ok();
+                }))
+                .separator(),
+            _ => menu
+                .item(
+                    PopupMenuItem::new("Delete foreign key").on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.drop_key(&name, cx)).ok();
+                    }),
+                )
+                .separator(),
+        }
+    }
+
+    /// The number of lines in `section`, before the filter.
+    fn count(&self, section: Section) -> Option<usize> {
+        Some(match section {
+            Section::Columns => self.draft.columns().len(),
+            Section::Indexes => {
+                self.draft.indexes().len()
+                    + self
+                        .draft
+                        .cards()
+                        .iter()
+                        .filter(|card| matches!(card.pending, Pending::AddIndex { .. }))
+                        .count()
+            }
+            Section::ForeignKeys => {
+                self.draft.foreign_keys().len()
+                    + self
+                        .draft
+                        .cards()
+                        .iter()
+                        .filter(|card| matches!(card.pending, Pending::AddForeignKey(_)))
+                        .count()
+            }
+            Section::UsedBy => match &self.used_by {
+                Load::Ready(keys) => keys.len(),
+                Load::Loading | Load::Failed(_) => return None,
+            },
+        })
+    }
+
+    /// The list of `section`.
+    fn list(&self, section: Section) -> &Entity<TableState<List>> {
+        match section {
+            Section::Columns => &self.columns,
+            Section::Indexes => &self.indexes,
+            Section::ForeignKeys => &self.points_to,
+            Section::UsedBy => &self.used_by_list,
+        }
+    }
+}
+
+impl Render for Structure {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        v_flex()
+            .id("structure")
+            .test_support()
+            .key_context(CONTEXT)
+            .on_action(cx.listener(Self::focus_filter))
+            .size_full()
+            .bg(palette.background)
+            .text_size(px(13.))
+            .child(self.render_toolbar(&palette, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .child(self.render_menu(&palette, cx))
+                    .child(self.render_pane(&palette, cx)),
+            )
+    }
+}
+
+impl Structure {
+    fn render_toolbar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let total = self.count(self.section).unwrap_or(0);
+        let shown = self.list(self.section).read(cx).delegate().lines().len();
+        let narrowed = shown != total;
+        let count = SharedString::from(format!("{shown} of {total}"));
+        let pending = self.draft.len();
+        h_flex()
+            .id("structure-toolbar")
+            .min_h(px(40.))
+            .flex_none()
+            .px_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(palette.border)
+            .bg(palette.panel)
+            .child(view_switch(
+                self.parent.clone(),
+                View::Structure,
+                !self.draft.is_new_table(),
+                palette,
+            ))
+            .when_some(self.naming.as_ref(), |toolbar, naming| {
+                let this = cx.entity().downgrade();
+                let schemas = naming.schemas.clone();
+                let current = self.table.schema.clone();
+                toolbar
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .child(Input::new(&naming.name).id("structure-table-name").small()),
+                    )
+                    .child(
+                        Button::new("structure-table-schema")
+                            .ghost()
+                            .small()
+                            .label(format!("in {current}"))
+                            .dropdown_menu(move |menu: PopupMenu, _, _| {
+                                schemas.iter().fold(
+                                    menu.scrollable(true).max_h(px(360.)),
+                                    |menu, schema| {
+                                        let (this, schema) = (this.clone(), schema.clone());
+                                        menu.item(
+                                            PopupMenuItem::new(schema.clone())
+                                                .checked(schema == current)
+                                                .on_click(move |_, _, cx| {
+                                                    this.update(cx, |this, cx| {
+                                                        this.set_schema(schema.clone(), cx)
+                                                    })
+                                                    .ok();
+                                                }),
+                                        )
+                                    },
+                                )
+                            }),
+                    )
+            })
+            .child(
+                div().w(px(280.)).child(
+                    Input::new(&self.filter)
+                        .id("structure-filter")
+                        .small()
+                        .cleanable(true)
+                        .prefix(
+                            crate::theme::lucide("search")
+                                .size(px(13.))
+                                .text_color(palette.muted),
+                        )
+                        .when(narrowed, |input| {
+                            input.suffix(
+                                div()
+                                    .id("structure-filter-count")
+                                    .test_support()
+                                    .aria_label(count.clone())
+                                    .text_size(px(11.))
+                                    .text_color(palette.muted)
+                                    .child(count.clone()),
+                            )
+                        }),
+                ),
+            )
+            .when(self.section == Section::Columns, |toolbar| {
+                toolbar.child(
+                    Button::new("structure-keys-only")
+                        .ghost()
+                        .small()
+                        .label("Keys only")
+                        .selected(self.keys_only)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.keys_only = !this.keys_only;
+                            this.refresh(cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("structure-changed")
+                    .ghost()
+                    .small()
+                    .label(match self.draft.len() {
+                        0 => "Changed".to_string(),
+                        n => format!("Changed  {n}"),
+                    })
+                    .selected(self.changed_only)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.changed_only = !this.changed_only;
+                        this.refresh(cx);
+                    })),
+            )
+            .when(self.section == Section::Columns, |toolbar| {
+                toolbar.child(
+                    Button::new("structure-add-column")
+                        .ghost()
+                        .small()
+                        .icon(lucide("plus"))
+                        .label("Add column")
+                        .on_click(cx.listener(|this, _, window, cx| this.add_column(window, cx))),
+                )
+            })
+            .when(self.section == Section::Indexes, |toolbar| {
+                toolbar.child(
+                    Button::new("structure-add-index")
+                        .ghost()
+                        .small()
+                        .icon(lucide("plus"))
+                        .label("Add index")
+                        .disabled(self.adding.is_some())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_add_index(window, cx)),
+                        ),
+                )
+            })
+            .when(self.section == Section::ForeignKeys, |toolbar| {
+                toolbar.child(
+                    Button::new("structure-add-key")
+                        .ghost()
+                        .small()
+                        .icon(lucide("plus"))
+                        .label("Add foreign key")
+                        .disabled(self.adding.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.open_add_key(window, cx))),
+                )
+            })
+            .child(div().flex_1())
+            .when(pending > 0, |toolbar| {
+                let count = SharedString::from(format!(
+                    "{pending} {}",
+                    if pending == 1 { "change" } else { "changes" }
+                ));
+                toolbar
+                    .child(
+                        div()
+                            .id("structure-pending")
+                            .test_support()
+                            .aria_label(count.clone())
+                            .text_size(px(12.))
+                            .child(Label::new(count)),
+                    )
+                    .child(
+                        Button::new("structure-discard")
+                            .ghost()
+                            .xsmall()
+                            .label("Discard")
+                            .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx))),
+                    )
+            })
+            .child(
+                Button::new("structure-review-open")
+                    .primary()
+                    .xsmall()
+                    .label("Review SQL")
+                    .disabled(pending == 0 || self.new_name(cx).is_some_and(|name| name.is_empty()))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_review(window, cx))),
+            )
+    }
+
+    fn render_menu(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("structure-sections")
+            .w(px(200.))
+            .h_full()
+            .flex_none()
+            .p_2()
+            .gap(px(2.))
+            .border_r_1()
+            .border_color(palette.border)
+            .bg(palette.panel)
+            .children(Section::ALL.into_iter().map(|section| {
+                let active = section == self.section;
+                let count = self
+                    .count(section)
+                    .map_or_else(|| "…".to_string(), |count| count.to_string());
+                h_flex()
+                    .id(section.id())
+                    .test_support()
+                    .role(Role::Tab)
+                    .aria_label(SharedString::from(format!("{} {count}", section.label())))
+                    .aria_selected(active)
+                    .h(px(28.))
+                    .px_2()
+                    .gap_2()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .when(active, |row| row.bg(palette.elevated))
+                    .when(!active, |row| row.hover(|row| row.bg(palette.hover)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if active { palette.text } else { palette.muted })
+                            .child(section.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.muted)
+                            .child(count),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.set_section(section, window, cx)
+                        }),
+                    )
+            }))
+    }
+
+    fn render_pane(&self, palette: &Palette, _: &mut Context<Self>) -> impl IntoElement {
+        let table = |list: &Entity<TableState<List>>, label: &'static str| {
+            DataTable::new(list)
+                .focus_ring(false)
+                .with_size(px(28.))
+                .bordered(false)
+                .accessibility_label(label)
+        };
+        let failed = match (&self.used_by, self.section) {
+            (Load::Failed(error), Section::UsedBy) => Some(error.clone()),
+            _ => self.notice.clone(),
+        };
+        let body = match self.section {
+            Section::Columns => div()
+                .id("structure-columns")
+                .test_support()
+                .size_full()
+                .child(table(&self.columns, "Columns"))
+                .into_any_element(),
+            Section::Indexes => v_flex()
+                .size_full()
+                .when_some(
+                    match &self.adding {
+                        Some(Adding::Index { card, .. }) => Some(card.clone()),
+                        _ => None,
+                    },
+                    |pane, card| pane.child(card),
+                )
+                .child(
+                    div()
+                        .id("structure-indexes")
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .child(table(&self.indexes, "Indexes")),
+                )
+                .into_any_element(),
+            Section::ForeignKeys => v_flex()
+                .size_full()
+                .when_some(
+                    match &self.adding {
+                        Some(Adding::Key { card, .. }) => Some(card.clone()),
+                        _ => None,
+                    },
+                    |pane, card| pane.child(card),
+                )
+                .child(section_title("Points to other tables", palette))
+                .child(
+                    div()
+                        .id("structure-points-to")
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .child(table(&self.points_to, "Points to other tables")),
+                )
+                .child(section_title("Used by other tables", palette))
+                .child(
+                    div()
+                        .id("structure-used-by-keys")
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .child(table(&self.used_by_list, "Used by other tables")),
+                )
+                .into_any_element(),
+            Section::UsedBy => div()
+                .id("structure-used-by")
+                .test_support()
+                .size_full()
+                .child(table(&self.used_by_list, "Used by other tables"))
+                .into_any_element(),
+        };
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .when_some(failed, |pane, error| {
+                pane.child(
+                    div()
+                        .id("structure-error")
+                        .test_support()
+                        .aria_label(error.clone())
+                        .px_3()
+                        .py_2()
+                        .text_size(px(12.))
+                        .child(Label::new(error).text_color(palette.danger)),
+                )
+            })
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+fn section_title(title: &'static str, palette: &Palette) -> impl IntoElement {
+    h_flex()
+        .h(px(32.))
+        .flex_none()
+        .px_3()
+        .border_b_1()
+        .border_color(palette.border)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(Label::new(title).text_color(palette.text))
+}

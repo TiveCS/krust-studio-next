@@ -62,6 +62,9 @@ impl PaletteEntry {
             TabTarget::RedisConsole { connection } => {
                 format!("quick-open-row:redis-console:{}", connection.as_str()).into()
             }
+            TabTarget::NewTable {
+                connection, number, ..
+            } => format!("quick-open-row:new-table:{}:{number}", connection.as_str()).into(),
         }
     }
 

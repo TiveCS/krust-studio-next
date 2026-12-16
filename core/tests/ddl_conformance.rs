@@ -677,6 +677,83 @@ async fn mariadb_column_edits_keep_collation_and_on_update_and_move_columns() {
     .await;
 }
 
+/// The check before Add foreign key counts the rows whose value has no
+/// match, leaves out rows with `NULL`, and agrees with the server: the key
+/// fails while the count is above zero and goes on once it is zero.
+async fn rows_without_a_match_are_counted_before_a_key_is_added(store: Store) {
+    let suffix = unique("p11b_match");
+    let zones = store.table(&format!("{suffix}_zones"));
+    let orders = store.table(&format!("{suffix}_orders"));
+    let scratch = vec![orders.clone(), zones.clone()];
+    with_scratch(store, scratch, move |db| async move {
+        let dialect = db.dialect();
+        let (z, o) = (dialect.quote_table(&zones), dialect.quote_table(&orders));
+        for sql in [
+            format!("CREATE TABLE {z} (id integer PRIMARY KEY, region integer NOT NULL)"),
+            format!("CREATE TABLE {o} (id integer PRIMARY KEY, zone_id integer, region integer)"),
+            format!("INSERT INTO {z} (id, region) VALUES (1, 10), (2, 20)"),
+            // 3 and 4 have no zone; NULL is not checked by a key.
+            format!(
+                "INSERT INTO {o} (id, zone_id, region) VALUES \
+                 (1, 1, 10), (2, 2, 99), (3, 3, 10), (4, 4, NULL), (5, NULL, 10)"
+            ),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let key = |columns: &[(&str, &str)]| ForeignKey {
+            name: format!("{suffix}_fk"),
+            columns: columns
+                .iter()
+                .map(|(column, referenced)| ForeignKeyColumn {
+                    column: (*column).into(),
+                    referenced_column: (*referenced).into(),
+                })
+                .collect(),
+            referenced_table: zones.clone(),
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+        };
+        let zone_key = key(&[("zone_id", "id")]);
+        assert_eq!(db.count_unmatched(&orders, &zone_key).await.unwrap(), 2);
+        // A composite key: (2, 99) and (3, 10) match no zone.
+        let unique = format!(
+            "ALTER TABLE {z} ADD CONSTRAINT {} UNIQUE (id, region)",
+            dialect.quote_ident(&format!("{suffix}_uq"))
+        );
+        db.execute(&unique).await.unwrap();
+        let pair = key(&[("zone_id", "id"), ("region", "region")]);
+        assert_eq!(db.count_unmatched(&orders, &pair).await.unwrap(), 2);
+
+        // The rows the check shows are the ones it counted.
+        let shown = db
+            .execute(&format!(
+                "{} ORDER BY c.id",
+                dialect.select_unmatched(&orders, &zone_key)
+            ))
+            .await
+            .unwrap();
+        let Some(Outcome::Rows(shown)) = shown.first() else {
+            panic!("no rows: {shown:?}");
+        };
+        let ids: Vec<&Cell> = shown.rows().map(|row| &row[0]).collect();
+        assert_eq!(ids, [&Cell::Text("3".into()), &Cell::Text("4".into())]);
+
+        let add = dialect
+            .schema_change(&orders, &SchemaChange::AddForeignKey(zone_key.clone()))
+            .unwrap();
+        assert!(
+            db.apply_ddl(&add.statements).await.is_err(),
+            "the server refuses the key the count warned about"
+        );
+        db.execute(&format!("DELETE FROM {o} WHERE id IN (3, 4)"))
+            .await
+            .unwrap();
+        assert_eq!(db.count_unmatched(&orders, &zone_key).await.unwrap(), 0);
+        db.apply_ddl(&add.statements).await.unwrap();
+    })
+    .await;
+}
+
 /// One test per check and store, such as `mariadb::create_alter_and_drop_a_table`.
 macro_rules! for_each_store {
     ($($check:ident),* $(,)?) => {
@@ -707,4 +784,5 @@ for_each_store!(
     every_offered_rule_reads_back,
     a_failed_change_set_undoes_what_it_can,
     one_statement_cannot_carry_another,
+    rows_without_a_match_are_counted_before_a_key_is_added,
 );

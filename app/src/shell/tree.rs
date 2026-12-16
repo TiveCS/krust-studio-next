@@ -112,6 +112,10 @@ pub enum TreeEvent {
     OpenTable(TableRef),
     /// Open a new query tab that reads the table.
     OpenInEditor(TableRef),
+    /// Open a New table tab in this schema.
+    NewTable(String),
+    RenameTable(TableRef),
+    DeleteTable(TableRef),
 }
 
 pub struct ObjectTree {
@@ -262,6 +266,22 @@ impl ObjectTree {
             .ok();
         })
         .detach();
+    }
+
+    /// Reads the tables of schema `name` again, once a table in it was
+    /// created, renamed or deleted. A closed schema reads them when it opens.
+    pub fn reload_schema(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Load::Ready(schemas) = &mut self.schemas else {
+            return;
+        };
+        let Some(index) = schemas.iter().position(|schema| schema.name == name) else {
+            return;
+        };
+        schemas[index].objects = None;
+        if schemas[index].open {
+            self.load_schema(index, cx);
+        }
+        cx.notify();
     }
 
     fn load_schema(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -445,6 +465,11 @@ impl ObjectTree {
                     *palette,
                     cx.listener(move |this, _, _, cx| this.toggle_schema(index, cx)),
                 )
+                .context_menu({
+                    let tree = cx.entity().downgrade();
+                    let schema = schema.name.clone();
+                    move |menu, _, _| schema_menu(menu, tree.clone(), schema.clone())
+                })
                 .into_any_element()
             }
             Row::Group {
@@ -460,7 +485,7 @@ impl ObjectTree {
                     Group::Tables => "table",
                     Group::Views => "eye",
                 };
-                tree_row(
+                let row = tree_row(
                     SharedString::from(format!(
                         "group:{}:{}",
                         schemas[schema].name,
@@ -474,7 +499,15 @@ impl ObjectTree {
                     false,
                     *palette,
                     cx.listener(move |this, _, _, cx| this.toggle_group(schema, group, cx)),
-                )
+                );
+                if group == Group::Views {
+                    return row.into_any_element();
+                }
+                row.context_menu({
+                    let tree = cx.entity().downgrade();
+                    let schema = schemas[schema].name.clone();
+                    move |menu, _, _| schema_menu(menu, tree.clone(), schema.clone())
+                })
                 .into_any_element()
             }
             Row::Object { schema, object } => {
@@ -507,7 +540,8 @@ impl ObjectTree {
                 .context_menu({
                     let tree = cx.entity().downgrade();
                     let table = TableRef::new(&schemas[schema].name, &info.name);
-                    move |menu, _, _| table_menu(menu, tree.clone(), table.clone())
+                    let kind = info.kind;
+                    move |menu, _, _| table_menu(menu, tree.clone(), table.clone(), kind)
                 })
                 .into_any_element()
             }
@@ -646,8 +680,22 @@ fn note_text(row: &Row) -> SharedString {
     }
 }
 
-/// The right-click menu of a table or view row (`F4b`).
-fn table_menu(menu: PopupMenu, tree: WeakEntity<ObjectTree>, table: TableRef) -> PopupMenu {
+/// The right-click menu of a schema row and its Tables group.
+fn schema_menu(menu: PopupMenu, tree: WeakEntity<ObjectTree>, schema: String) -> PopupMenu {
+    menu.item(PopupMenuItem::new("New table").on_click(move |_, _, cx| {
+        tree.update(cx, |_, cx| cx.emit(TreeEvent::NewTable(schema.clone())))
+            .ok();
+    }))
+}
+
+/// The right-click menu of a table or view row (`F4b`). A table also
+/// renames and deletes (`P11`).
+fn table_menu(
+    menu: PopupMenu,
+    tree: WeakEntity<ObjectTree>,
+    table: TableRef,
+    kind: TableKind,
+) -> PopupMenu {
     let item = |label: &'static str,
                 run: fn(&mut ObjectTree, TableRef, &mut Context<ObjectTree>)| {
         let tree = tree.clone();
@@ -669,6 +717,15 @@ fn table_menu(menu: PopupMenu, tree: WeakEntity<ObjectTree>, table: TableRef) ->
     .item(item("Copy name", |_, table, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string(table.name));
     }))
+    .when(kind == TableKind::Table, |menu| {
+        menu.separator()
+            .item(item("Rename table", |_, table, cx| {
+                cx.emit(TreeEvent::RenameTable(table));
+            }))
+            .item(item("Delete table", |_, table, cx| {
+                cx.emit(TreeEvent::DeleteTable(table));
+            }))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
