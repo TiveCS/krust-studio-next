@@ -25,7 +25,7 @@ use gpui_kit::{
     test::TestWindowExt as _,
 };
 use krust_core::{
-    connections::PasswordChange,
+    connections::{ConnectionStore, MemorySecrets, PasswordChange},
     model::{
         Cell, ColorPreset, Column, ColumnKind, Connection, ConnectionConfig, ConnectionId,
         ResultSet, Secret, SqlConfig,
@@ -36,6 +36,7 @@ use krust_core::{
         postgres::PgDriver,
         query::{CatalogTable, QueryHistory, SchemaCatalog},
     },
+    ssh::KnownHosts,
 };
 
 use crate::common::{self, Fixture, LIVE_WAIT, Scratch, Store, label, live, open, settle};
@@ -1192,6 +1193,49 @@ fn mariadb_table_completion_inserts_bare_name_only_in_the_focused_database(
     settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "sql-status") == "Ready" && label(window, result_cell_id(0, 0)) == "from_b"
     });
+}
+
+#[gpui_kit::test]
+fn postgres_keyword_uppercasing_turns_off_in_settings_and_stays_off(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, sql_editor) = open_connected_query_tab(cx, dir.path(), Store::Postgres);
+    let window = fixture.window;
+
+    type_into_editor(cx, window, &sql_editor, "select ");
+    assert_eq!(editor_value(cx, &sql_editor), "SELECT ", "on by default");
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("open-settings", cx);
+    })
+    .unwrap();
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("settings-uppercase-keywords").is_some()
+    });
+    cx.update_window(window, |_, window, cx| {
+        window
+            .within("dialog")
+            .click("settings-uppercase-keywords", cx);
+        window.within("dialog").click("settings-close", cx);
+    })
+    .unwrap();
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("dialog").is_none()
+    });
+
+    set_editor_sql(cx, window, &sql_editor, "");
+    type_into_editor(cx, window, &sql_editor, "select ");
+    assert_eq!(editor_value(cx, &sql_editor), "select ");
+
+    // The next start reads the choice back from the config folder.
+    let restarted = cx.update(|cx| {
+        let store = ConnectionStore::open(dir.path(), Arc::new(MemorySecrets::default()));
+        app::AppState::with_known_hosts(store, KnownHosts::new(dir.path().join("known_hosts")), cx)
+    });
+    assert!(!cx.read(|cx| restarted.preferences.read(cx).uppercase_keywords));
 }
 
 #[gpui_kit::test]

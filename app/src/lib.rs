@@ -14,11 +14,12 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use krust_core::{
     connections::{ConnectionStore, StoreError},
+    preferences::Preferences,
     ssh::KnownHosts,
     update::{Release, Version, latest_release},
 };
 
-use crate::{connections::Connections, sessions::Sessions, shell::Shell};
+use crate::{connections::Connections, sessions::Sessions, settings::config_folder, shell::Shell};
 
 /// Initializes gpui-kit with the Krust dark theme. krust has no light mode.
 pub fn init(cx: &mut App) {
@@ -31,8 +32,8 @@ pub fn init(cx: &mut App) {
 }
 
 /// State that every window shares: the saved connections, open sessions, the
-/// `known_hosts` file used for SSH host-key verification, and a newer krust
-/// release when there is one.
+/// `known_hosts` file used for SSH host-key verification, a newer krust
+/// release when there is one, and the user's preferences.
 #[derive(Clone)]
 pub struct AppState {
     pub connections: Entity<Connections>,
@@ -40,18 +41,16 @@ pub struct AppState {
     pub known_hosts: Option<KnownHosts>,
     /// A release newer than this build, set by [`check_for_update`].
     pub update: Entity<Option<Release>>,
+    /// Loaded from the config folder at start. Settings changes and saves
+    /// them; views read them when they act.
+    pub preferences: Entity<Preferences>,
 }
 
 impl AppState {
     /// `store` is the opened connection store, or the error that kept it from
     /// opening. The app opens either way and shows the error.
     pub fn new(store: Result<ConnectionStore, StoreError>, cx: &mut App) -> Self {
-        Self {
-            connections: cx.new(|_| Connections::new(store)),
-            sessions: cx.new(|_| Sessions::default()),
-            known_hosts: KnownHosts::default_path(),
-            update: cx.new(|_| None),
-        }
+        Self::build(store, KnownHosts::default_path(), cx)
     }
 
     /// Creates shared state backed by a specific `known_hosts` file, so tests
@@ -61,11 +60,24 @@ impl AppState {
         known_hosts: KnownHosts,
         cx: &mut App,
     ) -> Self {
+        Self::build(store, Some(known_hosts), cx)
+    }
+
+    fn build(
+        store: Result<ConnectionStore, StoreError>,
+        known_hosts: Option<KnownHosts>,
+        cx: &mut App,
+    ) -> Self {
+        let connections = cx.new(|_| Connections::new(store));
+        let preferences = config_folder(connections.read(cx))
+            .map(|dir| Preferences::load(&dir))
+            .unwrap_or_default();
         Self {
-            connections: cx.new(|_| Connections::new(store)),
+            connections,
             sessions: cx.new(|_| Sessions::default()),
-            known_hosts: Some(known_hosts),
+            known_hosts,
             update: cx.new(|_| None),
+            preferences: cx.new(|_| preferences),
         }
     }
 }
