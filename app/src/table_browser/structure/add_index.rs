@@ -12,6 +12,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
+use krust_core::sql::ddl::draft::ColumnKey;
 
 use super::words::new_name;
 use crate::theme::Palette;
@@ -20,7 +21,7 @@ use crate::theme::Palette;
 pub enum AddIndexEvent {
     Add {
         name: String,
-        columns: Vec<String>,
+        columns: Vec<ColumnKey>,
         unique: bool,
     },
     Cancel,
@@ -28,10 +29,10 @@ pub enum AddIndexEvent {
 
 pub struct AddIndex {
     table: String,
-    /// The columns to pick from, in list order.
-    offered: Vec<String>,
+    /// The columns to pick from, in list order, with their names now.
+    offered: Vec<(ColumnKey, String)>,
     /// The picked columns, in the order they were picked.
-    picked: Vec<String>,
+    picked: Vec<ColumnKey>,
     unique: bool,
     name: Entity<InputState>,
     /// The name the card made up last; a name the user typed stays.
@@ -44,7 +45,7 @@ impl EventEmitter<AddIndexEvent> for AddIndex {}
 impl AddIndex {
     pub fn new(
         table: String,
-        offered: Vec<String>,
+        offered: Vec<(ColumnKey, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -61,11 +62,11 @@ impl AddIndex {
         }
     }
 
-    fn toggle(&mut self, column: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle(&mut self, column: &ColumnKey, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(at) = self.picked.iter().position(|picked| picked == column) {
             self.picked.remove(at);
         } else {
-            self.picked.push(column.to_owned());
+            self.picked.push(column.clone());
         }
         self.rename(window, cx);
     }
@@ -81,7 +82,10 @@ impl AddIndex {
             String::new()
         } else {
             let mut parts = vec![self.table.as_str()];
-            parts.extend(self.picked.iter().map(String::as_str));
+            parts.extend(self.picked.iter().filter_map(|picked| {
+                let (_, name) = self.offered.iter().find(|(key, _)| key == picked)?;
+                Some(name.as_str())
+            }));
             parts.push(if self.unique { "key" } else { "idx" });
             new_name(&parts)
         };
@@ -151,9 +155,9 @@ impl Render for AddIndex {
                             .gap_1()
                             .max_h(px(96.))
                             .overflow_y_scroll()
-                            .children(self.offered.iter().enumerate().map(|(i, column)| {
-                                let order = self.picked.iter().position(|picked| picked == column);
-                                let column = column.clone();
+                            .children(self.offered.iter().enumerate().map(|(i, (key, column))| {
+                                let order = self.picked.iter().position(|picked| picked == key);
+                                let key = key.clone();
                                 Button::new(("structure-index-column", i))
                                     .ghost()
                                     .xsmall()
@@ -163,7 +167,7 @@ impl Render for AddIndex {
                                     })
                                     .selected(order.is_some())
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.toggle(&column, window, cx)
+                                        this.toggle(&key, window, cx)
                                     }))
                             })),
                     ),

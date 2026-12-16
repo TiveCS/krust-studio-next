@@ -21,6 +21,7 @@ use gpui_kit::*;
 use krust_core::sql::{
     ColumnInfo, ForeignKey, ForeignKeyColumn, ReferentialAction, SqlDriver, TableDetails,
     TableKind, TableRef,
+    ddl::draft::{ColumnKey, NewForeignKey},
 };
 
 use super::words::{Whose, names_match, new_name, rows, rule_text, table_name};
@@ -61,7 +62,7 @@ pub fn count(
 /// What the card asks of the Structure view.
 pub enum AddKeyEvent {
     Add {
-        key: ForeignKey,
+        key: NewForeignKey,
         check: Check,
     },
     /// Opens a query tab that lists the rows with no match.
@@ -72,6 +73,8 @@ pub enum AddKeyEvent {
 /// A column of ours the key can use.
 #[derive(Clone)]
 pub struct OurColumn {
+    pub key: ColumnKey,
+    /// Its name now.
     pub name: String,
     pub data_type: String,
     /// The server has it under this name, so its rows can be counted.
@@ -367,13 +370,21 @@ impl AddKey {
     }
 
     fn add(&mut self, cx: &mut Context<Self>) {
-        if let Some(key) = self.key() {
-            let check = match &self.check {
-                Check::Checking => Check::NotChecked,
-                check => check.clone(),
-            };
-            cx.emit(AddKeyEvent::Add { key, check });
-        }
+        let (Some(key), Some(ours)) = (self.key(), self.our_column()) else {
+            return;
+        };
+        let check = match &self.check {
+            Check::Checking => Check::NotChecked,
+            check => check.clone(),
+        };
+        let key = NewForeignKey {
+            name: key.name,
+            columns: vec![(ours.key.clone(), key.columns[0].referenced_column.clone())],
+            referenced_table: key.referenced_table,
+            on_delete: key.on_delete,
+            on_update: key.on_update,
+        };
+        cx.emit(AddKeyEvent::Add { key, check });
     }
 
     /// Their column's type, once read.

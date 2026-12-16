@@ -838,13 +838,20 @@ fn zones_and_items(store: Store) -> (Scratch, Scratch) {
 
 /// Opens Add foreign key and picks `zone_id` → `zones` . `id`.
 fn draft_zone_key(cx: &mut TestAppContext, window: AnyWindowHandle, zones: &str) {
+    draft_key(cx, window, "zone_id", zones);
+}
+
+/// Opens Add foreign key, picks our column `ours`, then their table
+/// `theirs`, and waits for their key column.
+fn draft_key(cx: &mut TestAppContext, window: AnyWindowHandle, ours: &str, theirs: &str) {
     step(cx, window, |window, cx| {
         window.click("section-foreign-keys", cx)
     });
     step(cx, window, |window, cx| {
         window.click("structure-add-key", cx)
     });
-    pick(cx, window, "structure-key-ours", "zone_id");
+    pick(cx, window, "structure-key-ours", ours);
+    let zones = theirs;
     step(cx, window, |window, cx| {
         window.click("structure-key-table-search", cx);
         window.input(zones, cx);
@@ -1008,6 +1015,119 @@ fn foreign_keys(cx: &mut TestAppContext, store: Store) {
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "sql-result-tab:0").contains("1 row")
     });
+}
+
+#[gpui_kit::test]
+fn a_rename_carries_into_drafted_indexes_and_keys(cx: &mut TestAppContext) {
+    rename_carries(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_rename_carries_into_drafted_indexes_and_keys(cx: &mut TestAppContext) {
+    rename_carries(cx, Store::MariaDb);
+}
+
+/// A new column and a column the table has are renamed after a drafted
+/// index and a drafted key name them; the index and the key run with the
+/// new names.
+fn rename_carries(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let zones = Scratch::create_in(
+        store,
+        "p11c_rzone",
+        "id integer PRIMARY KEY",
+        "INSERT INTO {table} (id) VALUES (1)",
+    );
+    let scratch = items(store, "p11c_ren");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, false);
+    let window = fixture.window;
+
+    step(cx, window, |window, cx| {
+        window.click("structure-add-column", cx)
+    });
+    type_and_enter(cx, window, "tag");
+    let tag = row_of(cx, window, "tag");
+    edit(cx, window, tag, TYPE, "integer");
+    // An index on the new `tag` and on `name`, in that order.
+    step(cx, window, |window, cx| window.click("section-indexes", cx));
+    step(cx, window, |window, cx| {
+        window.click("structure-add-index", cx)
+    });
+    step(cx, window, |window, cx| {
+        let pick = |i: usize| ElementId::from(("structure-index-column", i));
+        window.click(pick(4), cx);
+        window.click(pick(1), cx);
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-index-add", cx)
+    });
+    draft_key(cx, window, "tag", &zones.name);
+    step(cx, window, |window, cx| {
+        window.click("structure-key-add", cx)
+    });
+
+    // Both columns get new names after the index and the key name them.
+    step(cx, window, |window, cx| window.click("section-columns", cx));
+    let name = row_of(cx, window, "name");
+    edit(cx, window, tag, NAME, "zone_id");
+    edit(cx, window, name, NAME, "title");
+
+    let index = format!("{}_tag_name_idx", scratch.name);
+    step(cx, window, |window, cx| window.click("section-indexes", cx));
+    let row = row_in(cx, window, "structure-indexes", &index);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            cell_in(window, "structure-indexes", row, 1).as_deref(),
+            Some("zone_id, title")
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("section-foreign-keys", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(column_in(window, "structure-points-to", 0), ["zone_id"]);
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            [
+                "Change column name".to_string(),
+                "Add column zone_id".to_string(),
+                format!("Add index {index}"),
+                format!("Add foreign key zone_id  →  {} . id", zones.name),
+            ]
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+
+    let details = describe(store, &scratch.name);
+    let added = details
+        .indexes
+        .iter()
+        .find(|found| found.name == index)
+        .expect("the new index");
+    assert_eq!(added.columns, ["zone_id", "title"]);
+    let [key] = details.foreign_keys.as_slice() else {
+        panic!("one key: {:?}", details.foreign_keys);
+    };
+    assert_eq!(key.columns[0].column, "zone_id");
+    assert_eq!(key.referenced_table.name, zones.name);
 }
 
 #[gpui_kit::test]
