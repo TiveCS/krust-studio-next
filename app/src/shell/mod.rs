@@ -190,6 +190,16 @@ impl Shell {
             cx.observe(&state.sessions, |_, _, cx| cx.notify()),
             cx.subscribe_in(&state.sessions, window, Self::on_session_event),
             cx.observe(&state.update, |_, _, cx| cx.notify()),
+            // Closing the tab that has the keyboard leaves nothing focused,
+            // and the shell's keys (Ctrl P, Ctrl N) stop working until a
+            // click. Focus goes to what held that tab instead.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if let Some(target) = window.focus_lost_restore_target(cx)
+                    && this.focus_handle.contains(&target, window)
+                {
+                    window.focus(&target, cx);
+                }
+            }),
         ];
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
