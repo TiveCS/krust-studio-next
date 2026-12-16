@@ -79,6 +79,8 @@ fn non_live_sql_editor_completion_and_result_grid_render(cx: &mut TestAppContext
                 nullable: true,
                 default: None,
                 comment: Some("buyer contact".into()),
+                collation: None,
+                on_update: None,
             }],
         }],
         focused_schema: Some("public".into()),

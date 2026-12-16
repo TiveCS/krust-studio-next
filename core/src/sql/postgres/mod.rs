@@ -17,8 +17,9 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use self::text::TextParam;
 use super::{
-    Browse, ColumnInfo, Dialect, ForeignKey, IndexInfo, Outcome, Result, ServerError, SqlDriver,
-    SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef, query::CatalogTable,
+    Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome,
+    ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
+    TableDetails, TableInfo, TableKind, TableRef, query::CatalogTable,
 };
 use crate::model::{Column, ColumnKind, Filter, ResultSet, Secret, SqlConfig};
 
@@ -225,7 +226,8 @@ impl SqlDriver for PgDriver {
                         a.attname, format_type(a.atttypid, a.atttypmod),
                         CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
                         t.typcategory, NOT a.attnotnull,
-                        pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum)
+                        pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
+                        a.attidentity <> ''
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid
@@ -277,7 +279,8 @@ impl SqlDriver for PgDriver {
                 "SELECT a.attname, format_type(a.atttypid, a.atttypmod),
                         CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
                         t.typcategory, NOT a.attnotnull,
-                        pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum)
+                        pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
+                        a.attidentity <> ''
                  FROM pg_attribute a
                  JOIN pg_type t ON t.oid = a.atttypid
                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
@@ -306,28 +309,10 @@ impl SqlDriver for PgDriver {
             .collect::<Result<_>>()?;
 
         let foreign_keys = self
-            .query(
-                "SELECT la.attname, fn.nspname, fc.relname, fa.attname
-                 FROM pg_constraint c
-                 JOIN pg_class fc ON fc.oid = c.confrelid
-                 JOIN pg_namespace fn ON fn.oid = fc.relnamespace
-                 CROSS JOIN LATERAL unnest(c.conkey, c.confkey)
-                   WITH ORDINALITY AS k(local_attnum, ref_attnum, ord)
-                 JOIN pg_attribute la ON la.attrelid = c.conrelid AND la.attnum = k.local_attnum
-                 JOIN pg_attribute fa ON fa.attrelid = c.confrelid AND fa.attnum = k.ref_attnum
-                 WHERE c.conrelid = $1 AND c.contype = 'f' AND c.conparentid = 0
-                 ORDER BY c.conname, k.ord",
-                &[&oid],
-            )
+            .query(&foreign_keys_sql("c.conrelid = $1"), &[&oid])
             .await?
             .iter()
-            .map(|row| {
-                Ok(ForeignKey {
-                    column: get(row, 0)?,
-                    referenced_table: TableRef::new(get::<String>(row, 1)?, get::<String>(row, 2)?),
-                    referenced_column: get(row, 3)?,
-                })
-            })
+            .map(|row| pg_foreign_key(row, 2))
             .collect::<Result<_>>()?;
 
         // A key column that is an expression has attnum 0 and no attribute,
@@ -340,7 +325,10 @@ impl SqlDriver for PgDriver {
                               LEFT JOIN pg_attribute a
                                 ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND k.attnum > 0
                               WHERE k.ord <= i.indnkeyatts
-                              ORDER BY k.ord)
+                              ORDER BY k.ord),
+                        EXISTS(SELECT 1 FROM pg_constraint k
+                               WHERE k.conindid = i.indexrelid AND k.conrelid = i.indrelid
+                                 AND k.contype IN ('p', 'u', 'x'))
                  FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
                  WHERE i.indrelid = $1
                  ORDER BY ic.relname",
@@ -354,6 +342,7 @@ impl SqlDriver for PgDriver {
                     unique: get(row, 1)?,
                     primary: get(row, 2)?,
                     columns: get(row, 3)?,
+                    constraint: get(row, 4)?,
                 })
             })
             .collect::<Result<_>>()?;
@@ -365,6 +354,25 @@ impl SqlDriver for PgDriver {
             indexes,
             estimated_rows,
         })
+    }
+
+    async fn referenced_by(&self, table: &TableRef) -> Result<Vec<ReferencingKey>> {
+        let sql = foreign_keys_sql(
+            "c.confrelid = (SELECT r.oid FROM pg_class r
+                            JOIN pg_namespace rn ON rn.oid = r.relnamespace
+                            WHERE rn.nspname = $1 AND r.relname = $2)
+             AND c.conrelid <> c.confrelid",
+        );
+        self.query(&sql, &[&table.schema, &table.name])
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(ReferencingKey {
+                    table: TableRef::new(get::<String>(row, 0)?, get::<String>(row, 1)?),
+                    key: pg_foreign_key(row, 2)?,
+                })
+            })
+            .collect()
     }
 
     async fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
@@ -541,6 +549,11 @@ fn pg_table_kind(relkind: i8) -> TableKind {
 }
 
 fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
+    let default = if get(row, offset + 7)? {
+        Some(ColumnDefault::AutoIncrement)
+    } else {
+        get::<Option<String>>(row, offset + 5)?.map(ColumnDefault::Expression)
+    };
     Ok(ColumnInfo {
         column: Column {
             name: get(row, offset)?,
@@ -548,8 +561,74 @@ fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
             kind: text::catalog_kind(get(row, offset + 2)?, get(row, offset + 3)?),
         },
         nullable: get(row, offset + 4)?,
-        default: get(row, offset + 5)?,
+        default,
         comment: get(row, offset + 6)?,
+        collation: None,
+        on_update: None,
+    })
+}
+
+/// The foreign keys that `condition` on `pg_constraint c` picks, with the
+/// table that holds each one first. A key that a partition inherits from its
+/// parent table is left out.
+fn foreign_keys_sql(condition: &str) -> String {
+    format!(
+        "SELECT ln.nspname::text, lc.relname::text, c.conname::text,
+                ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord)
+                      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+                      ORDER BY k.ord),
+                fn.nspname::text, fc.relname::text,
+                ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY AS k(attnum, ord)
+                      JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum
+                      ORDER BY k.ord),
+                c.confdeltype, c.confupdtype
+         FROM pg_constraint c
+         JOIN pg_class lc ON lc.oid = c.conrelid
+         JOIN pg_namespace ln ON ln.oid = lc.relnamespace
+         JOIN pg_class fc ON fc.oid = c.confrelid
+         JOIN pg_namespace fn ON fn.oid = fc.relnamespace
+         WHERE {condition} AND c.contype = 'f' AND c.conparentid = 0
+         ORDER BY ln.nspname, lc.relname, c.conname"
+    )
+}
+
+/// One row of [`foreign_keys_sql`], from the constraint name at `offset` on.
+fn pg_foreign_key(row: &Row, offset: usize) -> Result<ForeignKey> {
+    let columns: Vec<String> = get(row, offset + 1)?;
+    let referenced: Vec<String> = get(row, offset + 4)?;
+    Ok(ForeignKey {
+        name: get(row, offset)?,
+        columns: columns
+            .into_iter()
+            .zip(referenced)
+            .map(|(column, referenced_column)| ForeignKeyColumn {
+                column,
+                referenced_column,
+            })
+            .collect(),
+        referenced_table: TableRef::new(
+            get::<String>(row, offset + 2)?,
+            get::<String>(row, offset + 3)?,
+        ),
+        on_delete: pg_action(get(row, offset + 5)?)?,
+        on_update: pg_action(get(row, offset + 6)?)?,
+    })
+}
+
+/// A rule from `pg_constraint.confdeltype` or `confupdtype`.
+fn pg_action(code: i8) -> Result<ReferentialAction> {
+    Ok(match code as u8 {
+        b'a' => ReferentialAction::NoAction,
+        b'r' => ReferentialAction::Restrict,
+        b'c' => ReferentialAction::Cascade,
+        b'n' => ReferentialAction::SetNull,
+        b'd' => ReferentialAction::SetDefault,
+        other => {
+            return Err(SqlError::Connection(format!(
+                "unknown foreign key rule {:?}",
+                other as char
+            )));
+        }
     })
 }
 

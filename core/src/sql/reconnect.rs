@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 
 use super::{
-    Browse, Dialect, Outcome, Result, SqlDriver, SqlError, Statement, TableDetails, TableInfo,
-    TableRef, query::CatalogTable,
+    Browse, Dialect, Outcome, ReferencingKey, Result, SqlDriver, SqlError, Statement, TableDetails,
+    TableInfo, TableRef, query::CatalogTable,
 };
 use crate::model::{Filter, ResultSet};
 
@@ -183,6 +183,10 @@ impl SqlDriver for ReconnectingDriver {
 
     async fn describe(&self, table: &TableRef) -> Result<TableDetails> {
         read_with_retry!(self, |session| session.describe(table))
+    }
+
+    async fn referenced_by(&self, table: &TableRef) -> Result<Vec<ReferencingKey>> {
+        read_with_retry!(self, |session| session.referenced_by(table))
     }
 
     async fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
@@ -367,6 +371,9 @@ mod tests {
         async fn describe(&self, _: &TableRef) -> Result<TableDetails> {
             unimplemented!()
         }
+        async fn referenced_by(&self, _: &TableRef) -> Result<Vec<ReferencingKey>> {
+            unimplemented!()
+        }
         async fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
             self.check(sql)?;
             let mut rows = ResultSet::new(vec![Column {
@@ -488,6 +495,9 @@ mod tests {
         async fn describe(&self, _: &TableRef) -> Result<TableDetails> {
             unimplemented!()
         }
+        async fn referenced_by(&self, _: &TableRef) -> Result<Vec<ReferencingKey>> {
+            unimplemented!()
+        }
         async fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
             self.0.ran.lock().unwrap().push(sql.to_owned());
             self.0.dead.store(true, Ordering::SeqCst);
@@ -581,6 +591,9 @@ mod tests {
                 unimplemented!()
             }
             async fn describe(&self, _: &TableRef) -> Result<TableDetails> {
+                unimplemented!()
+            }
+            async fn referenced_by(&self, _: &TableRef) -> Result<Vec<ReferencingKey>> {
                 unimplemented!()
             }
             async fn execute(&self, _: &str) -> Result<Vec<Outcome>> {

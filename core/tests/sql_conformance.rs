@@ -21,8 +21,8 @@ use krust_core::{
         Sort, SqlConfig, TlsMode, Value,
     },
     sql::{
-        Browse, ForeignKey, IndexInfo, Outcome, SqlDriver, SqlError, TableInfo, TableKind,
-        TableRef,
+        Browse, ColumnDefault, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome, ReferencingKey,
+        ReferentialAction, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
         browse::{Anchor, PAGE_ROWS, Query, search_filter},
         mariadb::MariaDbDriver,
         postgres::PgDriver,
@@ -533,7 +533,17 @@ struct Catalog {
     teardown: &'static str,
     tables: [(&'static str, TableKind); 2],
     columns: [ExpectedColumn; 4],
-    indexes: [(&'static str, [&'static str; 2], bool); 2],
+    /// Name, key columns, whether primary, whether it backs a constraint.
+    indexes: [(&'static str, [&'static str; 2], bool, bool); 2],
+}
+
+/// The text of a default that the catalog returned as an expression.
+fn expression(default: &Option<ColumnDefault>) -> Option<&str> {
+    match default {
+        None => None,
+        Some(ColumnDefault::Expression(sql)) => Some(sql),
+        Some(other) => panic!("expected an expression default, got {other:?}"),
+    }
 }
 
 impl Store {
@@ -577,8 +587,8 @@ impl Store {
                     ("total", "numeric(12,2)", true, None, None),
                 ],
                 indexes: [
-                    ("conformance_orders_pkey", ["line", "id"], true),
-                    ("orders_lower_status", ["lower(status)", "total"], false),
+                    ("conformance_orders_pkey", ["line", "id"], true, true),
+                    ("orders_lower_status", ["lower(status)", "total"], false, false),
                 ],
             },
             // MariaDB commits DDL at once, and the dev user may create
@@ -616,8 +626,8 @@ impl Store {
                     ("total", "decimal(12,2)", true, None, None),
                 ],
                 indexes: [
-                    ("orders_status_total", ["status", "total"], false),
-                    ("PRIMARY", ["line", "id"], true),
+                    ("orders_status_total", ["status", "total"], false, true),
+                    ("PRIMARY", ["line", "id"], true, true),
                 ],
             },
         }
@@ -678,19 +688,22 @@ async fn catalog_lists_and_describes_objects(store: Store) {
                 info.column.name.as_str(),
                 info.column.db_type.as_str(),
                 info.nullable,
-                info.default.as_deref(),
+                expression(&info.default),
                 info.comment.as_deref(),
             )
         })
         .collect();
     assert_eq!(summary, catalog.columns);
     assert_eq!(orders.primary_key, ["line", "id"]);
-    let indexes = catalog.indexes.map(|(name, columns, primary)| IndexInfo {
-        name: name.into(),
-        columns: columns.map(str::to_owned).to_vec(),
-        unique: true,
-        primary,
-    });
+    let indexes = catalog
+        .indexes
+        .map(|(name, columns, primary, constraint)| IndexInfo {
+            name: name.into(),
+            columns: columns.map(str::to_owned).to_vec(),
+            unique: true,
+            primary,
+            constraint,
+        });
     assert_eq!(orders.indexes, indexes);
 
     let view = db
@@ -848,12 +861,13 @@ async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
     let details = db.describe(&table).await.unwrap();
     assert_eq!(details.primary_key, ["id"]);
     // The server fills `id`, so a new row may leave it out.
-    let id_default = match store {
-        Store::Postgres => "nextval(",
-        Store::MariaDb => "auto_increment",
-    };
-    let shown = details.columns[0].default.as_deref().unwrap_or_default();
-    assert!(shown.starts_with(id_default), "{shown}");
+    match (store, &details.columns[0].default) {
+        (Store::Postgres, Some(ColumnDefault::Expression(sql))) => {
+            assert!(sql.starts_with("nextval("), "{sql}");
+        }
+        (Store::MariaDb, Some(ColumnDefault::AutoIncrement)) => {}
+        (_, other) => panic!("id default: {other:?}"),
+    }
     let read_all = async || {
         let page = db
             .browse(&Browse {
@@ -1508,8 +1522,12 @@ async fn describe_reads_single_and_composite_foreign_keys(store: Store) {
     let child = store.table(&format!("f5_fk_child_{suffix}"));
     let q_parent = dialect.quote_table(&parent);
     let q_child = dialect.quote_table(&child);
-    let fk_single = dialect.quote_ident(&format!("fk_{suffix}_a_single"));
-    let fk_composite = dialect.quote_ident(&format!("fk_{suffix}_b_composite"));
+    let single = format!("fk_{suffix}_a_single");
+    let composite = format!("fk_{suffix}_b_composite");
+    let own = format!("fk_{suffix}_c_self");
+    let fk_single = dialect.quote_ident(&single);
+    let fk_composite = dialect.quote_ident(&composite);
+    let fk_self = dialect.quote_ident(&own);
 
     db.execute(&format!(
         "CREATE TABLE {q_parent} (
@@ -1522,6 +1540,8 @@ async fn describe_reads_single_and_composite_foreign_keys(store: Store) {
     ))
     .await
     .unwrap();
+    // The single key leaves its rules out, so each store reports its own
+    // default; the others name theirs.
     let child_created = db
         .execute(&format!(
             "CREATE TABLE {q_child} (
@@ -1529,16 +1549,26 @@ async fn describe_reads_single_and_composite_foreign_keys(store: Store) {
                 line_no integer NOT NULL,
                 ref_tenant integer NOT NULL,
                 ref_code varchar(32) NOT NULL,
+                prev_line integer,
                 PRIMARY KEY (parent_id, line_no),
                 CONSTRAINT {fk_single} FOREIGN KEY (parent_id) REFERENCES {q_parent} (id),
                 CONSTRAINT {fk_composite} FOREIGN KEY (ref_code, ref_tenant)
                     REFERENCES {q_parent} (code, tenant_id)
+                    ON DELETE CASCADE ON UPDATE NO ACTION,
+                CONSTRAINT {fk_self} FOREIGN KEY (parent_id, prev_line)
+                    REFERENCES {q_child} (parent_id, line_no)
+                    ON DELETE RESTRICT ON UPDATE CASCADE
             )"
         ))
         .await;
 
     let described = match child_created {
-        Ok(_) => Ok((db.describe(&parent).await, db.describe(&child).await)),
+        Ok(_) => Ok((
+            db.describe(&parent).await,
+            db.describe(&child).await,
+            db.referenced_by(&parent).await,
+            db.referenced_by(&child).await,
+        )),
         Err(error) => Err(error),
     };
 
@@ -1548,32 +1578,63 @@ async fn describe_reads_single_and_composite_foreign_keys(store: Store) {
     .await
     .unwrap();
 
-    let (parent_details, child_details) = described.unwrap();
+    let (parent_details, child_details, parent_users, child_users) = described.unwrap();
     let parent_details = parent_details.unwrap();
     let child_details = child_details.unwrap();
+
+    let pairs = |pairs: &[(&str, &str)]| -> Vec<ForeignKeyColumn> {
+        pairs
+            .iter()
+            .map(|(column, referenced_column)| ForeignKeyColumn {
+                column: (*column).into(),
+                referenced_column: (*referenced_column).into(),
+            })
+            .collect()
+    };
+    // Postgres defaults to NO ACTION; MariaDB reports a rule left out as
+    // RESTRICT.
+    let unnamed_rule = match store {
+        Store::Postgres => ReferentialAction::NoAction,
+        Store::MariaDb => ReferentialAction::Restrict,
+    };
+    let single_key = ForeignKey {
+        name: single,
+        columns: pairs(&[("parent_id", "id")]),
+        referenced_table: parent.clone(),
+        on_delete: unnamed_rule,
+        on_update: unnamed_rule,
+    };
+    let composite_key = ForeignKey {
+        name: composite,
+        columns: pairs(&[("ref_code", "code"), ("ref_tenant", "tenant_id")]),
+        referenced_table: parent.clone(),
+        on_delete: ReferentialAction::Cascade,
+        on_update: ReferentialAction::NoAction,
+    };
+    let self_key = ForeignKey {
+        name: own,
+        columns: pairs(&[("parent_id", "parent_id"), ("prev_line", "line_no")]),
+        referenced_table: child.clone(),
+        on_delete: ReferentialAction::Restrict,
+        on_update: ReferentialAction::Cascade,
+    };
 
     assert!(parent_details.foreign_keys.is_empty());
     assert_eq!(child_details.primary_key, ["parent_id", "line_no"]);
     assert_eq!(
         child_details.foreign_keys,
-        vec![
-            ForeignKey {
-                column: "parent_id".into(),
-                referenced_table: parent.clone(),
-                referenced_column: "id".into(),
-            },
-            ForeignKey {
-                column: "ref_code".into(),
-                referenced_table: parent.clone(),
-                referenced_column: "code".into(),
-            },
-            ForeignKey {
-                column: "ref_tenant".into(),
-                referenced_table: parent,
-                referenced_column: "tenant_id".into(),
-            },
-        ]
+        [single_key.clone(), composite_key.clone(), self_key]
     );
+    // The parent is used by both keys of the child. The child's key on
+    // itself is in its own foreign keys, not in its users.
+    assert_eq!(
+        parent_users.unwrap(),
+        [single_key, composite_key].map(|key| ReferencingKey {
+            table: child.clone(),
+            key,
+        })
+    );
+    assert_eq!(child_users.unwrap(), []);
 }
 
 /// One test per check and store, such as `mariadb::cancel_stops_a_running_statement`.
