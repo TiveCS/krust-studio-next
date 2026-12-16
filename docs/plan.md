@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups, the SSH tunnel reopen and `P12` are built and waiting for review. `F3`, `F7` and `P11` are designed and approved, not built. See "Handover" and "0.2.0 feedback".
+MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups (PR #37), the SSH tunnel reopen (PR #38) and `P12` (PR #39, with a fix for an `F10` reconnect race) merged to `main` after `v0.3.0`. `F3`, `F7` and `P11` are designed and approved, not built. `F11` and `F12`, from the operator's `0.3.0` feedback, are noted and not designed yet. See "Handover" and "0.2.0 feedback".
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -275,7 +275,9 @@ MVP fixes, 2026-12-13 (`mvp-fixes` branch, Windows 11, Postgres 17.12 and MariaD
 | `F9` SQL editor autocomplete and writing ergonomics | `F8` |
 | `F10` auto-reconnect on dropped SQL connections | `P5` |
 | `P11` table management | `F5` |
-| `P12` workspace persistence | nothing |
+| `P12` workspace persistence (merged, PR #39) | nothing |
+| `F11` foreign key peek and picker | `F5`, `P6` |
+| `F12` filter bar: column search, mixed AND/OR, layout | nothing |
 
 - After `P3` lands, `P3b`, `P4`, `P5`, `P8`, and `P9` are independent. They touch disjoint folders: `core/src/ssh`, `core/src/sql/browse`, `core/src/sql/query`, `core/src/redis`, `core/src/s3`, and the matching `app/src/<feature>` folders.
 - `P6` waits for `P4`, because it edits rows in the grid that `P4` builds.
@@ -677,14 +679,14 @@ For the next agent picking up this work:
     - row "Grid: select, copy, paste", y=15600.
   - The operator approved building all three.
   - Nothing is in progress: no branch, PR or agent is open for them. A `P11a` agent was started and stopped before it wrote anything, and its branch was never pushed.
-  - Built on 2026-12-16 and waiting for review, each with its own findings: the F9 follow-ups (`f9-follow-ups`: completion after an alias, and an "Uppercase SQL keywords as you type" setting in a new `preferences.json`), the SSH tunnel reopen (`ssh-tunnel-reopen`, findings under `F10`), and `P12` reopening tabs after a reconnect or restart (`p12-workspace`, stacked on `f9-follow-ups`).
+  - Merged after `v0.3.0`, each with its own findings: the F9 follow-ups (PR #37: completion after an alias, and an "Uppercase SQL keywords as you type" setting in a new `preferences.json`), the SSH tunnel reopen (PR #38, findings under `F10`), and `P12` reopening tabs after a reconnect or restart (PR #39, which also fixes an `F10` reconnect race; see "P12 findings"). They are not released yet; the next release bump covers them.
+  - Noted on 2026-12-16, not designed: `F11` (foreign key peek and picker) and `F12` (filter bar), under "0.3.0 feedback". The small part of `F12` (text columns start on "contains", and a search box in the column list) needs no design; the rest waits for the operator's design approval.
   - Dev setup: Docker Hub may answer 429 for the bastion's `alpine:3.22`. A stand-in built from the local `postgres:17` image with the same `sshd_config`, tagged `localhost/krust-dev-bastion` and started with `docker compose … up -d --no-build`, runs the SSH tests.
   - Next PRs, one at a time, each branched from `main`:
     1. `P11a`: the DDL compiler in `core`, with unit tests (golden SQL, injection attempts) and live conformance tests on both stores.
     2. `F7`: grid copy and paste.
     3. `F3`: the value editor. It also touches the grid's double-click and cell menu, so build it after `F7`.
     4. `P11b`: the Structure tab UI, on top of `P11a`.
-  - `P12` (reopen tabs after restart) needs no design and can come after these.
   - Later, separate PRs: Ctrl P searching column names (`P11`), and a "Copy as" CSV / JSON / SQL INSERT menu (`F7`).
   - Talk to the operator in feature names ("table structure editing", "value editor", "grid copy and paste"), not bare codes like `P11`.
   - Ask before anything public: tags, releases, publishing.
@@ -702,8 +704,8 @@ For the next agent picking up this work:
 - `F5b` A/B check: `F5b` (PR #26) colored PK/FK cell values while keeping the `F5` header tint. Once the operator tests it, if the header tint distracts, a small follow-up PR removes it and keeps only the value colors.
 - Screenshots note: `F5b`, `F6`, and `F8` were verified on a headless Linux VM (Postgres 17.12, MariaDB 11.8.10, Redis 7.4.9 in Docker), so real-app Windows screenshots were not captured for them yet.
 - Decided by the operator: no paid code-signing certificates; slow reads on unindexed sorts and searches are the database's cost, not krust's; Redis "connect anyway" when the server has no password is not wanted (`F2`); edit-mode cell right-click menu keeps `Cut/Copy/Paste/Select All` plus cell actions (`F6`); multi-row paste past table end auto-creates draft rows (`F7`); Postgres query editor uses Database + Schema dropdowns (`F8`).
-- Still open with the operator: whether the clipped left edge in one 0.1.0 screenshot ("Expiry" and "Field" cut off in the Redis key view) is real or only a crop. If it is real, it is a bug for the next PR.
-- Releases: `v0.3.0` is not tagged yet (see above); `v0.2.0` is published as Latest; `v0.1.0` is still a draft GitHub release from `main` at `e723434`. Never push tags or publish without the operator's go.
+- Closed with the operator, 2026-12-16: the clipped left edge in one 0.1.0 screenshot ("Expiry" and "Field" in the Redis key view) was only the screenshot's crop, not a bug.
+- Releases: `v0.3.0` is published as Latest; `v0.2.0` is published; `v0.1.0` is published on GitHub (not Latest). Never push tags or publish without the operator's go.
 
 ### F1: 0.1.0 bug fixes
 
@@ -1235,6 +1237,28 @@ Built on the `p12-workspace` branch (stacked on `f9-follow-ups` until that merge
   - After a crash, up to 1 s of typing is lost, and so is a tab switch made since the last save.
   - A restored Redis key tab keeps its saved database even when the key tree shows another. Switching the tree's database closes it, as it does for other key tabs.
   - Query history files are not deleted with their connection, as before.
+
+## 0.3.0 feedback
+
+The operator's feedback after `v0.3.0`, on a MariaDB table with foreign keys (`spi_lembarkonfirmasi`). Each item branches from `main` and targets `main`, with ticked boxes, a findings block, and screenshots under `docs/screens/<pr>-*.png`.
+
+### F11: foreign key peek and picker
+
+- [ ] Depends on: `F5` (foreign key metadata, `ForeignKey` in `core/src/sql/mod.rs`) and `P6` (row editing).
+- [ ] Change: peek. A foreign key cell (for example `WorkpaperID = 2`) gets a small magnifier button. It opens a small table view of the referenced table, with the referenced row first and a few more rows below it. It reads only a small first page (keyset, like the grid) and loads more on scroll or search. Like Prisma Studio or Drizzle Studio.
+- [ ] Change: picker. When editing a foreign key cell, the same small view opens as a picker: search, select a row, and its key becomes the cell's value as a pending edit (keyed by primary key, reviewed in Review & apply). This replaces "open the other table, copy the value, paste it".
+- [ ] Open for the design: composite foreign keys, a NULL choice for nullable keys, which columns the small view shows on wide tables, and read-only connections (peek only).
+- [ ] Related open item from `F5`: clicking an `FK` tag does not jump to the referenced table yet; the design may fold that in.
+- [ ] Design: not started. The operator asked to design it later.
+
+### F12: filter bar: column search, mixed AND/OR, layout
+
+- [ ] Depends on: nothing. The filter model already nests (`Filter::And` / `Filter::Or` in `core`, with dialect tests for an `Or` inside an `And`), so mixing needs no new SQL compiler, only the builder in `app/src/table_browser/` (`filters.rs`, `mod.rs`).
+- [ ] Bug: a text column should start on "contains" (`LIKE '%…%'`). `OpKind::for_kind` already lists `Contains` first for text, but a new condition starts on the first column (often an integer `ID`, so `=`), and `set_draft_column` keeps `=` when the column changes because `=` also suits text. Change: when the column changes and the operator was the old column's default, switch to the new column's default.
+- [ ] Change: the column list in each condition gets a search box, for tables with hundreds of columns (the operator's MariaDB has a 636-table database and wide tables).
+- [ ] Change: mix AND and OR, for example `ID = 1 AND Name = 'A' OR Name IS NOT NULL`. Today "Match all" / "Match any" applies one connector to every condition. Design choice to make: a per-row `and` / `or` switch with SQL precedence (AND before OR), or explicit groups. Either way the bar shows the grouping it will run, so nobody guesses the precedence.
+- [ ] Change: layout. Conditions take one row each and push the grid down. Lay them out horizontally first, as compact chips that wrap to a new line only when the row is full.
+- [ ] Design: the small part (text default and column search) needs no design and can ship first. The AND/OR model and the horizontal layout need a canvas frame and the operator's approval.
 
 ## What stays unproven
 
