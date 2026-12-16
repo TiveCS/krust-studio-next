@@ -674,3 +674,136 @@ fn a_production_delete_waits_for_the_typed_table_name(cx: &mut TestAppContext) {
         .collect();
     assert_eq!(names, ["id", "name", "note"]);
 }
+
+/// The row whose first cell reads `text` in the list inside `scope`.
+fn row_in(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    scope: &'static str,
+    text: &str,
+) -> usize {
+    cx.update_window(window, |_, window, _| {
+        column_in(window, scope, 0)
+            .iter()
+            .position(|shown| shown == text)
+            .unwrap_or_else(|| panic!("no line {text} in {scope}"))
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn indexes_are_added_and_deleted(cx: &mut TestAppContext) {
+    indexes(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_indexes_are_added_and_deleted(cx: &mut TestAppContext) {
+    indexes(cx, Store::MariaDb);
+}
+
+fn indexes(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(store, "p11b_idx");
+    let old_index = format!("{}_note_idx", scratch.name);
+    let quote = |name: &str| dialect(store).quote_ident(name);
+    scratch.run(&format!(
+        "CREATE INDEX {} ON {{table}} (note)",
+        quote(&old_index)
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, false);
+    let window = fixture.window;
+    step(cx, window, |window, cx| window.click("section-indexes", cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(section_label(window, "section-indexes"), "Indexes 2");
+    })
+    .unwrap();
+
+    let row = row_in(cx, window, "structure-indexes", &old_index);
+    menu(
+        cx,
+        window,
+        "structure-indexes",
+        cell_id(row, 0),
+        "Delete index",
+    );
+
+    // The card names the index after its table and the columns in the
+    // order they were picked; Unique makes it a key.
+    step(cx, window, |window, cx| {
+        window.click("structure-add-index", cx)
+    });
+    step(cx, window, |window, cx| {
+        let pick = |i: usize| ElementId::from(("structure-index-column", i));
+        window.click(pick(3), cx);
+        window.click(pick(1), cx);
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-index-unique", cx)
+    });
+    let new_index = format!("{}_qty_name_key", scratch.name);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("structure-index-name").value(),
+            Some(new_index.as_str())
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-index-add", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("structure-index-card").is_none());
+        assert_eq!(section_label(window, "section-indexes"), "Indexes 3");
+        assert_eq!(label(window, "structure-pending"), "2 changes");
+    })
+    .unwrap();
+    let row = row_in(cx, window, "structure-indexes", &new_index);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            cell_in(window, "structure-indexes", row, 1).as_deref(),
+            Some("qty, name")
+        );
+        assert_eq!(
+            cell_in(window, "structure-indexes", row, 2).as_deref(),
+            Some("Unique")
+        );
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            [
+                format!("Delete index {old_index}"),
+                format!("Add index {new_index}")
+            ]
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+
+    let indexes = describe(store, &scratch.name).indexes;
+    assert!(indexes.iter().all(|index| index.name != old_index));
+    let added = indexes
+        .iter()
+        .find(|index| index.name == new_index)
+        .expect("the new index");
+    assert!(added.unique);
+    assert_eq!(added.columns, ["qty", "name"]);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(section_label(window, "section-indexes"), "Indexes 2");
+    })
+    .unwrap();
+}

@@ -3,6 +3,7 @@
 //! for the open section, and virtual lists. See "P11: table management" in
 //! `docs/plan.md`.
 
+mod add_index;
 mod list;
 pub mod review;
 pub mod words;
@@ -25,10 +26,11 @@ use krust_core::sql::{
     ReferencingKey, SqlDriver, TableDetails, TableRef,
     ddl::{
         ColumnDef,
-        draft::{CardId, ColumnKey, ColumnState, Draft},
+        draft::{CardId, ColumnKey, ColumnState, Draft, Pending},
     },
 };
 
+use self::add_index::{AddIndex, AddIndexEvent};
 use self::list::{CellEditor, Line, List, ListKind, Mark, Style, Target, Text};
 use self::review::{ReviewSql, Source, open_review_sql};
 use self::words::{
@@ -107,6 +109,14 @@ struct Editing {
     _events: Subscription,
 }
 
+/// The inline card open above a list.
+enum Adding {
+    Index {
+        card: Entity<AddIndex>,
+        _events: Subscription,
+    },
+}
+
 /// What a column menu item does to the structure.
 type RunOnStructure = dyn Fn(&mut Structure, &mut Window, &mut Context<Structure>);
 
@@ -134,6 +144,7 @@ pub struct Structure {
     points_to: Entity<TableState<List>>,
     used_by_list: Entity<TableState<List>>,
     editing: Option<Editing>,
+    adding: Option<Adding>,
     /// The last Review SQL; held so its apply outlives the close.
     review: Option<Entity<ReviewSql>>,
     /// Why the structure could not be read again after an apply.
@@ -204,6 +215,7 @@ impl Structure {
             points_to,
             used_by_list,
             editing: None,
+            adding: None,
             review: None,
             notice: None,
             _subscriptions: subscriptions,
@@ -437,9 +449,51 @@ impl Structure {
         self.refresh(cx);
     }
 
+    /// The columns a new index or key can name: every column but the
+    /// deleted ones, in list order.
+    fn live_columns(&self) -> Vec<String> {
+        self.draft
+            .columns()
+            .into_iter()
+            .filter(|column| column.state != ColumnState::Deleted)
+            .map(|column| column.column.name)
+            .collect()
+    }
+
+    /// Opens the Add index card above the Indexes list.
+    fn open_add_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        self.set_section(Section::Indexes, window, cx);
+        let (table, offered) = (self.table.name.clone(), self.live_columns());
+        let card = cx.new(|cx| AddIndex::new(table, offered, window, cx));
+        let events = cx.subscribe(&card, |this, _, event: &AddIndexEvent, cx| {
+            if let AddIndexEvent::Add {
+                name,
+                columns,
+                unique,
+            } = event
+            {
+                this.draft.add_index(name.clone(), columns.clone(), *unique);
+            }
+            this.adding = None;
+            this.refresh(cx);
+        });
+        self.adding = Some(Adding::Index {
+            card,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn drop_index(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.draft.drop_index(name);
+        self.refresh(cx);
+    }
+
     /// Drops every pending change.
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_editor(window, cx);
+        self.adding = None;
         self.draft = Draft::of(&self.details);
         self.refresh(cx);
     }
@@ -670,22 +724,38 @@ impl Structure {
     }
 
     fn index_lines(&self, needle: &str) -> Vec<Line> {
-        self.draft
-            .indexes()
+        let kind = |primary: bool, unique: bool| match (primary, unique) {
+            (true, _) => "Primary key",
+            (false, true) => "Unique",
+            (false, false) => "Index",
+        };
+        let read = self.draft.indexes().iter().map(|index| {
+            let mark = if self.draft.dropped_index(&index.name).is_some() {
+                Mark::Deleted
+            } else {
+                Mark::None
+            };
+            let kind = kind(index.primary, index.unique);
+            (index.name.clone(), index.columns.join(", "), kind, mark)
+        });
+        let added = self
+            .draft
+            .cards()
             .iter()
-            .map(|index| {
-                let mark = if self.draft.dropped_index(&index.name).is_some() {
-                    Mark::Deleted
-                } else {
-                    Mark::None
-                };
-                let kind = match (index.primary, index.unique) {
-                    (true, _) => "Primary key",
-                    (false, true) => "Unique",
-                    (false, false) => "Index",
-                };
-                (index.name.clone(), index.columns.join(", "), kind, mark)
-            })
+            .filter_map(|card| match &card.pending {
+                Pending::AddIndex {
+                    name,
+                    columns,
+                    unique,
+                } => Some((
+                    name.clone(),
+                    columns.join(", "),
+                    kind(false, *unique),
+                    Mark::New,
+                )),
+                _ => None,
+            });
+        read.chain(added)
             .filter(|(name, columns, _, mark)| self.shown(*mark, needle, &[name, columns]))
             .map(|(name, columns, kind, mark)| Line {
                 cells: vec![
@@ -787,7 +857,8 @@ impl Structure {
         };
         let menu = match &target {
             Target::Column(key) => Self::column_menu(this, menu, key, mark, window, cx),
-            Target::Index(_) | Target::Key { .. } | Target::UsedBy(_) => menu,
+            Target::Index(name) => Self::index_menu(this, menu, name, mark, cx),
+            Target::Key { .. } | Target::UsedBy(_) => menu,
         };
         menu.when_some(opens, |menu, table| {
             let label = format!("Open {}", table_name(&table, &schema));
@@ -909,11 +980,51 @@ impl Structure {
             .separator()
     }
 
+    /// Delete index, or Undo delete. The primary key's index stays.
+    fn index_menu(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        name: &str,
+        mark: Mark,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let weak = this.downgrade();
+        let draft = &this.read(cx).draft;
+        let primary = draft
+            .indexes()
+            .iter()
+            .any(|index| index.name == name && index.primary);
+        let name = name.to_owned();
+        match (mark, draft.dropped_index(&name)) {
+            (Mark::Deleted, Some(card)) => menu
+                .item(PopupMenuItem::new("Undo delete").on_click(move |_, _, cx| {
+                    weak.update(cx, |this, cx| this.undo(card, cx)).ok();
+                }))
+                .separator(),
+            _ if primary => menu,
+            _ => menu
+                .item(
+                    PopupMenuItem::new("Delete index").on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.drop_index(&name, cx)).ok();
+                    }),
+                )
+                .separator(),
+        }
+    }
+
     /// The number of lines in `section`, before the filter.
     fn count(&self, section: Section) -> Option<usize> {
         Some(match section {
             Section::Columns => self.draft.columns().len(),
-            Section::Indexes => self.draft.indexes().len(),
+            Section::Indexes => {
+                self.draft.indexes().len()
+                    + self
+                        .draft
+                        .cards()
+                        .iter()
+                        .filter(|card| matches!(card.pending, Pending::AddIndex { .. }))
+                        .count()
+            }
             Section::ForeignKeys => self.draft.foreign_keys().len(),
             Section::UsedBy => match &self.used_by {
                 Load::Ready(keys) => keys.len(),
@@ -1039,6 +1150,19 @@ impl Structure {
                         .on_click(cx.listener(|this, _, window, cx| this.add_column(window, cx))),
                 )
             })
+            .when(self.section == Section::Indexes, |toolbar| {
+                toolbar.child(
+                    Button::new("structure-add-index")
+                        .ghost()
+                        .small()
+                        .icon(lucide("plus"))
+                        .label("Add index")
+                        .disabled(self.adding.is_some())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_add_index(window, cx)),
+                        ),
+                )
+            })
             .child(div().flex_1())
             .when(pending > 0, |toolbar| {
                 let count = SharedString::from(format!(
@@ -1142,11 +1266,22 @@ impl Structure {
                 .size_full()
                 .child(table(&self.columns, "Columns"))
                 .into_any_element(),
-            Section::Indexes => div()
-                .id("structure-indexes")
-                .test_support()
+            Section::Indexes => v_flex()
                 .size_full()
-                .child(table(&self.indexes, "Indexes"))
+                .when_some(
+                    self.adding
+                        .as_ref()
+                        .map(|Adding::Index { card, .. }| card.clone()),
+                    |pane, card| pane.child(card),
+                )
+                .child(
+                    div()
+                        .id("structure-indexes")
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .child(table(&self.indexes, "Indexes")),
+                )
                 .into_any_element(),
             Section::ForeignKeys => v_flex()
                 .size_full()
