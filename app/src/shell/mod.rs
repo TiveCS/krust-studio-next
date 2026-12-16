@@ -47,6 +47,7 @@ use crate::{
     sessions::{SessionEvent, SessionState},
     settings::open_settings_dialog,
     sql_editor::{SqlEditor, SqlEditorEvent},
+    table_browser::{TableTabEvent, View},
     theme::{Palette, connection_color, lucide},
 };
 
@@ -617,6 +618,28 @@ impl Shell {
         }
     }
 
+    /// Opens the tab of `table` on connection `id` in Structure.
+    fn open_structure(
+        &mut self,
+        id: &ConnectionId,
+        table: &krust_core::sql::TableRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = TabTarget::Table {
+            connection: id.clone(),
+            table: table.clone(),
+        };
+        self.open_tab(target.clone(), window, cx);
+        if let Some(Tab {
+            body: TabBody::Table(browser),
+            ..
+        }) = self.tabs.iter().find(|tab| tab.target == target)
+        {
+            browser.update(cx, |browser, cx| browser.set_view(View::Structure, cx));
+        }
+    }
+
     /// Reviews deleting `key` from the key tree's menu, with the Production
     /// confirmation on a Production connection. Once deleted, the key leaves
     /// the tree and its tab closes.
@@ -832,7 +855,18 @@ impl Shell {
                         this.save_workspace_soon(&connection, cx);
                     }))
                 }
-                TabBody::Table(_) => None,
+                TabBody::Table(browser) => {
+                    let connection = target.connection().clone();
+                    Some(cx.subscribe_in(
+                        browser,
+                        window,
+                        move |this, _, event: &TableTabEvent, window, cx| match event {
+                            TableTabEvent::OpenStructure(table) => {
+                                this.open_structure(&connection, table, window, cx)
+                            }
+                        },
+                    ))
+                }
             };
             self.tabs.push(Tab {
                 target,

@@ -13,6 +13,7 @@ mod row_editing;
 mod settings;
 mod sql_editor;
 mod ssh_tunnels;
+mod structure;
 mod table_browser;
 mod table_ux;
 mod update_check;
