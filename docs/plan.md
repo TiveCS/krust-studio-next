@@ -942,6 +942,9 @@ F5b findings, 2026-12-15 (`f5b-key-cell-colors` branch, headless Linux VM, Postg
   - Delete and rename go through right-click (F4b menus): on a column row Rename, Move, Delete column; on a table in the sidebar Rename table, Delete table. A deleted column stays struck through in red until Review SQL. On Production, deleting a table asks for its typed name.
   - Column reorder only where the engine supports it: MariaDB (`MODIFY ... AFTER`, a table rewrite, shown with a warning in the review). Postgres has no reorder at all, so no Move item there.
   - No explanatory notes in the UI; controls must speak for themselves.
+  - Columns list unfiltered shows every column and fills the pane down to the status bar (virtual list, 28 px rows).
+  - Review SQL dialog (canvas `P11 v2 / 4`): one card per change with Undo, collapsible "SQL that will run" with Copy SQL, Cancel / Apply N changes. "Run as one transaction" shows on Postgres only; MariaDB says changes run one at a time. Production asks for a typed name only on deletes, not on other applies. An unchecked foreign key on Production keeps its warning and "Check data" link but does not block Apply (the database rejects a bad key anyway).
+  - New table tab (canvas `P11 v2 / 5`): Name input, schema picker, Add column, Discard, Review SQL; Data is disabled until the table exists.
 - [ ] Later, separate PR (operator, 2026-12-15): Ctrl P quick open also searches column names.
 
 ## 0.2.0 feedback
