@@ -1109,10 +1109,38 @@ Built on the `claude/f10-auto-reconnect` branch from `main`, on a headless Linux
   - `docs/screens/f10-table-tab-after-drop.png`: Refresh on the table tab after its shared session was killed, read through a new backend, 4346.
 - **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 322 tests and 315 passed: `49` app lib, `67/70` app window, `146` core lib, `4` connections, `4/5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `0/2` ssh_tunnel and `1/2` update. All 7 failures are environmental and the same as on the F9 branch. Docker Hub answered 429 for the bastion image, so the 5 SSH tests had no bastion. `api.github.com` answered 403. The TLS verify window test failed on this container's trust store.
 - **Open**:
-  - A dropped SSH tunnel is not reopened. The new session goes through the same local tunnel address, so if the SSH session itself died, reconnecting fails and the user still has to disconnect.
+  - ~~A dropped SSH tunnel is not reopened.~~ Closed by the SSH tunnel reopen findings below.
   - Table tabs show no notice: their reads hold no session state, and `apply` is one transaction.
   - The editor's error panel places a connection error at line 1, column 1, as it did before.
   - Windows (`os error 10054`) was not run here. The same code path handles it, since it maps to `SqlError::Connection`.
+
+#### SSH tunnel reopen findings, 2026-12-16
+
+Built on the `ssh-tunnel-reopen` branch from `main` at `eec06fc`, on a headless Linux VM with Postgres 17.12 in Docker and the dev SSH bastion.
+
+- **What failed**: when the bastion ended the SSH session, the russh session task stopped. The tunnel's accept loop kept the local port open, but every `channel_open_direct_tcpip` on the shared handle failed with `SendError`. F10 then reconnected Postgres through the same port and failed with "Connection reset by peer (os error 104). Use Reconnect to try again".
+- **Fix** (`core/src/ssh/tunnel.rs` only, no API change):
+  - Connecting, the host key check and authentication moved into `open_session`.
+  - The accept loop forwards through a `Forwarder` that holds the SSH settings, the secret, `known_hosts`, the target, and the session in a `tokio::sync::Mutex<Arc<Handle>>`.
+  - When opening a channel fails because the session is gone (`SendError` or `Disconnect`), it opens a new session and tries once more. A channel the server refuses (it cannot reach the target) does not trigger this.
+  - Connections that find the session dead at the same time share one new session. `reopen` reconnects under the lock, and only if the slot still holds the dead handle (`Arc::ptr_eq`).
+  - The new session checks the host key again, so a changed key fails. A failed reopen leaves the dead handle in place, and the next connection tries again.
+  - The local port stays the same, so F10's reconnect, the tree, editor tabs and Redis recover with no change of their own.
+- **Dev bastion**: OpenSSH 10's `PerSourcePenalties` refused this client for about a minute after the tests' unauthenticated host-key probes, so a test file run straight after another failed with "Disconnected". `dev/bastion/Dockerfile` now sets `PerSourcePenalties no`. With penalties on, the third back-to-back run of `ssh_tunnel` + `ssh_reopen` failed; with them off, three back-to-back runs passed.
+- **Tests**:
+  - Unit test `a_dropped_session_is_opened_again_once_with_its_host_key_checked`, against an in-process russh server. After a drop, 4 concurrent connections echo through the local port and the server receives exactly 2 passwords (the first login and one reopen). With a changed key in `known_hosts`, the reopen fails before any password is sent. With the key restored, the next connection works.
+  - Live test `core/tests/ssh_reopen.rs`, in its own binary because it ends every `krust` SSH session on the bastion. It connects through `connect()` and `open_sql_driver` to `pg_private`, then kills the SSH sessions with `pkill -f 'sshd(-session)?: krust'` in the bastion container. Then the shared session's `tables()`, an editor tab's query (`reconnects() == 1`) and a new editor tab all run at once and succeed, sharing one new SSH login.
+- **Negative checks**, each restored afterwards:
+  1. No reopen: the unit test failed at the first echo after the drop, and the live test failed with os error 104.
+  2. Reconnecting outside the lock: the server received 5 passwords instead of 2.
+  3. A changed key accepted: the unit test failed ("the connection was forwarded").
+- **Verification**: VERIFICATION
+- **Open**:
+  - When a reopen fails (changed host key, wrong password), the user sees Postgres's "Connection reset by peer", not the SSH error.
+  - A silent network drop (no FIN or RST) recovers only once keepalive ends the session, about 90 s. Not tested.
+  - MariaDB and Redis through a reopened tunnel were not live-tested. The fix works below the database protocol.
+  - The `Arc::ptr_eq` check is not pinned by a test: on the single-threaded test runtime, later callers wait on the lock and get the new session.
+  - The SSH password or key passphrase stays in memory while the tunnel lives, the same rule F10 uses for the database password.
 
 ### P12: workspace persistence
 
