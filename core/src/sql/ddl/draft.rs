@@ -534,6 +534,7 @@ impl Draft {
                 Pending::AlterColumn { from, to } => SchemaChange::AlterColumn {
                     from: from.clone(),
                     to: to.clone(),
+                    cast: None,
                 },
                 Pending::DropColumn(column) => SchemaChange::DropColumn {
                     name: column.name.clone(),
@@ -833,7 +834,7 @@ mod tests {
         draft.edit_column(&read("note"), |c| c.nullable = false);
         assert_eq!(draft.len(), 1, "three edits of one column are one card");
         let changes = draft.changes();
-        let SchemaChange::AlterColumn { from, to } = &changes[0].1 else {
+        let SchemaChange::AlterColumn { from, to, .. } = &changes[0].1 else {
             panic!("{changes:?}");
         };
         assert_eq!(from.name, "note");

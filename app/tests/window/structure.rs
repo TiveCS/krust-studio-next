@@ -336,6 +336,17 @@ fn edit(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize
     }
 }
 
+/// Clicks Apply in Review SQL once it can apply: the server has said how
+/// the type changes convert.
+fn apply_review(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.find("structure-review-apply").disabled() != Some(true)
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+}
+
 fn review_cards(window: &mut Window) -> Vec<String> {
     (0..)
         .map_while(|index| {
@@ -475,9 +486,7 @@ fn column_drafts(cx: &mut TestAppContext, store: Store) {
     })
     .unwrap();
 
-    step(cx, window, |window, cx| {
-        window.click("structure-review-apply", cx)
-    });
+    apply_review(cx, window);
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         window.try_find("structure-review").is_none()
             && window.try_find("structure-pending").is_none()
@@ -552,7 +561,7 @@ fn failed_apply(cx: &mut TestAppContext, store: Store) {
     step(cx, window, |window, cx| {
         window.click("structure-review-open", cx)
     });
-    step(cx, window, |window, cx| {
+    step(cx, window, |window, _| {
         assert_eq!(
             review_cards(window),
             [
@@ -567,8 +576,8 @@ fn failed_apply(cx: &mut TestAppContext, store: Store) {
         } else {
             assert!(window.try_find("structure-review-transaction").is_some());
         }
-        window.click("structure-review-apply", cx);
     });
+    apply_review(cx, window);
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         window.try_find("structure-review-error").is_some()
     });
@@ -608,6 +617,96 @@ fn failed_apply(cx: &mut TestAppContext, store: Store) {
             assert_eq!(names(store), ["id", "name", "qty"]);
         }
     }
+}
+
+/// Postgres converts text to a number only with a cast: Review SQL says the
+/// values are converted, a value that is not a number rolls the change back
+/// with the server's message, and once it is fixed every value converts.
+#[gpui_kit::test]
+fn a_text_column_becomes_a_number_or_nothing_changes(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let store = Store::Postgres;
+    let scratch = Scratch::create_in(
+        store,
+        "p11c_qty",
+        "id integer PRIMARY KEY, qty text",
+        "INSERT INTO {table} (id, qty) VALUES (1, '12'), (2, 'x2')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, false);
+    let window = fixture.window;
+    let qty = row_of(cx, window, "qty");
+    edit(cx, window, qty, TYPE, "integer");
+    let converts = ElementId::from(("structure-review-converts", 0usize));
+    let review = |cx: &mut TestAppContext| {
+        step(cx, window, |window, cx| {
+            window.click("structure-review-open", cx)
+        });
+        common::settle(cx, window, LIVE_WAIT, |window, _| {
+            window.try_find(converts.clone()).is_some()
+        });
+    };
+    review(cx);
+    step(cx, window, |window, cx| {
+        assert_eq!(review_cards(window), ["Change column qty"]);
+        assert_eq!(
+            label(window, converts.clone()),
+            "Existing values are converted to integer"
+        );
+        if window.try_find("structure-review-sql").is_none() {
+            window.click("structure-review-sql-toggle", cx);
+        }
+    });
+    cx.update_window(window, |_, window, _| {
+        let sql = label(window, "structure-review-sql");
+        assert!(
+            sql.contains("ALTER COLUMN \"qty\" TYPE integer USING \"qty\"::integer"),
+            "{sql}"
+        );
+    })
+    .unwrap();
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review-error").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        let error = label(window, "structure-review-error");
+        assert!(
+            error.starts_with("Nothing was changed: the transaction rolled back.")
+                && error.contains("invalid input syntax for type integer: \"x2\""),
+            "{error}"
+        );
+    })
+    .unwrap();
+    let qty_type = || {
+        describe(store, &scratch.name).columns[1]
+            .column
+            .db_type
+            .clone()
+    };
+    assert_eq!(qty_type(), "text");
+    assert_eq!(
+        scratch.rows("qty", "id"),
+        [[Some("12".to_string())], [Some("x2".to_string())]]
+    );
+
+    step(cx, window, |window, cx| {
+        window.click("structure-review-cancel", cx)
+    });
+    scratch.run("UPDATE {table} SET qty = '7' WHERE id = 2");
+    review(cx);
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    assert_eq!(qty_type(), "integer");
+    assert_eq!(
+        scratch.rows("qty", "id"),
+        [[Some("12".to_string())], [Some("7".to_string())]]
+    );
 }
 
 #[gpui_kit::test]

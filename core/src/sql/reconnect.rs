@@ -252,6 +252,10 @@ impl SqlDriver for ReconnectingDriver {
         }
     }
 
+    async fn type_cast(&self, from: &str, to: &str) -> Result<Option<String>> {
+        read_with_retry!(self, |session| session.type_cast(from, to))
+    }
+
     async fn databases(&self) -> Result<Vec<String>> {
         read_with_retry!(self, |session| session.databases())
     }

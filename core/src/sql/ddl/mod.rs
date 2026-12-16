@@ -85,6 +85,14 @@ pub enum SchemaChange {
     AlterColumn {
         from: ColumnDef,
         to: ColumnDef,
+        /// Postgres: the type existing values are cast to (`USING`) when the
+        /// server has no assignment cast from the old type to the new one,
+        /// as [`SqlDriver::type_cast`] answers. It names the type without
+        /// its modifier, so a value too long for `to` fails instead of being
+        /// cut. MariaDB converts every type change itself and ignores it.
+        ///
+        /// [`SqlDriver::type_cast`]: super::SqlDriver::type_cast
+        cast: Option<String>,
     },
     DropColumn {
         name: String,
@@ -177,6 +185,15 @@ impl Dialect {
         self == Self::MariaDb
     }
 
+    /// Whether a type change may need its values cast: Postgres refuses one
+    /// it has no assignment cast for ([`SqlDriver::type_cast`]). MariaDB
+    /// converts every type change itself.
+    ///
+    /// [`SqlDriver::type_cast`]: super::SqlDriver::type_cast
+    pub fn may_cast_on_type_change(self) -> bool {
+        self == Self::Postgres
+    }
+
     /// The foreign key rules the store keeps. MariaDB takes `SET DEFAULT`
     /// without an error and stores `RESTRICT`.
     pub fn referential_actions(self) -> &'static [ReferentialAction] {
@@ -230,8 +247,10 @@ impl Dialect {
                 ));
                 statements.extend(self.pg_comment(&t, column));
             }
-            SchemaChange::AlterColumn { from, to } => match self {
-                Self::Postgres => self.pg_alter_column(&t, from, to, statements)?,
+            SchemaChange::AlterColumn { from, to, cast } => match self {
+                Self::Postgres => {
+                    self.pg_alter_column(&t, from, to, cast.as_deref(), statements)?
+                }
                 // `CHANGE` restates the whole definition, which renames too.
                 Self::MariaDb if from != to => statements.push(format!(
                     "ALTER TABLE {t} CHANGE COLUMN {} {}",
@@ -379,12 +398,14 @@ impl Dialect {
 
     /// A Postgres column edit: one `ALTER TABLE` for type, `NULL` and
     /// default, then the comment, then the rename, so that every statement
-    /// before the rename names the column as it was.
+    /// before the rename names the column as it was. A new type converts
+    /// existing values with `USING` when `cast` names the type to cast to.
     fn pg_alter_column(
         self,
         t: &str,
         from: &ColumnDef,
         to: &ColumnDef,
+        cast: Option<&str>,
         statements: &mut Vec<String>,
     ) -> Result<(), DdlError> {
         let column = self.quote_ident(&from.name);
@@ -403,7 +424,11 @@ impl Dialect {
             }
         }
         if retype {
-            actions.push(format!("TYPE {}", self.term(to, &to.data_type)?));
+            let mut action = format!("TYPE {}", self.term(to, &to.data_type)?);
+            if let Some(cast) = cast {
+                action += &format!(" USING {column}::{}", self.term(to, cast)?);
+            }
+            actions.push(action);
         }
         if from.nullable != to.nullable {
             actions.push(

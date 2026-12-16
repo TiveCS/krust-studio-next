@@ -512,6 +512,35 @@ impl SqlDriver for PgDriver {
         transaction.commit().await.map_err(sql_error)
     }
 
+    /// Asks the server the way an `ALTER COLUMN … TYPE` does: `EXECUTE`
+    /// assigns its parameter to the prepared type with the same assignment
+    /// coercion, and fails with `42804` where the change would.
+    async fn type_cast(&self, from: &str, to: &str) -> Result<Option<String>> {
+        let client = self.client.lock().await;
+        let row = client
+            .query_one(
+                "SELECT format_type($1::text::regtype, -1), format_type($2::text::regtype, -1)",
+                &[&from, &to],
+            )
+            .await
+            .map_err(sql_error)?;
+        // The server's names, without a modifier, quoted where needed.
+        let (from, to): (String, String) = (row.get(0), row.get(1));
+        client
+            .execute(&format!("PREPARE krust_type_cast ({to}) AS SELECT $1"), &[])
+            .await
+            .map_err(sql_error)?;
+        let assigned = client
+            .execute(&format!("EXECUTE krust_type_cast (NULL::{from})"), &[])
+            .await;
+        client.execute("DEALLOCATE krust_type_cast", &[]).await.ok();
+        match assigned {
+            Ok(_) => Ok(None),
+            Err(error) if error.code() == Some(&SqlState::DATATYPE_MISMATCH) => Ok(Some(to)),
+            Err(error) => Err(sql_error(error)),
+        }
+    }
+
     async fn cancel(&self) -> Result<()> {
         self.cancel
             .cancel_query(self.tls.clone())

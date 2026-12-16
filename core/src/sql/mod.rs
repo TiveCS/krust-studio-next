@@ -80,6 +80,19 @@ pub trait SqlDriver: Send + Sync {
     /// ([`Dialect::transactional_ddl`]).
     async fn apply_ddl(&self, statements: &[String]) -> Result<()>;
 
+    /// The type to cast a column's values to when its type changes from
+    /// `from` to `to`, or `None` when the server converts them itself. A
+    /// Postgres type change converts with an assignment cast where one
+    /// exists, which fails on a value that does not fit, and refuses the
+    /// change otherwise ("cannot be cast automatically"); then an explicit
+    /// cast is needed ([`ddl::SchemaChange::AlterColumn`]). The answer names
+    /// the new type without its modifier, so that the server's assignment to
+    /// `to` still checks the length and a value too long fails instead of
+    /// being cut. MariaDB converts every type change itself.
+    async fn type_cast(&self, _from: &str, _to: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Counts the rows of `table` that the foreign key `key` would refuse:
     /// rows whose values match no row of the table it points at
     /// ([`Dialect::count_unmatched`]). The server reads every row of

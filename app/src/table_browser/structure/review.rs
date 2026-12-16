@@ -5,7 +5,7 @@
 //! deletes data waits for the table's typed name. See "P11: table
 //! management" in `docs/plan.md`.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -69,6 +69,10 @@ enum State {
     },
 }
 
+/// The type each column type change casts its values to, by the old and
+/// the new type: `None` where the server converts them itself.
+type Casts = HashMap<(String, String), Option<String>>;
+
 pub struct ReviewSql {
     source: Source,
     driver: Arc<dyn SqlDriver>,
@@ -79,7 +83,10 @@ pub struct ReviewSql {
     /// The table's name, typed to apply a delete on Production.
     typed: Entity<InputState>,
     state: State,
+    /// `None` while the server is asked how the type changes convert.
+    casts: Option<Casts>,
     _subscriptions: Vec<Subscription>,
+    _asking: Option<Task<()>>,
 }
 
 impl EventEmitter<ReviewEvent> for ReviewSql {}
@@ -112,7 +119,7 @@ pub fn open_review_sql(
             )),
             Source::Drop => {}
         }
-        ReviewSql {
+        let review = ReviewSql {
             source,
             driver,
             table,
@@ -121,8 +128,13 @@ pub fn open_review_sql(
             one_transaction: true,
             typed,
             state: State::Idle,
+            casts: None,
             _subscriptions: subscriptions,
-        }
+            _asking: None,
+        };
+        // The view that opens the review is busy until this returns.
+        cx.defer_in(window, |review, _, cx| review.ask_casts(cx));
+        review
     });
     let content = review.clone();
     let first_build = std::cell::Cell::new(true);
@@ -171,6 +183,53 @@ impl ReviewSql {
         self.dialect().transactional_ddl() && self.one_transaction
     }
 
+    /// The type changes of the draft, by old and new type.
+    fn type_changes(&self, cx: &App) -> Vec<(String, String)> {
+        let Source::Draft(structure) = &self.source else {
+            return Vec::new();
+        };
+        structure
+            .read(cx)
+            .draft()
+            .changes()
+            .into_iter()
+            .filter_map(|(_, change)| match change {
+                SchemaChange::AlterColumn { from, to, .. } if from.data_type != to.data_type => {
+                    Some((from.data_type, to.data_type))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Asks the server which type changes need their values cast. A type
+    /// it cannot answer for runs without a cast, and the server's error
+    /// shows on Apply.
+    fn ask_casts(&mut self, cx: &mut Context<Self>) {
+        let changes = self.type_changes(cx);
+        if changes.is_empty() || !self.dialect().may_cast_on_type_change() {
+            self.casts = Some(Casts::new());
+            return;
+        }
+        let driver = self.driver.clone();
+        let asking = krust_core::spawn(async move {
+            let mut casts = Casts::new();
+            for (from, to) in changes {
+                let cast = driver.type_cast(&from, &to).await.ok().flatten();
+                casts.insert((from, to), cast);
+            }
+            casts
+        });
+        self._asking = Some(cx.spawn(async move |this, cx| {
+            let casts = asking.await.unwrap_or_default();
+            this.update(cx, |this, cx| {
+                this.casts = Some(casts);
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     fn cards(&self, cx: &App) -> Vec<Card> {
         let changes = match &self.source {
             Source::Draft(structure) => structure.read(cx).draft().changes(),
@@ -187,12 +246,24 @@ impl ReviewSql {
         let dialect = self.dialect();
         changes
             .into_iter()
-            .map(|(id, change)| Card {
-                id,
-                sql: dialect
-                    .schema_change(&self.table, &change)
-                    .map_err(|error| error.to_string()),
-                change,
+            .map(|(id, mut change)| {
+                if let SchemaChange::AlterColumn { from, to, cast } = &mut change {
+                    *cast = self
+                        .casts
+                        .as_ref()
+                        .and_then(|casts| {
+                            casts.get(&(from.data_type.clone(), to.data_type.clone()))
+                        })
+                        .cloned()
+                        .flatten();
+                }
+                Card {
+                    id,
+                    sql: dialect
+                        .schema_change(&self.table, &change)
+                        .map_err(|error| error.to_string()),
+                    change,
+                }
             })
             .collect()
     }
@@ -210,6 +281,7 @@ impl ReviewSql {
     fn can_apply(&self, cards: &[Card], cx: &App) -> bool {
         !cards.is_empty()
             && !self.applying()
+            && self.casts.is_some()
             && cards.iter().all(|card| card.sql.is_ok())
             && (!self.needs_name(cards) || self.typed.read(cx).value().trim() == self.table.name)
     }
@@ -592,6 +664,18 @@ impl ReviewSql {
         let id = card.id;
         let undoable = undo && id != CardId::CREATE_TABLE;
         let label = SharedString::from(format!("{} {}", words.tag, words.subject));
+        let asking = self.casts.is_none()
+            && matches!(&card.change, SchemaChange::AlterColumn { from, to, .. }
+                if from.data_type != to.data_type);
+        let converts = match &card.change {
+            SchemaChange::AlterColumn {
+                to, cast: Some(_), ..
+            } => Some(SharedString::from(format!(
+                "Existing values are converted to {}",
+                to.data_type
+            ))),
+            _ => None,
+        };
         v_flex()
             .id(("structure-review-card", index))
             .test_support()
@@ -649,6 +733,25 @@ impl ReviewSql {
                     .text_ellipsis()
                     .child(line)
             }))
+            .when(asking, |card| {
+                card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.muted)
+                        .child("Checking how values convert…"),
+                )
+            })
+            .when_some(converts, |card, converts| {
+                card.child(
+                    div()
+                        .id(("structure-review-converts", index))
+                        .test_support()
+                        .aria_label(converts.clone())
+                        .text_size(px(12.))
+                        .text_color(palette.muted)
+                        .child(converts),
+                )
+            })
             .children(warnings.into_iter().map(|warning| {
                 h_flex()
                     .gap_1()
@@ -900,7 +1003,7 @@ impl Words {
                 column.name.clone(),
                 vec![column_summary(column)],
             ),
-            SchemaChange::AlterColumn { from, to } => words(
+            SchemaChange::AlterColumn { from, to, .. } => words(
                 "Change column",
                 changed,
                 from.name.clone(),
