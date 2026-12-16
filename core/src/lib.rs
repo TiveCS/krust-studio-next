@@ -5,6 +5,7 @@ use std::{future::Future, sync::LazyLock};
 
 use tokio::{runtime::Runtime, task::JoinHandle};
 
+mod atomic_write;
 pub mod connections;
 pub mod model;
 pub mod redis;

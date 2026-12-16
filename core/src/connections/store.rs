@@ -1,8 +1,6 @@
 use std::{
     collections::HashSet,
-    env, fmt,
-    fs::{self, File},
-    io::{self, Write as _},
+    env, fmt, fs, io,
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -11,7 +9,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::secrets::{Keychain, SecretError, SecretStore};
-use crate::model::{Connection, ConnectionId, Secret, SshAuth, SshTunnel};
+use crate::{
+    atomic_write::write_atomic,
+    model::{Connection, ConnectionId, Secret, SshAuth, SshTunnel},
+};
 
 /// The file in the config folder that holds every saved connection.
 pub const FILE_NAME: &str = "connections.json";
@@ -289,21 +290,6 @@ fn parse(text: &str) -> Result<Vec<Connection>, String> {
         ));
     }
     Ok(file.connections)
-}
-
-/// Writes a temporary file next to `path`, then renames it over `path`, so a
-/// crash leaves either the old file or the new one. A temporary file that a
-/// crash left behind is overwritten by the next write.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let temporary = path.with_extension("json.tmp");
-    let mut file = File::create(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, path)
 }
 
 #[cfg(test)]

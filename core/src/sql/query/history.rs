@@ -2,15 +2,14 @@
 //! `<config_dir>/history/<connection_id>.json`.
 
 use std::{
-    fs::{self, File},
-    io::{self, Write as _},
+    fs, io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::ConnectionId;
+use crate::{atomic_write::write_atomic, model::ConnectionId};
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_ENTRIES: usize = 200;
@@ -129,20 +128,6 @@ fn write_history(path: &Path, entries: &[HistoryEntry]) -> io::Result<()> {
     };
     let json = serde_json::to_string_pretty(&payload).expect("history serializes to JSON");
     write_atomic(path, json.as_bytes())
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let temporary = PathBuf::from(tmp);
-    let mut file = File::create(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, path)
 }
 
 #[cfg(test)]
