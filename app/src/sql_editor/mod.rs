@@ -140,8 +140,10 @@ enum Link {
     ReconnectFailed(SharedString),
 }
 
+/// What a run executes: the statement at the cursor (or the selection), or
+/// the whole script.
 #[derive(Clone, Copy)]
-enum RunMode {
+pub enum RunMode {
     CurrentOrSelection,
     Script,
 }
@@ -508,7 +510,9 @@ impl SqlEditor {
         self.scope.is_switching()
     }
 
-    fn can_run(&self) -> bool {
+    /// Whether a run would start now: the session is ready, nothing runs,
+    /// and it is not switching database or reconnecting.
+    pub fn can_run(&self) -> bool {
         matches!(self.session, EditorSession::Ready(_))
             && matches!(self.run, RunState::Idle)
             && !self.is_switching()
@@ -1008,7 +1012,7 @@ impl SqlEditor {
         self.cancel(cx);
     }
 
-    fn execute(&mut self, mode: RunMode, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn execute(&mut self, mode: RunMode, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_run() {
             return;
         }

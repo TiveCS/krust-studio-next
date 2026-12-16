@@ -1,5 +1,6 @@
-//! Quick-open palette (`Ctrl P` / `Ctrl K`): fuzzy-filters loaded SQL tables,
-//! views, and Redis keys across open connections.
+//! Quick-open palette (`Ctrl P` / `Ctrl K`): fuzzy-filters the commands that
+//! apply right now, and loaded SQL tables, views, and Redis keys across open
+//! connections.
 
 pub mod matcher;
 
@@ -13,10 +14,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 pub use self::matcher::{
-    EntryKind, MatchRank, PaletteEntry, filter_entries, match_name, select_after_refresh,
+    EntryConnection, EntryKind, MatchRank, PaletteEntry, Pick, filter_entries, match_name,
+    select_after_refresh,
 };
 use crate::{
-    shell::{production_tag, tabs::TabTarget},
+    commands::Platform,
+    shell::production_tag,
     theme::{Palette, connection_color, lucide},
 };
 
@@ -24,6 +27,7 @@ actions!(palette, [SelectUp, SelectDown, ConfirmSelection]);
 
 const CONTEXT: &str = "QuickOpen";
 const ROW_HEIGHT: Pixels = px(28.);
+const PROMPT: &str = "Open a table or key, or run an action";
 const MAX_VISIBLE_ROWS: usize = 10;
 
 pub fn init(cx: &mut App) {
@@ -60,7 +64,7 @@ impl LoadingProgress {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickOpenEvent {
-    Open(TabTarget),
+    Chose(Pick),
     Closed,
 }
 
@@ -118,8 +122,7 @@ impl QuickOpen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let query_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Open a table or key"));
+        let query_input = cx.new(|cx| InputState::new(window, cx).placeholder(PROMPT));
         let query_events = cx.subscribe(&query_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.recompute_matches(cx);
@@ -145,16 +148,15 @@ impl QuickOpen {
         loading: LoadingProgress,
         cx: &mut Context<Self>,
     ) {
-        let selected_target = self
+        let selected_pick = self
             .selected
             .and_then(|row| self.matches.get(row))
-            .map(|&entry_index| self.entries[entry_index].target.clone());
+            .map(|&entry_index| self.entries[entry_index].pick.clone());
         let query = self.query_input.read(cx).value();
         self.entries = entries;
         self.loading = loading;
         self.matches = filter_entries(&self.entries, query.as_ref());
-        self.selected =
-            select_after_refresh(&self.entries, &self.matches, selected_target.as_ref());
+        self.selected = select_after_refresh(&self.entries, &self.matches, selected_pick.as_ref());
         if let Some(row_index) = self.selected {
             self.scroll
                 .scroll_to_item(row_index, ScrollStrategy::Nearest);
@@ -194,8 +196,8 @@ impl QuickOpen {
         let Some(&entry_index) = self.matches.get(row_index) else {
             return;
         };
-        let target = self.entries[entry_index].target.clone();
-        cx.emit(QuickOpenEvent::Open(target));
+        let pick = self.entries[entry_index].pick.clone();
+        cx.emit(QuickOpenEvent::Chose(pick));
         window.close_dialog(cx);
     }
 
@@ -220,15 +222,16 @@ impl QuickOpen {
             .text_size(px(13.))
             .text_color(palette.text)
             .truncate();
-        if entry.kind.uses_mono() {
+        if entry.uses_mono() {
             name_label = name_label.font_family(mono.clone());
         }
+        let platform = Platform::current();
 
         h_flex()
             .id(entry.row_id())
             .test_support()
             .role(Role::ListBoxOption)
-            .aria_label(entry.aria_label())
+            .aria_label(entry.aria_label(platform))
             .aria_selected(selected)
             .w_full()
             .h(ROW_HEIGHT)
@@ -240,7 +243,7 @@ impl QuickOpen {
             .when(selected, |row| row.bg(palette.accent.opacity(0.16)))
             .when(!selected, |row| row.hover(|row| row.bg(palette.hover)))
             .child(
-                lucide(entry.kind.icon())
+                lucide(entry.icon())
                     .size(px(14.))
                     .flex_none()
                     .text_color(icon_color),
@@ -251,25 +254,47 @@ impl QuickOpen {
                     .flex_none()
                     .gap(px(6.))
                     .items_center()
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(connection_color(entry.connection_color)),
-                    )
-                    .child(
-                        Label::new(entry.connection_name.clone())
-                            .text_size(px(12.))
-                            .text_color(palette.muted),
-                    )
-                    .when(entry.production, |meta| meta.child(production_tag(palette)))
-                    .child(Label::new("·").text_size(px(11.)).text_color(palette.muted))
-                    .child(
-                        Label::new(entry.database.clone())
-                            .font_family(mono.clone())
-                            .text_size(px(12.))
-                            .text_color(palette.muted),
-                    ),
+                    .when_some(entry.connection.as_ref(), |meta, connection| {
+                        meta.child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(connection_color(connection.color)),
+                        )
+                        .child(
+                            Label::new(connection.name.clone())
+                                .text_size(px(12.))
+                                .text_color(palette.muted),
+                        )
+                        .when(connection.production, |meta| {
+                            meta.child(production_tag(palette))
+                        })
+                    })
+                    .when_some(entry.database(), |meta, database| {
+                        meta.child(Label::new("·").text_size(px(11.)).text_color(palette.muted))
+                            .child(
+                                Label::new(database)
+                                    .font_family(mono.clone())
+                                    .text_size(px(12.))
+                                    .text_color(palette.muted),
+                            )
+                    })
+                    .when_some(entry.keys(platform), |meta, keys| {
+                        meta.child(
+                            div()
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .bg(palette.elevated)
+                                .border_1()
+                                .border_color(palette.border)
+                                .child(
+                                    Label::new(keys)
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.))
+                                        .text_color(palette.muted),
+                                ),
+                        )
+                    }),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.confirm_index(row_index, window, cx);
@@ -285,8 +310,6 @@ impl Render for QuickOpen {
         let list_height = ROW_HEIGHT * (count.min(MAX_VISIBLE_ROWS) as f32);
         let empty_text = if self.loading.is_loading() {
             "Loading tables…"
-        } else if self.entries.is_empty() {
-            "No loaded tables or keys"
         } else {
             "No matches"
         };
@@ -336,7 +359,7 @@ impl Render for QuickOpen {
                         div().flex_1().min_w_0().child(
                             Input::new(&self.query_input)
                                 .id("quick-open-input")
-                                .aria_label("Open a table or key")
+                                .aria_label(PROMPT)
                                 .appearance(false)
                                 .small()
                                 .prefix(lucide("search").size(px(14.)).text_color(palette.muted)),
@@ -403,7 +426,7 @@ impl Render for QuickOpen {
                             .text_color(palette.muted),
                     )
                     .child(
-                        Label::new("Enter to open")
+                        Label::new("Enter to choose")
                             .text_size(px(11.))
                             .text_color(palette.muted),
                     )
