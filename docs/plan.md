@@ -1134,7 +1134,7 @@ Built on the `ssh-tunnel-reopen` branch from `main` at `eec06fc`, on a headless 
   1. No reopen: the unit test failed at the first echo after the drop, and the live test failed with os error 104.
   2. Reconnecting outside the lock: the server received 5 passwords instead of 2.
   3. A changed key accepted: the unit test failed ("the connection was forwarded").
-- **Verification**: VERIFICATION
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 340 tests and 338 passed: `49` app lib, `75/76` app window (its SSH tests included), `157` core lib, `4` connections, `5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `1` ssh_reopen, `2` ssh_tunnel and `1/2` update. The 2 failures are environmental: `api.github.com` answered 403, and the TLS verify window test fails on this container's trust store. The SSH tests ran in CI order, back to back, against a stand-in bastion built from the local `postgres:17` image with the same `sshd_config`, because Docker Hub answered 429 for `alpine:3.22`.
 - **Open**:
   - When a reopen fails (changed host key, wrong password), the user sees Postgres's "Connection reset by peer", not the SSH error.
   - A silent network drop (no FIN or RST) recovers only once keepalive ends the session, about 90 s. Not tested.
