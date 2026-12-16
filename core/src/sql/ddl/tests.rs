@@ -533,7 +533,7 @@ fn literals_hold_any_text_as_one_string() {
     for dialect in [PG, MARIADB] {
         for value in NASTY {
             let literal = dialect.literal(value);
-            for reading in term::readings(dialect) {
+            for &reading in term::readings(dialect) {
                 let read = read_literal(dialect, &literal, reading);
                 // MariaDB with NO_BACKSLASH_ESCAPES keeps doubled backslashes
                 // doubled, but the literal still ends where it should.
@@ -633,7 +633,14 @@ fn types_and_expressions_must_be_self_contained() {
     ] {
         assert!(!term::self_contained(PG, text), "{text}");
     }
-    for text in ["int # comment", "\"\\\" , DROP COLUMN x , \""] {
+    for text in [
+        "int # comment",
+        "\"\\\" , DROP COLUMN x , \"",
+        // Strings and identifiers under `Plain` and `Escape`, a second action
+        // under `ANSI_QUOTES`, where `"` quotes an identifier and a backslash
+        // still escapes in `'…'`.
+        "'\\'\"'\"\\\" , DROP COLUMN x , \"",
+    ] {
         assert!(!term::self_contained(MARIADB, text), "{text}");
     }
 }

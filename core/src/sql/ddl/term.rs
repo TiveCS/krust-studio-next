@@ -4,7 +4,8 @@
 //! must read as one self-contained piece of SQL: no `;`, no comment, no comma
 //! or closing bracket outside its own brackets, and every quote and bracket
 //! it opens closed. A server may or may not read a backslash in a string as
-//! an escape, so the text must pass under each reading. Otherwise
+//! an escape, and MariaDB reads `"` as a string or as an identifier, so the
+//! text must pass under each reading. Otherwise
 //! `'\'' , DROP COLUMN x , '\''` is two strings to one reader and a second
 //! `ALTER TABLE` action to the other.
 
@@ -20,13 +21,22 @@ pub(super) enum Backslash {
     /// An escape in every string: MariaDB by default, and Postgres with
     /// `standard_conforming_strings` off.
     Escape,
+    /// An escape in `'…'` strings, while `"` quotes an identifier, which
+    /// takes no escapes: MariaDB with `ANSI_QUOTES`.
+    EscapeAnsiQuotes,
 }
 
 /// The ways `dialect`'s server may read a backslash in a string.
-pub(super) fn readings(dialect: Dialect) -> [Backslash; 2] {
+pub(super) fn readings(dialect: Dialect) -> &'static [Backslash] {
     match dialect {
-        Dialect::Postgres => [Backslash::InEStrings, Backslash::Escape],
-        Dialect::MariaDb => [Backslash::Plain, Backslash::Escape],
+        Dialect::Postgres => &[Backslash::InEStrings, Backslash::Escape],
+        // With both `NO_BACKSLASH_ESCAPES` and `ANSI_QUOTES`, `"` reads as it
+        // does under `Plain`.
+        Dialect::MariaDb => &[
+            Backslash::Plain,
+            Backslash::Escape,
+            Backslash::EscapeAnsiQuotes,
+        ],
     }
 }
 
@@ -36,8 +46,8 @@ pub(super) fn self_contained(dialect: Dialect, sql: &str) -> bool {
     let chars: Vec<char> = sql.chars().collect();
     !sql.trim().is_empty()
         && readings(dialect)
-            .into_iter()
-            .all(|reading| scan(dialect, &chars, reading))
+            .iter()
+            .all(|&reading| scan(dialect, &chars, reading))
 }
 
 fn scan(dialect: Dialect, chars: &[char], reading: Backslash) -> bool {
@@ -84,7 +94,7 @@ fn scan(dialect: Dialect, chars: &[char], reading: Backslash) -> bool {
 pub(super) fn escapes(chars: &[char], at: usize, reading: Backslash) -> bool {
     match reading {
         Backslash::Plain => false,
-        Backslash::Escape => true,
+        Backslash::Escape | Backslash::EscapeAnsiQuotes => true,
         // `E'` opens an escape string only where the `E` starts a word.
         Backslash::InEStrings => {
             at >= 1 && matches!(chars[at - 1], 'e' | 'E') && (at < 2 || !is_word(chars[at - 2]))
