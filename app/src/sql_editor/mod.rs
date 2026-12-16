@@ -462,6 +462,14 @@ impl SqlEditor {
         }
     }
 
+    /// How many times this tab's session was replaced since it opened.
+    pub fn reconnects(&self) -> u64 {
+        match &self.session {
+            EditorSession::Ready(qs) => qs.reconnects(),
+            _ => 0,
+        }
+    }
+
     pub fn editor(&self) -> &Entity<EditorState> {
         &self.editor
     }
@@ -513,6 +521,11 @@ impl SqlEditor {
         let EditorSession::Ready(qs) = &self.session else {
             return;
         };
+        // A manual Reconnect reports its own result, and until then the
+        // status stays "Reconnecting…" and Run waits.
+        if matches!(self.link, Link::Reconnecting) {
+            return;
+        }
         let count = qs.reconnects();
         if count > self.seen_reconnects {
             self.link = Link::Reset;

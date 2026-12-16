@@ -1181,7 +1181,7 @@ Built on the `ssh-tunnel-reopen` branch from `main` at `eec06fc`, on a headless 
 
 #### P12 findings, 2026-12-16
 
-Built on the `p12-workspace` branch, stacked on `f9-follow-ups`, on a headless Linux VM with Postgres 17.12, MariaDB 11.8.10 and Redis in Docker.
+Built on the `p12-workspace` branch (stacked on `f9-follow-ups` until that merged), on a headless Linux VM with Postgres 17.12, MariaDB 11.8.10 and Redis in Docker.
 
 - **Behavior**:
   - Each connection's tabs come back when it opens again, after a disconnect or a restart. They keep their order, the active tab, the SQL in editor tabs (never-run drafts included) and the `Query N` numbers.
@@ -1225,6 +1225,12 @@ Built on the `p12-workspace` branch, stacked on `f9-follow-ups`, on a headless L
   - `docs/screens/p12-before-crash.png`: a `type_matrix` tab and `Query 1` with SQL that was typed but not run. The workspace file already held both tabs, the SQL and `"active": 1`.
   - `docs/screens/p12-after-restart.png`: krust was then ended with `kill -9`, started again and connected. The same tabs, the unrun SQL and the active `Query 1` came back.
 - **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `KRUST_LIVE=1 cargo test --workspace -j 2 --no-fail-fast` ran 355 tests and 353 passed: `49` app lib, `82/83` app window (the 6 `workspace::` tests included), `166` core lib, `4` connections, `5` redis_live, `28` sql_conformance, `8` sql_query, `8` sql_reconnect, `2` ssh_tunnel and `1/2` update. The 2 failures are environmental: `api.github.com` answered 403, and the TLS verify window test fails on this container's trust store.
+- **Reconnect race fixed in the CI run** (an F10 bug already on `main`, not caused by P12):
+  - Symptom: `reconnect::postgres_reconnect_button_appears_when_reconnecting_fails` failed on Linux CI with "Reconnected: …" where "Ready" was expected. Locally it failed 8 of 20 runs, on this branch and on `main` alike.
+  - Cause: a manual Reconnect raises the driver's reconnect count on the tokio thread before its GPUI task reports. A render in between ran `notice_reconnects`, which replaced "Reconnecting…" with the "Reconnected" notice and enabled Run. A run then started, and the late report set the notice again over the run's "Ready".
+  - Fix: `notice_reconnects` leaves the status alone while it reads "Reconnecting…"; the manual Reconnect's own report sets it.
+  - New test `reconnect::postgres_manual_reconnect_keeps_reconnecting_until_it_reports` waits until the count is raised but the report has not come, and checks the status still reads "Reconnecting…" and Run is disabled. It failed 3 of 3 runs without the fix and passed with it. The flaky test then failed 0 of 20 runs.
+  - The reconnect tests now give each scratch login role its own name, because two of them running at once ended each other's sessions.
 - **Open**:
   - After a crash, up to 1 s of typing is lost, and so is a tab switch made since the last save.
   - A restored Redis key tab keeps its saved database even when the key tree shows another. Switching the tree's database closes it, as it does for other key tabs.

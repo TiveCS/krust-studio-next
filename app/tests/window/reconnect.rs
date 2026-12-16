@@ -125,8 +125,12 @@ impl ScratchRole {
     const PASSWORD: &str = "f10-dev";
 
     fn create() -> Self {
+        // One role per test: tests in this binary run at once, and each one
+        // ends every session of its role.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let role = Self {
-            name: format!("f10_role_{}", std::process::id()),
+            name: format!("f10_role_{}_{n}", std::process::id()),
             admin: Store::Postgres.driver(),
         };
         role.run(&format!("DROP ROLE IF EXISTS {}", role.name));
@@ -240,4 +244,62 @@ fn postgres_reconnect_button_appears_when_reconnecting_fails(cx: &mut TestAppCon
         active_editor(cx, &fixture).entity_id(),
         sql_editor.entity_id()
     );
+}
+
+/// A manual Reconnect reports its own result: until it does, the status
+/// stays "Reconnecting…" and Run waits, even once a render can see the new
+/// session's count. Otherwise a run started in that gap ends on a stale
+/// "Reconnected" notice.
+#[gpui_kit::test]
+fn postgres_manual_reconnect_keeps_reconnecting_until_it_reports(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let role = ScratchRole::create();
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, sql_editor) =
+        open_query_tab_with_config(cx, dir.path(), role.config(), ScratchRole::PASSWORD);
+    let window = fixture.window;
+    set_editor_sql(cx, window, &sql_editor, "SELECT 41 + 1");
+    run(cx, window);
+    assert_eq!(first_cell(cx, window), "42");
+
+    role.set_login(false);
+    role.drop_sessions();
+    run(cx, window);
+    assert_eq!(status(cx, window), "Connection lost");
+    role.set_login(true);
+
+    // Start the Reconnect, then let core swap in the new session without
+    // running the editor's task that reports the result.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sql-reconnect", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let started = std::time::Instant::now();
+    while cx.read(|cx| sql_editor.read(cx).reconnects()) == 0 {
+        assert!(
+            started.elapsed() < LIVE_WAIT,
+            "the reconnect did not finish"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(status(cx, window), "Reconnecting…");
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("sql-run").disabled(),
+            Some(true),
+            "Run waits for the Reconnect"
+        );
+    })
+    .unwrap();
+
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-status") == RECONNECTED_NOTICE
+    });
+    run(cx, window);
+    assert_eq!(first_cell(cx, window), "42");
+    assert_eq!(status(cx, window), "Ready");
 }
