@@ -566,9 +566,13 @@ impl Draft {
     }
 }
 
-/// Whether `card` adds a column, which a new table's `CREATE TABLE` holds.
+/// Whether `card` adds or moves a column, which a new table's `CREATE TABLE`
+/// holds.
 fn is_column(card: &Card) -> bool {
-    matches!(card.pending, Pending::AddColumn(_))
+    matches!(
+        card.pending,
+        Pending::AddColumn(_) | Pending::MoveColumn { .. }
+    )
 }
 
 #[cfg(test)]
@@ -796,13 +800,15 @@ mod tests {
         let name = draft.add_column(ColumnDef::new("column_2", "text"));
         draft.edit_column(&name, |c| c.name = "name".into());
         draft.add_index("t_name_idx".into(), vec!["name".into()], false);
+        // A move only orders the create.
+        draft.move_column(&name, None);
         assert_eq!(draft.len(), 2, "the create and the index");
         let changes = draft.changes();
         assert_eq!(changes[0].0, CardId::CREATE_TABLE);
         assert_eq!(
             changes[0].1,
             SchemaChange::CreateTable {
-                columns: vec![id, ColumnDef::new("name", "text")],
+                columns: vec![ColumnDef::new("name", "text"), id],
                 primary_key: vec!["id".into()],
             }
         );

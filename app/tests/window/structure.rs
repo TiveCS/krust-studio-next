@@ -7,8 +7,8 @@
 use std::path::Path;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ElementId, SharedString, TestAppContext, Window,
-    test::TestWindowExt as _,
+    AnyWindowHandle, App, AppContext as _, ElementId, ScrollDelta, SharedString, TestAppContext,
+    Window, point, px, test::TestWindowExt as _,
 };
 use krust_core::sql::{Dialect, TableRef};
 
@@ -269,4 +269,408 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
         );
     })
     .unwrap();
+}
+
+/// `id`, `name varchar(40) NOT NULL`, `note text`, `qty integer DEFAULT 0`,
+/// with one row.
+fn items(store: Store, prefix: &str) -> Scratch {
+    Scratch::create_in(
+        store,
+        prefix,
+        "id integer PRIMARY KEY, name varchar(40) NOT NULL, note text, qty integer DEFAULT 0",
+        "INSERT INTO {table} (id, name, note, qty) VALUES (1, 'alpha', 'first', 1)",
+    )
+}
+
+/// The row of column `name` in the Columns list.
+fn row_of(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str) -> usize {
+    cx.update_window(window, |_, window, _| {
+        column_in(window, "structure-columns", 0)
+            .iter()
+            .position(|shown| shown == name)
+            .unwrap_or_else(|| panic!("no column {name}"))
+    })
+    .unwrap()
+}
+
+/// Replaces what the open inline editor holds with `text` and presses Enter.
+fn type_and_enter(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
+    step(cx, window, |window, cx| {
+        assert!(
+            window.try_find("structure-editor").is_some(),
+            "the editor opened"
+        );
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input(text, cx);
+        window.press("enter", cx);
+    });
+}
+
+/// Double-clicks a cell of the Columns list and types `text` into it. The
+/// Comment column sits past the test window's right edge, so the list
+/// scrolls there and back.
+fn edit(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize, text: &str) {
+    let far = col == COMMENT;
+    if far {
+        step(cx, window, |window, cx| {
+            let right = ScrollDelta::Pixels(point(px(-4000.), px(0.)));
+            window
+                .within("structure-columns")
+                .scroll(cell_id(row, NAME), right, cx);
+        });
+    }
+    step(cx, window, |window, cx| {
+        window
+            .within("structure-columns")
+            .double_click(cell_id(row, col), cx)
+    });
+    type_and_enter(cx, window, text);
+    if far {
+        step(cx, window, |window, cx| {
+            let left = ScrollDelta::Pixels(point(px(4000.), px(0.)));
+            window
+                .within("structure-columns")
+                .scroll(cell_id(row, col), left, cx);
+        });
+    }
+}
+
+fn review_cards(window: &mut Window) -> Vec<String> {
+    (0..)
+        .map_while(|index| {
+            window
+                .try_find(ElementId::from(("structure-review-card", index as usize)))
+                .and_then(|card| card.label().map(str::to_owned))
+        })
+        .collect()
+}
+
+/// The table's columns as the server reads them now.
+fn describe(store: Store, table: &str) -> krust_core::sql::TableDetails {
+    let driver = store.driver();
+    let table = TableRef::new(store.schema(), table);
+    common::block(async move { driver.describe(&table).await }).unwrap()
+}
+
+const NAME: usize = 0;
+const TYPE: usize = 1;
+const NULLABLE: usize = 2;
+const DEFAULT: usize = 3;
+const COMMENT: usize = 5;
+
+#[gpui_kit::test]
+fn column_drafts_review_undo_and_apply(cx: &mut TestAppContext) {
+    column_drafts(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_column_drafts_review_undo_and_apply(cx: &mut TestAppContext) {
+    column_drafts(cx, Store::MariaDb);
+}
+
+fn column_drafts(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(store, "p11b_cols");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, false);
+    let window = fixture.window;
+
+    // Add column opens the new column's name; its type and default follow.
+    step(cx, window, |window, cx| {
+        window.click("structure-add-column", cx)
+    });
+    type_and_enter(cx, window, "tier");
+    let tier = row_of(cx, window, "tier");
+    edit(cx, window, tier, TYPE, "varchar(20)");
+    edit(cx, window, tier, DEFAULT, "'gold'");
+
+    // Edit a column in place: name, type, can be empty, default.
+    let note = row_of(cx, window, "note");
+    edit(cx, window, note, NAME, "remark");
+    edit(cx, window, note, TYPE, "varchar(200)");
+    edit(cx, window, note, DEFAULT, "'none yet'");
+    step(cx, window, |window, cx| {
+        window
+            .within("structure-columns")
+            .double_click(cell_id(note, NULLABLE), cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            cell_in(window, "structure-columns", note, NAME).as_deref(),
+            Some("remark")
+        );
+        assert_eq!(
+            cell_in(window, "structure-columns", note, NULLABLE).as_deref(),
+            Some("No")
+        );
+        assert_eq!(
+            cell_in(window, "structure-columns", tier, DEFAULT).as_deref(),
+            Some("'gold'")
+        );
+    })
+    .unwrap();
+
+    // Delete a column from its menu; a comment change waits as a fourth.
+    let qty = row_of(cx, window, "qty");
+    menu(
+        cx,
+        window,
+        "structure-columns",
+        cell_id(qty, NAME),
+        "Delete column",
+    );
+    let name = row_of(cx, window, "name");
+    edit(cx, window, name, COMMENT, "Shown on the label");
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "structure-pending"), "4 changes");
+    })
+    .unwrap();
+
+    // Review SQL: one card per change in the order they run, the SQL, and
+    // Undo takes one back.
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(
+            review_cards(window),
+            [
+                "Delete column qty",
+                "Change column note",
+                "Change column name",
+                "Add column tier"
+            ]
+        );
+        if window.try_find("structure-review-sql").is_none() {
+            window.click("structure-review-sql-toggle", cx);
+        }
+    });
+    let quote = |name: &str| dialect(store).quote_ident(name);
+    cx.update_window(window, |_, window, _| {
+        let sql = label(window, "structure-review-sql");
+        assert!(
+            sql.contains(&format!("DROP COLUMN {}", quote("qty"))),
+            "{sql}"
+        );
+        assert!(sql.contains("'gold'"), "{sql}");
+        assert!(sql.contains("'Shown on the label'"), "{sql}");
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click(ElementId::from(("structure-review-undo", 2usize)), cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            ["Delete column qty", "Change column note", "Add column tier"]
+        );
+        assert_eq!(label(window, "structure-pending"), "3 changes");
+        assert!(
+            !label(window, "structure-review-sql").contains("Shown on the label"),
+            "the undone change left the SQL"
+        );
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+            && column_in(window, "structure-columns", 0) == ["id", "name", "remark", "tier"]
+    });
+
+    let details = describe(store, &scratch.name);
+    let names: Vec<&str> = details
+        .columns
+        .iter()
+        .map(|info| info.column.name.as_str())
+        .collect();
+    assert_eq!(names, ["id", "name", "remark", "tier"]);
+    let remark = &details.columns[2];
+    assert!(!remark.nullable);
+    assert!(
+        remark.column.db_type.contains("varchar(200)")
+            || remark.column.db_type == "character varying(200)",
+        "{}",
+        remark.column.db_type
+    );
+    assert_eq!(
+        details.columns[1].comment, None,
+        "the undone comment did not run"
+    );
+    assert_eq!(
+        scratch.rows("remark, tier", "id"),
+        [[Some("first".to_string()), Some("gold".to_string())]]
+    );
+
+    // The Data view reads the new columns.
+    step(cx, window, |window, cx| window.click("view-data", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        common::cell(window, 0, 4).as_deref() == Some("gold")
+    });
+}
+
+#[gpui_kit::test]
+fn a_failed_postgres_apply_changes_nothing(cx: &mut TestAppContext) {
+    failed_apply(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn a_failed_mariadb_apply_says_which_changes_ran(cx: &mut TestAppContext) {
+    failed_apply(cx, Store::MariaDb);
+}
+
+/// Deletes `note`, gives `name` a type the server does not know, and adds
+/// a column. The delete runs first, then the type change fails.
+fn failed_apply(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(store, "p11b_fail");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, false);
+    let window = fixture.window;
+    let note = row_of(cx, window, "note");
+    menu(
+        cx,
+        window,
+        "structure-columns",
+        cell_id(note, NAME),
+        "Delete column",
+    );
+    let name = row_of(cx, window, "name");
+    edit(cx, window, name, TYPE, "no_such_type");
+    step(cx, window, |window, cx| {
+        window.click("structure-add-column", cx)
+    });
+    type_and_enter(cx, window, "extra");
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(
+            review_cards(window),
+            [
+                "Delete column note",
+                "Change column name",
+                "Add column extra"
+            ]
+        );
+        if store == Store::MariaDb {
+            assert!(window.try_find("structure-review-one-at-a-time").is_some());
+            assert!(window.try_find("structure-review-transaction").is_none());
+        } else {
+            assert!(window.try_find("structure-review-transaction").is_some());
+        }
+        window.click("structure-review-apply", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review-error").is_some()
+    });
+    let names = |store| -> Vec<String> {
+        describe(store, &scratch.name)
+            .columns
+            .into_iter()
+            .map(|info| info.column.name)
+            .collect()
+    };
+    match store {
+        Store::Postgres => {
+            cx.update_window(window, |_, window, _| {
+                let error = label(window, "structure-review-error");
+                assert!(
+                    error.starts_with("Nothing was changed: the transaction rolled back."),
+                    "{error}"
+                );
+                assert_eq!(review_cards(window).len(), 3, "every card stays");
+            })
+            .unwrap();
+            assert_eq!(names(store), ["id", "name", "note", "qty"]);
+        }
+        Store::MariaDb => {
+            common::settle(cx, window, LIVE_WAIT, |window, _| {
+                review_cards(window) == ["Change column name", "Add column extra"]
+            });
+            cx.update_window(window, |_, window, _| {
+                let error = label(window, "structure-review-error");
+                assert!(
+                    error.starts_with("Applied 1 of 3 changes, then stopped."),
+                    "{error}"
+                );
+                assert_eq!(label(window, "structure-pending"), "2 changes");
+            })
+            .unwrap();
+            assert_eq!(names(store), ["id", "name", "qty"]);
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_production_delete_waits_for_the_typed_table_name(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let store = Store::Postgres;
+    let scratch = items(store, "p11b_prod");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, true);
+    let window = fixture.window;
+
+    // A change that deletes nothing asks for no name.
+    let note = row_of(cx, window, "note");
+    edit(cx, window, note, COMMENT, "kept");
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("structure-review-confirm").is_none());
+        assert_ne!(window.find("structure-review-apply").disabled(), Some(true));
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-cancel", cx)
+    });
+
+    let qty = row_of(cx, window, "qty");
+    menu(
+        cx,
+        window,
+        "structure-columns",
+        cell_id(qty, NAME),
+        "Delete column",
+    );
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("structure-review-confirm").is_some());
+        assert_eq!(window.find("structure-review-apply").disabled(), Some(true));
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-typed", cx);
+        window.input(&scratch.name, cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_ne!(window.find("structure-review-apply").disabled(), Some(true));
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    let names: Vec<String> = describe(store, &scratch.name)
+        .columns
+        .into_iter()
+        .map(|info| info.column.name)
+        .collect();
+    assert_eq!(names, ["id", "name", "note"]);
 }

@@ -1,0 +1,946 @@
+//! Review SQL: one card per structure change with Undo, the SQL that will
+//! run, and Apply. Postgres can run the changes as one transaction; MariaDB
+//! commits each DDL statement, so it runs one change at a time and says
+//! which ran before a failure. On a Production connection a change that
+//! deletes data waits for the table's typed name. See "P11: table
+//! management" in `docs/plan.md`.
+
+use std::sync::Arc;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    label::Label,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use krust_core::sql::{
+    ColumnDefault, Dialect, SqlDriver, SqlError, TableRef,
+    ddl::{ChangeSql, ColumnDef, DdlWarning, SchemaChange, draft::CardId},
+};
+
+use super::{
+    Structure,
+    words::{Whose, default_text, key_columns, key_target, rule_text},
+};
+use crate::{
+    shell::production_tag,
+    theme::{Palette, lucide},
+};
+
+/// Whether the SQL preview is open. It keeps the user's last choice for
+/// every Review SQL until the app quits.
+#[derive(Default)]
+struct SqlOpen(bool);
+
+impl Global for SqlOpen {}
+
+/// What the review applies.
+pub enum Source {
+    /// The drafts of a Structure view. Each card has Undo.
+    Draft(Entity<Structure>),
+    /// Renames the table to what the input holds.
+    Rename(Entity<InputState>),
+    /// Deletes the table.
+    Drop,
+}
+
+/// What an apply did, for whoever opened the review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewEvent {
+    /// These changes ran, in order.
+    Applied(Vec<SchemaChange>),
+}
+
+enum State {
+    Idle,
+    /// Holds the apply while it runs.
+    Applying {
+        _task: Task<()>,
+    },
+    Failed {
+        message: SharedString,
+        /// The change that failed.
+        card: Option<CardId>,
+    },
+}
+
+pub struct ReviewSql {
+    source: Source,
+    driver: Arc<dyn SqlDriver>,
+    table: TableRef,
+    connection: SharedString,
+    production: bool,
+    one_transaction: bool,
+    /// The table's name, typed to apply a delete on Production.
+    typed: Entity<InputState>,
+    state: State,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<ReviewEvent> for ReviewSql {}
+
+/// Opens Review SQL for `source`, changes to `table` on the connection
+/// named `connection`.
+pub fn open_review_sql(
+    source: Source,
+    driver: Arc<dyn SqlDriver>,
+    table: TableRef,
+    connection: SharedString,
+    production: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ReviewSql> {
+    let review = cx.new(|cx| {
+        let typed = cx.new(|cx| InputState::new(window, cx).placeholder(table.name.clone()));
+        let mut subscriptions = vec![cx.observe(&typed, |_, _, cx| cx.notify())];
+        match &source {
+            Source::Draft(structure) => {
+                subscriptions.push(cx.observe(structure, |_, _, cx| cx.notify()))
+            }
+            Source::Rename(name) => subscriptions.push(cx.subscribe_in(
+                name,
+                window,
+                |this: &mut ReviewSql, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.apply(window, cx),
+                    _ => cx.notify(),
+                },
+            )),
+            Source::Drop => {}
+        }
+        ReviewSql {
+            source,
+            driver,
+            table,
+            connection,
+            production,
+            one_transaction: true,
+            typed,
+            state: State::Idle,
+            _subscriptions: subscriptions,
+        }
+    });
+    let content = review.clone();
+    let first_build = std::cell::Cell::new(true);
+    window.open_dialog(cx, move |surface, window, cx| {
+        let rename = match &content.read(cx).source {
+            Source::Rename(name) => Some(name.clone()),
+            Source::Draft(_) | Source::Drop => None,
+        };
+        if first_build.replace(false)
+            && let Some(name) = rename
+        {
+            name.update(cx, |name, cx| {
+                name.focus(window, cx);
+                name.select_all(window, cx);
+            });
+        }
+        surface
+            .w(px(780.))
+            .p_0()
+            .close_button(false)
+            .child(content.clone())
+    });
+    review
+}
+
+/// One change, compiled.
+struct Card {
+    id: CardId,
+    change: SchemaChange,
+    sql: Result<ChangeSql, String>,
+}
+
+/// What an apply did: the cards that ran, and why it stopped.
+struct Ran {
+    cards: Vec<CardId>,
+    stop: Option<(Option<CardId>, String)>,
+}
+
+impl ReviewSql {
+    fn dialect(&self) -> Dialect {
+        self.driver.dialect()
+    }
+
+    /// Whether Postgres runs every change in one transaction.
+    fn together(&self) -> bool {
+        self.dialect().transactional_ddl() && self.one_transaction
+    }
+
+    fn cards(&self, cx: &App) -> Vec<Card> {
+        let changes = match &self.source {
+            Source::Draft(structure) => structure.read(cx).draft().changes(),
+            Source::Rename(name) => {
+                let to = name.read(cx).value().trim().to_string();
+                if to.is_empty() || to == self.table.name {
+                    Vec::new()
+                } else {
+                    vec![(CardId::CREATE_TABLE, SchemaChange::RenameTable { to })]
+                }
+            }
+            Source::Drop => vec![(CardId::CREATE_TABLE, SchemaChange::DropTable)],
+        };
+        let dialect = self.dialect();
+        changes
+            .into_iter()
+            .map(|(id, change)| Card {
+                id,
+                sql: dialect
+                    .schema_change(&self.table, &change)
+                    .map_err(|error| error.to_string()),
+                change,
+            })
+            .collect()
+    }
+
+    fn applying(&self) -> bool {
+        matches!(self.state, State::Applying { .. })
+    }
+
+    /// Whether a change deletes data on Production, so the table's name
+    /// must be typed first.
+    fn needs_name(&self, cards: &[Card]) -> bool {
+        self.production && cards.iter().any(|card| card.change.deletes_data())
+    }
+
+    fn can_apply(&self, cards: &[Card], cx: &App) -> bool {
+        !cards.is_empty()
+            && !self.applying()
+            && cards.iter().all(|card| card.sql.is_ok())
+            && (!self.needs_name(cards) || self.typed.read(cx).value().trim() == self.table.name)
+    }
+
+    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cards = self.cards(cx);
+        if !self.can_apply(&cards, cx) {
+            return;
+        }
+        let batches: Vec<(CardId, Vec<String>)> = cards
+            .iter()
+            .filter_map(|card| Some((card.id, card.sql.as_ref().ok()?.statements.clone())))
+            .collect();
+        let changes: Vec<(CardId, SchemaChange)> = cards
+            .into_iter()
+            .map(|card| (card.id, card.change))
+            .collect();
+        let together = self.together();
+        let driver = self.driver.clone();
+        let running = krust_core::spawn(run(driver, batches, together));
+        self.state = State::Applying {
+            _task: cx.spawn_in(window, async move |this, cx| {
+                let ran = running.await.unwrap_or_else(|error| Ran {
+                    cards: Vec::new(),
+                    stop: Some((None, format!("the call stopped: {error}"))),
+                });
+                this.update_in(cx, |this, window, cx| {
+                    this.finish(ran, changes, together, window, cx)
+                })
+                .ok();
+            }),
+        };
+        cx.notify();
+    }
+
+    /// Hands the changes that ran to the view, and closes the dialog, or
+    /// shows why the apply stopped.
+    fn finish(
+        &mut self,
+        ran: Ran,
+        changes: Vec<(CardId, SchemaChange)>,
+        together: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let total = changes.len();
+        let done = ran.cards.len();
+        if let Source::Draft(structure) = &self.source {
+            let cards = ran.cards.clone();
+            structure.update(cx, |structure, cx| structure.applied(&cards, window, cx));
+        }
+        let applied: Vec<SchemaChange> = changes
+            .into_iter()
+            .filter(|(id, _)| ran.cards.contains(id))
+            .map(|(_, change)| change)
+            .collect();
+        if !applied.is_empty() {
+            cx.emit(ReviewEvent::Applied(applied));
+        }
+        match ran.stop {
+            None => {
+                self.state = State::Idle;
+                window.close_dialog(cx);
+            }
+            Some((card, error)) => {
+                let message = if together {
+                    format!("Nothing was changed: the transaction rolled back. {error}")
+                } else if done == 0 {
+                    format!("Nothing was changed. {error}")
+                } else {
+                    format!(
+                        "Applied {done} of {total} {}, then stopped. {error}",
+                        changes_word(total)
+                    )
+                };
+                self.state = State::Failed {
+                    message: message.into(),
+                    card,
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    fn undo(&mut self, id: CardId, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Failed { .. }) {
+            self.state = State::Idle;
+        }
+        if let Source::Draft(structure) = &self.source {
+            structure.update(cx, |structure, cx| structure.undo(id, cx));
+        }
+    }
+}
+
+/// Runs each change on tokio: all in one transaction, or one at a time
+/// until one fails.
+async fn run(
+    driver: Arc<dyn SqlDriver>,
+    batches: Vec<(CardId, Vec<String>)>,
+    together: bool,
+) -> Ran {
+    if together {
+        let statements: Vec<String> = batches.iter().flat_map(|(_, sql)| sql.clone()).collect();
+        return match driver.apply_ddl(&statements).await {
+            Ok(()) => Ran {
+                cards: batches.into_iter().map(|(id, _)| id).collect(),
+                stop: None,
+            },
+            Err(error) => Ran {
+                cards: Vec::new(),
+                stop: Some((None, error_text(&error))),
+            },
+        };
+    }
+    let mut cards = Vec::new();
+    for (id, statements) in batches {
+        if !statements.is_empty()
+            && let Err(error) = driver.apply_ddl(&statements).await
+        {
+            return Ran {
+                cards,
+                stop: Some((Some(id), error_text(&error))),
+            };
+        }
+        cards.push(id);
+    }
+    Ran { cards, stop: None }
+}
+
+/// The server's message with its code, detail and hint.
+fn error_text(error: &SqlError) -> String {
+    let SqlError::Server(server) = error else {
+        return error.to_string();
+    };
+    let mut text = format!("{} ({})", server.message, server.code);
+    for extra in [&server.detail, &server.hint].into_iter().flatten() {
+        text.push_str(". ");
+        text.push_str(extra);
+    }
+    text
+}
+
+fn changes_word(count: usize) -> &'static str {
+    if count == 1 { "change" } else { "changes" }
+}
+
+/// The SQL an apply runs, one statement per line.
+fn sql_text(cards: &[Card], together: bool) -> String {
+    let mut lines = Vec::new();
+    if together {
+        lines.push("BEGIN;".to_string());
+    }
+    for card in cards {
+        if let Ok(sql) = &card.sql {
+            lines.extend(
+                sql.statements
+                    .iter()
+                    .map(|statement| format!("{statement};")),
+            );
+        }
+    }
+    if together {
+        lines.push("COMMIT;".to_string());
+    }
+    lines.join("\n")
+}
+
+impl Render for ReviewSql {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::of(cx);
+        let cards = self.cards(cx);
+        let total = cards.len();
+        let together = self.together();
+        let sql = sql_text(&cards, together);
+        let lines = sql.lines().count();
+        let can_apply = self.can_apply(&cards, cx);
+        let applying = self.applying();
+        let (error, failed) = match &self.state {
+            State::Failed { message, card } => (Some(message.clone()), *card),
+            State::Idle | State::Applying { .. } => (None, None),
+        };
+        let table_name = format!("{}.{}", self.table.schema, self.table.name);
+        let title = match &self.source {
+            Source::Rename(_) => "Rename table".to_string(),
+            Source::Drop => "Delete table".to_string(),
+            Source::Draft(_) => format!("Review {total} structure {}", changes_word(total)),
+        };
+        let undo = matches!(self.source, Source::Draft(_)) && !applying;
+        let rendered: Vec<AnyElement> = cards
+            .iter()
+            .enumerate()
+            .map(|(index, card)| self.render_card(index, card, undo, failed, &palette, cx))
+            .collect();
+        let needs_name = self.needs_name(&cards);
+        let sql_open = cx.try_global::<SqlOpen>().is_some_and(|open| open.0);
+
+        v_flex()
+            .id("structure-review")
+            .test_support()
+            .w_full()
+            .text_color(palette.text)
+            .text_size(px(13.))
+            .child(
+                h_flex()
+                    .px_5()
+                    .h(px(56.))
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Label::new(title)
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .text_size(px(12.))
+                                    .child(
+                                        Label::new(format!("{table_name}  ·  {}", self.connection))
+                                            .text_color(palette.muted),
+                                    )
+                                    .when(self.production, |row| {
+                                        row.child(production_tag(&palette))
+                                    }),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(palette.muted).child("Esc"))
+                    .child(
+                        Button::new("structure-review-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("x"))
+                            .tooltip("Close")
+                            .accessibility_label("Close")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .px_5()
+                    .py_4()
+                    .gap_3()
+                    .when_some(
+                        match &self.source {
+                            Source::Rename(name) => Some(name.clone()),
+                            _ => None,
+                        },
+                        |body, name| {
+                            body.child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        Label::new("New name")
+                                            .text_size(px(12.))
+                                            .text_color(palette.muted),
+                                    )
+                                    .child(Input::new(&name).id("structure-rename").small()),
+                            )
+                        },
+                    )
+                    .child(
+                        v_flex()
+                            .id("structure-review-changes")
+                            .test_support()
+                            .max_h(px(300.))
+                            .overflow_y_scroll()
+                            .gap_3()
+                            .when(rendered.is_empty(), |list| {
+                                list.child(
+                                    Label::new(match self.source {
+                                        Source::Rename(_) => "Type the new name.",
+                                        _ => "Every change was undone.",
+                                    })
+                                    .text_color(palette.muted),
+                                )
+                            })
+                            .children(rendered),
+                    )
+                    .child(self.render_sql(&sql, lines, sql_open, &palette, cx))
+                    .child(self.render_transaction(&palette, cx))
+                    .when(needs_name, |body| body.child(self.render_typed(&palette)))
+                    .when_some(error, |body, error| {
+                        body.child(
+                            h_flex()
+                                .id("structure-review-error")
+                                .test_support()
+                                .aria_label(error.clone())
+                                .items_start()
+                                .gap_2()
+                                .p_3()
+                                .rounded(px(6.))
+                                .bg(palette.danger.opacity(0.09))
+                                .border_1()
+                                .border_color(palette.danger.opacity(0.4))
+                                .text_size(px(12.))
+                                .child(
+                                    lucide("circle-alert")
+                                        .size(px(14.))
+                                        .flex_none()
+                                        .text_color(palette.danger),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Label::new(error).text_color(palette.danger)),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .px_5()
+                    .h(px(56.))
+                    .gap_2()
+                    .justify_end()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .child(
+                        Button::new("structure-review-cancel")
+                            .label("Cancel")
+                            .small()
+                            .ghost()
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("structure-review-apply")
+                            .label(if applying {
+                                "Applying…".to_string()
+                            } else {
+                                match &self.source {
+                                    Source::Rename(_) => "Rename table".to_string(),
+                                    Source::Drop => "Delete table".to_string(),
+                                    Source::Draft(_) => {
+                                        format!("Apply {total} {}", changes_word(total))
+                                    }
+                                }
+                            })
+                            .small()
+                            .primary()
+                            .disabled(!can_apply)
+                            .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
+                    ),
+            )
+    }
+}
+
+impl ReviewSql {
+    fn render_card(
+        &self,
+        index: usize,
+        card: &Card,
+        undo: bool,
+        failed: Option<CardId>,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let words = Words::of(&card.change, &self.table, palette);
+        let failed = failed == Some(card.id);
+        let warnings: Vec<&'static str> = card
+            .sql
+            .as_ref()
+            .map(|sql| {
+                sql.warnings
+                    .iter()
+                    .map(|warning| match warning {
+                        DdlWarning::MayRewriteTable => {
+                            "Older MariaDB versions rebuild the table for this."
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let id = card.id;
+        let undoable = undo && id != CardId::CREATE_TABLE;
+        let label = SharedString::from(format!("{} {}", words.tag, words.subject));
+        v_flex()
+            .id(("structure-review-card", index))
+            .test_support()
+            .aria_label(label)
+            .gap_1()
+            .p_3()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if failed {
+                palette.danger.opacity(0.6)
+            } else {
+                palette.border
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_1()
+                            .rounded(px(3.))
+                            .bg(words.color.opacity(0.12))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(words.color)
+                            .child(words.tag),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .font_family(mono.clone())
+                            .child(words.subject.clone()),
+                    )
+                    .child(div().flex_1())
+                    .when(undoable, |head| {
+                        head.child(
+                            Button::new(("structure-review-undo", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(lucide("undo-2"))
+                                .label("Undo")
+                                .on_click(cx.listener(move |this, _, _, cx| this.undo(id, cx))),
+                        )
+                    }),
+            )
+            .children(words.details.into_iter().map(|line| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(palette.muted)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(line)
+            }))
+            .children(warnings.into_iter().map(|warning| {
+                h_flex()
+                    .gap_1()
+                    .text_size(px(12.))
+                    .text_color(palette.warning)
+                    .child(lucide("triangle-alert").size(px(13.)))
+                    .child(warning)
+            }))
+            .when_some(card.sql.as_ref().err(), |card, error| {
+                card.child(
+                    h_flex()
+                        .gap_1()
+                        .text_size(px(12.))
+                        .text_color(palette.danger)
+                        .child(lucide("circle-alert").size(px(13.)))
+                        .child(error.clone()),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_sql(
+        &self,
+        sql: &str,
+        lines: usize,
+        open: bool,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let copied = sql.to_string();
+        let title = SharedString::from(format!("SQL that will run · {lines} lines"));
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .id("structure-review-sql-toggle")
+                            .test_support()
+                            .role(Role::Button)
+                            .aria_label(title.clone())
+                            .aria_expanded(open)
+                            .flex_1()
+                            .h(px(30.))
+                            .gap_2()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(palette.muted)
+                            .hover(|row| row.text_color(palette.text))
+                            .child(
+                                lucide(if open {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                })
+                                .size(px(14.)),
+                            )
+                            .child(title)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.set_global(SqlOpen(!open));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("structure-review-copy")
+                            .ghost()
+                            .xsmall()
+                            .icon(lucide("copy"))
+                            .label("Copy SQL")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                            }),
+                    ),
+            )
+            .when(open, |preview| {
+                preview.child(
+                    div()
+                        .id("structure-review-sql")
+                        .test_support()
+                        .aria_label(SharedString::from(sql.to_string()))
+                        .max_h(px(180.))
+                        .overflow_scroll()
+                        .p_3()
+                        .rounded(px(6.))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(palette.border)
+                        .font_family(mono)
+                        .text_size(px(12.))
+                        .whitespace_nowrap()
+                        .children(sql.lines().map(|line| div().child(line.to_string()))),
+                )
+            })
+    }
+
+    fn render_transaction(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if !self.dialect().transactional_ddl() {
+            return div()
+                .id("structure-review-one-at-a-time")
+                .test_support()
+                .text_size(px(12.))
+                .child(
+                    Label::new("MariaDB runs these changes one at a time.")
+                        .text_color(palette.muted),
+                )
+                .into_any_element();
+        }
+        let this = cx.entity().downgrade();
+        Checkbox::new("structure-review-transaction")
+            .checked(self.one_transaction)
+            .disabled(self.applying())
+            .label("Run as one transaction")
+            .on_click(move |checked, _, cx| {
+                let checked = *checked;
+                this.update(cx, |this, cx| {
+                    this.one_transaction = checked;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .into_any_element()
+    }
+
+    fn render_typed(&self, palette: &Palette) -> impl IntoElement {
+        v_flex()
+            .id("structure-review-confirm")
+            .test_support()
+            .gap_1()
+            .p_3()
+            .rounded(px(6.))
+            .bg(palette.danger.opacity(0.09))
+            .border_1()
+            .border_color(palette.danger.opacity(0.4))
+            .child(
+                Label::new(format!(
+                    "Type {} to delete on {}",
+                    self.table.name, self.connection
+                ))
+                .text_size(px(12.))
+                .text_color(palette.danger),
+            )
+            .child(Input::new(&self.typed).id("structure-review-typed").small())
+    }
+}
+
+/// How a change reads on its card.
+struct Words {
+    tag: &'static str,
+    color: Hsla,
+    subject: SharedString,
+    details: Vec<SharedString>,
+}
+
+impl Words {
+    fn of(change: &SchemaChange, table: &TableRef, palette: &Palette) -> Self {
+        let schema = &table.schema;
+        let (added, changed, deleted) = (palette.success, palette.accent, palette.danger);
+        let words = |tag, color, subject: String, details: Vec<String>| Self {
+            tag,
+            color,
+            subject: subject.into(),
+            details: details.into_iter().map(Into::into).collect(),
+        };
+        match change {
+            SchemaChange::CreateTable { columns, .. } => words(
+                "Create table",
+                added,
+                table.name.clone(),
+                columns
+                    .iter()
+                    .map(|column| format!("{}  ·  {}", column.name, column_summary(column)))
+                    .collect(),
+            ),
+            SchemaChange::DropTable => words("Delete table", deleted, table.name.clone(), vec![]),
+            SchemaChange::RenameTable { to } => words(
+                "Rename table",
+                changed,
+                format!("{}  →  {to}", table.name),
+                vec![],
+            ),
+            SchemaChange::AddColumn(column) => words(
+                "Add column",
+                added,
+                column.name.clone(),
+                vec![column_summary(column)],
+            ),
+            SchemaChange::AlterColumn { from, to } => words(
+                "Change column",
+                changed,
+                from.name.clone(),
+                alter_lines(from, to),
+            ),
+            SchemaChange::DropColumn { name } => {
+                words("Delete column", deleted, name.clone(), vec![])
+            }
+            SchemaChange::MoveColumn { column, after } => words(
+                "Move column",
+                changed,
+                column.name.clone(),
+                vec![match after {
+                    Some(after) => format!("After {after}"),
+                    None => "First".to_string(),
+                }],
+            ),
+            SchemaChange::AddIndex {
+                name,
+                columns,
+                unique,
+            } => words(
+                "Add index",
+                added,
+                name.clone(),
+                vec![if *unique {
+                    format!("{}  ·  Unique", columns.join(", "))
+                } else {
+                    columns.join(", ")
+                }],
+            ),
+            SchemaChange::DropIndex(index) => words(
+                "Delete index",
+                deleted,
+                index.name.clone(),
+                vec![index.columns.join(", ")],
+            ),
+            SchemaChange::AddForeignKey(key) => words(
+                "Add foreign key",
+                added,
+                format!("{}  →  {}", key_columns(key), key_target(key, schema)),
+                vec![format!(
+                    "If that row is deleted: {}  ·  If its key changes: {}",
+                    rule_text(key.on_delete, true, Whose::Ours),
+                    rule_text(key.on_update, false, Whose::Ours)
+                )],
+            ),
+            SchemaChange::DropForeignKey(key) => words(
+                "Delete foreign key",
+                deleted,
+                key.name.clone(),
+                vec![format!(
+                    "{}  →  {}",
+                    key_columns(key),
+                    key_target(key, schema)
+                )],
+            ),
+        }
+    }
+}
+
+/// `text  ·  can be empty  ·  no default  ·  “Shown to support”`.
+fn column_summary(column: &ColumnDef) -> String {
+    let mut parts = vec![
+        column.data_type.clone(),
+        if column.nullable {
+            "can be empty".to_string()
+        } else {
+            "cannot be empty".to_string()
+        },
+        match &column.default {
+            None => "no default".to_string(),
+            Some(ColumnDefault::AutoIncrement) => "Next number".to_string(),
+            Some(default) => format!("default {}", default_text(Some(default), column.nullable)),
+        },
+    ];
+    if let Some(comment) = &column.comment {
+        parts.push(format!("“{comment}”"));
+    }
+    parts.join("  ·  ")
+}
+
+/// A column's default as [`default_text`] writes it, or `none`.
+fn default_or_none(column: &ColumnDef) -> String {
+    match &column.default {
+        None => "none".to_string(),
+        Some(default) => default_text(Some(default), column.nullable),
+    }
+}
+
+/// One line per part of a column that changes: `Default  'standard'  →  'gold'`.
+fn alter_lines(from: &ColumnDef, to: &ColumnDef) -> Vec<String> {
+    let yes_no = |nullable: bool| if nullable { "Yes" } else { "No" }.to_string();
+    let comment = |column: &ColumnDef| column.comment.clone().unwrap_or_else(|| "none".into());
+    [
+        ("Name", from.name.clone(), to.name.clone()),
+        ("Type", from.data_type.clone(), to.data_type.clone()),
+        ("Can be empty", yes_no(from.nullable), yes_no(to.nullable)),
+        ("Default", default_or_none(from), default_or_none(to)),
+        ("Comment", comment(from), comment(to)),
+    ]
+    .into_iter()
+    .filter(|(_, before, after)| before != after)
+    .map(|(part, before, after)| format!("{part}   {before}  →  {after}"))
+    .collect()
+}

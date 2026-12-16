@@ -864,6 +864,13 @@ impl Shell {
                             TableTabEvent::OpenStructure(table) => {
                                 this.open_structure(&connection, table, window, cx)
                             }
+                            TableTabEvent::StructureChanged(table) => {
+                                if let Some(SidebarTree::Sql(tree)) = this.trees.get(&connection) {
+                                    tree.update(cx, |tree, cx| {
+                                        tree.reload_schema(&table.schema, cx)
+                                    });
+                                }
+                            }
                         },
                     ))
                 }

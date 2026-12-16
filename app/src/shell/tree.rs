@@ -264,6 +264,22 @@ impl ObjectTree {
         .detach();
     }
 
+    /// Reads the tables of schema `name` again, once a table in it was
+    /// created, renamed or deleted. A closed schema reads them when it opens.
+    pub fn reload_schema(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Load::Ready(schemas) = &mut self.schemas else {
+            return;
+        };
+        let Some(index) = schemas.iter().position(|schema| schema.name == name) else {
+            return;
+        };
+        schemas[index].objects = None;
+        if schemas[index].open {
+            self.load_schema(index, cx);
+        }
+        cx.notify();
+    }
+
     fn load_schema(&mut self, index: usize, cx: &mut Context<Self>) {
         let Load::Ready(schemas) = &mut self.schemas else {
             return;

@@ -4,31 +4,42 @@
 //! `docs/plan.md`.
 
 mod list;
+pub mod review;
 pub mod words;
 
 use std::sync::Arc;
 
 use gpui_kit::component::{
-    FocusableExt as _, Selectable as _, Sizable as _,
+    Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
     menu::{PopupMenu, PopupMenuItem},
-    table::{DataTable, TableState},
+    table::{DataTable, TableEvent, TableState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::sql::{
     ReferencingKey, SqlDriver, TableDetails, TableRef,
-    ddl::draft::{ColumnKey, ColumnState, Draft},
+    ddl::{
+        ColumnDef,
+        draft::{CardId, ColumnKey, ColumnState, Draft},
+    },
 };
 
-use self::list::{Line, List, ListKind, Mark, Style, Target, Text};
-use self::words::{Whose, default_text, key_columns, key_target, rule_text, table_name};
-use super::{TableBrowser, View, view_switch};
-use crate::{shell::tree::Load, theme::Palette};
+use self::list::{CellEditor, Line, List, ListKind, Mark, Style, Target, Text};
+use self::review::{ReviewSql, Source, open_review_sql};
+use self::words::{
+    Whose, default_text, key_columns, key_target, new_column_type, parse_default, rule_text,
+    table_name,
+};
+use super::{Owner, TableBrowser, View, view_switch};
+use crate::{
+    shell::tree::Load,
+    theme::{Palette, lucide},
+};
 
 actions!(structure, [FocusFilter, CancelStructureEdit]);
 
@@ -85,8 +96,30 @@ impl Section {
     }
 }
 
+/// The cell the inline editor is open on.
+struct Editing {
+    key: ColumnKey,
+    /// The list column: Name, Type, Default or Comment.
+    col: usize,
+    input: Entity<InputState>,
+    /// The user typed. Until then the editor writes nothing.
+    touched: bool,
+    _events: Subscription,
+}
+
+/// What a column menu item does to the structure.
+type RunOnStructure = dyn Fn(&mut Structure, &mut Window, &mut Context<Structure>);
+
+/// List columns of the Columns list.
+const NAME: usize = 0;
+const TYPE: usize = 1;
+const NULLABLE: usize = 2;
+const DEFAULT: usize = 3;
+const COMMENT: usize = 5;
+
 pub struct Structure {
     driver: Arc<dyn SqlDriver>,
+    owner: Owner,
     parent: WeakEntity<TableBrowser>,
     table: TableRef,
     details: TableDetails,
@@ -100,12 +133,18 @@ pub struct Structure {
     indexes: Entity<TableState<List>>,
     points_to: Entity<TableState<List>>,
     used_by_list: Entity<TableState<List>>,
+    editing: Option<Editing>,
+    /// The last Review SQL; held so its apply outlives the close.
+    review: Option<Entity<ReviewSql>>,
+    /// Why the structure could not be read again after an apply.
+    notice: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Structure {
     pub fn new(
         driver: Arc<dyn SqlDriver>,
+        owner: Owner,
         parent: WeakEntity<TableBrowser>,
         table: TableRef,
         details: TableDetails,
@@ -132,14 +171,26 @@ impl Structure {
                 .placeholder("Filter columns")
                 .clean_on_escape()
         });
-        let subscriptions = vec![cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.refresh(cx);
-            }
-        })];
+        let subscriptions = vec![
+            cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh(cx);
+                }
+            }),
+            cx.subscribe_in(
+                &columns,
+                window,
+                |this, _, event: &TableEvent, window, cx| {
+                    if let &TableEvent::DoubleClickedCell(row, col) = event {
+                        this.begin_edit(row, col, window, cx);
+                    }
+                },
+            ),
+        ];
         let mut structure = Self {
             draft: Draft::of(&details),
             driver,
+            owner,
             parent,
             table,
             details,
@@ -152,6 +203,9 @@ impl Structure {
             indexes,
             points_to,
             used_by_list,
+            editing: None,
+            review: None,
+            notice: None,
             _subscriptions: subscriptions,
         };
         structure.load_used_by(cx);
@@ -182,6 +236,278 @@ impl Structure {
 
     pub fn section(&self) -> Section {
         self.section
+    }
+
+    pub fn draft(&self) -> &Draft {
+        &self.draft
+    }
+
+    /// How many changes wait for Review SQL.
+    pub fn pending(&self) -> usize {
+        self.draft.len()
+    }
+
+    /// Opens the inline editor on list row `row`, column `col` of the
+    /// Columns list. "Can be empty" flips at once; Key does not edit.
+    fn begin_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(line) = self.columns.read(cx).delegate().lines().get(row) else {
+            return;
+        };
+        let (Target::Column(key), false) = (line.target.clone(), line.mark == Mark::Deleted) else {
+            return;
+        };
+        if col == NULLABLE {
+            self.commit_edit(window, cx);
+            self.draft
+                .edit_column(&key, |column| column.nullable = !column.nullable);
+            self.refresh(cx);
+            return;
+        }
+        if ![NAME, TYPE, DEFAULT, COMMENT].contains(&col) {
+            return;
+        }
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|editing| editing.key == key && editing.col == col)
+        {
+            return;
+        }
+        self.commit_edit(window, cx);
+        let Some(column) = self.draft.column(&key) else {
+            return;
+        };
+        let (text, placeholder) = match col {
+            NAME => (column.name, ""),
+            TYPE => (column.data_type, ""),
+            DEFAULT => (
+                column
+                    .default
+                    .as_ref()
+                    .map(|default| default_text(Some(default), column.nullable))
+                    .unwrap_or_default(),
+                "'text', 0 or now()",
+            ),
+            _ => (column.comment.unwrap_or_default(), "No comment"),
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder)
+                .default_value(text)
+        });
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.commit_edit(window, cx),
+                InputEvent::Blur => {
+                    if !input.read(cx).has_selection_focus(window, cx) {
+                        this.commit_edit(window, cx);
+                    }
+                }
+                InputEvent::Change => {
+                    if let Some(editing) = &mut this.editing {
+                        editing.touched = true;
+                    }
+                }
+                InputEvent::Focus => {}
+            },
+        );
+        self.editing = Some(Editing {
+            key,
+            col,
+            input: input.clone(),
+            touched: false,
+            _events: events,
+        });
+        self.columns.update(cx, |list, cx| {
+            list.delegate_mut().editor = Some(CellEditor {
+                row,
+                col,
+                input: input.clone(),
+            });
+            list.set_selected_cell(row, col, cx);
+            list.scroll_to_row(row, cx);
+            cx.notify();
+        });
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Writes what the open editor holds, if the user typed, and closes it.
+    fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        if editing.touched {
+            let text = editing.input.read(cx).value().to_string();
+            let trimmed = text.trim().to_string();
+            self.draft
+                .edit_column(&editing.key, |column| match editing.col {
+                    NAME if !trimmed.is_empty() => column.name = trimmed,
+                    TYPE if !trimmed.is_empty() => column.data_type = trimmed,
+                    DEFAULT => column.default = parse_default(&text),
+                    COMMENT => column.comment = (!text.is_empty()).then_some(text),
+                    _ => {}
+                });
+        }
+        self.close_editor(window, cx);
+    }
+
+    /// Closes the editor without writing.
+    pub(super) fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.columns.update(cx, |list, cx| {
+            list.delegate_mut().editor = None;
+            list.focus_handle(cx).focus(window, cx);
+        });
+        self.refresh(cx);
+    }
+
+    /// Opens the editor on `key`'s cell in list column `col`, showing every
+    /// column first if the filter hides it.
+    fn edit_cell(
+        &mut self,
+        key: &ColumnKey,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row = |this: &Self, cx: &App| {
+            this.columns
+                .read(cx)
+                .delegate()
+                .lines()
+                .iter()
+                .position(|line| line.target == Target::Column(key.clone()))
+        };
+        let row = match row(self, cx) {
+            Some(row) => row,
+            None => {
+                self.keys_only = false;
+                self.changed_only = false;
+                self.filter
+                    .update(cx, |filter, cx| filter.set_value("", window, cx));
+                self.refresh(cx);
+                let Some(row) = row(self, cx) else {
+                    return;
+                };
+                row
+            }
+        };
+        self.begin_edit(row, col, window, cx);
+    }
+
+    /// Adds a column at the end and opens its name.
+    fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        let names: Vec<String> = self
+            .draft
+            .columns()
+            .into_iter()
+            .map(|column| column.column.name)
+            .collect();
+        let name = (names.len() + 1..)
+            .map(|n| format!("column_{n}"))
+            .find(|name| !names.contains(name))
+            .unwrap_or_default();
+        let column = ColumnDef::new(name, new_column_type(self.driver.dialect()));
+        let key = self.draft.add_column(column);
+        self.set_section(Section::Columns, window, cx);
+        self.refresh(cx);
+        self.edit_cell(&key, NAME, window, cx);
+    }
+
+    fn delete_column(&mut self, key: &ColumnKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_editor(window, cx);
+        self.draft.delete_column(key);
+        self.refresh(cx);
+    }
+
+    fn restore_column(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.draft.restore_column(name);
+        self.refresh(cx);
+    }
+
+    fn move_column(&mut self, key: &ColumnKey, after: Option<ColumnKey>, cx: &mut Context<Self>) {
+        self.draft.move_column(key, after);
+        self.refresh(cx);
+    }
+
+    /// Drops every pending change.
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_editor(window, cx);
+        self.draft = Draft::of(&self.details);
+        self.refresh(cx);
+    }
+
+    pub(super) fn undo(&mut self, id: CardId, cx: &mut Context<Self>) {
+        self.draft.undo(id);
+        self.refresh(cx);
+    }
+
+    fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        if self.draft.is_empty() {
+            return;
+        }
+        let (name, production) = self.owner.name_and_production(cx);
+        self.review = Some(open_review_sql(
+            Source::Draft(cx.entity()),
+            self.driver.clone(),
+            self.table.clone(),
+            name,
+            production,
+            window,
+            cx,
+        ));
+    }
+
+    /// Takes in the changes that ran, then reads the structure again.
+    pub(super) fn applied(&mut self, ran: &[CardId], window: &mut Window, cx: &mut Context<Self>) {
+        if ran.is_empty() {
+            return;
+        }
+        self.draft.applied(ran);
+        self.reload(window, cx);
+    }
+
+    /// Reads the table's structure again, keeps the drafts that still fit
+    /// it, and has the Data view follow.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let driver = self.driver.clone();
+        let table = self.table.clone();
+        let describing = krust_core::spawn(async move { driver.describe(&table).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = describing.await;
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(Ok(details)) if !details.columns.is_empty() => {
+                        this.notice = None;
+                        this.draft.rebase(&details);
+                        this.details = details.clone();
+                        this.load_used_by(cx);
+                        this.parent
+                            .update(cx, |parent, cx| {
+                                parent.structure_changed(details, window, cx)
+                            })
+                            .ok();
+                    }
+                    Ok(Ok(_)) => {
+                        this.notice =
+                            Some("The table has no columns, or it no longer exists.".into())
+                    }
+                    Ok(Err(error)) => this.notice = Some(error.to_string().into()),
+                    Err(error) => this.notice = Some(error.to_string().into()),
+                }
+                this.refresh(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn set_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
@@ -441,23 +767,31 @@ impl Structure {
         this: &Entity<Self>,
         menu: PopupMenu,
         target: Target,
-        _: Mark,
-        _: &mut Window,
+        mark: Mark,
+        window: &mut Window,
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        let structure = this.read(cx);
-        let name = match &target {
-            Target::Column(key) => structure.draft.column(key).map(|column| column.name),
-            Target::Index(name) | Target::Key { name, .. } => Some(name.clone()),
-            Target::UsedBy(table) => Some(table.name.clone()),
+        let weak = this.downgrade();
+        let (name, schema) = {
+            let structure = this.read(cx);
+            let name = match &target {
+                Target::Column(key) => structure.draft.column(key).map(|column| column.name),
+                Target::Index(name) | Target::Key { name, .. } => Some(name.clone()),
+                Target::UsedBy(table) => Some(table.name.clone()),
+            };
+            (name, structure.table.schema.clone())
         };
         let opens = match &target {
             Target::Key { table, .. } | Target::UsedBy(table) => Some(table.clone()),
             Target::Column(_) | Target::Index(_) => None,
         };
-        let weak = this.downgrade();
+        let menu = match &target {
+            Target::Column(key) => Self::column_menu(this, menu, key, mark, window, cx),
+            Target::Index(_) | Target::Key { .. } | Target::UsedBy(_) => menu,
+        };
         menu.when_some(opens, |menu, table| {
-            let label = format!("Open {}", table_name(&table, &structure.table.schema));
+            let label = format!("Open {}", table_name(&table, &schema));
+            let weak = weak.clone();
             menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
                 weak.update(cx, |this, cx| this.open_table(table.clone(), cx))
                     .ok();
@@ -468,6 +802,111 @@ impl Structure {
                 cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
             }))
         })
+    }
+
+    /// Rename, Can be empty, Primary key (a new table), Move (where the
+    /// store moves columns), and Delete column, or Undo delete.
+    fn column_menu(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        key: &ColumnKey,
+        mark: Mark,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let weak = this.downgrade();
+        let structure = this.read(cx);
+        let column = structure.draft.column(key);
+        let new_table = structure.draft.is_new_table();
+        let in_key = structure.draft.in_primary_key(key);
+        let moves = new_table || structure.driver.dialect().moves_columns();
+        let others: Vec<(ColumnKey, String)> = structure
+            .draft
+            .columns()
+            .into_iter()
+            .filter(|other| &other.key != key && other.state != ColumnState::Deleted)
+            .map(|other| (other.key, other.column.name))
+            .collect();
+        let item = |label: &str, run: Box<RunOnStructure>| {
+            let weak = weak.clone();
+            PopupMenuItem::new(label.to_string()).on_click(move |_, window, cx| {
+                weak.update(cx, |this, cx| run(this, window, cx)).ok();
+            })
+        };
+        if mark == Mark::Deleted {
+            let name = column.map(|column| column.name).unwrap_or_default();
+            return menu
+                .item(item(
+                    "Undo delete",
+                    Box::new(move |this, _, cx| this.restore_column(&name, cx)),
+                ))
+                .separator();
+        }
+        let Some(column) = column else {
+            return menu;
+        };
+        let menu = {
+            let key = key.clone();
+            menu.item(item(
+                "Rename",
+                Box::new(move |this, window, cx| this.edit_cell(&key, NAME, window, cx)),
+            ))
+        };
+        let menu = {
+            let key = key.clone();
+            menu.item(
+                item(
+                    "Can be empty",
+                    Box::new(move |this, _, cx| {
+                        this.draft
+                            .edit_column(&key, |column| column.nullable = !column.nullable);
+                        this.refresh(cx);
+                    }),
+                )
+                .checked(column.nullable),
+            )
+        };
+        let menu = menu.when(new_table, |menu| {
+            let key = key.clone();
+            menu.item(
+                item(
+                    "Primary key",
+                    Box::new(move |this, _, cx| {
+                        this.draft.toggle_primary_key(&key);
+                        this.refresh(cx);
+                    }),
+                )
+                .checked(in_key),
+            )
+        });
+        let menu = if moves {
+            let (key, weak) = (key.clone(), weak.clone());
+            menu.submenu("Move", window, cx, move |menu, _, _| {
+                let entry = |label: String, after: Option<ColumnKey>| {
+                    let (key, weak) = (key.clone(), weak.clone());
+                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.move_column(&key, after.clone(), cx))
+                            .ok();
+                    })
+                };
+                let menu = menu
+                    .scrollable(true)
+                    .max_h(px(360.))
+                    .item(entry("First".into(), None));
+                others.iter().fold(menu, |menu, (other, name)| {
+                    menu.item(entry(format!("After {name}"), Some(other.clone())))
+                })
+            })
+        } else {
+            menu
+        };
+        let key = key.clone();
+        menu.separator()
+            .item(item(
+                "Delete column",
+                Box::new(move |this, window, cx| this.delete_column(&key, window, cx)),
+            ))
+            .separator()
     }
 
     /// The number of lines in `section`, before the filter.
@@ -523,6 +962,7 @@ impl Structure {
         let shown = self.list(self.section).read(cx).delegate().lines().len();
         let narrowed = shown != total;
         let count = SharedString::from(format!("{shown} of {total}"));
+        let pending = self.draft.len();
         h_flex()
             .id("structure-toolbar")
             .min_h(px(40.))
@@ -589,7 +1029,47 @@ impl Structure {
                         this.refresh(cx);
                     })),
             )
+            .when(self.section == Section::Columns, |toolbar| {
+                toolbar.child(
+                    Button::new("structure-add-column")
+                        .ghost()
+                        .small()
+                        .icon(lucide("plus"))
+                        .label("Add column")
+                        .on_click(cx.listener(|this, _, window, cx| this.add_column(window, cx))),
+                )
+            })
             .child(div().flex_1())
+            .when(pending > 0, |toolbar| {
+                let count = SharedString::from(format!(
+                    "{pending} {}",
+                    if pending == 1 { "change" } else { "changes" }
+                ));
+                toolbar
+                    .child(
+                        div()
+                            .id("structure-pending")
+                            .test_support()
+                            .aria_label(count.clone())
+                            .text_size(px(12.))
+                            .child(Label::new(count)),
+                    )
+                    .child(
+                        Button::new("structure-discard")
+                            .ghost()
+                            .xsmall()
+                            .label("Discard")
+                            .on_click(cx.listener(|this, _, window, cx| this.discard(window, cx))),
+                    )
+            })
+            .child(
+                Button::new("structure-review-open")
+                    .primary()
+                    .xsmall()
+                    .label("Review SQL")
+                    .disabled(pending == 0)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_review(window, cx))),
+            )
     }
 
     fn render_menu(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -653,7 +1133,7 @@ impl Structure {
         };
         let failed = match (&self.used_by, self.section) {
             (Load::Failed(error), Section::UsedBy) => Some(error.clone()),
-            _ => None,
+            _ => self.notice.clone(),
         };
         let body = match self.section {
             Section::Columns => div()

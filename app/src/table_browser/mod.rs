@@ -86,6 +86,8 @@ pub enum View {
 pub enum TableTabEvent {
     /// Open this table's tab in Structure.
     OpenStructure(TableRef),
+    /// The table's structure changed: the sidebar reads its schema again.
+    StructureChanged(TableRef),
 }
 
 pub struct TableBrowser {
@@ -153,8 +155,9 @@ impl TableBrowser {
                                 cx,
                             )
                         });
-                        let structure =
-                            cx.new(|cx| Structure::new(driver, parent, table, details, window, cx));
+                        let structure = cx.new(|cx| {
+                            Structure::new(driver, owner, parent, table, details, window, cx)
+                        });
                         Load::Ready(Views { data, structure })
                     }
                     Ok(Err(error)) => Load::Failed(error.to_string().into()),
@@ -172,10 +175,30 @@ impl TableBrowser {
         match &self.state {
             Load::Ready(views) => {
                 let grid = views.data.read(cx).grid.read(cx);
-                grid.delegate().edits().map_or(0, |edits| edits.len())
+                let rows = grid.delegate().edits().map_or(0, |edits| edits.len());
+                rows + views.structure.read(cx).pending()
             }
             Load::Loading | Load::Failed(_) => 0,
         }
+    }
+
+    /// The structure changed: the Data view reads the new columns, and the
+    /// sidebar reads the schema again.
+    fn structure_changed(
+        &mut self,
+        details: TableDetails,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Load::Ready(views) = &mut self.state {
+            let parent = cx.entity().downgrade();
+            let (driver, owner, table) =
+                (self.driver.clone(), self.owner.clone(), self.table.clone());
+            views.data =
+                cx.new(|cx| Browser::new(driver, owner, parent, table, details, window, cx));
+        }
+        cx.emit(TableTabEvent::StructureChanged(self.table.clone()));
+        cx.notify();
     }
 
     /// Reloads rows from the database when the table is ready.

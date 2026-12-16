@@ -3,7 +3,8 @@
 //! computes from the draft, and hands clicks, edits and menus back to it.
 
 use gpui_kit::component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Sizable as _,
+    input::{Input, InputState},
     menu::ContextMenuExt as _,
     table::{Column, TableDelegate, TableState},
     tooltip::Tooltip,
@@ -12,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::sql::{TableRef, ddl::draft::ColumnKey};
 
-use super::Structure;
+use super::{CancelStructureEdit, Structure};
 use crate::theme::{Palette, lucide};
 use gpui_kit::component::menu::PopupMenu;
 
@@ -130,10 +131,18 @@ pub struct Line {
     pub target: Target,
 }
 
+/// The inline editor of one cell of the Columns list.
+pub struct CellEditor {
+    pub row: usize,
+    pub col: usize,
+    pub input: Entity<InputState>,
+}
+
 pub struct List {
     kind: ListKind,
     lines: Vec<Line>,
     structure: WeakEntity<Structure>,
+    pub editor: Option<CellEditor>,
 }
 
 impl List {
@@ -142,6 +151,7 @@ impl List {
             kind,
             lines: Vec::new(),
             structure,
+            editor: None,
         }
     }
 
@@ -151,6 +161,35 @@ impl List {
 
     pub fn set_lines(&mut self, lines: Vec<Line>) {
         self.lines = lines;
+    }
+
+    fn render_editor(&self, editor: &CellEditor, palette: &Palette) -> AnyElement {
+        let structure = self.structure.clone();
+        div()
+            .id("structure-editor")
+            .test_support()
+            .key_context("StructureEditor")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .bg(palette.elevated)
+            .border_1()
+            .border_color(palette.accent)
+            .on_action(move |_: &CancelStructureEdit, window, cx| {
+                structure
+                    .update(cx, |structure, cx| structure.close_editor(window, cx))
+                    .ok();
+            })
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&editor.input)
+                        .id("structure-input")
+                        .xsmall()
+                        .bordered(false),
+                ),
+            )
+            .into_any_element()
     }
 }
 
@@ -221,6 +260,12 @@ impl TableDelegate for List {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let palette = Palette::of(cx);
+        if let Some(editor) = &self.editor
+            && editor.row == row
+            && editor.col == col
+        {
+            return self.render_editor(editor, &palette);
+        }
         let Some(line) = self.lines.get(row) else {
             return div().into_any_element();
         };
