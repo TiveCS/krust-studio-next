@@ -13,6 +13,7 @@ pub mod redis;
 pub mod sql;
 pub mod ssh;
 pub mod update;
+pub mod workspace;
 
 /// The krust version that the app shows.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
