@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 
 use super::{
-    Browse, Dialect, Outcome, Result, SqlDriver, SqlError, Statement, TableDetails, TableInfo,
-    TableRef, query::CatalogTable,
+    Browse, Dialect, Outcome, ReferencingKey, Result, SqlDriver, SqlError, Statement, TableDetails,
+    TableInfo, TableRef, query::CatalogTable,
 };
 use crate::model::{Filter, ResultSet};
 
@@ -185,6 +185,10 @@ impl SqlDriver for ReconnectingDriver {
         read_with_retry!(self, |session| session.describe(table))
     }
 
+    async fn referenced_by(&self, table: &TableRef) -> Result<Vec<ReferencingKey>> {
+        read_with_retry!(self, |session| session.referenced_by(table))
+    }
+
     async fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
         let session = self.live().await?;
         match session.execute(sql).await {
@@ -224,6 +228,22 @@ impl SqlDriver for ReconnectingDriver {
                     &session,
                     lost,
                     "the changes may not have been saved: refresh to check",
+                    None,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    async fn apply_ddl(&self, statements: &[String]) -> Result<()> {
+        let session = self.live().await?;
+        match session.apply_ddl(statements).await {
+            Err(SqlError::Connection(lost)) => {
+                self.after_lost_write(
+                    &session,
+                    lost,
+                    "the structure changes may not have been applied: refresh to check",
                     None,
                 )
                 .await
@@ -367,6 +387,9 @@ mod tests {
         async fn describe(&self, _: &TableRef) -> Result<TableDetails> {
             unimplemented!()
         }
+        async fn referenced_by(&self, _: &TableRef) -> Result<Vec<ReferencingKey>> {
+            unimplemented!()
+        }
         async fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
             self.check(sql)?;
             let mut rows = ResultSet::new(vec![Column {
@@ -388,6 +411,9 @@ mod tests {
         }
         async fn apply(&self, _: &[Statement]) -> Result<Vec<u64>> {
             self.check("apply").map(|()| vec![1])
+        }
+        async fn apply_ddl(&self, _: &[String]) -> Result<()> {
+            unimplemented!()
         }
         async fn use_schema(&self, schema: &str) -> Result<()> {
             self.check(&format!("use {schema}"))
@@ -488,6 +514,9 @@ mod tests {
         async fn describe(&self, _: &TableRef) -> Result<TableDetails> {
             unimplemented!()
         }
+        async fn referenced_by(&self, _: &TableRef) -> Result<Vec<ReferencingKey>> {
+            unimplemented!()
+        }
         async fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
             self.0.ran.lock().unwrap().push(sql.to_owned());
             self.0.dead.store(true, Ordering::SeqCst);
@@ -509,6 +538,9 @@ mod tests {
             Err(SqlError::Connection(
                 "connection reset (os error 10054)".into(),
             ))
+        }
+        async fn apply_ddl(&self, _: &[String]) -> Result<()> {
+            unimplemented!()
         }
         async fn cancel(&self) -> Result<()> {
             Ok(())
@@ -583,6 +615,9 @@ mod tests {
             async fn describe(&self, _: &TableRef) -> Result<TableDetails> {
                 unimplemented!()
             }
+            async fn referenced_by(&self, _: &TableRef) -> Result<Vec<ReferencingKey>> {
+                unimplemented!()
+            }
             async fn execute(&self, _: &str) -> Result<Vec<Outcome>> {
                 unimplemented!()
             }
@@ -596,6 +631,9 @@ mod tests {
                 unimplemented!()
             }
             async fn apply(&self, _: &[Statement]) -> Result<Vec<u64>> {
+                unimplemented!()
+            }
+            async fn apply_ddl(&self, _: &[String]) -> Result<()> {
                 unimplemented!()
             }
             async fn cancel(&self) -> Result<()> {

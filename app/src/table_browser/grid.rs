@@ -23,7 +23,8 @@ use gpui_kit::*;
 use krust_core::{
     model::{Cell, Column, ColumnKind, Direction, ResultSet, Sort, Value},
     sql::{
-        ColumnInfo, Dialect, ForeignKey, SqlDriver, SqlError, TableDetails, TableRef,
+        ColumnDefault, ColumnInfo, Dialect, ForeignKey, SqlDriver, SqlError, TableDetails,
+        TableRef,
         browse::{PageCache, Query, RowCount, Ticket},
         edit::{Draft, Edits},
     },
@@ -543,7 +544,9 @@ impl Grid {
     fn column_key(&self, name: &str) -> ColumnKey {
         ColumnKey::from_flags(
             self.primary_key.iter().any(|key| key == name),
-            self.foreign_keys.iter().any(|fk| fk.column == name),
+            self.foreign_keys
+                .iter()
+                .any(|fk| fk.columns.iter().any(|pair| pair.column == name)),
         )
     }
 }
@@ -1078,13 +1081,15 @@ fn short_type(db_type: &str) -> SharedString {
 
 fn fk_hint(foreign_keys: &[ForeignKey], column: &str) -> Option<SharedString> {
     let mut targets: Vec<String> = Vec::new();
-    for fk in foreign_keys.iter().filter(|fk| fk.column == column) {
-        let target = format!(
-            "{}.{}({})",
-            fk.referenced_table.schema, fk.referenced_table.name, fk.referenced_column
-        );
-        if !targets.contains(&target) {
-            targets.push(target);
+    for fk in foreign_keys {
+        for pair in fk.columns.iter().filter(|pair| pair.column == column) {
+            let target = format!(
+                "{}.{}({})",
+                fk.referenced_table.schema, fk.referenced_table.name, pair.referenced_column
+            );
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
         }
     }
     (!targets.is_empty()).then(|| format!("References {}", targets.join(", ")).into())
@@ -1106,8 +1111,12 @@ fn column_hint(info: &ColumnInfo, primary: bool, fk: Option<&str>) -> SharedStri
         }
         .into(),
     );
-    if let Some(default) = &info.default {
-        parts.push(format!("default {default}"));
+    match &info.default {
+        Some(ColumnDefault::Value(sql) | ColumnDefault::Expression(sql)) => {
+            parts.push(format!("default {sql}"));
+        }
+        Some(ColumnDefault::AutoIncrement) => parts.push("default auto_increment".into()),
+        None => {}
     }
     if let Some(comment) = &info.comment {
         parts.push(comment.clone());
@@ -1164,7 +1173,7 @@ mod tests {
     use gpui_kit::{Hsla, SharedString, Styled as _, rgb};
     use krust_core::{
         model::{Column, ColumnKind},
-        sql::{ColumnInfo, ForeignKey, TableRef},
+        sql::{ColumnInfo, ForeignKey, ForeignKeyColumn, ReferentialAction, TableRef},
     };
 
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
@@ -1364,27 +1373,36 @@ mod tests {
 
     #[test]
     fn fk_hint_formats_single_composite_and_deduplicated_targets() {
+        let fk = |name: &str, table: &str, pairs: &[(&str, &str)]| ForeignKey {
+            name: name.into(),
+            columns: pairs
+                .iter()
+                .map(|(column, referenced_column)| ForeignKeyColumn {
+                    column: (*column).into(),
+                    referenced_column: (*referenced_column).into(),
+                })
+                .collect(),
+            referenced_table: TableRef::new("shop", table),
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+        };
         let fks = vec![
-            ForeignKey {
-                column: "customer_id".into(),
-                referenced_table: TableRef::new("shop", "customers"),
-                referenced_column: "id".into(),
-            },
-            ForeignKey {
-                column: "tenant_id".into(),
-                referenced_table: TableRef::new("shop", "regions"),
-                referenced_column: "tenant_id".into(),
-            },
-            ForeignKey {
-                column: "tenant_id".into(),
-                referenced_table: TableRef::new("shop", "regions"),
-                referenced_column: "tenant_id".into(),
-            },
-            ForeignKey {
-                column: "tenant_id".into(),
-                referenced_table: TableRef::new("shop", "tenants"),
-                referenced_column: "id".into(),
-            },
+            fk(
+                "orders_customer_fkey",
+                "customers",
+                &[("customer_id", "id")],
+            ),
+            fk(
+                "orders_region_fkey",
+                "regions",
+                &[("region_id", "id"), ("tenant_id", "tenant_id")],
+            ),
+            fk(
+                "orders_region_again_fkey",
+                "regions",
+                &[("tenant_id", "tenant_id")],
+            ),
+            fk("orders_tenant_fkey", "tenants", &[("tenant_id", "id")]),
         ];
         assert_eq!(
             fk_hint(&fks, "customer_id").as_deref(),
@@ -1405,6 +1423,8 @@ mod tests {
             nullable: false,
             default: None,
             comment: None,
+            collation: None,
+            on_update: None,
         };
         assert_eq!(
             column_hint(&info, true, Some("References shop.customers(id)")).as_ref(),

@@ -1,8 +1,9 @@
 //! SQL stores. Each driver implements [`SqlDriver`]. [`Dialect`] holds the
-//! pure SQL builders: identifier quoting, filters, browse pages, and change
-//! sets.
+//! pure SQL builders: identifier quoting, filters, browse pages, change sets,
+//! and structure changes ([`ddl`]).
 
 pub mod browse;
+pub mod ddl;
 mod dialect;
 pub mod edit;
 pub mod mariadb;
@@ -42,6 +43,12 @@ pub trait SqlDriver: Send + Sync {
     /// table. A table that does not exist comes back with no columns.
     async fn describe(&self, table: &TableRef) -> Result<TableDetails>;
 
+    /// The foreign keys of other tables that point at `table`, by table and
+    /// constraint name. A key of `table` that points at `table` itself is in
+    /// its [`TableDetails::foreign_keys`], not here. The search covers every
+    /// schema, so on MariaDB it reads the keys of every table on the server.
+    async fn referenced_by(&self, table: &TableRef) -> Result<Vec<ReferencingKey>>;
+
     /// Runs SQL that the user wrote, which may hold several statements, and
     /// returns one outcome per statement. Cells hold the server's text form.
     async fn execute(&self, sql: &str) -> Result<Vec<Outcome>>;
@@ -63,6 +70,15 @@ pub trait SqlDriver: Send + Sync {
     /// whose key matches no row fails with [`SqlError::NoRow`]. A failure
     /// rolls back every statement.
     async fn apply(&self, statements: &[Statement]) -> Result<Vec<u64>>;
+
+    /// Runs structure changes: the statements of [`Dialect::schema_change`],
+    /// in order. Each goes on its own through the extended protocol, which
+    /// takes one statement, so no text inside one can start another. On
+    /// Postgres they run in one transaction, and a failure undoes all of
+    /// them. MariaDB commits each DDL statement as it runs, so the ones
+    /// before a failure stay: there, pass one change at a time
+    /// ([`Dialect::transactional_ddl`]).
+    async fn apply_ddl(&self, statements: &[String]) -> Result<()>;
 
     /// Databases selectable on this server. On MariaDB a database is a schema.
     async fn databases(&self) -> Result<Vec<String>> {
@@ -158,8 +174,7 @@ pub struct TableDetails {
     /// Primary key columns in key order. Empty when the table has no primary
     /// key, and then the table is read-only.
     pub primary_key: Vec<String>,
-    /// Foreign key column mappings, ordered by constraint name and key order.
-    /// A composite foreign key produces one entry per local column.
+    /// The table's foreign keys, by constraint name.
     pub foreign_keys: Vec<ForeignKey>,
     pub indexes: Vec<IndexInfo>,
     /// The row count from the catalog statistics. `None` when the table was
@@ -167,22 +182,95 @@ pub struct TableDetails {
     pub estimated_rows: Option<u64>,
 }
 
-/// One column's foreign key reference to a column in another (or the same)
-/// table.
+/// A foreign key constraint: columns of a table that point at a key of
+/// another (or the same) table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForeignKey {
-    pub column: String,
+    /// The constraint's name, which a drop names.
+    pub name: String,
+    /// Each column of the key with the column it points at, in key order.
+    pub columns: Vec<ForeignKeyColumn>,
     pub referenced_table: TableRef,
+    /// What happens to the pointing rows when the row they point at goes.
+    pub on_delete: ReferentialAction,
+    /// What happens to the pointing rows when the key they point at changes.
+    pub on_update: ReferentialAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKeyColumn {
+    pub column: String,
     pub referenced_column: String,
+}
+
+/// A foreign key of another table that points at the table asked about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferencingKey {
+    /// The table that holds the foreign key.
+    pub table: TableRef,
+    pub key: ForeignKey,
+}
+
+/// A foreign key's rule for a delete or a key change of the row it points at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReferentialAction {
+    /// The change fails while rows point at the row. Postgres checks at the
+    /// end of the statement; MariaDB treats it as `Restrict`.
+    #[default]
+    NoAction,
+    /// The change fails at once while rows point at the row.
+    Restrict,
+    /// The pointing rows follow: they are deleted, or take the new key.
+    Cascade,
+    /// The pointing columns become `NULL`.
+    SetNull,
+    /// The pointing columns take their default.
+    SetDefault,
+}
+
+impl ReferentialAction {
+    /// The rule as SQL writes it after `ON DELETE` or `ON UPDATE`.
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::NoAction => "NO ACTION",
+            Self::Restrict => "RESTRICT",
+            Self::Cascade => "CASCADE",
+            Self::SetNull => "SET NULL",
+            Self::SetDefault => "SET DEFAULT",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ColumnInfo {
     pub column: Column,
     pub nullable: bool,
-    /// The default expression, such as `nextval('t_id_seq'::regclass)`.
-    pub default: Option<String>,
+    /// What the server puts in the column when an insert leaves it out.
+    pub default: Option<ColumnDefault>,
     pub comment: Option<String>,
+    /// MariaDB: the column's collation when it is not the table's default.
+    /// A column edit there restates the whole definition, which would
+    /// otherwise reset it. Always `None` on Postgres.
+    pub collation: Option<String>,
+    /// MariaDB: the expression of `ON UPDATE`, such as
+    /// `current_timestamp()`. Kept through a column edit like `collation`.
+    /// Always `None` on Postgres.
+    pub on_update: Option<String>,
+}
+
+/// A column default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColumnDefault {
+    /// A value, which the DDL writes as a string literal that the dialect
+    /// escapes. The server casts it to the column type, so `0` suits a
+    /// number column.
+    Value(String),
+    /// SQL that the server evaluates for each new row, such as `now()`. The
+    /// catalog returns every default in this form, such as `'new'::text`.
+    Expression(String),
+    /// The server numbers new rows: an identity column on Postgres,
+    /// `AUTO_INCREMENT` on MariaDB.
+    AutoIncrement,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +280,9 @@ pub struct IndexInfo {
     pub columns: Vec<String>,
     pub unique: bool,
     pub primary: bool,
+    /// The index belongs to a `PRIMARY KEY` or `UNIQUE` constraint. Postgres
+    /// drops such an index with its constraint, not with `DROP INDEX`.
+    pub constraint: bool,
 }
 
 /// One page of a table.

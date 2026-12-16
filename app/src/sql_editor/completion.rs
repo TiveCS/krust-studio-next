@@ -147,6 +147,8 @@ mod tests {
                         nullable: false,
                         default: None,
                         comment: Some("primary order id".into()),
+                        collation: None,
+                        on_update: None,
                     },
                     ColumnInfo {
                         column: Column {
@@ -157,6 +159,8 @@ mod tests {
                         nullable: true,
                         default: None,
                         comment: Some("buyer contact".into()),
+                        collation: None,
+                        on_update: None,
                     },
                 ],
             }],

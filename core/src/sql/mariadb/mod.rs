@@ -18,8 +18,9 @@ use mysql_async::{
 use tokio::sync::Mutex;
 
 use super::{
-    Browse, ColumnInfo, Dialect, ForeignKey, IndexInfo, Outcome, Result, ServerError, SqlDriver,
-    SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef,
+    Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome,
+    ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
+    TableDetails, TableInfo, TableKind, TableRef,
     query::CatalogTable,
     tls::{connection_error, trusted_roots},
 };
@@ -118,6 +119,79 @@ impl MariaDbDriver {
         };
         let mut conn = self.conn.lock().await;
         conn.exec(sql, params).await.map_err(sql_error)
+    }
+
+    /// The foreign keys whose key columns `columns` picks in
+    /// `information_schema.key_column_usage` and whose rules `rules` picks in
+    /// `referential_constraints`, by table and constraint name. Each filter
+    /// names the schema and the table, so the server opens only the tables
+    /// it must.
+    async fn foreign_keys(
+        &self,
+        columns: &str,
+        rules: &str,
+        params: &[&str],
+    ) -> Result<Vec<ReferencingKey>> {
+        let mut actions = HashMap::new();
+        let rule_rows = self
+            .catalog(
+                &format!(
+                    "SELECT constraint_schema, table_name, constraint_name, delete_rule, update_rule
+                     FROM information_schema.referential_constraints WHERE {rules}"
+                ),
+                params,
+            )
+            .await?;
+        for row in &rule_rows {
+            let at: (String, String, String) = (get(row, 0)?, get(row, 1)?, get(row, 2)?);
+            let on_delete = mariadb_action(&get::<String>(row, 3)?)?;
+            let on_update = mariadb_action(&get::<String>(row, 4)?)?;
+            actions.insert(at, (on_delete, on_update));
+        }
+        let key_rows = self
+            .catalog(
+                &format!(
+                    "SELECT table_schema, table_name, constraint_name, column_name,
+                            referenced_table_schema, referenced_table_name, referenced_column_name
+                     FROM information_schema.key_column_usage
+                     WHERE {columns} AND referenced_table_name IS NOT NULL
+                     ORDER BY table_schema, table_name, constraint_name, ordinal_position"
+                ),
+                params,
+            )
+            .await?;
+        let mut keys: Vec<ReferencingKey> = Vec::new();
+        for row in &key_rows {
+            let table = TableRef::new(get::<String>(row, 0)?, get::<String>(row, 1)?);
+            let name: String = get(row, 2)?;
+            let column = ForeignKeyColumn {
+                column: get(row, 3)?,
+                referenced_column: get(row, 6)?,
+            };
+            match keys.last_mut() {
+                Some(last) if last.table == table && last.key.name == name => {
+                    last.key.columns.push(column);
+                }
+                _ => {
+                    let at = (table.schema.clone(), table.name.clone(), name.clone());
+                    let (on_delete, on_update) = actions.get(&at).copied().unwrap_or_default();
+                    keys.push(ReferencingKey {
+                        table,
+                        key: ForeignKey {
+                            name,
+                            columns: vec![column],
+                            referenced_table: TableRef::new(
+                                get::<String>(row, 4)?,
+                                get::<String>(row, 5)?,
+                            ),
+                            on_delete,
+                            on_update,
+                        },
+                    });
+                }
+            }
+        }
+        Ok(keys)
     }
 
     /// Runs a statement that krust built and returns its rows. MariaDB turns
@@ -249,25 +323,28 @@ impl SqlDriver for MariaDbDriver {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let params: Vec<&str> = chunk.iter().map(String::as_str).collect();
             let table_sql = format!(
-                "SELECT table_schema, table_name, table_type = 'VIEW'
+                "SELECT table_schema, table_name, table_type = 'VIEW', table_collation
                  FROM information_schema.tables
                  WHERE table_schema IN ({placeholders}) AND table_type <> 'TEMPORARY'
                  ORDER BY table_schema, table_name"
             );
             for row in &self.catalog(&table_sql, &params).await? {
-                tables.push(CatalogTable {
-                    schema: get(row, 0)?,
-                    name: get(row, 1)?,
-                    kind: if get(row, 2)? {
-                        TableKind::View
-                    } else {
-                        TableKind::Table
+                tables.push((
+                    CatalogTable {
+                        schema: get(row, 0)?,
+                        name: get(row, 1)?,
+                        kind: if get(row, 2)? {
+                            TableKind::View
+                        } else {
+                            TableKind::Table
+                        },
+                        columns: Vec::new(),
                     },
-                    columns: Vec::new(),
-                });
+                    get::<Option<String>>(row, 3)?,
+                ));
             }
         }
-        tables.sort_by(|left, right| {
+        tables.sort_by(|(left, _), (right, _)| {
             let left_rank = schema_order
                 .get(left.schema.as_str())
                 .copied()
@@ -284,16 +361,14 @@ impl SqlDriver for MariaDbDriver {
         let index: HashMap<(String, String), usize> = tables
             .iter()
             .enumerate()
-            .map(|(i, table)| ((table.schema.clone(), table.name.clone()), i))
+            .map(|(i, (table, _))| ((table.schema.clone(), table.name.clone()), i))
             .collect();
 
         for chunk in schemas.chunks(200) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let params: Vec<&str> = chunk.iter().map(String::as_str).collect();
             let col_sql = format!(
-                "SELECT table_schema, table_name,
-                        column_name, column_type, data_type, is_nullable = 'YES',
-                        column_default, column_comment, extra LIKE '%auto_increment%'
+                "SELECT table_schema, table_name, {COLUMNS}
                  FROM information_schema.columns
                  WHERE table_schema IN ({placeholders})
                  ORDER BY table_schema, table_name, ordinal_position"
@@ -302,20 +377,21 @@ impl SqlDriver for MariaDbDriver {
                 let schema: String = get(row, 0)?;
                 let name: String = get(row, 1)?;
                 if let Some(&table_index) = index.get(&(schema, name)) {
-                    tables[table_index]
-                        .columns
-                        .push(mariadb_column_info(row, 2)?);
+                    let (table, collation) = &mut tables[table_index];
+                    let info = mariadb_column_info(row, 2, collation.as_deref())?;
+                    table.columns.push(info);
                 }
             }
         }
-        Ok(tables)
+        Ok(tables.into_iter().map(|(table, _)| table).collect())
     }
 
     async fn describe(&self, table: &TableRef) -> Result<TableDetails> {
         let at = [table.schema.as_str(), table.name.as_str()];
         let relation = self
             .catalog(
-                "SELECT IF(table_type = 'VIEW', NULL, table_rows) FROM information_schema.tables
+                "SELECT IF(table_type = 'VIEW', NULL, table_rows), table_collation
+                 FROM information_schema.tables
                  WHERE table_schema = ? AND table_name = ?",
                 &at,
             )
@@ -330,19 +406,20 @@ impl SqlDriver for MariaDbDriver {
             });
         };
         let estimated_rows = get(relation, 0)?;
+        let table_collation: Option<String> = get(relation, 1)?;
 
         let columns = self
             .catalog(
-                "SELECT column_name, column_type, data_type, is_nullable = 'YES',
-                        column_default, column_comment, extra LIKE '%auto_increment%'
-                 FROM information_schema.columns
-                 WHERE table_schema = ? AND table_name = ?
-                 ORDER BY ordinal_position",
+                &format!(
+                    "SELECT {COLUMNS} FROM information_schema.columns
+                     WHERE table_schema = ? AND table_name = ?
+                     ORDER BY ordinal_position"
+                ),
                 &at,
             )
             .await?
             .iter()
-            .map(|row| mariadb_column_info(row, 0))
+            .map(|row| mariadb_column_info(row, 0, table_collation.as_deref()))
             .collect::<Result<_>>()?;
 
         let mut indexes: Vec<IndexInfo> = Vec::new();
@@ -361,12 +438,17 @@ impl SqlDriver for MariaDbDriver {
             let column = column.unwrap_or_default();
             match indexes.last_mut() {
                 Some(index) if index.name == name => index.columns.push(column),
-                _ => indexes.push(IndexInfo {
-                    primary: name == "PRIMARY",
-                    unique: get(row, 1)?,
-                    name,
-                    columns: vec![column],
-                }),
+                _ => {
+                    let unique = get(row, 1)?;
+                    indexes.push(IndexInfo {
+                        primary: name == "PRIMARY",
+                        unique,
+                        // A unique index is the table's `UNIQUE` constraint.
+                        constraint: unique,
+                        name,
+                        columns: vec![column],
+                    });
+                }
             }
         }
         let primary_key = indexes
@@ -376,27 +458,15 @@ impl SqlDriver for MariaDbDriver {
             .unwrap_or_default();
 
         let foreign_keys = self
-            .catalog(
-                "SELECT column_name, referenced_table_schema, referenced_table_name,
-                        referenced_column_name
-                 FROM information_schema.key_column_usage
-                 WHERE table_schema = ? AND table_name = ?
-                   AND referenced_table_schema IS NOT NULL
-                   AND referenced_table_name IS NOT NULL
-                   AND referenced_column_name IS NOT NULL
-                 ORDER BY constraint_name, ordinal_position",
+            .foreign_keys(
+                "table_schema = ? AND table_name = ?",
+                "constraint_schema = ? AND table_name = ?",
                 &at,
             )
             .await?
-            .iter()
-            .map(|row| {
-                Ok(ForeignKey {
-                    column: get(row, 0)?,
-                    referenced_table: TableRef::new(get::<String>(row, 1)?, get::<String>(row, 2)?),
-                    referenced_column: get(row, 3)?,
-                })
-            })
-            .collect::<Result<_>>()?;
+            .into_iter()
+            .map(|referencing| referencing.key)
+            .collect();
 
         Ok(TableDetails {
             columns,
@@ -405,6 +475,20 @@ impl SqlDriver for MariaDbDriver {
             indexes,
             estimated_rows,
         })
+    }
+
+    async fn referenced_by(&self, table: &TableRef) -> Result<Vec<ReferencingKey>> {
+        let keys = self
+            .foreign_keys(
+                "referenced_table_schema = ? AND referenced_table_name = ?",
+                "unique_constraint_schema = ? AND referenced_table_name = ?",
+                &[table.schema.as_str(), table.name.as_str()],
+            )
+            .await?;
+        Ok(keys
+            .into_iter()
+            .filter(|referencing| referencing.table != *table)
+            .collect())
     }
 
     async fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
@@ -507,6 +591,16 @@ impl SqlDriver for MariaDbDriver {
         Ok(counts)
     }
 
+    async fn apply_ddl(&self, statements: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().await;
+        for statement in statements {
+            conn.exec_drop(statement.as_str(), ())
+                .await
+                .map_err(sql_error)?;
+        }
+        Ok(())
+    }
+
     async fn cancel(&self) -> Result<()> {
         let (mut killer, _) = open(self.opts.clone()).await.map_err(sql_error)?;
         killer
@@ -554,19 +648,38 @@ fn params(statement: &Statement) -> Params {
     )
 }
 
-fn mariadb_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
+/// The columns of `information_schema.columns` that [`mariadb_column_info`]
+/// reads.
+const COLUMNS: &str = "column_name, column_type, data_type, is_nullable = 'YES',
+                       column_default, column_comment, extra, collation_name";
+
+/// A row of [`COLUMNS`] from `offset` on, in a table whose default collation
+/// is `table_collation`.
+fn mariadb_column_info(
+    row: &Row,
+    offset: usize,
+    table_collation: Option<&str>,
+) -> Result<ColumnInfo> {
     let data_type: String = get(row, offset + 2)?;
-    // A nullable column without a default reports the default
-    // `NULL`; a string default comes quoted, as `'new'`. The
-    // server fills an `AUTO_INCREMENT` column, as a sequence
-    // default does on Postgres.
+    // `extra` holds one attribute, such as `auto_increment` or
+    // `on update current_timestamp()`.
+    let extra: String = get::<Option<String>>(row, offset + 6)?.unwrap_or_default();
+    let on_update = extra
+        .get(..10)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("on update "))
+        .map(|_| extra[10..].trim().to_owned());
+    // A nullable column without a default reports the default `NULL`; a
+    // string default comes quoted, as `'new'`.
     let default: Option<String> = get(row, offset + 4)?;
-    let default = if get::<Option<bool>>(row, offset + 6)?.unwrap_or(false) {
-        Some("auto_increment".to_owned())
+    let default = if extra.eq_ignore_ascii_case("auto_increment") {
+        Some(ColumnDefault::AutoIncrement)
     } else {
-        default.filter(|default| default != "NULL")
+        default
+            .filter(|default| default != "NULL")
+            .map(ColumnDefault::Expression)
     };
     let comment: Option<String> = get(row, offset + 5)?;
+    let collation: Option<String> = get(row, offset + 7)?;
     Ok(ColumnInfo {
         column: Column {
             name: get(row, offset)?,
@@ -576,6 +689,25 @@ fn mariadb_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
         nullable: get(row, offset + 3)?,
         default,
         comment: comment.filter(|comment| !comment.is_empty()),
+        collation: collation.filter(|collation| Some(collation.as_str()) != table_collation),
+        on_update,
+    })
+}
+
+/// A rule from `delete_rule` or `update_rule` of
+/// `information_schema.referential_constraints`.
+fn mariadb_action(rule: &str) -> Result<ReferentialAction> {
+    Ok(match rule {
+        "NO ACTION" => ReferentialAction::NoAction,
+        "RESTRICT" => ReferentialAction::Restrict,
+        "CASCADE" => ReferentialAction::Cascade,
+        "SET NULL" => ReferentialAction::SetNull,
+        "SET DEFAULT" => ReferentialAction::SetDefault,
+        other => {
+            return Err(SqlError::Connection(format!(
+                "unknown foreign key rule {other:?}"
+            )));
+        }
     })
 }
 

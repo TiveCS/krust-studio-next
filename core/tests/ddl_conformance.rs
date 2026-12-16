@@ -1,0 +1,710 @@
+//! Structure changes against the stores in `dev/compose.yaml`: each test
+//! compiles changes with `Dialect::schema_change`, runs them with
+//! `SqlDriver::apply_ddl`, and reads the result back with `describe`,
+//! `referenced_by`, and plain queries.
+//!
+//! Each test works on scratch tables whose names hold the process id and the
+//! time, and drops them when it ends, even when it fails. The live tests run
+//! when `KRUST_LIVE=1`. Without it they print "skipped" and pass.
+
+use std::{
+    env,
+    future::Future,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use krust_core::{
+    model::{Cell, RowChange, Secret, SqlConfig, TlsMode},
+    sql::{
+        ColumnDefault, ColumnInfo, ForeignKey, ForeignKeyColumn, Outcome, ReferencingKey,
+        ReferentialAction, SqlDriver, SqlError, TableRef,
+        ddl::{ColumnDef, SchemaChange},
+        mariadb::MariaDbDriver,
+        postgres::PgDriver,
+    },
+};
+
+fn live() -> bool {
+    let live = env::var("KRUST_LIVE").is_ok_and(|value| value == "1");
+    if !live {
+        eprintln!("skipped: set KRUST_LIVE=1 to run against dev/compose.yaml");
+    }
+    live
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Store {
+    Postgres,
+    MariaDb,
+}
+
+impl Store {
+    async fn connect(self) -> Arc<dyn SqlDriver> {
+        let config = SqlConfig {
+            host: "127.0.0.1".into(),
+            port: match self {
+                Self::Postgres => 15432,
+                Self::MariaDb => 13306,
+            },
+            user: "krust".into(),
+            database: Some("krust".into()),
+            tls: TlsMode::Disable,
+            ca_file: None,
+            ssh: None,
+            shown_schemas: None,
+        };
+        let password = Secret::new("krust-dev");
+        let connected: Result<Arc<dyn SqlDriver>, SqlError> = match self {
+            Self::Postgres => PgDriver::connect(&config, Some(&password))
+                .await
+                .map(|db| Arc::new(db) as _),
+            Self::MariaDb => MariaDbDriver::connect(&config, Some(&password))
+                .await
+                .map(|db| Arc::new(db) as _),
+        };
+        connected.unwrap_or_else(|error| panic!("connect to the dev {self:?}: {error}"))
+    }
+
+    /// `name` in the schema the dev user may write to: on MariaDB, its
+    /// database.
+    fn table(self, name: &str) -> TableRef {
+        let schema = match self {
+            Self::Postgres => "public",
+            Self::MariaDb => "krust",
+        };
+        TableRef::new(schema, name)
+    }
+
+    /// How `describe` names a type that the DDL wrote as `written`.
+    fn type_name(self, written: &str) -> String {
+        match (self, written) {
+            (Self::Postgres, "varchar(64)") => "character varying(64)".into(),
+            (Self::Postgres, "varchar(200)") => "character varying(200)".into(),
+            (Self::MariaDb, "bigint") => "bigint(20)".into(),
+            (Self::MariaDb, "integer") => "int(11)".into(),
+            (Self::MariaDb, "smallint") => "smallint(6)".into(),
+            _ => written.into(),
+        }
+    }
+}
+
+/// A name that no other test uses at the same time.
+fn unique(prefix: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000;
+    format!("{prefix}_{}_{nanos}", std::process::id())
+}
+
+/// Runs `body` on a fresh session, then drops `tables` in order, whether or
+/// not `body` panicked.
+async fn with_scratch<F, Fut>(store: Store, tables: Vec<TableRef>, body: F)
+where
+    F: FnOnce(Arc<dyn SqlDriver>) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    if !live() {
+        return;
+    }
+    let db = store.connect().await;
+    let outcome = tokio::spawn(body(db.clone())).await;
+    for table in &tables {
+        let drop = format!("DROP TABLE IF EXISTS {}", db.dialect().quote_table(table));
+        db.execute(&drop).await.unwrap();
+    }
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+/// Compiles `change` to `table` and runs it.
+async fn change(db: &Arc<dyn SqlDriver>, table: &TableRef, change: SchemaChange) {
+    let sql = db.dialect().schema_change(table, &change).unwrap();
+    db.apply_ddl(&sql.statements)
+        .await
+        .unwrap_or_else(|error| panic!("{error}\n{:#?}", sql.statements));
+}
+
+/// Inserts a row that takes every column's default.
+async fn insert_defaults(db: &Arc<dyn SqlDriver>, table: &TableRef) {
+    let insert = RowChange::Insert { values: Vec::new() };
+    let statements = db.dialect().changes(table, &[insert]);
+    db.apply(&statements).await.unwrap();
+}
+
+/// The text of `columns` in every row of `table`, by the first column.
+async fn rows(
+    db: &Arc<dyn SqlDriver>,
+    table: &TableRef,
+    columns: &[&str],
+) -> Vec<Vec<Option<String>>> {
+    let dialect = db.dialect();
+    let list: Vec<String> = columns
+        .iter()
+        .map(|name| dialect.quote_ident(name))
+        .collect();
+    let sql = format!(
+        "SELECT {} FROM {} ORDER BY 1",
+        list.join(", "),
+        dialect.quote_table(table)
+    );
+    match db.execute(&sql).await.unwrap().as_slice() {
+        [Outcome::Rows(set)] => set
+            .rows()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| match cell {
+                        Cell::Null => None,
+                        Cell::Text(text) => Some(text.clone()),
+                        other => panic!("expected text, got {other:?}"),
+                    })
+                    .collect()
+            })
+            .collect(),
+        other => panic!("expected one result set, got {other:?}"),
+    }
+}
+
+fn find<'a>(columns: &'a [ColumnInfo], name: &str) -> &'a ColumnInfo {
+    columns
+        .iter()
+        .find(|info| info.column.name == name)
+        .unwrap_or_else(|| panic!("no column {name}"))
+}
+
+fn some(texts: &[&str]) -> Vec<Option<String>> {
+    texts.iter().map(|text| Some((*text).to_owned())).collect()
+}
+
+/// Text that ends a string literal early unless the dialect escapes it.
+const NASTY: &str = "it's \\ a 'test' \\'; DROP TABLE type_matrix; -- */";
+
+async fn create_alter_and_drop_a_table(store: Store) {
+    let suffix = unique("p11a");
+    // Both quote characters and a statement, in a table name and a column
+    // name.
+    let table = store.table(&format!("{suffix} we\"i`rd; DROP TABLE type_matrix; --"));
+    let renamed = store.table(&format!("{suffix} re\"na`med"));
+    let code = "co\"d`e";
+    let scratch = vec![table.clone(), renamed.clone()];
+    with_scratch(store, scratch, move |db| async move {
+        let id = ColumnDef {
+            nullable: false,
+            default: Some(ColumnDefault::AutoIncrement),
+            ..ColumnDef::new("id", "bigint")
+        };
+        let code_column = ColumnDef {
+            nullable: false,
+            default: Some(ColumnDefault::Value(NASTY.into())),
+            comment: Some(NASTY.into()),
+            ..ColumnDef::new(code, "varchar(200)")
+        };
+        let note = ColumnDef::new("note", "text");
+        let create = SchemaChange::CreateTable {
+            columns: vec![id, code_column, note.clone()],
+            primary_key: vec!["id".into()],
+        };
+        change(&db, &table, create).await;
+        insert_defaults(&db, &table).await;
+
+        let extra = ColumnDef {
+            nullable: false,
+            default: Some(ColumnDefault::Value("7".into())),
+            comment: Some("added".into()),
+            ..ColumnDef::new("extra", "integer")
+        };
+        change(&db, &table, SchemaChange::AddColumn(extra)).await;
+        let details = db.describe(&table).await.unwrap();
+        let extra = find(&details.columns, "extra");
+        assert_eq!(
+            (extra.nullable, extra.comment.as_deref()),
+            (false, Some("added"))
+        );
+        assert_eq!(
+            rows(&db, &table, &["id", "extra"]).await,
+            [some(&["1", "7"])]
+        );
+
+        // Rename, retype, give a default and a comment.
+        let remark = ColumnDef {
+            name: "remark".into(),
+            data_type: "varchar(64)".into(),
+            default: Some(ColumnDefault::Value("none".into())),
+            comment: Some("renamed".into()),
+            ..note.clone()
+        };
+        let alter = SchemaChange::AlterColumn {
+            from: note,
+            to: remark,
+        };
+        change(&db, &table, alter).await;
+        // Let it hold NULL, and take its default and comment away.
+        let from = ColumnDef::from(extra);
+        let to = ColumnDef {
+            nullable: true,
+            default: None,
+            comment: None,
+            ..from.clone()
+        };
+        change(&db, &table, SchemaChange::AlterColumn { from, to }).await;
+        let details = db.describe(&table).await.unwrap();
+        let extra = find(&details.columns, "extra");
+        assert_eq!(
+            (extra.nullable, &extra.default, &extra.comment),
+            (true, &None, &None)
+        );
+
+        change(
+            &db,
+            &table,
+            SchemaChange::DropColumn {
+                name: "extra".into(),
+            },
+        )
+        .await;
+        insert_defaults(&db, &table).await;
+        let details = db.describe(&table).await.unwrap();
+        let summary: Vec<_> = details
+            .columns
+            .iter()
+            .map(|info| {
+                (
+                    info.column.name.clone(),
+                    info.column.db_type.clone(),
+                    info.nullable,
+                    info.comment.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("id".into(), store.type_name("bigint"), false, None),
+                (
+                    code.into(),
+                    store.type_name("varchar(200)"),
+                    false,
+                    Some(NASTY.into())
+                ),
+                (
+                    "remark".into(),
+                    store.type_name("varchar(64)"),
+                    true,
+                    Some("renamed".into())
+                ),
+            ]
+        );
+        assert_eq!(
+            details.columns[0].default,
+            Some(ColumnDefault::AutoIncrement)
+        );
+        assert_eq!(details.primary_key, ["id"]);
+        // The default came back as the text it was given.
+        assert_eq!(
+            rows(&db, &table, &["id", code, "remark"]).await,
+            [
+                vec![Some("1".into()), Some(NASTY.into()), None],
+                some(&["2", NASTY, "none"]),
+            ]
+        );
+
+        let rename = SchemaChange::RenameTable {
+            to: renamed.name.clone(),
+        };
+        change(&db, &table, rename).await;
+        assert!(db.describe(&table).await.unwrap().columns.is_empty());
+        assert_eq!(db.describe(&renamed).await.unwrap().columns.len(), 3);
+        change(&db, &renamed, SchemaChange::DropTable).await;
+        assert!(db.describe(&renamed).await.unwrap().columns.is_empty());
+        // The names and values that read as SQL stayed names and values.
+        let seed = db.describe(&store.table("type_matrix")).await.unwrap();
+        assert!(!seed.columns.is_empty());
+    })
+    .await;
+}
+
+async fn defaults_identity_and_type_change_together(store: Store) {
+    let table = store.table(&unique("p11a_ident"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let plain_id = ColumnDef {
+            nullable: false,
+            ..ColumnDef::new("id", "bigint")
+        };
+        let status = ColumnDef {
+            nullable: false,
+            default: Some(ColumnDefault::Value("5".into())),
+            ..ColumnDef::new("status", "integer")
+        };
+        let create = SchemaChange::CreateTable {
+            columns: vec![plain_id.clone(), status],
+            primary_key: vec!["id".into()],
+        };
+        change(&db, &table, create).await;
+
+        let details = db.describe(&table).await.unwrap();
+        let numbered = ColumnDef {
+            default: Some(ColumnDefault::AutoIncrement),
+            ..plain_id.clone()
+        };
+        let to_identity = SchemaChange::AlterColumn {
+            from: ColumnDef::from(find(&details.columns, "id")),
+            to: numbered.clone(),
+        };
+        change(&db, &table, to_identity).await;
+        // The type and the default change in one edit. Postgres converts
+        // integer to smallint on its own; text to a number needs a USING
+        // clause, which krust does not write.
+        let from = ColumnDef::from(find(&details.columns, "status"));
+        let to = ColumnDef {
+            data_type: "smallint".into(),
+            default: Some(ColumnDefault::Value("0".into())),
+            ..from.clone()
+        };
+        change(&db, &table, SchemaChange::AlterColumn { from, to }).await;
+        insert_defaults(&db, &table).await;
+        insert_defaults(&db, &table).await;
+        assert_eq!(
+            rows(&db, &table, &["id", "status"]).await,
+            [some(&["1", "0"]), some(&["2", "0"])]
+        );
+        let details = db.describe(&table).await.unwrap();
+        assert_eq!(
+            find(&details.columns, "id").default,
+            Some(ColumnDefault::AutoIncrement)
+        );
+        assert_eq!(
+            find(&details.columns, "status").column.db_type,
+            store.type_name("smallint")
+        );
+
+        let from_identity = SchemaChange::AlterColumn {
+            from: numbered,
+            to: plain_id,
+        };
+        change(&db, &table, from_identity).await;
+        let details = db.describe(&table).await.unwrap();
+        assert_eq!(find(&details.columns, "id").default, None);
+    })
+    .await;
+}
+
+async fn foreign_keys_and_indexes_come_and_go(store: Store) {
+    let suffix = unique("p11a_keys");
+    let parent = store.table(&format!("{suffix}_parent"));
+    let child = store.table(&format!("{suffix}_child"));
+    let scratch = vec![child.clone(), parent.clone()];
+    with_scratch(store, scratch, move |db| async move {
+        let dialect = db.dialect();
+        let not_null = |name: &str, data_type: &str| ColumnDef {
+            nullable: false,
+            ..ColumnDef::new(name, data_type)
+        };
+        let create_parent = SchemaChange::CreateTable {
+            columns: vec![not_null("id", "integer"), not_null("code", "varchar(16)")],
+            primary_key: vec!["id".into()],
+        };
+        change(&db, &parent, create_parent).await;
+        let create_child = SchemaChange::CreateTable {
+            columns: vec![
+                not_null("id", "integer"),
+                ColumnDef::new("parent_id", "integer"),
+                ColumnDef::new("code", "varchar(16)"),
+            ],
+            primary_key: vec!["id".into()],
+        };
+        change(&db, &child, create_child).await;
+
+        let index_name = format!("{suffix}_code");
+        let add_index = SchemaChange::AddIndex {
+            name: index_name.clone(),
+            columns: vec!["code".into()],
+            unique: false,
+        };
+        change(&db, &child, add_index).await;
+        // A UNIQUE constraint, which Postgres drops with the constraint.
+        let unique_name = format!("{suffix}_uq");
+        db.execute(&format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE (code)",
+            dialect.quote_table(&parent),
+            dialect.quote_ident(&unique_name)
+        ))
+        .await
+        .unwrap();
+        let key = ForeignKey {
+            name: format!("{suffix}_fk"),
+            columns: vec![ForeignKeyColumn {
+                column: "parent_id".into(),
+                referenced_column: "id".into(),
+            }],
+            referenced_table: parent.clone(),
+            on_delete: ReferentialAction::SetNull,
+            on_update: ReferentialAction::Cascade,
+        };
+        change(&db, &child, SchemaChange::AddForeignKey(key.clone())).await;
+
+        let details = db.describe(&child).await.unwrap();
+        assert_eq!(details.foreign_keys, std::slice::from_ref(&key));
+        let index = details
+            .indexes
+            .iter()
+            .find(|index| index.name == index_name)
+            .expect("the new index")
+            .clone();
+        assert_eq!(
+            (
+                &index.columns[..],
+                index.unique,
+                index.primary,
+                index.constraint
+            ),
+            (&["code".to_owned()][..], false, false, false)
+        );
+        let unique_index = db
+            .describe(&parent)
+            .await
+            .unwrap()
+            .indexes
+            .into_iter()
+            .find(|index| index.name == unique_name)
+            .expect("the unique constraint's index");
+        assert!(unique_index.unique && unique_index.constraint);
+        assert_eq!(
+            db.referenced_by(&parent).await.unwrap(),
+            [ReferencingKey {
+                table: child.clone(),
+                key: key.clone(),
+            }]
+        );
+
+        change(&db, &child, SchemaChange::DropForeignKey(key)).await;
+        change(&db, &child, SchemaChange::DropIndex(index)).await;
+        change(&db, &parent, SchemaChange::DropIndex(unique_index)).await;
+        let details = db.describe(&child).await.unwrap();
+        assert_eq!(details.foreign_keys, []);
+        assert!(!details.indexes.iter().any(|index| index.name == index_name));
+        let parent_details = db.describe(&parent).await.unwrap();
+        assert!(
+            !parent_details
+                .indexes
+                .iter()
+                .any(|index| index.name == unique_name)
+        );
+        assert_eq!(db.referenced_by(&parent).await.unwrap(), []);
+    })
+    .await;
+}
+
+/// Each foreign key rule the dialect offers is the rule the store keeps.
+async fn every_offered_rule_reads_back(store: Store) {
+    let suffix = unique("p11a_rules");
+    let parent = store.table(&format!("{suffix}_parent"));
+    let child = store.table(&format!("{suffix}_child"));
+    let scratch = vec![child.clone(), parent.clone()];
+    with_scratch(store, scratch, move |db| async move {
+        let id = ColumnDef {
+            nullable: false,
+            ..ColumnDef::new("id", "integer")
+        };
+        let create_parent = SchemaChange::CreateTable {
+            columns: vec![id.clone()],
+            primary_key: vec!["id".into()],
+        };
+        change(&db, &parent, create_parent).await;
+        let create_child = SchemaChange::CreateTable {
+            columns: vec![id, ColumnDef::new("parent_id", "integer")],
+            primary_key: vec!["id".into()],
+        };
+        change(&db, &child, create_child).await;
+        for &rule in db.dialect().referential_actions() {
+            let key = ForeignKey {
+                name: format!("{suffix}_fk"),
+                columns: vec![ForeignKeyColumn {
+                    column: "parent_id".into(),
+                    referenced_column: "id".into(),
+                }],
+                referenced_table: parent.clone(),
+                on_delete: rule,
+                on_update: rule,
+            };
+            change(&db, &child, SchemaChange::AddForeignKey(key.clone())).await;
+            let details = db.describe(&child).await.unwrap();
+            assert_eq!(details.foreign_keys, std::slice::from_ref(&key));
+            change(&db, &child, SchemaChange::DropForeignKey(key)).await;
+        }
+    })
+    .await;
+}
+
+async fn a_failed_change_set_undoes_what_it_can(store: Store) {
+    let table = store.table(&unique("p11a_fail"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let id = ColumnDef {
+            nullable: false,
+            ..ColumnDef::new("id", "integer")
+        };
+        let create = SchemaChange::CreateTable {
+            columns: vec![id],
+            primary_key: vec!["id".into()],
+        };
+        change(&db, &table, create).await;
+        let dialect = db.dialect();
+        let mut statements = Vec::new();
+        for column in [
+            ColumnDef::new("added", "integer"),
+            ColumnDef::new("broken", "no_such_type"),
+        ] {
+            let sql = dialect.schema_change(&table, &SchemaChange::AddColumn(column));
+            statements.extend(sql.unwrap().statements);
+        }
+        let error = db.apply_ddl(&statements).await.unwrap_err();
+        assert!(matches!(error, SqlError::Server(_)), "{error:?}");
+        let names: Vec<String> = db
+            .describe(&table)
+            .await
+            .unwrap()
+            .columns
+            .into_iter()
+            .map(|info| info.column.name)
+            .collect();
+        // Postgres ran both in one transaction; MariaDB committed the first.
+        let kept = match store {
+            Store::Postgres => vec!["id"],
+            Store::MariaDb => vec!["id", "added"],
+        };
+        assert_eq!(names, kept);
+    })
+    .await;
+}
+
+async fn one_statement_cannot_carry_another(store: Store) {
+    let first = store.table(&unique("p11a_one"));
+    let second = store.table(&unique("p11a_two"));
+    let scratch = vec![first.clone(), second.clone()];
+    with_scratch(store, scratch, move |db| async move {
+        let dialect = db.dialect();
+        let smuggled = format!(
+            "CREATE TABLE {} (id integer); CREATE TABLE {} (id integer)",
+            dialect.quote_table(&first),
+            dialect.quote_table(&second)
+        );
+        let error = db.apply_ddl(&[smuggled]).await.unwrap_err();
+        assert!(matches!(error, SqlError::Server(_)), "{error:?}");
+        let names: Vec<String> = db
+            .tables(&first.schema)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|info| info.name)
+            .collect();
+        assert!(!names.contains(&first.name), "{names:?}");
+        assert!(!names.contains(&second.name), "{names:?}");
+    })
+    .await;
+}
+
+/// MariaDB restates the whole column for an edit, and is the only store that
+/// moves one.
+#[tokio::test]
+async fn mariadb_column_edits_keep_collation_and_on_update_and_move_columns() {
+    let store = Store::MariaDb;
+    let table = store.table(&unique("p11a_maria"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        db.execute(&format!(
+            "CREATE TABLE {quoted} (
+                id int NOT NULL PRIMARY KEY,
+                code varchar(32) COLLATE utf8mb4_bin NOT NULL,
+                touched timestamp NOT NULL DEFAULT current_timestamp()
+                    ON UPDATE current_timestamp()
+            )"
+        ))
+        .await
+        .unwrap();
+        let details = db.describe(&table).await.unwrap();
+        let code = find(&details.columns, "code");
+        let touched = find(&details.columns, "touched");
+        assert_eq!(code.collation.as_deref(), Some("utf8mb4_bin"));
+        assert_eq!(touched.on_update.as_deref(), Some("current_timestamp()"));
+        assert_eq!(find(&details.columns, "id").collation, None);
+
+        for info in [code, touched] {
+            let from = ColumnDef::from(info);
+            let to = ColumnDef {
+                comment: Some(format!("about {}", from.name)),
+                ..from.clone()
+            };
+            change(&db, &table, SchemaChange::AlterColumn { from, to }).await;
+        }
+        let details = db.describe(&table).await.unwrap();
+        let code = find(&details.columns, "code");
+        let touched = find(&details.columns, "touched");
+        assert_eq!(
+            (code.collation.as_deref(), code.comment.as_deref()),
+            (Some("utf8mb4_bin"), Some("about code"))
+        );
+        assert_eq!(
+            (touched.on_update.as_deref(), touched.comment.as_deref()),
+            (Some("current_timestamp()"), Some("about touched"))
+        );
+
+        let order = async |db: &Arc<dyn SqlDriver>| {
+            let details = db.describe(&table).await.unwrap();
+            details
+                .columns
+                .into_iter()
+                .map(|info| info.column.name)
+                .collect::<Vec<_>>()
+        };
+        let touched = ColumnDef::from(touched);
+        let first = SchemaChange::MoveColumn {
+            column: touched.clone(),
+            after: None,
+        };
+        change(&db, &table, first).await;
+        assert_eq!(order(&db).await, ["touched", "id", "code"]);
+        let after_id = SchemaChange::MoveColumn {
+            column: touched,
+            after: Some("id".into()),
+        };
+        change(&db, &table, after_id).await;
+        assert_eq!(order(&db).await, ["id", "touched", "code"]);
+        let touched = find(&db.describe(&table).await.unwrap().columns, "touched").clone();
+        assert_eq!(touched.on_update.as_deref(), Some("current_timestamp()"));
+    })
+    .await;
+}
+
+/// One test per check and store, such as `mariadb::create_alter_and_drop_a_table`.
+macro_rules! for_each_store {
+    ($($check:ident),* $(,)?) => {
+        mod postgres {
+            $(
+                #[tokio::test]
+                async fn $check() {
+                    super::$check(super::Store::Postgres).await;
+                }
+            )*
+        }
+
+        mod mariadb {
+            $(
+                #[tokio::test]
+                async fn $check() {
+                    super::$check(super::Store::MariaDb).await;
+                }
+            )*
+        }
+    };
+}
+
+for_each_store!(
+    create_alter_and_drop_a_table,
+    defaults_identity_and_type_change_together,
+    foreign_keys_and_indexes_come_and_go,
+    every_offered_rule_reads_back,
+    a_failed_change_set_undoes_what_it_can,
+    one_statement_cannot_carry_another,
+);

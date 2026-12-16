@@ -314,8 +314,8 @@ mod tests {
     use crate::{
         model::{ConnectionConfig, Filter, RedisConfig, ResultSet, S3Config, StoreKind},
         sql::{
-            Browse, Dialect, Outcome, SqlDriver, SqlError, Statement, TableDetails, TableInfo,
-            TableRef,
+            Browse, Dialect, Outcome, ReferencingKey, SqlDriver, SqlError, Statement, TableDetails,
+            TableInfo, TableRef,
         },
     };
 
@@ -335,6 +335,9 @@ mod tests {
         async fn describe(&self, _: &TableRef) -> Result<TableDetails, SqlError> {
             unimplemented!()
         }
+        async fn referenced_by(&self, _: &TableRef) -> Result<Vec<ReferencingKey>, SqlError> {
+            unimplemented!()
+        }
         async fn execute(&self, _: &str) -> Result<Vec<Outcome>, SqlError> {
             unimplemented!()
         }
@@ -348,6 +351,9 @@ mod tests {
             unimplemented!()
         }
         async fn apply(&self, _: &[Statement]) -> Result<Vec<u64>, SqlError> {
+            unimplemented!()
+        }
+        async fn apply_ddl(&self, _: &[String]) -> Result<(), SqlError> {
             unimplemented!()
         }
         async fn cancel(&self) -> Result<(), SqlError> {

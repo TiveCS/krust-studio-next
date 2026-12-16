@@ -1576,7 +1576,7 @@ mod tests {
     use super::*;
     use crate::{
         model::{Column, ColumnKind, Filter, ResultSet},
-        sql::{Browse, Outcome, Statement, TableDetails, TableInfo, TableRef},
+        sql::{Browse, Outcome, ReferencingKey, Statement, TableDetails, TableInfo, TableRef},
     };
 
     fn column_info(name: &str, db_type: &str, nullable: bool, comment: Option<&str>) -> ColumnInfo {
@@ -1589,6 +1589,8 @@ mod tests {
             nullable,
             default: None,
             comment: comment.map(str::to_owned),
+            collation: None,
+            on_update: None,
         }
     }
 
@@ -2118,6 +2120,9 @@ mod tests {
                 estimated_rows: None,
             })
         }
+        async fn referenced_by(&self, _: &TableRef) -> Result<Vec<ReferencingKey>, SqlError> {
+            unimplemented!()
+        }
         async fn execute(&self, _: &str) -> Result<Vec<Outcome>, SqlError> {
             unimplemented!()
         }
@@ -2131,6 +2136,9 @@ mod tests {
             unimplemented!()
         }
         async fn apply(&self, _: &[Statement]) -> Result<Vec<u64>, SqlError> {
+            unimplemented!()
+        }
+        async fn apply_ddl(&self, _: &[String]) -> Result<(), SqlError> {
             unimplemented!()
         }
         async fn cancel(&self) -> Result<(), SqlError> {
