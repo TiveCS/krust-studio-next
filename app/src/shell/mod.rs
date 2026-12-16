@@ -36,9 +36,11 @@ use self::{
 };
 use crate::{
     AppState,
+    commands::{self, ActiveConnection, ActiveTab, Run, Situation},
     connections::{ConnectionDialog, DialogEvent, host_key, open_connection_dialog},
     palette::{
-        EntryKind, LoadingProgress, PaletteEntry, QuickOpen, QuickOpenEvent, open_quick_open,
+        EntryConnection, EntryKind, LoadingProgress, PaletteEntry, Pick, QuickOpen, QuickOpenEvent,
+        open_quick_open,
     },
     redis::{
         ConsoleEvent, NewKeyDialog, NewKeyEvent, ProdDeleteDialog, ProdDeleteEvent, RedisKeyEvent,
@@ -46,7 +48,7 @@ use crate::{
     },
     sessions::{SessionEvent, SessionState},
     settings::open_settings_dialog,
-    sql_editor::{SqlEditor, SqlEditorEvent},
+    sql_editor::{RunMode, SqlEditor, SqlEditorEvent},
     table_browser::{
         TableBrowser, TableTabEvent, View,
         structure::review::{ReviewEvent, ReviewSql, Source, open_review_sql},
@@ -488,9 +490,12 @@ impl Shell {
         let mut subscriptions = Vec::with_capacity(sql_trees.len() + 1);
         subscriptions.push(
             cx.subscribe_in(&palette, window, |this, _, event, window, cx| match event {
-                QuickOpenEvent::Open(target) => {
+                QuickOpenEvent::Chose(pick) => {
                     this.quick_open_dialog = None;
-                    this.open_tab(target.clone(), window, cx);
+                    match pick.clone() {
+                        Pick::Open(_, target) => this.open_tab(target, window, cx),
+                        Pick::Run(run) => this.run(run, window, cx),
+                    }
                 }
                 QuickOpenEvent::Closed => {
                     this.quick_open_dialog = None;
@@ -518,9 +523,18 @@ impl Shell {
         view.update(cx, |palette, cx| palette.set_entries(entries, loading, cx));
     }
 
+    /// What the palette lists: the commands that apply now, then the
+    /// loaded tables and keys of every open connection, in rail order.
     fn palette_snapshot(&self, cx: &App) -> (Vec<PaletteEntry>, LoadingProgress) {
         let connections = self.state.connections.read(cx);
-        let mut entries = Vec::new();
+        let active = self.active_connection(cx).map(EntryConnection::from);
+        let mut entries: Vec<PaletteEntry> = commands::offered(&self.situation(cx))
+            .map(|(command, run)| PaletteEntry {
+                name: command.label.into(),
+                connection: active.clone().filter(|_| run.on_connection()),
+                pick: Pick::Run(run),
+            })
+            .collect();
         let mut loading = LoadingProgress::default();
         for connection in connections.list() {
             let Some(tree) = self.trees.get(&connection.id) else {
@@ -539,23 +553,21 @@ impl Shell {
                             TableKind::View | TableKind::MaterializedView => EntryKind::View,
                         };
                         entries.push(PaletteEntry {
-                            kind: entry_kind,
                             name: table.name.clone(),
-                            database: table.schema.clone(),
-                            connection_name: connection.name.clone(),
-                            connection_color: connection.color,
-                            production: connection.production,
-                            target: TabTarget::Table {
-                                connection: connection.id.clone(),
-                                table,
-                            },
+                            connection: Some(connection.into()),
+                            pick: Pick::Open(
+                                entry_kind,
+                                TabTarget::Table {
+                                    connection: connection.id.clone(),
+                                    table,
+                                },
+                            ),
                         });
                     }
                 }
                 SidebarTree::Redis(tree) => {
                     let tree = tree.read(cx);
                     let database = tree.database();
-                    let db_label = format!("DB {database}");
                     let mut keys: Vec<_> = tree
                         .loaded_keys()
                         .iter()
@@ -568,23 +580,122 @@ impl Shell {
                     });
                     for (name, key) in keys {
                         entries.push(PaletteEntry {
-                            kind: EntryKind::RedisKey,
                             name,
-                            database: db_label.clone(),
-                            connection_name: connection.name.clone(),
-                            connection_color: connection.color,
-                            production: connection.production,
-                            target: TabTarget::RedisKey {
-                                connection: connection.id.clone(),
-                                database,
-                                key,
-                            },
+                            connection: Some(connection.into()),
+                            pick: Pick::Open(
+                                EntryKind::RedisKey,
+                                TabTarget::RedisKey {
+                                    connection: connection.id.clone(),
+                                    database,
+                                    key,
+                                },
+                            ),
                         });
                     }
                 }
             }
         }
         (entries, loading)
+    }
+
+    /// What decides which commands the palette offers.
+    fn situation(&self, cx: &App) -> Situation {
+        let sessions = self.state.sessions.read(cx);
+        let connection = self.active_connection(cx).map(|connection| {
+            let id = &connection.id;
+            match sessions.state(id) {
+                None => ActiveConnection::Closed,
+                Some(SessionState::Connecting { .. } | SessionState::TrustHostKey(_)) => {
+                    ActiveConnection::Connecting
+                }
+                Some(SessionState::Failed(_)) => ActiveConnection::Failed,
+                Some(SessionState::Open(_)) if sessions.redis(id).is_some() => {
+                    ActiveConnection::Redis
+                }
+                Some(SessionState::Open(_)) => ActiveConnection::Sql {
+                    has_schema: self.new_table_schema(cx).is_some(),
+                },
+            }
+        });
+        let tab = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| match (&tab.target, &tab.body) {
+                (TabTarget::NewTable { .. }, _) => ActiveTab::NewTable,
+                (_, TabBody::Table(_)) => ActiveTab::Table,
+                (_, TabBody::Query(editor)) => ActiveTab::Query {
+                    can_run: editor.read(cx).can_run(),
+                },
+                (_, TabBody::RedisKey(_)) => ActiveTab::RedisKey,
+                (_, TabBody::RedisConsole(_)) => ActiveTab::RedisConsole,
+            });
+        Situation {
+            can_add_connection: self.state.connections.read(cx).load_error().is_none(),
+            connection,
+            tab,
+        }
+    }
+
+    /// The schema a New table from the palette goes in: the active tab's,
+    /// when it shows a table of the active connection, else the sidebar's.
+    fn new_table_schema(&self, cx: &App) -> Option<String> {
+        let id = self.active.as_ref()?;
+        match self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| &tab.target)
+        {
+            Some(TabTarget::Table { connection, table }) if connection == id => {
+                return Some(table.schema.clone());
+            }
+            Some(TabTarget::NewTable {
+                connection, schema, ..
+            }) if connection == id => return Some(schema.clone()),
+            _ => {}
+        }
+        match self.trees.get(id)? {
+            SidebarTree::Sql(tree) => tree.read(cx).default_schema(),
+            SidebarTree::Redis(_) => None,
+        }
+    }
+
+    /// Runs a command the palette chose, through the same code as its key,
+    /// button or menu item.
+    fn run(&mut self, run: Run, window: &mut Window, cx: &mut Context<Self>) {
+        match (run, self.active.clone()) {
+            (Run::NewQuery, _) => self.open_new_query(window, cx),
+            (Run::NewTable, Some(id)) => {
+                if let Some(schema) = self.new_table_schema(cx) {
+                    self.open_new_table(&id, schema, window, cx);
+                }
+            }
+            (Run::NewKey, Some(id)) => self.open_new_key_dialog(&id, window, cx),
+            (Run::CommandConsole, Some(id)) => self.open_redis_console(&id, window, cx),
+            (Run::RefreshTab, _) => self.refresh_active_tab(window, cx),
+            (Run::RunQuery | Run::RunScript, _) => {
+                let mode = if run == Run::RunScript {
+                    RunMode::Script
+                } else {
+                    RunMode::CurrentOrSelection
+                };
+                if let Some(editor) = self.active_sql_editor() {
+                    editor.update(cx, |editor, cx| editor.execute(mode, window, cx));
+                }
+            }
+            (Run::CloseTab, _) => {
+                if let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index)) {
+                    self.close(Closing::Tabs(vec![tab.target.clone()]), window, cx);
+                }
+            }
+            (Run::Connect, Some(id)) => self.activate(id, cx),
+            (Run::Disconnect, Some(id)) => self.close(Closing::Connection(id), window, cx),
+            (Run::NewConnection, _) => self.open_dialog(None, window, cx),
+            (Run::OpenSettings, _) => self.open_settings(window, cx),
+            (
+                Run::NewTable | Run::NewKey | Run::CommandConsole | Run::Connect | Run::Disconnect,
+                None,
+            ) => {}
+        }
     }
 
     /// Opens a new SQL query tab for the active connection when its SQL session is open.
@@ -1159,6 +1270,12 @@ impl Shell {
     }
 
     fn close_now(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
+        // Removing the tab on screen while it has the keyboard leaves
+        // nothing focused, and the shell's keys (Ctrl P, Ctrl N) stop
+        // working until a click. The shell takes the keyboard first.
+        if self.closes_shown_tab(&closing) && self.focus_handle.contains_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
         match closing {
             Closing::Tabs(targets) => {
                 for target in &targets {
@@ -1171,6 +1288,18 @@ impl Shell {
                 self.cancel_all_tabs(cx);
                 window.remove_window();
             }
+        }
+    }
+
+    /// Whether `closing` removes the tab on screen.
+    fn closes_shown_tab(&self, closing: &Closing) -> bool {
+        let Some(shown) = self.active_tab.and_then(|index| self.tabs.get(index)) else {
+            return false;
+        };
+        match closing {
+            Closing::Tabs(targets) => targets.contains(&shown.target),
+            Closing::Connection(id) => shown.target.connection() == id,
+            Closing::Window => false,
         }
     }
 

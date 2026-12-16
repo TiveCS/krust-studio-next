@@ -1,7 +1,5 @@
 //! The Settings dialog: General, Keyboard and About.
 
-pub mod shortcuts;
-
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::{
@@ -20,9 +18,9 @@ use krust_core::{
     preferences::{self, Preferences},
 };
 
-use self::shortcuts::{Platform, SHORTCUTS, Shortcut, ShortcutGroup};
 use crate::{
     AppState,
+    commands::{COMMANDS, Command, Platform, ShortcutGroup},
     connections::Connections,
     theme::{Palette, lucide},
 };
@@ -388,10 +386,10 @@ impl SettingsDialog {
             .gap_4()
             .child(section_title("Keyboard", palette))
             .children(ShortcutGroup::ALL.into_iter().map(|group| {
-                let items: Vec<Shortcut> = SHORTCUTS
+                let items: Vec<Command> = COMMANDS
                     .iter()
                     .copied()
-                    .filter(|shortcut| shortcut.group == group)
+                    .filter(|command| command.group == group && !command.chords.is_empty())
                     .collect();
                 let last = items.len().saturating_sub(1);
                 v_flex()
@@ -408,9 +406,9 @@ impl SettingsDialog {
                             .border_1()
                             .border_color(palette.border)
                             .bg(palette.panel)
-                            .children(items.into_iter().enumerate().map(|(index, shortcut)| {
+                            .children(items.into_iter().enumerate().map(|(index, command)| {
                                 render_shortcut_row(
-                                    shortcut,
+                                    command,
                                     platform,
                                     index < last,
                                     palette,
@@ -526,19 +524,19 @@ fn section_title(title: &'static str, palette: &Palette) -> impl IntoElement {
 }
 
 fn render_shortcut_row(
-    shortcut: Shortcut,
+    command: Command,
     platform: Platform,
     divider: bool,
     palette: &Palette,
     mono: SharedString,
 ) -> impl IntoElement {
-    let summary = format!("{}: {}", shortcut.action, shortcut.format_keys(platform));
+    let summary = format!("{}: {}", command.label, command.format_keys(platform));
     let mut keys = h_flex().gap_1().items_center().flex_none();
-    for (index, chord) in shortcut.chords.iter().enumerate() {
+    for (index, chord) in command.chords.iter().enumerate() {
         if index > 0 {
             keys = keys.child(Label::new("/").text_size(px(11.)).text_color(palette.muted));
         }
-        let text = Shortcut::format_chord(chord, platform);
+        let text = Command::format_chord(chord, platform);
         keys = keys.child(
             div()
                 .px_2()
@@ -557,7 +555,7 @@ fn render_shortcut_row(
     }
 
     h_flex()
-        .id(shortcut.id)
+        .id(SharedString::from(format!("shortcut-{}", command.id)))
         .test_support()
         .aria_label(summary)
         .min_h(px(28.))
@@ -568,7 +566,7 @@ fn render_shortcut_row(
         .justify_between()
         .when(divider, |row| row.border_b_1().border_color(palette.border))
         .child(
-            Label::new(shortcut.action)
+            Label::new(command.label)
                 .text_size(px(13.))
                 .text_color(palette.text),
         )

@@ -1,7 +1,10 @@
 use gpui_kit::SharedString;
-use krust_core::model::ColorPreset;
+use krust_core::model::{ColorPreset, Connection};
 
-use crate::shell::tabs::TabTarget;
+use crate::{
+    commands::{Platform, Run},
+    shell::tabs::TabTarget,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
@@ -18,26 +21,81 @@ impl EntryKind {
             Self::RedisKey => "key-round",
         }
     }
+}
 
-    pub const fn uses_mono(self) -> bool {
-        matches!(self, Self::RedisKey)
+/// What choosing an entry does. It also keys the entry, so the selection
+/// stays on it when the list refreshes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// Opens the tab of a table, view or Redis key.
+    Open(EntryKind, TabTarget),
+    /// Runs a command, such as New query.
+    Run(Run),
+}
+
+/// The connection an entry is on, or that its command acts on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryConnection {
+    pub name: String,
+    pub color: ColorPreset,
+    pub production: bool,
+}
+
+impl From<&Connection> for EntryConnection {
+    fn from(connection: &Connection) -> Self {
+        Self {
+            name: connection.name.clone(),
+            color: connection.color,
+            production: connection.production,
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaletteEntry {
-    pub kind: EntryKind,
+    /// What the query matches: a table or key name, or a command's label.
     pub name: String,
-    pub database: String,
-    pub connection_name: String,
-    pub connection_color: ColorPreset,
-    pub production: bool,
-    pub target: TabTarget,
+    /// `None` for a command that acts on the app, such as Open settings.
+    pub connection: Option<EntryConnection>,
+    pub pick: Pick,
 }
 
 impl PaletteEntry {
+    pub fn icon(&self) -> &'static str {
+        match &self.pick {
+            Pick::Open(kind, _) => kind.icon(),
+            Pick::Run(run) => run.icon(),
+        }
+    }
+
+    pub fn uses_mono(&self) -> bool {
+        matches!(self.pick, Pick::Open(EntryKind::RedisKey, _))
+    }
+
+    /// Where a table or key lives: its schema, or `DB n` for Redis.
+    pub fn database(&self) -> Option<String> {
+        match &self.pick {
+            Pick::Open(_, TabTarget::Table { table, .. }) => Some(table.schema.clone()),
+            Pick::Open(_, TabTarget::RedisKey { database, .. }) => Some(format!("DB {database}")),
+            Pick::Open(_, _) | Pick::Run(_) => None,
+        }
+    }
+
+    /// A command's keys, such as `Ctrl N`.
+    pub fn keys(&self, platform: Platform) -> Option<String> {
+        let Pick::Run(run) = self.pick else {
+            return None;
+        };
+        let command = run.command();
+        (!command.chords.is_empty()).then(|| command.format_keys(platform))
+    }
+
     pub fn row_id(&self) -> SharedString {
-        match &self.target {
+        let target = match &self.pick {
+            Pick::Run(run) => return format!("quick-open-row:action:{}", run.command().id).into(),
+            Pick::Open(_, target) => target,
+        };
+        match target {
             TabTarget::Table { connection, table } => format!(
                 "quick-open-row:table:{}:{}.{}",
                 connection.as_str(),
@@ -68,11 +126,14 @@ impl PaletteEntry {
         }
     }
 
-    pub fn aria_label(&self) -> String {
-        format!(
-            "{} · {} · {}",
-            self.name, self.connection_name, self.database
-        )
+    /// The row's name, then its connection, database and keys, as many as
+    /// it has.
+    pub fn aria_label(&self, platform: Platform) -> String {
+        let mut parts = vec![self.name.clone()];
+        parts.extend(self.connection.as_ref().map(|c| c.name.clone()));
+        parts.extend(self.database());
+        parts.extend(self.keys(platform));
+        parts.join(" · ")
     }
 }
 
@@ -119,15 +180,15 @@ pub fn filter_entries(entries: &[PaletteEntry], query: &str) -> Vec<usize> {
 pub fn select_after_refresh(
     entries: &[PaletteEntry],
     matches: &[usize],
-    selected_target: Option<&TabTarget>,
+    selected: Option<&Pick>,
 ) -> Option<usize> {
     if matches.is_empty() {
         return None;
     }
-    if let Some(target) = selected_target
+    if let Some(pick) = selected
         && let Some(row_index) = matches
             .iter()
-            .position(|&entry_index| &entries[entry_index].target == target)
+            .position(|&entry_index| &entries[entry_index].pick == pick)
     {
         return Some(row_index);
     }
@@ -195,41 +256,66 @@ mod tests {
     };
 
     use super::{
-        EntryKind, MatchRank, PaletteEntry, filter_entries, match_name, select_after_refresh,
+        EntryConnection, EntryKind, MatchRank, PaletteEntry, Pick, filter_entries, match_name,
+        select_after_refresh,
     };
-    use crate::shell::tabs::TabTarget;
+    use crate::{
+        commands::{Platform, Run},
+        shell::tabs::TabTarget,
+    };
+
+    fn on(connection: &str, color: ColorPreset) -> Option<EntryConnection> {
+        Some(EntryConnection {
+            name: connection.into(),
+            color,
+            production: false,
+        })
+    }
 
     fn table_entry(connection: &str, schema: &str, name: &str) -> PaletteEntry {
         let id = ConnectionId::new(format!("c-{connection}"));
         PaletteEntry {
-            kind: EntryKind::Table,
             name: name.into(),
-            database: schema.into(),
-            connection_name: connection.into(),
-            connection_color: ColorPreset::Blue,
-            production: false,
-            target: TabTarget::Table {
-                connection: id,
-                table: TableRef::new(schema, name),
-            },
+            connection: on(connection, ColorPreset::Blue),
+            pick: Pick::Open(
+                EntryKind::Table,
+                TabTarget::Table {
+                    connection: id,
+                    table: TableRef::new(schema, name),
+                },
+            ),
         }
     }
 
     fn redis_entry(connection: &str, database: u16, key: &str) -> PaletteEntry {
         let id = ConnectionId::new(format!("c-{connection}"));
         PaletteEntry {
-            kind: EntryKind::RedisKey,
             name: key.into(),
-            database: format!("DB {database}"),
-            connection_name: connection.into(),
-            connection_color: ColorPreset::Red,
-            production: false,
-            target: TabTarget::RedisKey {
-                connection: id,
-                database,
-                key: RedisKey::from(key),
-            },
+            connection: on(connection, ColorPreset::Red),
+            pick: Pick::Open(
+                EntryKind::RedisKey,
+                TabTarget::RedisKey {
+                    connection: id,
+                    database,
+                    key: RedisKey::from(key),
+                },
+            ),
         }
+    }
+
+    fn action_entry(run: Run, connection: Option<&str>) -> PaletteEntry {
+        PaletteEntry {
+            name: run.command().label.into(),
+            connection: connection.and_then(|name| on(name, ColorPreset::Blue)),
+            pick: Pick::Run(run),
+        }
+    }
+
+    fn names(entries: &[PaletteEntry], query: &str) -> Vec<String> {
+        filter_entries(entries, query)
+            .into_iter()
+            .map(|index| entries[index].name.clone())
+            .collect()
     }
 
     #[test]
@@ -317,9 +403,18 @@ mod tests {
         assert_eq!(filter_entries(&entries, "   "), vec![0, 1, 2]);
         assert_eq!(filter_entries(&entries, "users"), vec![0, 1, 2]);
         assert_ne!(entries[0].row_id(), entries[1].row_id());
-        assert_eq!(entries[0].aria_label(), "users · primary · public");
-        assert_eq!(entries[1].aria_label(), "users · analytics · billing");
-        assert_eq!(entries[2].aria_label(), "users:count · cache · DB 2");
+        assert_eq!(
+            entries[0].aria_label(Platform::Other),
+            "users · primary · public"
+        );
+        assert_eq!(
+            entries[1].aria_label(Platform::Other),
+            "users · analytics · billing"
+        );
+        assert_eq!(
+            entries[2].aria_label(Platform::Other),
+            "users:count · cache · DB 2"
+        );
     }
 
     #[test]
@@ -328,7 +423,7 @@ mod tests {
             table_entry("pg", "public", "big_table"),
             table_entry("pg", "public", "type_matrix"),
         ];
-        let chosen = initial[1].target.clone();
+        let chosen = initial[1].pick.clone();
 
         let expanded = vec![
             table_entry("pg", "alpha", "alpha_table"),
@@ -347,5 +442,83 @@ mod tests {
             Some(0)
         );
         assert_eq!(select_after_refresh(&expanded, &[], Some(&chosen)), None);
+    }
+
+    #[test]
+    fn actions_and_tables_rank_by_the_same_matcher() {
+        let entries = vec![
+            action_entry(Run::NewQuery, Some("pg")),
+            action_entry(Run::OpenSettings, None),
+            action_entry(Run::NewConnection, None),
+            table_entry("pg", "public", "news"),
+            table_entry("pg", "public", "orders_new"),
+        ];
+
+        assert_eq!(
+            names(&entries, ""),
+            vec![
+                "New query",
+                "Open settings",
+                "New connection",
+                "news",
+                "orders_new"
+            ]
+        );
+        assert_eq!(
+            names(&entries, "new"),
+            vec!["news", "New query", "New connection", "orders_new"]
+        );
+        assert_eq!(names(&entries, "new query"), vec!["New query"]);
+        assert_eq!(names(&entries, "settings"), vec!["Open settings"]);
+        assert_eq!(names(&entries, "nwcn"), vec!["New connection"]);
+    }
+
+    #[test]
+    fn action_rows_name_their_connection_and_keys() {
+        let new_query = action_entry(Run::NewQuery, Some("Dev Postgres"));
+        assert_eq!(new_query.row_id(), "quick-open-row:action:new-query");
+        assert_eq!(new_query.icon(), "terminal");
+        assert!(!new_query.uses_mono());
+        assert_eq!(new_query.database(), None);
+        assert_eq!(
+            new_query.aria_label(Platform::Other),
+            "New query · Dev Postgres · Ctrl N"
+        );
+        assert_eq!(
+            new_query.aria_label(Platform::MacOs),
+            "New query · Dev Postgres · Cmd N"
+        );
+        assert_eq!(
+            action_entry(Run::OpenSettings, None).aria_label(Platform::Other),
+            "Open settings · Ctrl ,"
+        );
+        assert_eq!(
+            action_entry(Run::NewConnection, None).aria_label(Platform::Other),
+            "New connection"
+        );
+        assert_eq!(
+            action_entry(Run::NewConnection, None).keys(Platform::Other),
+            None
+        );
+    }
+
+    #[test]
+    fn select_after_refresh_keeps_a_selected_action() {
+        let before = [
+            action_entry(Run::NewQuery, Some("pg")),
+            action_entry(Run::OpenSettings, None),
+        ];
+        let chosen = before[1].pick.clone();
+        let after = vec![
+            action_entry(Run::NewQuery, Some("pg")),
+            action_entry(Run::Disconnect, Some("pg")),
+            action_entry(Run::OpenSettings, None),
+            table_entry("pg", "public", "big_table"),
+        ];
+        let matches = filter_entries(&after, "");
+        assert_eq!(
+            select_after_refresh(&after, &matches, Some(&chosen)),
+            Some(2)
+        );
     }
 }
