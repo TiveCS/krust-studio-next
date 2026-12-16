@@ -370,24 +370,30 @@ fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
     settle_rows(cx, window, "3 rows");
     let c_text = c_text(store);
 
-    // Filter > column c_text > operator "contains" > value "plain".
+    // Filter > column c_text > value "plain". The builder starts on `id`
+    // with `=`, and a text column then starts on "contains" by itself.
+    // Typing in the column list's search box and pressing Enter picks the
+    // first match.
     cx.update_window(window, |_, window, cx| {
         window.click("filter-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find(("filter-column", 0usize)).value(), Some("id"));
+        assert_eq!(window.find(("filter-op", 0usize)).label(), Some("="));
         window.click(("filter-column", 0usize), cx);
-        window.within("popup-menu").find_by_label("c_text");
-        window.within("popup-menu").click(c_text - 1, cx);
+        window.input("c_text", cx);
     })
     .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.press("enter", cx))
+        .unwrap();
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
-            window.find(("filter-column", 0usize)).label(),
+            window.find(("filter-column", 0usize)).value(),
             Some("c_text")
         );
-        window.click(("filter-op", 0usize), cx);
-        window.within("popup-menu").find_by_label("contains");
-        window.within("popup-menu").click(0usize, cx);
+        assert_eq!(window.find(("filter-op", 0usize)).label(), Some("contains"));
     })
     .unwrap();
     cx.run_until_parked();
@@ -420,6 +426,94 @@ fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
     settle_rows(cx, window, "3 rows");
     cx.update_window(window, |_, window, _| {
         assert!(window.try_find(("filter-chip", 0usize)).is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn typing_in_the_column_list_narrows_it_and_a_click_picks_the_column(cx: &mut TestAppContext) {
+    column_search(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_typing_in_the_column_list_narrows_it_and_a_click_picks_the_column(
+    cx: &mut TestAppContext,
+) {
+    column_search(cx, Store::MariaDb);
+}
+
+/// The column list of a condition keeps the columns whose name contains the
+/// typed text, ignoring case, for tables with hundreds of columns.
+fn column_search(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), store, "type_matrix");
+    settle_rows(cx, window, "3 rows");
+    let (columns, matches): (Vec<&str>, &[&str]) = match store {
+        Store::Postgres => (
+            POSTGRES_TYPE_MATRIX.iter().map(|(name, _)| *name).collect(),
+            &["c_text", "c_text_array"],
+        ),
+        Store::MariaDb => (
+            MARIADB_TYPE_MATRIX.iter().map(|(name, _)| *name).collect(),
+            &["c_text"],
+        ),
+    };
+    let option = |name: &str| {
+        let column = columns.iter().position(|column| *column == name).unwrap();
+        ("filter-column-option", column)
+    };
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("filter-toggle", cx);
+        window.render_frame(cx);
+        window.click(("filter-column", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(option("id")).is_some(),
+            "the list opens on every column"
+        );
+        window.input("TEXT", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let shown: Vec<&str> = columns
+            .iter()
+            .copied()
+            .filter(|name| window.try_find(option(name)).is_some())
+            .collect();
+        assert_eq!(shown, matches);
+        window.click(option("c_text"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(option("c_text")).is_none(),
+            "a pick closes the list"
+        );
+        assert_eq!(
+            window.find(("filter-column", 0usize)).value(),
+            Some("c_text")
+        );
+        assert_eq!(window.find(("filter-op", 0usize)).label(), Some("contains"));
+        // The next open shows every column again, not the last search.
+        window.click(("filter-column", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(option("c_varchar")).is_some());
     })
     .unwrap();
 }
@@ -513,11 +607,14 @@ fn bad_filter_value(cx: &mut TestAppContext, store: Store) {
         .unwrap();
     if store == Store::MariaDb {
         cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
             window.click(("filter-column", 0usize), cx);
-            window.within("popup-menu").find_by_label(column);
-            window.within("popup-menu").click(4usize, cx);
+            window.input(column, cx);
         })
         .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.press("enter", cx))
+            .unwrap();
         cx.run_until_parked();
     }
     cx.update_window(window, |_, window, cx| {

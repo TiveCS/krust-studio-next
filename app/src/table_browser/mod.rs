@@ -5,15 +5,17 @@ mod edit;
 mod filters;
 mod grid;
 
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use gpui_kit::component::{
-    Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
+    Disableable as _, FocusableExt as _, IndexPath, Selectable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    searchable_list::SearchableListItem,
+    select::{SearchableVec, Select, SelectEvent, SelectState},
     table::{DataTable, TableDelegate as _, TableEvent, TableSelection, TableState},
     tooltip::Tooltip,
     v_flex,
@@ -178,9 +180,38 @@ pub struct Browser {
 struct Draft {
     /// Data column index.
     column: usize,
+    /// The column list, with a search box. Picking a column sets `column`.
+    column_select: Entity<SelectState<SearchableVec<ColumnOption>>>,
     op: OpKind,
     value: Entity<InputState>,
-    _enter: Subscription,
+    _subscriptions: [Subscription; 2],
+}
+
+/// A column in a condition's column list; it picks its data column index.
+#[derive(Clone)]
+struct ColumnOption {
+    index: usize,
+    name: SharedString,
+}
+
+impl SearchableListItem for ColumnOption {
+    type Value = usize;
+
+    fn title(&self) -> SharedString {
+        self.name.clone()
+    }
+
+    fn value(&self) -> &usize {
+        &self.index
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .id(("filter-column-option", self.index))
+            .test_support()
+            .aria_label(self.name.clone())
+            .child(self.name.clone())
+    }
 }
 
 impl Browser {
@@ -323,22 +354,61 @@ impl Browser {
                 this.apply_filters(cx);
             }
         });
+        let options: Vec<ColumnOption> = self
+            .grid
+            .read(cx)
+            .delegate()
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(index, info)| ColumnOption {
+                index,
+                name: info.column.name.clone().into(),
+            })
+            .collect();
+        let column_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(options),
+                Some(IndexPath::default().row(column)),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let pick = cx.subscribe(&column_select, |this, select, event, cx| {
+            let SelectEvent::Confirm(Some(column)) = event else {
+                return;
+            };
+            if let Some(index) = this
+                .drafts
+                .iter()
+                .position(|draft| draft.column_select == select)
+            {
+                this.set_draft_column(index, *column, cx);
+            }
+        });
         self.drafts.push(Draft {
             column,
+            column_select,
             op,
             value: input,
-            _enter: enter,
+            _subscriptions: [enter, pick],
         });
         cx.notify();
     }
 
     fn set_draft_column(&mut self, index: usize, column: usize, cx: &mut Context<Self>) {
-        let ops = OpKind::for_kind(self.kind(column, cx));
+        let to = self.kind(column, cx);
+        let Some(from) = self
+            .drafts
+            .get(index)
+            .map(|draft| self.kind(draft.column, cx))
+        else {
+            return;
+        };
         if let Some(draft) = self.drafts.get_mut(index) {
             draft.column = column;
-            if !ops.contains(&draft.op) {
-                draft.op = ops[0];
-            }
+            draft.op = filters::op_for_new_column(draft.op, from, to);
         }
         cx.notify();
     }
@@ -748,19 +818,6 @@ impl Browser {
     }
 
     fn render_filters(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let columns: Rc<[(SharedString, ColumnKind)]> = self
-            .grid
-            .read(cx)
-            .delegate()
-            .columns()
-            .iter()
-            .map(|info| {
-                (
-                    SharedString::from(info.column.name.clone()),
-                    info.column.kind,
-                )
-            })
-            .collect();
         let this = cx.entity().downgrade();
         v_flex()
             .id("filter-panel")
@@ -772,28 +829,7 @@ impl Browser {
             .border_color(palette.border)
             .bg(palette.panel)
             .children(self.drafts.iter().enumerate().map(|(index, draft)| {
-                let (name, kind) = columns[draft.column].clone();
-                let column_menu = {
-                    let (columns, this, current) = (columns.clone(), this.clone(), draft.column);
-                    move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-                        columns.iter().enumerate().fold(
-                            menu.scrollable(true).max_h(px(360.)),
-                            |menu, (column, (name, _))| {
-                                let this = this.clone();
-                                menu.item(
-                                    PopupMenuItem::new(name.clone())
-                                        .checked(column == current)
-                                        .on_click(move |_, _, cx| {
-                                            this.update(cx, |this, cx| {
-                                                this.set_draft_column(index, column, cx)
-                                            })
-                                            .ok();
-                                        }),
-                                )
-                            },
-                        )
-                    }
-                };
+                let kind = self.kind(draft.column, cx);
                 let op_menu = {
                     let (this, current) = (this.clone(), draft.op);
                     move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
@@ -826,11 +862,15 @@ impl Browser {
                             }),
                     )
                     .child(
-                        Button::new(("filter-column", index))
-                            .outline()
-                            .small()
-                            .label(name)
-                            .dropdown_menu(column_menu),
+                        div().w(px(200.)).child(
+                            Select::new(&draft.column_select)
+                                .id(("filter-column", index))
+                                .small()
+                                .accessibility_label("Column")
+                                .search_placeholder("Search columns")
+                                .menu_width(px(280.))
+                                .menu_max_h(px(360.)),
+                        ),
                     )
                     .child(
                         Button::new(("filter-op", index))
