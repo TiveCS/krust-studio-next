@@ -281,6 +281,13 @@ async fn load_sql_context(
     }
 }
 
+/// Tells the shell that the SQL changed, typed or loaded from history, so
+/// it saves the connection's workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlEditorEvent {
+    SqlChanged,
+}
+
 pub struct SqlEditor {
     owner: Owner,
     connected: Connected,
@@ -905,8 +912,9 @@ impl SqlEditor {
         );
     }
 
-    /// Upper-cases a keyword once the space, newline or punctuation after it
-    /// is typed, unless Settings turned that off.
+    /// Reports the change, then upper-cases a keyword once the space,
+    /// newline or punctuation after it is typed, unless Settings turned
+    /// that off.
     fn on_editor_edits(
         &mut self,
         editor: &Entity<EditorState>,
@@ -914,6 +922,7 @@ impl SqlEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        cx.emit(SqlEditorEvent::SqlChanged);
         if !self.preferences.read(cx).uppercase_keywords {
             return;
         }
@@ -1310,6 +1319,7 @@ impl SqlEditor {
             editor.set_value(sql, window, cx);
             editor.focus(window, cx);
         });
+        cx.emit(SqlEditorEvent::SqlChanged);
         cx.notify();
     }
 
@@ -1318,6 +1328,8 @@ impl SqlEditor {
         cx.notify();
     }
 }
+
+impl EventEmitter<SqlEditorEvent> for SqlEditor {}
 
 impl Focusable for SqlEditor {
     fn focus_handle(&self, _: &App) -> FocusHandle {
