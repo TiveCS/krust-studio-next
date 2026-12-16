@@ -1,0 +1,484 @@
+//! Structure changes: what the Structure tab drafts, and the DDL each dialect
+//! runs for it. See "P11: table management" in `docs/plan.md`.
+//!
+//! Identifiers go through [`Dialect::quote_ident`]. DDL takes no bound
+//! parameters, so a default value and a comment become string literals that
+//! the dialect escapes. A column type and a default expression are SQL that
+//! krust cannot quote, so each must be self-contained ([`term`]): it cannot
+//! end its clause and start another.
+
+mod term;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+
+use super::{ColumnDefault, ColumnInfo, Dialect, ForeignKey, IndexInfo, TableRef};
+
+/// A column as a create or an alter writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColumnDef {
+    pub name: String,
+    /// The type as SQL, such as `varchar(120)` or `numeric(12,2)`.
+    pub data_type: String,
+    pub nullable: bool,
+    pub default: Option<ColumnDefault>,
+    pub comment: Option<String>,
+    /// See [`ColumnInfo::collation`].
+    pub collation: Option<String>,
+    /// See [`ColumnInfo::on_update`].
+    pub on_update: Option<String>,
+}
+
+impl ColumnDef {
+    /// A column of `data_type` that can hold `NULL`, with no default and no
+    /// comment.
+    pub fn new(name: impl Into<String>, data_type: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            data_type: data_type.into(),
+            nullable: true,
+            default: None,
+            comment: None,
+            collation: None,
+            on_update: None,
+        }
+    }
+}
+
+impl From<&ColumnInfo> for ColumnDef {
+    fn from(info: &ColumnInfo) -> Self {
+        Self {
+            name: info.column.name.clone(),
+            data_type: info.column.db_type.clone(),
+            nullable: info.nullable,
+            default: info.default.clone(),
+            comment: info.comment.clone(),
+            collation: info.collation.clone(),
+            on_update: info.on_update.clone(),
+        }
+    }
+}
+
+/// One change to a table's structure: one card in Review SQL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchemaChange {
+    CreateTable {
+        columns: Vec<ColumnDef>,
+        primary_key: Vec<String>,
+    },
+    DropTable,
+    /// Renames the table within its schema.
+    RenameTable {
+        to: String,
+    },
+    AddColumn(ColumnDef),
+    /// Changes any of a column's name, type, `NULL`, default, and comment.
+    /// `from` is the column as [`ColumnDef::from`] read it.
+    AlterColumn {
+        from: ColumnDef,
+        to: ColumnDef,
+    },
+    DropColumn {
+        name: String,
+    },
+    /// Puts `column` right after the column `after`, or first. MariaDB only:
+    /// see [`Dialect::moves_columns`].
+    MoveColumn {
+        column: ColumnDef,
+        after: Option<String>,
+    },
+    AddForeignKey(ForeignKey),
+    DropForeignKey(ForeignKey),
+    AddIndex {
+        name: String,
+        columns: Vec<String>,
+        unique: bool,
+    },
+    DropIndex(IndexInfo),
+}
+
+impl SchemaChange {
+    /// Whether the change deletes data: a dropped table or column. On a
+    /// Production connection, Review SQL asks for the typed name first.
+    pub fn deletes_data(&self) -> bool {
+        matches!(self, Self::DropTable | Self::DropColumn { .. })
+    }
+}
+
+/// The SQL of one change, in the order it runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeSql {
+    /// Empty for a change that changes nothing, such as an alter whose `from`
+    /// and `to` agree.
+    pub statements: Vec<String>,
+    pub warnings: Vec<DdlWarning>,
+}
+
+/// What the review shows beside a change's SQL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DdlWarning {
+    /// The server may copy the whole table to run the change, which takes a
+    /// while on a big table. MySQL copies it to move a column; MariaDB 10.4
+    /// and later move an InnoDB column in place.
+    MayRewriteTable,
+}
+
+/// A change that cannot compile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DdlError {
+    /// Postgres keeps columns in the order they were added.
+    CannotMoveColumns,
+    /// A column's type, default expression, or `ON UPDATE` expression could
+    /// end its clause: it holds `;`, a comment, a comma or a closing bracket
+    /// outside its own brackets, an unclosed quote or bracket, or nothing.
+    NotSelfContained { column: String, text: String },
+}
+
+impl fmt::Display for DdlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CannotMoveColumns => f.write_str("Postgres cannot move a column"),
+            Self::NotSelfContained { column, text } => write!(
+                f,
+                "{text:?} on column {column:?} is not one piece of SQL: it must not hold `;`, a \
+                 comment, or a comma outside parentheses"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DdlError {}
+
+impl Dialect {
+    /// Whether one transaction can hold several structure changes, so that a
+    /// failure undoes all of them. MariaDB commits each DDL statement as it
+    /// runs.
+    pub fn transactional_ddl(self) -> bool {
+        self == Self::Postgres
+    }
+
+    /// Whether the store can move a column. Postgres keeps columns in the
+    /// order they were added.
+    pub fn moves_columns(self) -> bool {
+        self == Self::MariaDb
+    }
+
+    /// The statements of one change to `table`.
+    pub fn schema_change(
+        self,
+        table: &TableRef,
+        change: &SchemaChange,
+    ) -> Result<ChangeSql, DdlError> {
+        let t = self.quote_table(table);
+        let mut out = ChangeSql::default();
+        let statements = &mut out.statements;
+        match change {
+            SchemaChange::CreateTable {
+                columns,
+                primary_key,
+            } => {
+                let mut lines = columns
+                    .iter()
+                    .map(|column| self.column_sql(column))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !primary_key.is_empty() {
+                    lines.push(format!("PRIMARY KEY ({})", self.idents(primary_key)));
+                }
+                statements.push(format!("CREATE TABLE {t} (\n  {}\n)", lines.join(",\n  ")));
+                for column in columns {
+                    statements.extend(self.pg_comment(&t, column));
+                }
+            }
+            SchemaChange::DropTable => statements.push(format!("DROP TABLE {t}")),
+            SchemaChange::RenameTable { to } => statements.push(format!(
+                "ALTER TABLE {t} RENAME TO {}",
+                match self {
+                    Self::Postgres => self.quote_ident(to),
+                    // A bare name would move the table to the session's
+                    // database.
+                    Self::MariaDb => self.quote_table(&TableRef::new(&table.schema, to)),
+                }
+            )),
+            SchemaChange::AddColumn(column) => {
+                statements.push(format!(
+                    "ALTER TABLE {t} ADD COLUMN {}",
+                    self.column_sql(column)?
+                ));
+                statements.extend(self.pg_comment(&t, column));
+            }
+            SchemaChange::AlterColumn { from, to } => match self {
+                Self::Postgres => self.pg_alter_column(&t, from, to, statements)?,
+                // `CHANGE` restates the whole definition, which renames too.
+                Self::MariaDb if from != to => statements.push(format!(
+                    "ALTER TABLE {t} CHANGE COLUMN {} {}",
+                    self.quote_ident(&from.name),
+                    self.column_sql(to)?
+                )),
+                Self::MariaDb => {}
+            },
+            SchemaChange::DropColumn { name } => statements.push(format!(
+                "ALTER TABLE {t} DROP COLUMN {}",
+                self.quote_ident(name)
+            )),
+            SchemaChange::MoveColumn { column, after } => {
+                if !self.moves_columns() {
+                    return Err(DdlError::CannotMoveColumns);
+                }
+                let place = match after {
+                    Some(after) => format!("AFTER {}", self.quote_ident(after)),
+                    None => "FIRST".to_owned(),
+                };
+                statements.push(format!(
+                    "ALTER TABLE {t} MODIFY COLUMN {} {place}",
+                    self.column_sql(column)?
+                ));
+                out.warnings.push(DdlWarning::MayRewriteTable);
+            }
+            SchemaChange::AddForeignKey(key) => {
+                let (columns, referenced): (Vec<_>, Vec<_>) = key
+                    .columns
+                    .iter()
+                    .map(|pair| (pair.column.clone(), pair.referenced_column.clone()))
+                    .unzip();
+                statements.push(format!(
+                    "ALTER TABLE {t} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) \
+                     ON DELETE {} ON UPDATE {}",
+                    self.quote_ident(&key.name),
+                    self.idents(&columns),
+                    self.quote_table(&key.referenced_table),
+                    self.idents(&referenced),
+                    key.on_delete.sql(),
+                    key.on_update.sql(),
+                ));
+            }
+            SchemaChange::DropForeignKey(key) => statements.push(format!(
+                "ALTER TABLE {t} DROP {} {}",
+                match self {
+                    Self::Postgres => "CONSTRAINT",
+                    Self::MariaDb => "FOREIGN KEY",
+                },
+                self.quote_ident(&key.name)
+            )),
+            SchemaChange::AddIndex {
+                name,
+                columns,
+                unique,
+            } => statements.push(format!(
+                "CREATE {}INDEX {} ON {t} ({})",
+                if *unique { "UNIQUE " } else { "" },
+                self.quote_ident(name),
+                self.idents(columns)
+            )),
+            SchemaChange::DropIndex(index) => statements.push(match self {
+                Self::Postgres if index.constraint => format!(
+                    "ALTER TABLE {t} DROP CONSTRAINT {}",
+                    self.quote_ident(&index.name)
+                ),
+                Self::Postgres => format!(
+                    "DROP INDEX {}",
+                    self.quote_table(&TableRef::new(&table.schema, &index.name))
+                ),
+                Self::MariaDb if index.primary => format!("ALTER TABLE {t} DROP PRIMARY KEY"),
+                Self::MariaDb => format!("DROP INDEX {} ON {t}", self.quote_ident(&index.name)),
+            }),
+        }
+        Ok(out)
+    }
+
+    /// The column as `CREATE TABLE` and `ADD COLUMN` write it. On Postgres the
+    /// comment is a statement of its own ([`Self::pg_comment`]).
+    fn column_sql(self, column: &ColumnDef) -> Result<String, DdlError> {
+        let mut sql = format!(
+            "{} {}",
+            self.quote_ident(&column.name),
+            self.term(column, &column.data_type)?
+        );
+        let mariadb = self == Self::MariaDb;
+        if let (true, Some(collation)) = (mariadb, &column.collation) {
+            sql += &format!(" COLLATE {}", self.quote_ident(collation));
+        }
+        if let (false, Some(ColumnDefault::AutoIncrement)) = (mariadb, &column.default) {
+            sql += " GENERATED BY DEFAULT AS IDENTITY";
+        }
+        if !column.nullable {
+            sql += " NOT NULL";
+        } else if mariadb {
+            // Without it an old server makes a `timestamp` column NOT NULL.
+            sql += " NULL";
+        }
+        match &column.default {
+            Some(ColumnDefault::AutoIncrement) if mariadb => sql += " AUTO_INCREMENT",
+            Some(default) => {
+                if let Some(value) = self.default_sql(column, default)? {
+                    sql += &format!(" DEFAULT {value}");
+                }
+            }
+            None => {}
+        }
+        if mariadb {
+            if let Some(on_update) = &column.on_update {
+                sql += &format!(" ON UPDATE {}", self.term(column, on_update)?);
+            }
+            if let Some(text) = comment(column) {
+                sql += &format!(" COMMENT {}", self.literal(text));
+            }
+        }
+        Ok(sql)
+    }
+
+    /// What follows `DEFAULT`, or `None` for [`ColumnDefault::AutoIncrement`],
+    /// which is not a `DEFAULT` clause.
+    fn default_sql(
+        self,
+        column: &ColumnDef,
+        default: &ColumnDefault,
+    ) -> Result<Option<String>, DdlError> {
+        Ok(match default {
+            ColumnDefault::Value(value) => Some(self.literal(value)),
+            ColumnDefault::Expression(sql) => {
+                let sql = self.term(column, sql)?;
+                Some(match self {
+                    Self::Postgres => sql.to_owned(),
+                    // MariaDB takes a bare literal or function call, and
+                    // anything else in parentheses, such as `(1 + 1)`.
+                    Self::MariaDb => format!("({sql})"),
+                })
+            }
+            ColumnDefault::AutoIncrement => None,
+        })
+    }
+
+    /// A Postgres column edit: one `ALTER TABLE` for type, `NULL` and
+    /// default, then the comment, then the rename, so that every statement
+    /// before the rename names the column as it was.
+    fn pg_alter_column(
+        self,
+        t: &str,
+        from: &ColumnDef,
+        to: &ColumnDef,
+        statements: &mut Vec<String>,
+    ) -> Result<(), DdlError> {
+        let column = self.quote_ident(&from.name);
+        let retype = from.data_type != to.data_type;
+        let redefault = from.default != to.default;
+        let mut actions = Vec::new();
+        if redefault {
+            match (&from.default, &to.default) {
+                (Some(ColumnDefault::AutoIncrement), _) => actions.push("DROP IDENTITY".to_owned()),
+                // A new type converts the old default, which may not fit it,
+                // and an identity needs the default gone.
+                (Some(_), Some(ColumnDefault::Value(_) | ColumnDefault::Expression(_)))
+                    if !retype => {}
+                (Some(_), _) => actions.push("DROP DEFAULT".to_owned()),
+                (None, _) => {}
+            }
+        }
+        if retype {
+            actions.push(format!("TYPE {}", self.term(to, &to.data_type)?));
+        }
+        if from.nullable != to.nullable {
+            actions.push(
+                if to.nullable {
+                    "DROP NOT NULL"
+                } else {
+                    "SET NOT NULL"
+                }
+                .to_owned(),
+            );
+        }
+        if redefault {
+            match &to.default {
+                Some(ColumnDefault::AutoIncrement) => {
+                    actions.push("ADD GENERATED BY DEFAULT AS IDENTITY".to_owned());
+                }
+                Some(default) => {
+                    if let Some(value) = self.default_sql(to, default)? {
+                        actions.push(format!("SET DEFAULT {value}"));
+                    }
+                }
+                None => {}
+            }
+        }
+        if !actions.is_empty() {
+            let actions: Vec<String> = actions
+                .iter()
+                .map(|action| format!("ALTER COLUMN {column} {action}"))
+                .collect();
+            statements.push(format!("ALTER TABLE {t} {}", actions.join(", ")));
+        }
+        if comment(from) != comment(to) {
+            let text = comment(to).map_or_else(|| "NULL".to_owned(), |text| self.literal(text));
+            statements.push(format!("COMMENT ON COLUMN {t}.{column} IS {text}"));
+        }
+        if from.name != to.name {
+            statements.push(format!(
+                "ALTER TABLE {t} RENAME COLUMN {column} TO {}",
+                self.quote_ident(&to.name)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Postgres's `COMMENT ON COLUMN` for a new column that has a comment.
+    /// MariaDB writes the comment into the column definition.
+    fn pg_comment(self, t: &str, column: &ColumnDef) -> Option<String> {
+        match (self, comment(column)) {
+            (Self::Postgres, Some(text)) => Some(format!(
+                "COMMENT ON COLUMN {t}.{} IS {}",
+                self.quote_ident(&column.name),
+                self.literal(text)
+            )),
+            _ => None,
+        }
+    }
+
+    fn idents(self, names: &[String]) -> String {
+        names
+            .iter()
+            .map(|name| self.quote_ident(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// `text` as a string literal that reads back as `text` whether or not
+    /// the server takes backslashes as escapes. Postgres gets an `E'…'`
+    /// string when `text` holds a backslash, as libpq's `PQescapeLiteral`
+    /// does. MariaDB doubles backslashes, so a server with
+    /// `NO_BACKSLASH_ESCAPES` keeps both, but the literal still ends where
+    /// it should.
+    fn literal(self, text: &str) -> String {
+        let mut sql = String::with_capacity(text.len() + 3);
+        if self == Self::Postgres && text.contains('\\') {
+            sql.push('E');
+        }
+        sql.push('\'');
+        for ch in text.chars() {
+            match ch {
+                '\'' => sql.push_str("''"),
+                '\\' => sql.push_str("\\\\"),
+                '\0' if self == Self::MariaDb => sql.push_str("\\0"),
+                ch => sql.push(ch),
+            }
+        }
+        sql.push('\'');
+        sql
+    }
+
+    /// `sql` when it is self-contained ([`term`]).
+    fn term<'a>(self, column: &ColumnDef, sql: &'a str) -> Result<&'a str, DdlError> {
+        if term::self_contained(self, sql) {
+            Ok(sql)
+        } else {
+            Err(DdlError::NotSelfContained {
+                column: column.name.clone(),
+                text: sql.to_owned(),
+            })
+        }
+    }
+}
+
+/// The column's comment; an empty one is none.
+fn comment(column: &ColumnDef) -> Option<&str> {
+    column.comment.as_deref().filter(|text| !text.is_empty())
+}

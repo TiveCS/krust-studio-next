@@ -1,8 +1,9 @@
 //! SQL stores. Each driver implements [`SqlDriver`]. [`Dialect`] holds the
-//! pure SQL builders: identifier quoting, filters, browse pages, and change
-//! sets.
+//! pure SQL builders: identifier quoting, filters, browse pages, change sets,
+//! and structure changes ([`ddl`]).
 
 pub mod browse;
+pub mod ddl;
 mod dialect;
 pub mod edit;
 pub mod mariadb;
