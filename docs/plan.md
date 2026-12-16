@@ -1254,11 +1254,19 @@ The operator's feedback after `v0.3.0`, on a MariaDB table with foreign keys (`s
 ### F12: filter bar: column search, mixed AND/OR, layout
 
 - [ ] Depends on: nothing. The filter model already nests (`Filter::And` / `Filter::Or` in `core`, with dialect tests for an `Or` inside an `And`), so mixing needs no new SQL compiler, only the builder in `app/src/table_browser/` (`filters.rs`, `mod.rs`).
-- [ ] Bug: a text column should start on "contains" (`LIKE '%…%'`). `OpKind::for_kind` already lists `Contains` first for text, but a new condition starts on the first column (often an integer `ID`, so `=`), and `set_draft_column` keeps `=` when the column changes because `=` also suits text. Change: when the column changes and the operator was the old column's default, switch to the new column's default.
+- [x] Bug: a text column should start on "contains" (`LIKE '%…%'`). `OpKind::for_kind` already lists `Contains` first for text, but a new condition starts on the first column (often an integer `ID`, so `=`), and `set_draft_column` keeps `=` when the column changes because `=` also suits text. Change: when the column changes and the operator was the old column's default, switch to the new column's default.
 - [ ] Change: the column list in each condition gets a search box, for tables with hundreds of columns (the operator's MariaDB has a 636-table database and wide tables).
 - [ ] Change: mix AND and OR, for example `ID = 1 AND Name = 'A' OR Name IS NOT NULL`. Today "Match all" / "Match any" applies one connector to every condition. Design choice to make: a per-row `and` / `or` switch with SQL precedence (AND before OR), or explicit groups. Either way the bar shows the grouping it will run, so nobody guesses the precedence.
 - [ ] Change: layout. Conditions take one row each and push the grid down. Lay them out horizontally first, as compact chips that wrap to a new line only when the row is full.
 - [ ] Design: the small part (text default and column search) needs no design and can ship first. The AND/OR model and the horizontal layout need a canvas frame and the operator's approval.
+
+#### F12a findings, text default, 2026-12-16
+
+- Operator's rule: number, date and other non-text columns start on `=`, text columns on "contains" (`LIKE '%…%'`, with `%` and `_` escaped as before).
+- Change: `filters::op_for_new_column(op, from, to)` in `app/src/table_browser/filters.rs`, used by `set_draft_column`. The old column's usual operator gives way to the new column's. An operator the user picked stays while the new column takes it (`=` on one text column stays `=` on the next), and one the new column lacks becomes its usual one, as before.
+- Tests: a unit test for the rule, and the Postgres and MariaDB window tests `a_filter_built_from_menus_…` now check that the builder starts on `=` for `id` and shows "contains" after `c_text` is picked, without opening the operator menu.
+- Negative check: with the old rule (keep the operator when the new column takes it), both window tests failed with `Some("=")` against `Some("contains")`. Restored afterwards.
+- Open: the column search box, mixed AND/OR, and the horizontal layout (the rest of `F12`).
 
 ## What stays unproven
 
