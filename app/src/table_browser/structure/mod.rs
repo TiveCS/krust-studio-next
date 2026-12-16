@@ -4,11 +4,12 @@
 //! `docs/plan.md`.
 
 mod add_index;
+mod add_key;
 mod list;
 pub mod review;
 pub mod words;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::component::{
     Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
@@ -31,6 +32,8 @@ use krust_core::sql::{
 };
 
 use self::add_index::{AddIndex, AddIndexEvent};
+pub use self::add_key::Check;
+use self::add_key::{AddKey, AddKeyEvent, OurColumn};
 use self::list::{CellEditor, Line, List, ListKind, Mark, Style, Target, Text};
 use self::review::{ReviewSql, Source, open_review_sql};
 use self::words::{
@@ -115,6 +118,10 @@ enum Adding {
         card: Entity<AddIndex>,
         _events: Subscription,
     },
+    Key {
+        card: Entity<AddKey>,
+        _events: Subscription,
+    },
 }
 
 /// What a column menu item does to the structure.
@@ -145,6 +152,8 @@ pub struct Structure {
     used_by_list: Entity<TableState<List>>,
     editing: Option<Editing>,
     adding: Option<Adding>,
+    /// What is known about the rows each new foreign key would refuse.
+    checks: HashMap<CardId, Check>,
     /// The last Review SQL; held so its apply outlives the close.
     review: Option<Entity<ReviewSql>>,
     /// Why the structure could not be read again after an apply.
@@ -216,6 +225,7 @@ impl Structure {
             used_by_list,
             editing: None,
             adding: None,
+            checks: HashMap::new(),
             review: None,
             notice: None,
             _subscriptions: subscriptions,
@@ -485,6 +495,96 @@ impl Structure {
         cx.notify();
     }
 
+    /// Opens the Add foreign key card above "Points to other tables".
+    fn open_add_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        self.set_section(Section::ForeignKeys, window, cx);
+        let new_table = self.draft.is_new_table();
+        let columns: Vec<OurColumn> = self
+            .draft
+            .columns()
+            .into_iter()
+            .filter(|column| column.state != ColumnState::Deleted)
+            .map(|column| OurColumn {
+                exists: !new_table
+                    && matches!(&column.key, ColumnKey::Read(read) if *read == column.column.name),
+                name: column.column.name,
+                data_type: column.column.data_type,
+            })
+            .collect();
+        let (_, production) = self.owner.name_and_production(cx);
+        let (driver, table) = (self.driver.clone(), self.table.clone());
+        let card = cx.new(|cx| AddKey::new(driver, table, production, columns, window, cx));
+        let events = cx.subscribe(&card, |this, _, event: &AddKeyEvent, cx| {
+            match event {
+                AddKeyEvent::Add { key, check } => {
+                    let id = this.draft.add_foreign_key(key.clone());
+                    this.checks.insert(id, check.clone());
+                }
+                AddKeyEvent::ShowRows(sql) => {
+                    let sql = sql.clone();
+                    this.parent
+                        .update(cx, |parent, cx| parent.show_sql(sql, cx))
+                        .ok();
+                    return;
+                }
+                AddKeyEvent::Cancel => {}
+            }
+            this.adding = None;
+            this.refresh(cx);
+        });
+        self.adding = Some(Adding::Key {
+            card,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// What is known about the rows card `id`'s new key would refuse.
+    pub fn check(&self, id: CardId) -> Option<&Check> {
+        self.checks.get(&id)
+    }
+
+    /// Counts the rows card `id`'s new key would refuse.
+    pub(super) fn check_key(&mut self, id: CardId, cx: &mut Context<Self>) {
+        let Some(key) = self
+            .draft
+            .cards()
+            .iter()
+            .find_map(|card| match &card.pending {
+                Pending::AddForeignKey(key) if card.id == id => Some(key.clone()),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        self.checks.insert(id, Check::Checking);
+        let counting = add_key::count(self.driver.clone(), self.table.clone(), key);
+        cx.spawn(async move |this, cx| {
+            let check = counting.await;
+            this.update(cx, |this, cx| {
+                this.checks.insert(id, check);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn drop_key(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.draft.drop_foreign_key(name);
+        self.forget_checks();
+        self.refresh(cx);
+    }
+
+    /// Drops the checks of cards that are gone.
+    fn forget_checks(&mut self) {
+        let cards = self.draft.cards();
+        self.checks
+            .retain(|id, _| cards.iter().any(|card| card.id == *id));
+    }
+
     fn drop_index(&mut self, name: &str, cx: &mut Context<Self>) {
         self.draft.drop_index(name);
         self.refresh(cx);
@@ -495,11 +595,13 @@ impl Structure {
         self.close_editor(window, cx);
         self.adding = None;
         self.draft = Draft::of(&self.details);
+        self.checks.clear();
         self.refresh(cx);
     }
 
     pub(super) fn undo(&mut self, id: CardId, cx: &mut Context<Self>) {
         self.draft.undo(id);
+        self.forget_checks();
         self.refresh(cx);
     }
 
@@ -526,6 +628,7 @@ impl Structure {
             return;
         }
         self.draft.applied(ran);
+        self.forget_checks();
         self.reload(window, cx);
     }
 
@@ -771,15 +874,24 @@ impl Structure {
 
     fn key_lines(&self, needle: &str) -> Vec<Line> {
         let schema = &self.table.schema;
-        self.draft
-            .foreign_keys()
+        let read = self.draft.foreign_keys().iter().map(|key| {
+            let mark = if self.draft.dropped_key(&key.name).is_some() {
+                Mark::Deleted
+            } else {
+                Mark::None
+            };
+            (key, mark)
+        });
+        let added = self
+            .draft
+            .cards()
             .iter()
-            .filter_map(|key| {
-                let mark = if self.draft.dropped_key(&key.name).is_some() {
-                    Mark::Deleted
-                } else {
-                    Mark::None
-                };
+            .filter_map(|card| match &card.pending {
+                Pending::AddForeignKey(key) => Some((key, Mark::New)),
+                _ => None,
+            });
+        read.chain(added)
+            .filter_map(|(key, mark)| {
                 let columns = key_columns(key);
                 let target = key_target(key, schema);
                 if !self.shown(mark, needle, &[&columns, &target, &key.name]) {
@@ -858,7 +970,8 @@ impl Structure {
         let menu = match &target {
             Target::Column(key) => Self::column_menu(this, menu, key, mark, window, cx),
             Target::Index(name) => Self::index_menu(this, menu, name, mark, cx),
-            Target::Key { .. } | Target::UsedBy(_) => menu,
+            Target::Key { name, .. } => Self::key_menu(this, menu, name, mark, cx),
+            Target::UsedBy(_) => menu,
         };
         menu.when_some(opens, |menu, table| {
             let label = format!("Open {}", table_name(&table, &schema));
@@ -1012,6 +1125,32 @@ impl Structure {
         }
     }
 
+    /// Delete foreign key, or Undo delete.
+    fn key_menu(
+        this: &Entity<Self>,
+        menu: PopupMenu,
+        name: &str,
+        mark: Mark,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let weak = this.downgrade();
+        let name = name.to_owned();
+        match (mark, this.read(cx).draft.dropped_key(&name)) {
+            (Mark::Deleted, Some(card)) => menu
+                .item(PopupMenuItem::new("Undo delete").on_click(move |_, _, cx| {
+                    weak.update(cx, |this, cx| this.undo(card, cx)).ok();
+                }))
+                .separator(),
+            _ => menu
+                .item(
+                    PopupMenuItem::new("Delete foreign key").on_click(move |_, _, cx| {
+                        weak.update(cx, |this, cx| this.drop_key(&name, cx)).ok();
+                    }),
+                )
+                .separator(),
+        }
+    }
+
     /// The number of lines in `section`, before the filter.
     fn count(&self, section: Section) -> Option<usize> {
         Some(match section {
@@ -1025,7 +1164,15 @@ impl Structure {
                         .filter(|card| matches!(card.pending, Pending::AddIndex { .. }))
                         .count()
             }
-            Section::ForeignKeys => self.draft.foreign_keys().len(),
+            Section::ForeignKeys => {
+                self.draft.foreign_keys().len()
+                    + self
+                        .draft
+                        .cards()
+                        .iter()
+                        .filter(|card| matches!(card.pending, Pending::AddForeignKey(_)))
+                        .count()
+            }
             Section::UsedBy => match &self.used_by {
                 Load::Ready(keys) => keys.len(),
                 Load::Loading | Load::Failed(_) => return None,
@@ -1163,6 +1310,17 @@ impl Structure {
                         ),
                 )
             })
+            .when(self.section == Section::ForeignKeys, |toolbar| {
+                toolbar.child(
+                    Button::new("structure-add-key")
+                        .ghost()
+                        .small()
+                        .icon(lucide("plus"))
+                        .label("Add foreign key")
+                        .disabled(self.adding.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| this.open_add_key(window, cx))),
+                )
+            })
             .child(div().flex_1())
             .when(pending > 0, |toolbar| {
                 let count = SharedString::from(format!(
@@ -1269,9 +1427,10 @@ impl Structure {
             Section::Indexes => v_flex()
                 .size_full()
                 .when_some(
-                    self.adding
-                        .as_ref()
-                        .map(|Adding::Index { card, .. }| card.clone()),
+                    match &self.adding {
+                        Some(Adding::Index { card, .. }) => Some(card.clone()),
+                        _ => None,
+                    },
                     |pane, card| pane.child(card),
                 )
                 .child(
@@ -1285,6 +1444,13 @@ impl Structure {
                 .into_any_element(),
             Section::ForeignKeys => v_flex()
                 .size_full()
+                .when_some(
+                    match &self.adding {
+                        Some(Adding::Key { card, .. }) => Some(card.clone()),
+                        _ => None,
+                    },
+                    |pane, card| pane.child(card),
+                )
                 .child(section_title("Points to other tables", palette))
                 .child(
                     div()

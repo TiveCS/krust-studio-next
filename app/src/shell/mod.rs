@@ -609,6 +609,17 @@ impl Shell {
             "SELECT * FROM {} LIMIT 100;",
             driver.dialect().quote_table(table)
         );
+        self.open_sql_in_editor(id, sql, window, cx);
+    }
+
+    /// Opens a new query tab on connection `id` holding `sql`.
+    fn open_sql_in_editor(
+        &mut self,
+        id: &ConnectionId,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.active = Some(id.clone());
         self.open_new_query(window, cx);
         if let Some(editor) = self.active_sql_editor() {
@@ -870,6 +881,9 @@ impl Shell {
                                         tree.reload_schema(&table.schema, cx)
                                     });
                                 }
+                            }
+                            TableTabEvent::ShowSql(sql) => {
+                                this.open_sql_in_editor(&connection, sql.clone(), window, cx)
                             }
                         },
                     ))

@@ -88,6 +88,8 @@ pub enum TableTabEvent {
     OpenStructure(TableRef),
     /// The table's structure changed: the sidebar reads its schema again.
     StructureChanged(TableRef),
+    /// Open a query tab holding this SQL.
+    ShowSql(String),
 }
 
 pub struct TableBrowser {
@@ -223,6 +225,11 @@ impl TableBrowser {
     /// Asks the shell to open `table` in Structure.
     fn open_structure(&mut self, table: TableRef, cx: &mut Context<Self>) {
         cx.emit(TableTabEvent::OpenStructure(table));
+    }
+
+    /// Opens a query tab on this connection holding `sql`.
+    pub fn show_sql(&mut self, sql: String, cx: &mut Context<Self>) {
+        cx.emit(TableTabEvent::ShowSql(sql));
     }
 }
 

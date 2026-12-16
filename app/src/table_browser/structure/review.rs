@@ -24,8 +24,8 @@ use krust_core::sql::{
 };
 
 use super::{
-    Structure,
-    words::{Whose, default_text, key_columns, key_target, rule_text},
+    Check, Structure,
+    words::{Whose, default_text, key_columns, key_target, rows, rule_text, table_name},
 };
 use crate::{
     shell::production_tag,
@@ -657,6 +657,9 @@ impl ReviewSql {
                     .child(lucide("triangle-alert").size(px(13.)))
                     .child(warning)
             }))
+            .when_some(self.check_line(index, card, palette, cx), |card, line| {
+                card.child(line)
+            })
             .when_some(card.sql.as_ref().err(), |card, error| {
                 card.child(
                     h_flex()
@@ -668,6 +671,66 @@ impl ReviewSql {
                 )
             })
             .into_any_element()
+    }
+
+    /// What is known about the rows a new foreign key would refuse, with
+    /// "Check data" while it is not checked.
+    fn check_line(
+        &self,
+        index: usize,
+        card: &Card,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (Source::Draft(structure), SchemaChange::AddForeignKey(key)) =
+            (&self.source, &card.change)
+        else {
+            return None;
+        };
+        let check = structure.read(cx).check(card.id)?.clone();
+        let their_table = table_name(&key.referenced_table, &self.table.schema);
+        let not_checked = check == Check::NotChecked;
+        let (text, color) = match check {
+            Check::NothingToCheck | Check::Unmatched(0) => return None,
+            Check::NotChecked => (
+                "Not checked yet: Production rows are checked only when you ask.".to_owned(),
+                palette.warning,
+            ),
+            Check::Checking => ("Checking…".to_owned(), palette.muted),
+            Check::Unmatched(count) => (
+                format!(
+                    "{} {} no match in {their_table}",
+                    rows(count),
+                    if count == 1 { "has" } else { "have" }
+                ),
+                palette.warning,
+            ),
+            Check::Failed(error) => (error.to_string(), palette.danger),
+        };
+        let (structure, id) = (structure.clone(), card.id);
+        Some(
+            h_flex()
+                .id(("structure-review-check-line", index))
+                .test_support()
+                .aria_label(SharedString::from(text.clone()))
+                .gap_1()
+                .text_size(px(12.))
+                .text_color(color)
+                .child(lucide("triangle-alert").size(px(13.)))
+                .child(text)
+                .when(not_checked, |line| {
+                    line.child(
+                        Button::new(("structure-review-check", index))
+                            .ghost()
+                            .xsmall()
+                            .label("Check data")
+                            .on_click(move |_, _, cx| {
+                                structure.update(cx, |structure, cx| structure.check_key(id, cx))
+                            }),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     fn render_sql(

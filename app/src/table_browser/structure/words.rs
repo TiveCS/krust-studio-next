@@ -130,6 +130,38 @@ pub fn new_name(parts: &[&str]) -> String {
     name
 }
 
+/// Whether table `table` reads like what column `column` points at:
+/// `customer_id` and `customers`, `zone` and `zone`, `category_id` and
+/// `categories`.
+pub fn names_match(column: &str, table: &str) -> bool {
+    let column = column.to_lowercase();
+    let table = table.to_lowercase();
+    let stem = column
+        .strip_suffix("_id")
+        .or_else(|| column.strip_suffix("id").filter(|stem| !stem.is_empty()))
+        .unwrap_or(&column)
+        .trim_end_matches('_');
+    if stem.is_empty() || stem == "id" {
+        return false;
+    }
+    let plural = match stem.strip_suffix('y') {
+        Some(root) => format!("{root}ies"),
+        None if stem.ends_with('s') || stem.ends_with('x') => format!("{stem}es"),
+        None => format!("{stem}s"),
+    };
+    [stem, plural.as_str()]
+        .iter()
+        .any(|name| table == *name || table.ends_with(&format!("_{name}")))
+}
+
+/// `1 row` or `3 rows`.
+pub fn rows(count: u64) -> String {
+    match count {
+        1 => "1 row".to_owned(),
+        n => format!("{n} rows"),
+    }
+}
+
 /// A type for a new column.
 pub fn new_column_type(dialect: Dialect) -> &'static str {
     match dialect {
@@ -189,5 +221,20 @@ mod tests {
         let name = new_name(&[&long, "fkey"]);
         assert!(name.len() <= 63 && name.chars().count() <= 64);
         assert!(name.starts_with('é'));
+    }
+
+    #[test]
+    fn a_column_suggests_the_table_it_names() {
+        assert!(names_match("customer_id", "customers"));
+        assert!(names_match("customer_id", "customer"));
+        assert!(names_match("categoryId", "categories"));
+        assert!(names_match("warehouse_zone_id", "warehouse_zones"));
+        assert!(names_match("zone_id", "shop_zones"));
+        assert!(names_match("box_id", "boxes"));
+        assert!(!names_match("customer_id", "orders"));
+        assert!(!names_match("id", "ids"));
+        assert!(!names_match("zone_id", "ozones"));
+        assert_eq!(rows(1), "1 row");
+        assert_eq!(rows(0), "0 rows");
     }
 }

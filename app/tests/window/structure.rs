@@ -807,3 +807,255 @@ fn indexes(cx: &mut TestAppContext, store: Store) {
     })
     .unwrap();
 }
+
+/// Clicks dropdown button `button`, then the menu item labelled `item`.
+fn pick(cx: &mut TestAppContext, window: AnyWindowHandle, button: &'static str, item: &str) {
+    step(cx, window, |window, cx| window.click(button, cx));
+    step(cx, window, |window, cx| {
+        let found = window.within("popup-menu").find_by_label(item);
+        let id = found.path().last().cloned().expect("the item has an id");
+        window.within("popup-menu").click(id, cx);
+    });
+}
+
+/// A table `zone` with ids 1 and 2, and `items` whose `zone_id` holds 1, 9
+/// and NULL: one row would have no match.
+fn zones_and_items(store: Store) -> (Scratch, Scratch) {
+    let zones = Scratch::create_in(
+        store,
+        "p11b_zone",
+        "id integer PRIMARY KEY, label varchar(20)",
+        "INSERT INTO {table} (id, label) VALUES (1, 'north'), (2, 'south')",
+    );
+    let items = Scratch::create_in(
+        store,
+        "p11b_fki",
+        "id integer PRIMARY KEY, zone_id integer",
+        "INSERT INTO {table} (id, zone_id) VALUES (1, 1), (2, 9), (3, NULL)",
+    );
+    (zones, items)
+}
+
+/// Opens Add foreign key and picks `zone_id` → `zones` . `id`.
+fn draft_zone_key(cx: &mut TestAppContext, window: AnyWindowHandle, zones: &str) {
+    step(cx, window, |window, cx| {
+        window.click("section-foreign-keys", cx)
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-add-key", cx)
+    });
+    pick(cx, window, "structure-key-ours", "zone_id");
+    step(cx, window, |window, cx| {
+        window.click("structure-key-table-search", cx);
+        window.input(zones, cx);
+    });
+    let first = ElementId::from(("structure-key-table", 0usize));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window
+            .try_find(first.clone())
+            .and_then(|found| found.label().map(str::to_owned))
+            .as_deref()
+            == Some(zones)
+    });
+    step(cx, window, |window, cx| window.click(first.clone(), cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window
+            .try_find("structure-key-their-column")
+            .and_then(|found| found.label().map(str::to_owned))
+            .is_some_and(|shown| shown.starts_with("id"))
+    });
+}
+
+#[gpui_kit::test]
+fn foreign_keys_are_checked_added_and_deleted(cx: &mut TestAppContext) {
+    foreign_keys(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_foreign_keys_are_checked_added_and_deleted(cx: &mut TestAppContext) {
+    foreign_keys(cx, Store::MariaDb);
+}
+
+fn foreign_keys(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let (zones, items) = zones_and_items(store);
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &items.name, false);
+    let window = fixture.window;
+
+    // The count runs as soon as both ends are picked.
+    draft_zone_key(cx, window, &zones.name);
+    let one_row = format!("1 row has no match in {}", zones.name);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "structure-key-check-result") == format!("Checked just now: {one_row}")
+    });
+    pick(cx, window, "structure-key-on-delete", "Set this to empty");
+    step(cx, window, |window, cx| {
+        window.click("structure-key-add", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("structure-key-card").is_none());
+        assert_eq!(
+            section_label(window, "section-foreign-keys"),
+            "Foreign keys 1"
+        );
+        assert_eq!(column_in(window, "structure-points-to", 0), ["zone_id"]);
+        assert_eq!(
+            cell_in(window, "structure-points-to", 0, 3).as_deref(),
+            Some("Set this to empty")
+        );
+    })
+    .unwrap();
+
+    // Review keeps the count on the card; the server refuses the key.
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            [format!("Add foreign key zone_id  →  {} . id", zones.name)]
+        );
+        assert_eq!(
+            label(window, ("structure-review-check-line", 0usize)),
+            one_row
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review-error").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-review-cancel", cx)
+    });
+    assert!(describe(store, &items.name).foreign_keys.is_empty());
+
+    // Without the row that has no match, the key applies.
+    items.run("DELETE FROM {table} WHERE id = 2");
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    let keys = describe(store, &items.name).foreign_keys;
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].name, format!("{}_zone_id_fkey", items.name));
+    assert_eq!(keys[0].referenced_table.name, zones.name);
+    assert_eq!(
+        keys[0].on_delete,
+        krust_core::sql::ReferentialAction::SetNull
+    );
+
+    // Delete it from its line's menu.
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        column_in(window, "structure-points-to", 0) == ["zone_id"]
+    });
+    menu(
+        cx,
+        window,
+        "structure-points-to",
+        cell_id(0, 0),
+        "Delete foreign key",
+    );
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            [format!("Delete foreign key {}_zone_id_fkey", items.name)]
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && label(window, "section-foreign-keys") == "Foreign keys 0"
+    });
+    assert!(describe(store, &items.name).foreign_keys.is_empty());
+
+    // "Show the 1 row" opens a query tab that lists it.
+    items.run("INSERT INTO {table} (id, zone_id) VALUES (4, 7)");
+    draft_zone_key(cx, window, &zones.name);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "structure-key-check-result") == format!("Checked just now: {one_row}")
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-key-show-rows", cx)
+    });
+    let editor = cx
+        .read(|cx| fixture.shell.read(cx).active_sql_editor())
+        .expect("a query tab opened");
+    let sql = cx.read(|cx| editor.read(cx).editor().read(cx).text().to_string());
+    assert!(sql.contains("NOT EXISTS"), "{sql}");
+    assert!(sql.contains(&quoted(store, &zones.name)), "{sql}");
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-status") == "Ready"
+    });
+    step(cx, window, |window, cx| window.click("sql-run", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "sql-result-tab:0").contains("1 row")
+    });
+}
+
+#[gpui_kit::test]
+fn a_production_key_is_checked_only_when_asked(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let store = Store::Postgres;
+    let (zones, items) = zones_and_items(store);
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &items.name, true);
+    let window = fixture.window;
+    draft_zone_key(cx, window, &zones.name);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            label(window, "structure-key-check-result"),
+            "Not checked yet"
+        );
+        assert!(window.try_find("structure-key-check").is_some());
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-key-add", cx)
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    let line = ElementId::from(("structure-review-check-line", 0usize));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            label(window, line.clone()),
+            "Not checked yet: Production rows are checked only when you ask."
+        );
+        assert_ne!(
+            window.find("structure-review-apply").disabled(),
+            Some(true),
+            "an unchecked key does not block Apply"
+        );
+        assert!(window.try_find("structure-review-confirm").is_none());
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click(ElementId::from(("structure-review-check", 0usize)), cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window
+            .try_find(line.clone())
+            .and_then(|found| found.label().map(str::to_owned))
+            .is_some_and(|text| text == format!("1 row has no match in {}", zones.name))
+    });
+}
