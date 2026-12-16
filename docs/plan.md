@@ -669,7 +669,25 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 
 For the next agent picking up this work:
 
-- Update 2026-12-16: `v0.3.0` is tagged and published. `main` (at `5f67da3`) also holds the approved designs for `P11` (table structure editing), `F3` (value editor) and `F7` (grid select, copy, paste) in `design.figcraft` and in each section below. The operator approved building all three. Next PRs, each from `main`: `P11a` (DDL compiler in `core` with live conformance tests), `F7`, `F3`, then `P11b` (Structure tab UI, after `P11a`). `P12` has no design question and can follow. The rest of this block is from 2026-12-15 and is kept for history.
+- State on 2026-12-16 (read this first; the bullets after it are from 2026-12-15 and kept for history):
+  - Released: `v0.3.0` is tagged and published as Latest (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`).
+  - Designed and approved, not built: `P11` (table structure editing), `F3` (value editor) and `F7` (grid select, copy, paste). The decisions are in each section below, and the screens are in `design.figcraft`:
+    - canvas row "P11 v2: Structure tab for big tables", y=13000, frames 1 to 5;
+    - row "Value editor: long text and JSON", y=14300;
+    - row "Grid: select, copy, paste", y=15600.
+  - The operator approved building all three.
+  - Nothing is in progress: no branch, PR or agent is open for them. A `P11a` agent was started and stopped before it wrote anything, and its branch was never pushed.
+  - Next PRs, one at a time, each branched from `main`:
+    1. `P11a`: the DDL compiler in `core`, with unit tests (golden SQL, injection attempts) and live conformance tests on both stores.
+    2. `F7`: grid copy and paste.
+    3. `F3`: the value editor. It also touches the grid's double-click and cell menu, so build it after `F7`.
+    4. `P11b`: the Structure tab UI, on top of `P11a`.
+  - `P12` (reopen tabs after restart) needs no design and can come after these.
+  - Later, separate PRs: Ctrl P searching column names (`P11`), and a "Copy as" CSV / JSON / SQL INSERT menu (`F7`).
+  - Talk to the operator in feature names ("table structure editing", "value editor", "grid copy and paste"), not bare codes like `P11`.
+  - Ask before anything public: tags, releases, publishing.
+  - Dev setup on Windows: start Podman with `podman machine start` before `podman compose -f dev/compose.yaml up -d --wait`.
+  - The design canvas only has Inter, so text set to JetBrains Mono or Geist draws in Inter there. The app bundles both fonts in `app/assets/fonts`.
 
 - `main` (at `9bea693`) has all `v0.2.0` work (`F1` PR #16, `F4d` PR #19, `F1b` PR #20, `F4a` PR #21, `0.2.0` release bump PR #22, `F5` PR #23, `F4c` PR #24), the `0.2.0` feedback plan (PR #25), plus `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28). Branch each new PR from `main` and open it against `main`, one PR per section below. Follow `AGENTS.md` for checks, live tests, and screenshots.
 - `v0.2.0` shipped (`F4a`, `F4d`, `F1b`, `F5`, `F4c`, tagged `v0.2.0` and published as Latest on GitHub). `F5b`, `F6`, `F8`, `F9` and `F10` are on `main` post-`v0.2.0`.
