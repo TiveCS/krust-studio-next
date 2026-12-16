@@ -665,9 +665,29 @@ P10 findings, 2026-12-13 (Windows 11, cargo-packager 0.11.8, Postgres 17.12 in P
 
 The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the work laptop against the team's MariaDB and Redis. Their feedback is split into the PRs below, `F1` first. Each PR branches from `main` and targets `main`. The same rules apply as for the `P` PRs: tick the boxes you verified, add a findings block, and take screenshots under `docs/screens/<pr>-*.png`.
 
-### Handover, 2026-12-15
+### Handover, 2026-12-16
 
 For the next agent picking up this work:
+
+- State on 2026-12-16 (read this first; the bullets after it are from 2026-12-15 and kept for history):
+  - Released: `v0.3.0` is tagged and published as Latest (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`).
+  - Designed and approved, not built: `P11` (table structure editing), `F3` (value editor) and `F7` (grid select, copy, paste). The decisions are in each section below, and the screens are in `design.figcraft`:
+    - canvas row "P11 v2: Structure tab for big tables", y=13000, frames 1 to 5;
+    - row "Value editor: long text and JSON", y=14300;
+    - row "Grid: select, copy, paste", y=15600.
+  - The operator approved building all three.
+  - Nothing is in progress: no branch, PR or agent is open for them. A `P11a` agent was started and stopped before it wrote anything, and its branch was never pushed.
+  - Next PRs, one at a time, each branched from `main`:
+    1. `P11a`: the DDL compiler in `core`, with unit tests (golden SQL, injection attempts) and live conformance tests on both stores.
+    2. `F7`: grid copy and paste.
+    3. `F3`: the value editor. It also touches the grid's double-click and cell menu, so build it after `F7`.
+    4. `P11b`: the Structure tab UI, on top of `P11a`.
+  - `P12` (reopen tabs after restart) needs no design and can come after these.
+  - Later, separate PRs: Ctrl P searching column names (`P11`), and a "Copy as" CSV / JSON / SQL INSERT menu (`F7`).
+  - Talk to the operator in feature names ("table structure editing", "value editor", "grid copy and paste"), not bare codes like `P11`.
+  - Ask before anything public: tags, releases, publishing.
+  - Dev setup on Windows: start Podman with `podman machine start` before `podman compose -f dev/compose.yaml up -d --wait`.
+  - The design canvas only has Inter, so text set to JetBrains Mono or Geist draws in Inter there. The app bundles both fonts in `app/assets/fonts`.
 
 - `main` (at `9bea693`) has all `v0.2.0` work (`F1` PR #16, `F4d` PR #19, `F1b` PR #20, `F4a` PR #21, `0.2.0` release bump PR #22, `F5` PR #23, `F4c` PR #24), the `0.2.0` feedback plan (PR #25), plus `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28). Branch each new PR from `main` and open it against `main`, one PR per section below. Follow `AGENTS.md` for checks, live tests, and screenshots.
 - `v0.2.0` shipped (`F4a`, `F4d`, `F1b`, `F5`, `F4c`, tagged `v0.2.0` and published as Latest on GitHub). `F5b`, `F6`, `F8`, `F9` and `F10` are on `main` post-`v0.2.0`.
@@ -733,6 +753,12 @@ Status: done. The field errors and footer wrap landed in `F1`; the Redis "connec
 - [ ] Change: JSON. When the value parses as JSON, offer Format (2-space indent) and Minify. Invalid JSON shows the parse error with its line. Save writes the value in its original compact form unless the user chooses "Save formatted". Values like the .NET app's `{"$id":"1","$values":[...]}` must round-trip byte for byte when only formatted for reading.
 - [ ] Change: this replaces the single-line inline input for long or multi-line text, which closes the `P6` open item "Multi-line text is edited in a single-line input".
 - [ ] Live: a window test opens a hash field holding minified JSON, formats it, saves without "Save formatted", and checks with `HGET` that the stored bytes are unchanged. Another edits a value and checks the new bytes.
+- [x] Design approved by the operator, 2026-12-16 (canvas row "Value editor: long text and JSON", frames `Value editor / 1 JSON formatted for reading`, `2 Edited, JSON broken`, `3 Long text, read only`).
+  - Dialog about 80% of the window: header with the value's name (cell column and row id, or Redis item / field) and its table or key, store type and connection; Esc closes. Toolbar: JSON status ("Valid JSON" green, or the parse error in red with line and column, e.g. "Line 11, column 46: a comma is missing before "Price""), Format, Minify, Wrap lines, and "Ln, Col · lines · bytes" on the right. Editor: line numbers, JetBrains Mono 13/20, JSON colors (keys info blue, strings green, numbers and booleans amber); the error line gets a red tint and a red mark in the gutter.
+  - A JSON value opens already formatted, while the stored value stays compact. Formatting for reading is not a change: the footer says "No changes", Save is disabled, and "Save formatted" is the only way to store the formatted text. After a real edit the footer shows "N lines changed" with Discard and Save (Ctrl S).
+  - Saving a value that was valid JSON and no longer parses asks once: "This is no longer valid JSON. Save anyway?" A value that never was JSON saves without that question. Format and Minify are disabled while the JSON is broken.
+  - Read only (connection set to read only, a table without a primary key, a query result, or a binary value): a "Read only" badge, the reason in the footer in plain words, Copy and Close; long text wraps and line numbers count real lines.
+  - Opening: in the data grid a double-click keeps editing short single-line values in the cell and opens the dialog for long, multi-line or JSON values. The cell menu gets "Open in editor", and Shift+Enter opens it from the selected cell. In the Redis key view the existing expand button in the value inspector opens it.
 
 ### F4: navigation
 
@@ -945,6 +971,7 @@ F5b findings, 2026-12-15 (`f5b-key-cell-colors` branch, headless Linux VM, Postg
   - Columns list unfiltered shows every column and fills the pane down to the status bar (virtual list, 28 px rows).
   - Review SQL dialog (canvas `P11 v2 / 4`): one card per change with Undo, collapsible "SQL that will run" with Copy SQL, Cancel / Apply N changes. "Run as one transaction" shows on Postgres only; MariaDB says changes run one at a time. Production asks for a typed name only on deletes, not on other applies. An unchecked foreign key on Production keeps its warning and "Check data" link but does not block Apply (the database rejects a bad key anyway).
   - New table tab (canvas `P11 v2 / 5`): Name input, schema picker, Add column, Discard, Review SQL; Data is disabled until the table exists.
+- [x] Build approved by the operator, 2026-12-16. Two PRs: first the DDL compiler in `core` with the live conformance tests on both stores, then the Structure tab UI on top of it.
 - [ ] Later, separate PR (operator, 2026-12-15): Ctrl P quick open also searches column names.
 
 ## 0.2.0 feedback
@@ -977,6 +1004,11 @@ F6 findings, 2026-12-15 (`f6-table-ux-refresh` branch, headless Linux VM, Postgr
 - [ ] Change: multi-cell and multi-row ("block") selection. Support drag, `Shift+click`, and `Shift+arrow` rectangular cell ranges and multi-row selection (beyond gpui-kit's single-cell `TableSelection`), copying as TSV.
 - [ ] Change: grid paste (`Ctrl+V`). Paste a single value or multi-cell/multi-row TSV block into existing cells or new rows. Operator decision: when pasted rows overflow past the bottom of the table, auto-create draft rows (`Add row`) for the extra rows.
 - [ ] Live: window tests covering single-cell copy, row copy, multi-cell block copy, and multi-row paste with auto-created draft rows.
+- [x] Design approved by the operator, 2026-12-16 (canvas row "Grid: select, copy, paste", frames `Grid / 1 Block selected, right-click`, `Grid / 2 Rows selected`, `Grid / 3 Pasted past the last row`).
+  - Block selection: an orange outlined box with a light orange fill; the selected columns' headers and the selected rows' numbers get a light orange tint. Clicking row numbers (with Shift or drag for a range) selects whole rows across all columns. The grid footer starts with "4 rows × 2 columns selected" or "3 rows selected".
+  - Ctrl C copies tab-separated text without column names (pastes straight into Excel or Sheets) and shows a short "Copied N rows" message.
+  - Cell right-click menu with a selection: Cut (Ctrl X), Copy (Ctrl C), Copy with column names, Paste (Ctrl V); separator; "Set N cells to NULL"; separator; "Copy N whole rows", "Delete N rows" (red). No "Copy as" submenu now; CSV, JSON and SQL INSERT copies are a later, separate PR.
+  - Paste starts at the top-left selected cell and takes the clipboard's shape (like Excel), whatever the selection's shape. Columns that run past the last column are dropped and the footer says "N columns didn't fit". Pasted cells on existing rows become edited cells (orange), keyed by primary key; rows past the end of the table become new draft rows (green) whose other columns show `auto`, DEFAULT or NULL. A dashed orange outline marks the pasted block until the next selection, the footer says "Pasted 5 rows × 2 columns", and the change count includes every pasted row.
 
 ### F8: SQL editor focused database/schema and catalog filtering
 
