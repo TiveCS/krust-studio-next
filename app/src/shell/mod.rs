@@ -192,16 +192,6 @@ impl Shell {
             cx.observe(&state.sessions, |_, _, cx| cx.notify()),
             cx.subscribe_in(&state.sessions, window, Self::on_session_event),
             cx.observe(&state.update, |_, _, cx| cx.notify()),
-            // Closing the tab that has the keyboard leaves nothing focused,
-            // and the shell's keys (Ctrl P, Ctrl N) stop working until a
-            // click. Focus goes to what held that tab instead.
-            cx.on_focus_lost(window, |this, window, cx| {
-                if let Some(target) = window.focus_lost_restore_target(cx)
-                    && this.focus_handle.contains(&target, window)
-                {
-                    window.focus(&target, cx);
-                }
-            }),
         ];
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -1280,6 +1270,12 @@ impl Shell {
     }
 
     fn close_now(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
+        // Removing the tab on screen while it has the keyboard leaves
+        // nothing focused, and the shell's keys (Ctrl P, Ctrl N) stop
+        // working until a click. The shell takes the keyboard first.
+        if self.closes_shown_tab(&closing) && self.focus_handle.contains_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
         match closing {
             Closing::Tabs(targets) => {
                 for target in &targets {
@@ -1292,6 +1288,18 @@ impl Shell {
                 self.cancel_all_tabs(cx);
                 window.remove_window();
             }
+        }
+    }
+
+    /// Whether `closing` removes the tab on screen.
+    fn closes_shown_tab(&self, closing: &Closing) -> bool {
+        let Some(shown) = self.active_tab.and_then(|index| self.tabs.get(index)) else {
+            return false;
+        };
+        match closing {
+            Closing::Tabs(targets) => targets.contains(&shown.target),
+            Closing::Connection(id) => shown.target.connection() == id,
+            Closing::Window => false,
         }
     }
 
