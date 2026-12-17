@@ -4,11 +4,13 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
 
 ## Work
 
-- Start at "Handover" in `docs/plan.md`. It lists what is already on `main`, what is still open (`P11`, `F7`, `F3`, `P12` as of 2026-12-16; the first three are designed and approved to build), the operator's decisions, and any items waiting on approval. One PR is one change with its own evidence.
+- Start at "Handover" in `docs/plan.md`. Its first block is the current state: what is on `main`, what is open (as of 2026-12-17: `F7` and `F3` designed and approved; the `0.4.0` feedback `F13` to `F19`, some of it waiting for the operator's design), the operator's decisions, and any items waiting on approval. One PR is one change with its own evidence.
 - Branch from `main` and open the PR against `main`. Stack on another branch only when your PR needs code from one that is still open, and then say so in the PR.
 - Ask the operator before anything public or hard to undo: pushing tags, publishing a release, or building an item the plan marks as waiting for approval (for example `P11`'s UI).
 - When a PR lands, tick the boxes you verified in its plan section and add a short "<PR> findings" block: what was measured, deviations, gotchas, and what stays open. Keep the "MVP status" list current.
 - Commit in small slices that each build and pass, so a cut-off loses nothing. Never push to `main` and never force-push.
+- The operator's GitHub Actions minutes are limited. Do not push after every commit or keep asking to push: work on a local branch, batch the commits, and push when the operator says so or the PR is ready. A push that changes only Markdown, `docs/**` or `design.figcraft` runs no CI.
+- Feedback rounds are for collecting, not building: record each item in `docs/plan.md` (the feedback, the cause found in code with file and line, the fix, whether it needs design, tests) and build only when the operator says go.
 - Check a new test catches the bug: remove the fix, see the test fail, put the fix back. Note this in the findings.
 
 ## Build and test
