@@ -1631,6 +1631,16 @@ Feedback (operator, 2026-12-17): editing a grid cell or a Structure cell shrinks
 - Tests: a window test per editor that reads the input's text style and the cell's and checks they match. Negative check: with `.xsmall()` back, the test fails.
 - Screens: `docs/screens/f15-*.png` before and after.
 
+### F16: Review changes dialog is too small, and has no search
+
+Feedback (operator, 2026-12-17): "the modal needs more height; if it needs to be higher and wider, I don't mind. Also it needs search, in case they want to undo." Seen with 24 pending deletes on `tasklisttype`: the list shows about 3.5 changes at a time.
+
+- Cause: fixed sizes. Grid Review (`table_browser/edit/review.rs`): dialog `w(px(740.))`, change list `max_h(px(280.))`, SQL preview `max_h(px(180.))`. Structure Review SQL (`table_browser/structure/review.rs`): `w(px(780.))`, list `max_h(px(300.))`, SQL `max_h(px(180.))`. They ignore the window size.
+- Fix, size (no design needed): both dialogs size from the window: wide up to about 90% of the window (capped near 1200 px so lines stay readable), tall up to about 85%. The change list takes the height left over, and the SQL preview grows when opened. The header, the transaction checkbox and the buttons stay fixed, so Apply never scrolls out of view.
+- Fix, search: a search input above the change list, the same control as the Structure tab's "Filter columns". It matches the primary key value, the change kind (`Delete`, `Update`, `Insert`) and any cell text in the change, and the header shows "8 of 24". Undo works on the shown changes. Whether there is also an "Undo shown" action for all matches is open for the operator.
+- Needs design: no for the size. The search uses an existing control in an existing spot, so the operator can say whether a canvas frame is wanted first.
+- Tests: a window test that opens Review with 24 changes in a large window and checks more than 3 are visible without scrolling; one that types a key value and checks only the matching change is listed and Undo removes it. Negative checks: the fixed `max_h` back fails the first; the search ignored fails the second.
+
 ## What stays unproven
 
 - GPUI fit. `S0` runs first and names the fallback.
