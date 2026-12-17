@@ -1537,18 +1537,53 @@ The operator's feedback on `v0.4.0`, collected 2026-12-17 on a MariaDB server wi
 
 ### F13: database terms and searchable pickers in the Structure tab
 
-- [ ] Change: database terms (`app/src/table_browser/structure/words.rs` and the headings):
-  - Default: "Next number" → `AUTO_INCREMENT` (MariaDB), `IDENTITY` (Postgres; a `serial` keeps its `nextval(...)`).
-  - "none" (a `NOT NULL` column with no default) → an empty cell.
-  - "Can be empty" → `Nullable`.
-  - Foreign keys: "If that row is deleted" / "If its key changes" → `ON DELETE` / `ON UPDATE`, and the rule words → `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`.
-  - "Points to other tables" / "Used by other tables" → `References` / `Referenced by`.
-  - The New table tab's `id` column shows `AUTO_INCREMENT` / `IDENTITY`.
-- [ ] Change: Default and Type are comboboxes: free text, with common values offered (Default: `NULL`, `CURRENT_TIMESTAMP`, `AUTO_INCREMENT` / `IDENTITY`, `''`, `0`; Type: the store's common types).
-- [ ] Bug: the Add foreign key card's column pickers ("Pick a column", "Their column") have no search; use a searchable `Select`.
-- [ ] Bug: the card's table search lists tables of databases the connection's database filter hides (seen: `lenodb_dev_lpms.table_testing` while only `lenodb_dev_audit_improvement` is shown). It must follow the filter and put the current database first.
-- [ ] Answer recorded: MariaDB allows a foreign key to another database on the same server, so the card keeps searching shown databases there. Postgres allows only other schemas of the same database, which the card already does.
-- [ ] Sweep: check every other screen for translated database terms and for long lists without search, and fix what the UI rules cover.
+#### Feedback (operator, 2026-12-17, on `v0.4.0`)
+
+1. The Structure tab translates database terms into made-up words: "Next number" for `AUTO_INCREMENT`, "none", "Can be empty", "Block the delete", "Points to other tables". krust is for developers: show the real terms.
+2. Default (and Type) should be a dropdown that still takes free text, offering common values such as `AUTO_INCREMENT` and `NULL`.
+3. The Add foreign key card's column pickers have no search. Any list that can be long needs search.
+4. The card's table search shows tables from databases the connection's database filter hides (`lenodb_dev_lpms.table_testing` while only `lenodb_dev_audit_improvement` is shown).
+5. Question: can a foreign key point to another database? If not, why offer it?
+6. Make these rules for every agent, not only one session (done: "UI rules" in `AGENTS.md`, read by Claude through `CLAUDE.md` and by Gemini CLI through `GEMINI.md`).
+
+#### Answers
+
+- (5) MariaDB/MySQL: yes, InnoDB accepts `REFERENCES other_db.table(col)` on the same server, so offering shown databases there is right. Postgres: no, only another schema of the same database; the card already lists only that database's schemas there. The bug is (4), not cross-database keys as such.
+
+#### What the code does today (read 2026-12-17)
+
+- All wording is in `app/src/table_browser/structure/words.rs`: `default_text` returns "Next number" / "none" / "NULL", and `rule_text` turns each `ReferentialAction` into a phrase by direction (`Whose::Ours` / `Theirs`). `ReferentialAction::sql()` (core) already returns `CASCADE`, `RESTRICT`, ….
+- `AddKey::new` (`add_key.rs`) reads every schema's tables itself, one `driver.tables(schema)` per schema, for every schema the server has, so it ignores the database filter and costs one query per database (dozens on the operator's server).
+- The shell tree already holds the same catalog with the filter applied: `Tree::loaded_tables()` uses `shown` / `show_all`, and quick open (`Ctrl P`) reads it and loads shown schemas not yet loaded.
+- The column pickers ("Pick a column", "Their column") and the rule pickers are `Button` + `PopupMenu` (`add_key.rs` around lines 525–800). The filter bar's column list (F12b) already uses a searchable `Select` with a `ColumnOption` item.
+- Default and Type edit in a plain `InputState` (`structure/mod.rs`). gpui-kit's `InputState` accepts a `CompletionProvider` (`lsp_mut().completion_provider`, used by the SQL editor in `sql_editor/completion.rs`), but the SQL editor is a code-editor input; whether a single-line input shows the completion menu is not known yet.
+
+#### Fix plan
+
+One branch, three commits, one PR, pushed once when all three pass, so CI runs once (the operator's CI minutes are limited).
+
+1. **Terms** (`words.rs`, headings in `list.rs` / `mod.rs` / `add_key.rs` / `review.rs`):
+   - `default_text(default, nullable, dialect)`: `AutoIncrement` → `AUTO_INCREMENT` on MariaDB, `IDENTITY` on Postgres (`GENERATED … AS IDENTITY` in the tooltip); no default on a `NOT NULL` column → empty; `NULL` stays. Expressions (`current_timestamp()`, `nextval(...)`) and literals (`'A'`) stay as read.
+   - `rule_text` is deleted; the rule columns show `action.sql()` (`NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`), so `Whose` goes too.
+   - Headings: "Can be empty" → `Nullable` (Yes / No), "If that row is deleted" / "If its key changes" → `ON DELETE` / `ON UPDATE` (both tables and the Add card), "Points to other tables" / "Used by other tables" → `References` / `Referenced by` (section titles and the left menu), "Their table / Their column / Our column" → `Referenced table` / `Referenced column` / `Column`.
+   - Review SQL card summaries use the same words.
+   - Sweep the rest of the app with a grep for translated terms and fix what the UI rules cover. Candidate already seen, needs the operator's yes: the Redis key view's "Expiry" → `TTL`.
+   - Tests: `words.rs` unit tests rewritten; `structure.rs` window tests that read labels updated. Negative check: a test that reads `ON DELETE` / `CASCADE` fails on the old words.
+2. **Pickers** (`add_key.rs`):
+   - The card gets its table list from the shell (`Tree::loaded_tables()`, the same filtered catalog quick open uses, loading shown schemas that are not loaded yet) instead of querying every schema itself. Hidden databases drop out, the current database or schema sorts first, and opening the card costs no catalog queries when the tree is loaded.
+   - Our column and Referenced column become searchable `Select`s (reuse F12b's `ColumnOption`, showing name and type). The rule pickers stay short fixed lists (5 values), so no search.
+   - Tests: a window test on MariaDB with a database filter that shows one database, checking the card lists no table from a hidden one and lists the current database first; a test that typing in the column picker narrows it. Negative checks: the old per-schema read lists the hidden table; a `PopupMenu` has no search box.
+3. **Default and Type as comboboxes**:
+   - First a throwaway probe: a single-line `InputState` with a `CompletionProvider`. If it shows the menu while typing and Enter / click inserts the value, use it: typing filters the common values, any other text is kept as typed.
+   - If not, the fallback: the input plus a small chevron button that opens a searchable `Select` of common values, and picking one fills the input (still editable).
+   - Common values, per store: Default: `NULL`, `CURRENT_TIMESTAMP`, `AUTO_INCREMENT` (MariaDB) / `IDENTITY` (Postgres), `''`, `0`; Type: MariaDB `int`, `bigint`, `varchar(255)`, `text`, `datetime`, `date`, `decimal(10,2)`, `tinyint(1)`, `json`; Postgres `integer`, `bigint`, `text`, `varchar(255)`, `timestamptz`, `date`, `numeric(10,2)`, `boolean`, `jsonb`, `uuid`.
+   - Picking `AUTO_INCREMENT` / `IDENTITY` sets the column's `ColumnDefault::AutoIncrement` (it is a column attribute, not a default expression); picking `NULL` clears the default.
+   - Tests: a window test that types a free value and one that picks `AUTO_INCREMENT` and checks the Review SQL. Negative check: the pick not wired fails it.
+
+#### Open for the operator
+
+- Redis "Expiry" → `TTL` (and any other term the sweep finds outside the Structure tab).
+- Whether the three fixes ship as one PR (one CI run, the plan above) or three PRs (three CI runs, smaller reviews).
 
 ## What stays unproven
 
