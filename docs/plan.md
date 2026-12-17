@@ -1624,7 +1624,7 @@ Feedback (operator, 2026-12-17, on `v0.4.0`): "I cannot quickly change or add a 
 
 ### F15: inline editors use smaller text than the cell they replace
 
-Feedback (operator, 2026-12-17): editing a grid cell or a Structure cell shrinks the text (`KPI_PERUSAHAAN_APPROVAL`, `int(11)`).
+Feedback (operator, 2026-12-17): editing a grid cell or a Structure cell shrinks the text, clearly smaller than the rows around it: a grid value (`KPI_PERUSAHAAN_APPROVAL`), a Structure type (`int(11)`) and a Structure column name (`WorkpaperID`). The Structure tab uses one editor for every column (Name, Type, Default, Comment), so all of them shrink; Name is drawn in the default font and Type and Default in mono, and the editor matches neither.
 
 - Cause: both editors are built with `Input::new(..).xsmall()` (`table_browser/edit/mod.rs:83`, `table_browser/structure/list.rs:186`), which draws 12 px or smaller text in the default font, while the cells draw 13 px, and `Type` and number cells use the mono font. The Redis hash and list in-place edits (`redis/key_view.rs` around lines 1397 and 1583) use `.small()` and need the same check.
 - Fix (no design needed): the editor takes the cell's font family, size and left padding, so the text stays put when editing starts. Grid cells: mono for the column kinds the grid draws in mono. Structure: mono in `Type` and `Default`.
