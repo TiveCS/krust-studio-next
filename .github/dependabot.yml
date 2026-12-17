@@ -1,0 +1,11 @@
+# Keeps the actions in .github/workflows on their current major versions, so
+# they do not fall behind GitHub's Node.js runtime again.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
