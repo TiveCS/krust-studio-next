@@ -1563,7 +1563,16 @@ The operator's feedback on `v0.4.0`, collected 2026-12-17 on a MariaDB server wi
 
 #### Fix plan
 
-One branch, one commit per item below, pushed only when the operator says so and once all pass, so CI runs as few times as possible (the operator's CI minutes are limited).
+Status: feedback collection only, nothing is built yet (operator, 2026-12-17). An item marked "Needs design" waits for the operator's screens on the Troupe canvas (`design.figcraft`); agents do not design it. The rest can be built once the operator says go.
+
+| Item | Needs design | Why |
+|---|---|---|
+| 1. Terms | No | Same layout, only the words change. The two-line `ON DELETE` / `ON UPDATE` items wait with item 2. |
+| 2. Add foreign key card | Yes | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
+| 3. Type and Default | Yes | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
+| 4. Sweep | Partly | SQL editor database and schema pickers, new table schema picker and filter operator picker reuse the filter bar's searchable `Select`: no design. Add index columns (chips) and the Databases to show search: need design. |
+
+Build order once go is given: the no-design parts first (terms, the FK table list filter, the searchable `Select` swaps), then each designed part as its screens land. One branch, one commit per item, pushed only when the operator says so and once all pass, so CI runs as few times as possible (the operator's CI minutes are limited).
 
 1. **Terms** (`words.rs`, headings in `list.rs` / `mod.rs` / `add_key.rs` / `review.rs`):
    - `default_text(default, nullable, dialect)`: `AutoIncrement` → `AUTO_INCREMENT` on MariaDB, `IDENTITY` on Postgres (`GENERATED … AS IDENTITY` in the tooltip); no default on a `NOT NULL` column → empty; `NULL` stays. Expressions (`current_timestamp()`, `nextval(...)`) and literals (`'A'`) stay as read.
