@@ -1641,6 +1641,29 @@ Feedback (operator, 2026-12-17): "the modal needs more height; if it needs to be
 - Needs design: no for the size. The search uses an existing control in an existing spot, so the operator can say whether a canvas frame is wanted first.
 - Tests: a window test that opens Review with 24 changes in a large window and checks more than 3 are visible without scrolling; one that types a key value and checks only the matching change is listed and Undo removes it. Negative checks: the fixed `max_h` back fails the first; the search ignored fails the second.
 
+### F17: grid quality of life that common database clients have
+
+Feedback (operator, 2026-12-17): "there is no undo on the table. Why do I need to check one by one like various quality of life that is common?" The 24 deletes in F16 were made one row at a time and can only be taken back one by one in Review.
+
+The list below is an audit, not the operator's list: every key binding in `app/src` (`KeyBinding::new`) and the grid's selection and edit code, read 2026-12-17, checked against what is common in desktop database clients. "Verified" means read in the code.
+
+| # | Missing | Verified | Notes |
+|---|---|---|---|
+| 1 | Undo / redo of pending edits (`Ctrl Z`, `Ctrl Shift Z` / `Ctrl Y`) | Yes: no undo action or binding exists | One step per user action: a cell edit, a row delete, a row add, later a paste of many cells. Works in the grid and the Structure tab's drafts. Undo and Redo buttons in the "N changes" bar. |
+| 2 | Selecting many rows or cells (`Shift` click / arrows for a range, `Ctrl` click to add, `Ctrl A`) | Yes: gpui-kit's `TableSelection` is one cell, one row or one column | Needs krust's own selection model on top of the table. Unlocks 3 and 4 and makes F7 (paste) useful. |
+| 3 | Delete, Set NULL, Restore on all selected rows at once | Yes: `DeleteRow` takes the one selected row | Follows from 2. |
+| 4 | Copy many cells or rows | Yes: `CopyCell` copies one cell or one row | Tab-separated, so it pastes into a spreadsheet. "Copy as" CSV / JSON / `INSERT` is the backlog item of the same name. |
+| 5 | A key for Review & apply (`Ctrl S`) | Yes: no binding | Opens Review; Apply stays a click, or `Ctrl Enter` inside Review. |
+| 6 | Duplicate row | Yes: the row menu has Add, Restore, Delete only | New pending insert with the row's values; the auto-increment / identity key left to the database. |
+| 7 | Close tab (`Ctrl W`), next / previous tab (`Ctrl Tab`, `Ctrl Shift Tab`), reopen closed tab (`Ctrl Shift T`) | Yes: none bound in krust | |
+| 8 | `Tab` / `Shift Tab` while editing moves to the next / previous cell and keeps editing | No: to check in the app | |
+| 9 | Keys for Set NULL and Use default while a cell is selected | Yes: only the editor's button and the row menu | |
+
+- Already planned, not repeated here: F7 paste, F3 value editor, F11 foreign key peek, "Copy as".
+- Needs design: 1 and 2 partly (the buttons in the changes bar, how a range selection looks); the shortcuts themselves no.
+- Suggested order: 1 (undo), then 2 to 4 (selection and bulk actions), then 5 to 9 (small bindings, one commit each).
+- Tests: each binding gets a window test, and undo gets one per kind of step (edit, delete, add) plus redo. Negative checks as usual.
+
 ## What stays unproven
 
 - GPUI fit. `S0` runs first and names the fallback.
