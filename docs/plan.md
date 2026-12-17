@@ -1545,6 +1545,9 @@ The operator's feedback on `v0.4.0`, collected 2026-12-17 on a MariaDB server wi
 4. The card's table search shows tables from databases the connection's database filter hides (`lenodb_dev_lpms.table_testing` while only `lenodb_dev_audit_improvement` is shown).
 5. Question: can a foreign key point to another database? If not, why offer it?
 6. Make these rules for every agent, not only one session (done: "UI rules" in `AGENTS.md`, read by Claude through `CLAUDE.md` and by Gemini CLI through `GEMINI.md`).
+7. The Add foreign key card's table search spills an inline list into the card: use a dropdown.
+8. Type (and Default) have no dropdown of common values. Anything with more than 5 options is a searchable dropdown by default; plain dropdowns only for 5 or fewer. Design from the human pain point, not "it works". There are likely more places like this.
+9. "Easy to understand" means the UI. Technical content stays technical: the user is a developer. Picker options carry a one-line technical description (`ON DELETE CASCADE`: "Deletes the child rows").
 
 #### Answers
 
@@ -1560,7 +1563,7 @@ The operator's feedback on `v0.4.0`, collected 2026-12-17 on a MariaDB server wi
 
 #### Fix plan
 
-One branch, three commits, one PR, pushed once when all three pass, so CI runs once (the operator's CI minutes are limited).
+One branch, one commit per item below, pushed only when the operator says so and once all pass, so CI runs as few times as possible (the operator's CI minutes are limited).
 
 1. **Terms** (`words.rs`, headings in `list.rs` / `mod.rs` / `add_key.rs` / `review.rs`):
    - `default_text(default, nullable, dialect)`: `AutoIncrement` → `AUTO_INCREMENT` on MariaDB, `IDENTITY` on Postgres (`GENERATED … AS IDENTITY` in the tooltip); no default on a `NOT NULL` column → empty; `NULL` stays. Expressions (`current_timestamp()`, `nextval(...)`) and literals (`'A'`) stay as read.
@@ -1573,21 +1576,34 @@ One branch, three commits, one PR, pushed once when all three pass, so CI runs o
      - `SET DEFAULT`: "Sets the FK column in the child rows to its DEFAULT" (Postgres only).
      - On MariaDB `NO ACTION` reads "Same as RESTRICT in InnoDB (checked immediately)" and "(deferrable)" is dropped, since InnoDB has no deferred checks.
    - Tests: `words.rs` unit tests rewritten (each action has a one-liner per event, per store); `structure.rs` window tests that read labels updated; a window test opens the `ON DELETE` picker on a NOT NULL column and checks `SET NULL` is disabled. Negative checks: a test that reads `ON DELETE` / `CASCADE` fails on the old words; the disabled check fails with `SET NULL` enabled.
-2. **Pickers** (`add_key.rs`):
-   - The card gets its table list from the shell (`Tree::loaded_tables()`, the same filtered catalog quick open uses, loading shown schemas that are not loaded yet) instead of querying every schema itself. Hidden databases drop out, the current database or schema sorts first, and opening the card costs no catalog queries when the tree is loaded.
-   - Our column and Referenced column become searchable `Select`s (reuse F12b's `ColumnOption`, showing name and type). The rule pickers stay short fixed lists (5 values), so no search.
-   - Tests: a window test on MariaDB with a database filter that shows one database, checking the card lists no table from a hidden one and lists the current database first; a test that typing in the column picker narrows it. Negative checks: the old per-schema read lists the hidden table; a `PopupMenu` has no search box.
-3. **Default and Type as comboboxes**:
-   - First a throwaway probe: a single-line `InputState` with a `CompletionProvider`. If it shows the menu while typing and Enter / click inserts the value, use it: typing filters the common values, any other text is kept as typed.
-   - If not, the fallback: the input plus a small chevron button that opens a searchable `Select` of common values, and picking one fills the input (still editable).
-   - Common values, per store: Default: `NULL`, `CURRENT_TIMESTAMP`, `AUTO_INCREMENT` (MariaDB) / `IDENTITY` (Postgres), `''`, `0`; Type: MariaDB `int`, `bigint`, `varchar(255)`, `text`, `datetime`, `date`, `decimal(10,2)`, `tinyint(1)`, `json`; Postgres `integer`, `bigint`, `text`, `varchar(255)`, `timestamptz`, `date`, `numeric(10,2)`, `boolean`, `jsonb`, `uuid`.
-   - Picking `AUTO_INCREMENT` / `IDENTITY` sets the column's `ColumnDefault::AutoIncrement` (it is a column attribute, not a default expression); picking `NULL` clears the default.
-   - Tests: a window test that types a free value and one that picks `AUTO_INCREMENT` and checks the Review SQL. Negative check: the pick not wired fails it.
+2. **Add foreign key card pickers** (`add_key.rs`; operator, 2026-12-17: the table search spills an inline list into the card, "why not use dropdown for table list?"):
+   - Referenced table becomes a searchable `Select` (dropdown over the layout, search focused on open, items `db.table` on MariaDB / `schema.table` on Postgres, the current database or schema first). The inline search input and its list go.
+   - Its items come from the shell (`Tree::loaded_tables()`, the filtered catalog quick open uses, loading shown schemas that are not loaded yet) instead of the card querying every schema itself. Hidden databases drop out, and opening the card costs no catalog queries when the tree is loaded.
+   - Column and Referenced column become searchable `Select`s (reuse F12b's `ColumnOption`: name plus type, so a type mismatch shows before Review SQL).
+   - `ON DELETE` / `ON UPDATE` stay plain dropdowns (5 options at most) with the term and its one-liner (item 1).
+   - Tests: a window test on MariaDB with a database filter that shows one database, checking the table picker lists no table from a hidden one and lists the current database first; typing in each picker narrows it; the card's height does not change when the table picker opens. Negative checks: the old per-schema read lists the hidden table; the old inline list grows the card.
+3. **Type and Default as searchable dropdowns that take free text** (`structure/mod.rs`, `list.rs`):
+   - One control: a searchable `Select` with a custom delegate (`FreeText`) whose search prepends the typed text as the first option ("Use `int(10) unsigned`") when no option matches it exactly. Enter takes the highlighted option, so typing then Enter keeps what was typed. A throwaway probe confirms gpui-kit's `SelectDelegate` allows this before the real change; if it does not, the fallback is the input with a completion menu (`CompletionProvider`, as the SQL editor uses).
+   - Type options: every type the store has, not a short list, since search makes a long list cheap. MariaDB: the numeric, string, date, JSON, spatial and enum/set types, with the common sized forms (`varchar(255)`, `decimal(10,2)`, `tinyint(1)`) at the top. Postgres: the built-in types plus the database's own enums and domains (read from `pg_type` when the tab opens), common ones at the top. The current type stays selected.
+   - Default options: `NULL` (when `Nullable`), `CURRENT_TIMESTAMP` (date/time types), `AUTO_INCREMENT` (MariaDB) / `IDENTITY` (Postgres) (integer types), `''` (string types), `0` (numeric types), filtered by the column's type.
+   - Picking `AUTO_INCREMENT` / `IDENTITY` sets `ColumnDefault::AutoIncrement` (a column attribute, not a default expression); picking `NULL` clears the default; typed text goes through the existing value/expression parse.
+   - Tests: window tests that pick a type by search, type a free type (`int(10) unsigned`) and Enter, pick `AUTO_INCREMENT` and check the Review SQL, and type a free default. Negative check: the free-text option removed fails the free-type test.
+4. **Sweep: every other picker that breaks the rules** (found by reading every `dropdown_menu`, `Select` and option list in `app/src`, 2026-12-17):
+   | Where | Today | Fix |
+   |---|---|---|
+   | SQL editor toolbar, database picker (`sql_editor/mod.rs`) | `PopupMenu`, every database on the server | searchable `Select`, database filter applied, current first |
+   | SQL editor toolbar, schema picker (Postgres) | `PopupMenu` | searchable `Select` |
+   | Structure, new table's "in schema" picker (`structure/mod.rs`) | `PopupMenu` | searchable `Select`, database filter applied |
+   | Structure, Add index columns (`add_index.rs`) | a button per column, all columns shown | searchable `Select` that adds a column to the ordered list; picked columns show as removable chips in order |
+   | Filter bar, operator picker (`table_browser/mod.rs`) | `PopupMenu`, 13 operators | searchable `Select` (search by `LIKE`, `IS NULL`, `>=` …) |
+   | Connection dialog, Databases to show (`connections/dialog.rs`) | checkbox list, no search | search box above the list |
+   - Left as is: right-click menus (actions, not choices), store type (4), Redis new key type (5), the `ON DELETE` / `ON UPDATE` pickers (5).
+   - Tests: one window test per row that types in the picker and checks the list narrows. Negative check: one of them against the old `PopupMenu`.
 
 #### Open for the operator
 
 - Redis "Expiry" → `TTL` (and any other term the sweep finds outside the Structure tab).
-- Whether the three fixes ship as one PR (one CI run, the plan above) or three PRs (three CI runs, smaller reviews).
+- Whether the four items ship as one PR (one CI run, the plan above) or split (more CI runs, smaller reviews).
 
 ## What stays unproven
 
