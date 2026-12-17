@@ -1668,7 +1668,7 @@ The list below is an audit, not the operator's list: every key binding in `app/s
 
 Feedback (operator, 2026-12-17): "`Ctrl D` to select the next occurrence of the word, like VS Code or other code editors, is not there. It hurts the UX when there are common shortcuts for such things."
 
-Audit, 2026-12-17: the key bindings of gpui-kit's code editor (`gpui-base` `src/input`) plus krust's own (`Ctrl Enter`, `Ctrl Shift Enter`, `Ctrl /`), against VS Code's defaults, which most developers know.
+Audit, 2026-12-17: the key bindings of gpui-kit's code editor (`gpui-base` `src/input`) plus krust's own (`Ctrl Enter`, `Ctrl Shift Enter`, `Ctrl /`, `Ctrl Space` for completions), against VS Code's defaults, which most developers know.
 
 - Already there (gpui-kit): undo / redo, select all, word moves and word selection, find (`Ctrl F`) and replace (`Ctrl H`), indent / outdent, and several cursors with `Ctrl Alt Up` / `Down`. The editor keeps many selections and has a public `add_selection`, so the items below need no change in gpui-kit.
 
@@ -1683,12 +1683,11 @@ Audit, 2026-12-17: the key bindings of gpui-kit's code editor (`gpui-base` `src/
 | 7 | Copy line up / down | `Shift Alt Up` / `Down` | gpui-kit binds these to add a cursor; krust rebinds them to copy line, since `Ctrl Alt Up` / `Down` already add cursors. |
 | 8 | Cut / copy the line when nothing is selected | `Ctrl X` / `Ctrl C` | |
 | 9 | Go to line | `Ctrl G` | |
-| 10 | Show completions | `Ctrl Space` | To check: completions open while typing; not found as a key. |
-| 11 | Format SQL | `Shift Alt F` | Needs a SQL formatter (a crate or krust's own); open, not decided. |
+| 10 | Format SQL | `Shift Alt F` | Needs a SQL formatter (a crate or krust's own); open, not decided. |
 
 - macOS: `Cmd` in place of `Ctrl` as usual.
 - Needs design: no, all are keys. A "Keyboard shortcuts" list in Settings or the palette, so the keys can be found, is a separate item.
-- Order: 1 and 2 first (the reported pain), then 4 to 9, then 3, 10 and 11 after checking.
+- Order: 1 and 2 first (the reported pain), then 4 to 9, then 3 after checking it in the app, and 10 once a formatter is chosen.
 - Tests: a window test per key on a known text (for example `Ctrl D` three times on `id` in `select id from t where id = 1 and id > 0` gives three selections, and typing replaces all three). Negative checks as usual.
 
 ## What stays unproven
