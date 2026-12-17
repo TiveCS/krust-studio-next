@@ -38,4 +38,16 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
 - Pending edits are keyed by primary key, never by row position.
 - Passwords and keys go to the OS keychain through `core/src/connections`. They never go into `connections.json`, logs or test output.
 - `Window::request_animation_frame` panics outside a draw; call it from `render`. gpui-kit `Label` ignores a parent's text color, so set the color on the label itself.
-- UI: dark only, compact (28 px rows, 13 px text), using the Krust colors from the UI spec. Label every control in plain words.
+- UI: dark only, compact (28 px rows, 13 px text), using the Krust colors from the UI spec. Follow "UI rules" below.
+
+## UI rules
+
+krust is a tool for developers. These rules hold for every screen and every agent that builds one, and they override any older wording in `docs/plan.md`.
+
+- Database concepts keep the database's own terms. Write `AUTO_INCREMENT` (MariaDB) or `IDENTITY` (Postgres), `NULL` and `Nullable`, `ON DELETE` / `ON UPDATE`, `CASCADE`, `RESTRICT`, `SET NULL`, `NO ACTION`, primary key, foreign key, index, constraint, collation, transaction, and column types as the server names them. Never translate them into made-up phrases such as "Next number", "Can be empty" or "Block the delete".
+- App actions are short verbs: "Add column", "Review SQL", "Apply", "Remove item". A button never shows a raw store command (`LREM`), but a value or a setting that is a database term stays that term.
+- No explanatory notes or hand-holding text in the UI. A control speaks for itself; use a tooltip only when space is tight.
+- Any list that can grow long gets a search box: columns, tables, schemas, databases, keys, indexes, connections. Use a searchable `Select` (as in the filter bar's column list), never a plain `PopupMenu`, for those.
+- A field with common values but free input is a combobox: type anything, and the common values are offered (for example Default offers `NULL`, `CURRENT_TIMESTAMP`, `AUTO_INCREMENT` / `IDENTITY`; Type offers common types).
+- Lists follow what the user chose to show: a database or schema hidden by the connection's database filter stays out of every picker and search, and the current database or schema comes first.
+- Offer only what the store can do. For example a Postgres foreign key cannot point to another database (only another schema), while MariaDB can point to another database on the same server.

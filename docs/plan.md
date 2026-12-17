@@ -96,8 +96,8 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 - Colors come from the `Krust` token collection. Background `#07080A`, panel `#0B0C0E`, elevated `#121316`, accent rust `#F07A3A`, danger `#F2555A`, warning amber `#E5B54B`.
 - UI font Geist. Code, ids, numbers, dates, UUIDs and paths in JetBrains Mono. Names, emails, enums and notes in Geist. `NULL` is a muted mono token, so it looks different from the string `"NULL"`.
 - Icons are lucide.
-- Labels use plain words, never raw store commands ("Remove item", not "LREM").
-- Every control explains itself: a visible label, or a hover hint when space is tight (for example the S3 "ETag" hint).
+- See "UI rules" in `AGENTS.md` (operator, 2026-12-17): database concepts keep the database's own terms (`AUTO_INCREMENT`, `NULL`, `ON DELETE`, `CASCADE`), app actions are short verbs ("Remove item", not "LREM"), long lists get a search box, and there is no hand-holding text.
+- A control is labelled, or has a hover hint when space is tight (for example the S3 "ETag" hint).
 
 ### Shell (canvas row 7)
 
@@ -996,7 +996,7 @@ F5b findings, 2026-12-15 (`f5b-key-cell-colors` branch, headless Linux VM, Postg
   - A "Data | Structure" switch in each table tab. Structure has a left menu: Columns, Indexes, Foreign keys, Used by other tables, each with its count, each section using the whole pane so nothing sits under a long column list.
   - One filter box in the tab's top bar (Ctrl F) filters whichever section is open, with "Keys only" and "Changed" toggles and "Add column" beside it. Lists are virtual like the data grid, so tables with hundreds of columns stay fast.
   - Columns list: Name, Type, Can be empty, Default, Key, Comment. Edits happen in place and are drafts (edited row tinted orange, new row green) until Review SQL in the top bar shows the DDL.
-  - Foreign keys: two aligned tables. "Points to other tables": this table's column, their table . column, "If that row is deleted", "If its key changes" (plain words, not CASCADE / RESTRICT), Open (opens that table's Structure tab). "Used by other tables": the reverse, read only. No relation map.
+  - Foreign keys: two aligned tables. "Points to other tables": this table's column, their table . column, "If that row is deleted", "If its key changes" (superseded 2026-12-17 by the UI rules in `AGENTS.md`: `ON DELETE` / `ON UPDATE` with `CASCADE`, `RESTRICT`, …; was: plain words, not CASCADE / RESTRICT), Open (opens that table's Structure tab). "Used by other tables": the reverse, read only. No relation map.
   - Long names are cut in the middle (start and end stay readable), hovering shows the full name and target, and column widths drag like the data grid.
   - Add foreign key: an inline card with our column (and type), their table (search across all databases; a table whose name matches the column and whose key has the same type is suggested first, a type mismatch is flagged), their column (defaults to their primary key), and the two rules. Before the key is added, krust counts rows whose value has no match in the other table and shows "N rows ... Show the N rows" in the card's footer. The count runs automatically; on a Production connection it waits for a "Check data" click.
   - A new table opens as a "New table" tab in Structure with one `id` column; nothing is created until Review SQL.
@@ -1530,6 +1530,25 @@ Built on the `f12-column-search` branch, stacked on `F12a` (PR #40), on a headle
   - Mixed AND/OR and the horizontal layout (the rest of `F12`) wait for the operator's design approval.
   - The search matches a substring of the name only: no fuzzy match, and no search by type.
   - Windows was not run.
+
+## 0.4.0 feedback
+
+The operator's feedback on `v0.4.0`, collected 2026-12-17 on a MariaDB server with a 636-table database (`lenodb_dev_audit_improvement`). The UI rules it produced are in `AGENTS.md`.
+
+### F13: database terms and searchable pickers in the Structure tab
+
+- [ ] Change: database terms (`app/src/table_browser/structure/words.rs` and the headings):
+  - Default: "Next number" → `AUTO_INCREMENT` (MariaDB), `IDENTITY` (Postgres; a `serial` keeps its `nextval(...)`).
+  - "none" (a `NOT NULL` column with no default) → an empty cell.
+  - "Can be empty" → `Nullable`.
+  - Foreign keys: "If that row is deleted" / "If its key changes" → `ON DELETE` / `ON UPDATE`, and the rule words → `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`.
+  - "Points to other tables" / "Used by other tables" → `References` / `Referenced by`.
+  - The New table tab's `id` column shows `AUTO_INCREMENT` / `IDENTITY`.
+- [ ] Change: Default and Type are comboboxes: free text, with common values offered (Default: `NULL`, `CURRENT_TIMESTAMP`, `AUTO_INCREMENT` / `IDENTITY`, `''`, `0`; Type: the store's common types).
+- [ ] Bug: the Add foreign key card's column pickers ("Pick a column", "Their column") have no search; use a searchable `Select`.
+- [ ] Bug: the card's table search lists tables of databases the connection's database filter hides (seen: `lenodb_dev_lpms.table_testing` while only `lenodb_dev_audit_improvement` is shown). It must follow the filter and put the current database first.
+- [ ] Answer recorded: MariaDB allows a foreign key to another database on the same server, so the card keeps searching shown databases there. Postgres allows only other schemas of the same database, which the card already does.
+- [ ] Sweep: check every other screen for translated database terms and for long lists without search, and fix what the UI rules cover.
 
 ## What stays unproven
 
