@@ -1686,7 +1686,7 @@ Audit, 2026-12-17: the key bindings of gpui-kit's code editor (`gpui-base` `src/
 | 10 | Format SQL | `Shift Alt F` | Needs a SQL formatter (a crate or krust's own); open, not decided. |
 
 - macOS: `Cmd` in place of `Ctrl` as usual.
-- Needs design: no, all are keys. A "Keyboard shortcuts" list in Settings or the palette, so the keys can be found, is a separate item.
+- Needs design: no, all are keys. Each new key gets an entry in Settings > Keyboard (`app/src/settings/shortcuts.rs`) so it can be found. The same goes for F17's grid keys.
 - Order: 1 and 2 first (the reported pain), then 4 to 9, then 3 after checking it in the app, and 10 once a formatter is chosen.
 - Tests: a window test per key on a known text (for example `Ctrl D` three times on `id` in `select id from t where id = 1 and id > 0` gives three selections, and typing replaces all three). Negative checks as usual.
 
