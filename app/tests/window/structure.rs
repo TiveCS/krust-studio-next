@@ -336,6 +336,17 @@ fn edit(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize
     }
 }
 
+/// Clicks Apply in Review SQL once it can apply: the server has said how
+/// the type changes convert.
+fn apply_review(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.find("structure-review-apply").disabled() != Some(true)
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+}
+
 fn review_cards(window: &mut Window) -> Vec<String> {
     (0..)
         .map_while(|index| {
@@ -475,9 +486,7 @@ fn column_drafts(cx: &mut TestAppContext, store: Store) {
     })
     .unwrap();
 
-    step(cx, window, |window, cx| {
-        window.click("structure-review-apply", cx)
-    });
+    apply_review(cx, window);
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         window.try_find("structure-review").is_none()
             && window.try_find("structure-pending").is_none()
@@ -552,7 +561,7 @@ fn failed_apply(cx: &mut TestAppContext, store: Store) {
     step(cx, window, |window, cx| {
         window.click("structure-review-open", cx)
     });
-    step(cx, window, |window, cx| {
+    step(cx, window, |window, _| {
         assert_eq!(
             review_cards(window),
             [
@@ -567,8 +576,8 @@ fn failed_apply(cx: &mut TestAppContext, store: Store) {
         } else {
             assert!(window.try_find("structure-review-transaction").is_some());
         }
-        window.click("structure-review-apply", cx);
     });
+    apply_review(cx, window);
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         window.try_find("structure-review-error").is_some()
     });
@@ -608,6 +617,176 @@ fn failed_apply(cx: &mut TestAppContext, store: Store) {
             assert_eq!(names(store), ["id", "name", "qty"]);
         }
     }
+}
+
+/// Postgres converts text to a number only with a cast: Review SQL says the
+/// values are converted, a value that is not a number rolls the change back
+/// with the server's message, and once it is fixed every value converts.
+#[gpui_kit::test]
+fn a_text_column_becomes_a_number_or_nothing_changes(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let store = Store::Postgres;
+    let scratch = Scratch::create_in(
+        store,
+        "p11c_qty",
+        "id integer PRIMARY KEY, qty text",
+        "INSERT INTO {table} (id, qty) VALUES (1, '12'), (2, 'x2')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, false);
+    let window = fixture.window;
+    let qty = row_of(cx, window, "qty");
+    edit(cx, window, qty, TYPE, "integer");
+    let converts = ElementId::from(("structure-review-converts", 0usize));
+    let review = |cx: &mut TestAppContext| {
+        step(cx, window, |window, cx| {
+            window.click("structure-review-open", cx)
+        });
+        common::settle(cx, window, LIVE_WAIT, |window, _| {
+            window.try_find(converts.clone()).is_some()
+        });
+    };
+    review(cx);
+    step(cx, window, |window, cx| {
+        assert_eq!(review_cards(window), ["Change column qty"]);
+        assert_eq!(
+            label(window, converts.clone()),
+            "Existing values are converted to integer"
+        );
+        if window.try_find("structure-review-sql").is_none() {
+            window.click("structure-review-sql-toggle", cx);
+        }
+    });
+    cx.update_window(window, |_, window, _| {
+        let sql = label(window, "structure-review-sql");
+        assert!(
+            sql.contains("ALTER COLUMN \"qty\" TYPE integer USING \"qty\"::integer"),
+            "{sql}"
+        );
+    })
+    .unwrap();
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review-error").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        let error = label(window, "structure-review-error");
+        assert!(
+            error.starts_with("Nothing was changed: the transaction rolled back.")
+                && error.contains("invalid input syntax for type integer: \"x2\""),
+            "{error}"
+        );
+    })
+    .unwrap();
+    let qty_type = || {
+        describe(store, &scratch.name).columns[1]
+            .column
+            .db_type
+            .clone()
+    };
+    assert_eq!(qty_type(), "text");
+    assert_eq!(
+        scratch.rows("qty", "id"),
+        [[Some("12".to_string())], [Some("x2".to_string())]]
+    );
+
+    step(cx, window, |window, cx| {
+        window.click("structure-review-cancel", cx)
+    });
+    scratch.run("UPDATE {table} SET qty = '7' WHERE id = 2");
+    review(cx);
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    assert_eq!(qty_type(), "integer");
+    assert_eq!(
+        scratch.rows("qty", "id"),
+        [[Some("12".to_string())], [Some("7".to_string())]]
+    );
+}
+
+#[gpui_kit::test]
+fn a_change_to_a_busy_table_gives_up(cx: &mut TestAppContext) {
+    busy_table(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_change_to_a_busy_table_gives_up(cx: &mut TestAppContext) {
+    busy_table(cx, Store::MariaDb);
+}
+
+/// Another session reads the table inside an open transaction, so an added
+/// column waits for its lock. The change gives up after a few seconds with
+/// a plain message, and goes through once the other session ends.
+fn busy_table(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = Scratch::create_in(
+        store,
+        "p11c_busy",
+        "id integer PRIMARY KEY, name varchar(20)",
+        "INSERT INTO {table} (id, name) VALUES (1, 'one')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, false);
+    let window = fixture.window;
+    // Declared after the scratch table, so it lets go of the table before
+    // the table is dropped, even when an assertion fails.
+    let holder = store.driver();
+    let read = format!("SELECT * FROM {}", quoted(store, &scratch.name));
+    let session = holder.clone();
+    common::block(async move {
+        session.execute("BEGIN").await?;
+        session.execute(&read).await
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click("structure-add-column", cx)
+    });
+    type_and_enter(cx, window, "extra");
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review-error").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        let error = label(window, "structure-review-error");
+        let first = match store {
+            Store::Postgres => "Nothing was changed: the transaction rolled back.",
+            Store::MariaDb => "Nothing was changed.",
+        };
+        assert_eq!(
+            error,
+            format!(
+                "{first} The table is busy: another session holds a lock on it, so the \
+                 change stopped after waiting 5 seconds."
+            )
+        );
+        assert_eq!(review_cards(window), ["Add column extra"]);
+    })
+    .unwrap();
+
+    let session = holder.clone();
+    common::block(async move { session.execute("ROLLBACK").await }).unwrap();
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    let names: Vec<String> = describe(store, &scratch.name)
+        .columns
+        .into_iter()
+        .map(|info| info.column.name)
+        .collect();
+    assert_eq!(names, ["id", "name", "extra"]);
 }
 
 #[gpui_kit::test]
@@ -809,7 +988,13 @@ fn indexes(cx: &mut TestAppContext, store: Store) {
 }
 
 /// Clicks dropdown button `button`, then the menu item labelled `item`.
-fn pick(cx: &mut TestAppContext, window: AnyWindowHandle, button: &'static str, item: &str) {
+fn pick(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    button: impl Into<ElementId>,
+    item: &str,
+) {
+    let button = button.into();
     step(cx, window, |window, cx| window.click(button, cx));
     step(cx, window, |window, cx| {
         let found = window.within("popup-menu").find_by_label(item);
@@ -838,13 +1023,20 @@ fn zones_and_items(store: Store) -> (Scratch, Scratch) {
 
 /// Opens Add foreign key and picks `zone_id` → `zones` . `id`.
 fn draft_zone_key(cx: &mut TestAppContext, window: AnyWindowHandle, zones: &str) {
+    draft_key(cx, window, "zone_id", zones);
+}
+
+/// Opens Add foreign key, picks our column `ours`, then their table
+/// `theirs`, and waits for their key column.
+fn draft_key(cx: &mut TestAppContext, window: AnyWindowHandle, ours: &str, theirs: &str) {
     step(cx, window, |window, cx| {
         window.click("section-foreign-keys", cx)
     });
     step(cx, window, |window, cx| {
         window.click("structure-add-key", cx)
     });
-    pick(cx, window, "structure-key-ours", "zone_id");
+    pick(cx, window, ("structure-key-ours", 0usize), ours);
+    let zones = theirs;
     step(cx, window, |window, cx| {
         window.click("structure-key-table-search", cx);
         window.input(zones, cx);
@@ -860,7 +1052,7 @@ fn draft_zone_key(cx: &mut TestAppContext, window: AnyWindowHandle, zones: &str)
     step(cx, window, |window, cx| window.click(first.clone(), cx));
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         window
-            .try_find("structure-key-their-column")
+            .try_find(("structure-key-their-column", 0usize))
             .and_then(|found| found.label().map(str::to_owned))
             .is_some_and(|shown| shown.starts_with("id"))
     });
@@ -1008,6 +1200,264 @@ fn foreign_keys(cx: &mut TestAppContext, store: Store) {
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "sql-result-tab:0").contains("1 row")
     });
+}
+
+#[gpui_kit::test]
+fn a_composite_key_is_checked_and_added(cx: &mut TestAppContext) {
+    composite_key(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_composite_key_is_checked_and_added(cx: &mut TestAppContext) {
+    composite_key(cx, Store::MariaDb);
+}
+
+/// The label of the element `id`, or `None` while it is not drawn.
+fn shown(window: &mut Window, id: impl Into<ElementId>) -> Option<String> {
+    window
+        .try_find(id.into())
+        .and_then(|found| found.label().map(str::to_owned))
+}
+
+/// A key of two columns to a table whose primary key has two: picking the
+/// table offers the second pair, the count covers both, a type difference is
+/// flagged on its pair, and the key applies once the row without a match is
+/// gone.
+fn composite_key(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let zones = Scratch::create_in(
+        store,
+        "p11c_czone",
+        "id integer, region integer, label varchar(20), PRIMARY KEY (id, region)",
+        "INSERT INTO {table} (id, region, label) VALUES (1, 10, 'north'), (2, 20, 'south')",
+    );
+    // Row 2 has no zone (2, 99); row 3 has a NULL, which a key does not check.
+    let items = Scratch::create_in(
+        store,
+        "p11c_citem",
+        "id integer PRIMARY KEY, zone_id integer, region integer, note varchar(20)",
+        "INSERT INTO {table} (id, zone_id, region, note) VALUES \
+         (1, 1, 10, 'a'), (2, 2, 99, 'b'), (3, 1, NULL, 'c')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &items.name, false);
+    let window = fixture.window;
+
+    draft_key(cx, window, "zone_id", &zones.name);
+    let ours = |pair: usize| ElementId::from(("structure-key-ours", pair));
+    let theirs = |pair: usize| ElementId::from(("structure-key-their-column", pair));
+    let one_row = format!("1 row has no match in {}", zones.name);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        shown(window, theirs(1)).is_some_and(|text| text.starts_with("region"))
+            && shown(window, "structure-key-check-result")
+                == Some(format!("Checked just now: {one_row}"))
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            shown(window, ours(1)).is_some_and(|text| text.starts_with("region")),
+            "our column of the same name fills the second pair"
+        );
+        assert!(
+            window
+                .try_find(("structure-key-mismatch", 0usize))
+                .is_none()
+        );
+    })
+    .unwrap();
+
+    // A type difference shows on its pair.
+    pick(cx, window, ours(1), "note");
+    cx.update_window(window, |_, window, _| {
+        let mismatch = label(window, ("structure-key-mismatch", 0usize));
+        assert!(
+            mismatch.starts_with("Types differ: note ") && mismatch.contains(" and region "),
+            "{mismatch}"
+        );
+    })
+    .unwrap();
+    pick(cx, window, ours(1), "region");
+
+    // A third pair comes and goes.
+    step(cx, window, |window, cx| {
+        window.click("structure-key-add-pair", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(shown(window, ours(2)).as_deref(), Some("Pick a column"));
+        assert_eq!(shown(window, theirs(2)).as_deref(), Some("Pick a column"));
+        assert_eq!(label(window, "structure-key-check-result"), "");
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click(ElementId::from(("structure-key-remove-pair", 2usize)), cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(ours(2)).is_none()
+            && shown(window, "structure-key-check-result")
+                == Some(format!("Checked just now: {one_row}"))
+    });
+
+    step(cx, window, |window, cx| {
+        window.click("structure-key-add", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            column_in(window, "structure-points-to", 0),
+            ["zone_id, region"]
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            [format!(
+                "Add foreign key zone_id, region  →  {} . (id, region)",
+                zones.name
+            )]
+        );
+        assert_eq!(
+            label(window, ("structure-review-check-line", 0usize)),
+            one_row
+        );
+    })
+    .unwrap();
+    items.run("DELETE FROM {table} WHERE id = 2");
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    let [key] = describe(store, &items.name)
+        .foreign_keys
+        .try_into()
+        .unwrap();
+    assert_eq!(key.name, format!("{}_zone_id_region_fkey", items.name));
+    let pairs: Vec<(&str, &str)> = key
+        .columns
+        .iter()
+        .map(|pair| (pair.column.as_str(), pair.referenced_column.as_str()))
+        .collect();
+    assert_eq!(pairs, [("zone_id", "id"), ("region", "region")]);
+    assert_eq!(key.referenced_table.name, zones.name);
+}
+
+#[gpui_kit::test]
+fn a_rename_carries_into_drafted_indexes_and_keys(cx: &mut TestAppContext) {
+    rename_carries(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_rename_carries_into_drafted_indexes_and_keys(cx: &mut TestAppContext) {
+    rename_carries(cx, Store::MariaDb);
+}
+
+/// A new column and a column the table has are renamed after a drafted
+/// index and a drafted key name them; the index and the key run with the
+/// new names.
+fn rename_carries(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let zones = Scratch::create_in(
+        store,
+        "p11c_rzone",
+        "id integer PRIMARY KEY",
+        "INSERT INTO {table} (id) VALUES (1)",
+    );
+    let scratch = items(store, "p11c_ren");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &scratch.name, false);
+    let window = fixture.window;
+
+    step(cx, window, |window, cx| {
+        window.click("structure-add-column", cx)
+    });
+    type_and_enter(cx, window, "tag");
+    let tag = row_of(cx, window, "tag");
+    edit(cx, window, tag, TYPE, "integer");
+    // An index on the new `tag` and on `name`, in that order.
+    step(cx, window, |window, cx| window.click("section-indexes", cx));
+    step(cx, window, |window, cx| {
+        window.click("structure-add-index", cx)
+    });
+    step(cx, window, |window, cx| {
+        let pick = |i: usize| ElementId::from(("structure-index-column", i));
+        window.click(pick(4), cx);
+        window.click(pick(1), cx);
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-index-add", cx)
+    });
+    draft_key(cx, window, "tag", &zones.name);
+    step(cx, window, |window, cx| {
+        window.click("structure-key-add", cx)
+    });
+
+    // Both columns get new names after the index and the key name them.
+    step(cx, window, |window, cx| window.click("section-columns", cx));
+    let name = row_of(cx, window, "name");
+    edit(cx, window, tag, NAME, "zone_id");
+    edit(cx, window, name, NAME, "title");
+
+    let index = format!("{}_tag_name_idx", scratch.name);
+    step(cx, window, |window, cx| window.click("section-indexes", cx));
+    let row = row_in(cx, window, "structure-indexes", &index);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            cell_in(window, "structure-indexes", row, 1).as_deref(),
+            Some("zone_id, title")
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("section-foreign-keys", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(column_in(window, "structure-points-to", 0), ["zone_id"]);
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            [
+                "Change column name".to_string(),
+                "Add column zone_id".to_string(),
+                format!("Add index {index}"),
+                format!("Add foreign key zone_id  →  {} . id", zones.name),
+            ]
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+
+    let details = describe(store, &scratch.name);
+    let added = details
+        .indexes
+        .iter()
+        .find(|found| found.name == index)
+        .expect("the new index");
+    assert_eq!(added.columns, ["zone_id", "title"]);
+    let [key] = details.foreign_keys.as_slice() else {
+        panic!("one key: {:?}", details.foreign_keys);
+    };
+    assert_eq!(key.columns[0].column, "zone_id");
+    assert_eq!(key.referenced_table.name, zones.name);
 }
 
 #[gpui_kit::test]

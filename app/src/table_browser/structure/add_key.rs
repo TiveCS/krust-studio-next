@@ -1,9 +1,12 @@
-//! The Add foreign key card above "Points to other tables": our column,
-//! their table (searched across every schema, the ones the column names
-//! first), their column (their primary key unless picked), and the two
-//! rules. Before the key is added the card counts the rows whose value has
-//! no match in their table; on a Production connection the count waits
-//! for "Check data". "Add to changes" turns it into a draft card.
+//! The Add foreign key card above "Points to other tables": our columns,
+//! their table (searched across every schema, the ones the first column
+//! names first), their columns (their primary key unless picked), and the
+//! two rules. A key of several columns is several pairs of our column and
+//! their column; picking a table whose primary key has several columns
+//! offers a pair for each. Before the key is added the card counts the rows
+//! whose values have no match in their table; on a Production connection
+//! the count waits for "Check data". "Add to changes" turns it into a draft
+//! card.
 
 use std::sync::Arc;
 
@@ -21,6 +24,7 @@ use gpui_kit::*;
 use krust_core::sql::{
     ColumnInfo, ForeignKey, ForeignKeyColumn, ReferentialAction, SqlDriver, TableDetails,
     TableKind, TableRef,
+    ddl::draft::{ColumnKey, NewForeignKey},
 };
 
 use super::words::{Whose, names_match, new_name, rows, rule_text, table_name};
@@ -61,7 +65,7 @@ pub fn count(
 /// What the card asks of the Structure view.
 pub enum AddKeyEvent {
     Add {
-        key: ForeignKey,
+        key: NewForeignKey,
         check: Check,
     },
     /// Opens a query tab that lists the rows with no match.
@@ -72,6 +76,8 @@ pub enum AddKeyEvent {
 /// A column of ours the key can use.
 #[derive(Clone)]
 pub struct OurColumn {
+    pub key: ColumnKey,
+    /// Its name now.
     pub name: String,
     pub data_type: String,
     /// The server has it under this name, so its rows can be counted.
@@ -82,7 +88,15 @@ pub struct OurColumn {
 struct Theirs {
     table: TableRef,
     columns: Load<Vec<ColumnInfo>>,
-    column: Option<String>,
+    primary_key: Vec<String>,
+}
+
+/// One column of the key: ours, by its place in the offered columns, and
+/// the column of theirs it points at.
+#[derive(Clone, Default)]
+struct Pair {
+    ours: Option<usize>,
+    theirs: Option<String>,
 }
 
 pub struct AddKey {
@@ -90,11 +104,13 @@ pub struct AddKey {
     table: TableRef,
     production: bool,
     columns: Vec<OurColumn>,
-    ours: Option<usize>,
+    /// The key's columns in key order; never empty.
+    pairs: Vec<Pair>,
     search: Entity<InputState>,
     /// Every table on the connection, read when the card opens.
     tables: Load<Vec<TableRef>>,
-    /// The primary key type of the tables our column names, for ranking.
+    /// The primary key type of the tables our first column names, for
+    /// ranking.
     key_types: Vec<(TableRef, Option<String>)>,
     theirs: Option<Theirs>,
     on_delete: ReferentialAction,
@@ -149,7 +165,7 @@ impl AddKey {
             table,
             production,
             columns,
-            ours: None,
+            pairs: vec![Pair::default()],
             search,
             tables: Load::Loading,
             key_types: Vec::new(),
@@ -162,20 +178,43 @@ impl AddKey {
         }
     }
 
-    fn our_column(&self) -> Option<&OurColumn> {
-        self.ours.and_then(|ours| self.columns.get(ours))
+    /// Our column of pair `pair`, once picked.
+    fn our_column(&self, pair: usize) -> Option<&OurColumn> {
+        self.columns.get(self.pairs.get(pair)?.ours?)
     }
 
-    fn pick_ours(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.ours = Some(index);
-        self.read_key_types(cx);
+    fn pick_ours(&mut self, pair: usize, index: usize, cx: &mut Context<Self>) {
+        if let Some(picked) = self.pairs.get_mut(pair) {
+            picked.ours = Some(index);
+        }
+        if pair == 0 {
+            self.read_key_types(cx);
+        }
         self.recheck(cx);
     }
 
-    /// Reads the primary key type of each table our column names, so the
-    /// ones with the same type come first.
+    /// Adds a pair; its column of theirs is the next column of their
+    /// primary key, if it has one.
+    fn add_pair(&mut self, cx: &mut Context<Self>) {
+        let theirs = self
+            .theirs
+            .as_ref()
+            .and_then(|theirs| theirs.primary_key.get(self.pairs.len()).cloned());
+        self.pairs.push(Pair { ours: None, theirs });
+        self.recheck(cx);
+    }
+
+    fn remove_pair(&mut self, pair: usize, cx: &mut Context<Self>) {
+        if self.pairs.len() > 1 && pair < self.pairs.len() {
+            self.pairs.remove(pair);
+            self.recheck(cx);
+        }
+    }
+
+    /// Reads the primary key type of each table our first column names, so
+    /// the ones with the same type come first.
     fn read_key_types(&mut self, cx: &mut Context<Self>) {
-        let (Some(ours), Load::Ready(tables)) = (self.our_column(), &self.tables) else {
+        let (Some(ours), Load::Ready(tables)) = (self.our_column(0), &self.tables) else {
             return;
         };
         let named: Vec<TableRef> = tables
@@ -217,15 +256,15 @@ impl AddKey {
         }));
     }
 
-    /// The tables to offer for the search text: the ones our column names
-    /// first (same key type before a different one), then this schema's,
-    /// then the rest, at most eight.
+    /// The tables to offer for the search text: the ones our first column
+    /// names first (same key type before a different one), then this
+    /// schema's, then the rest, at most eight.
     fn offered(&self, cx: &App) -> Vec<(TableRef, bool)> {
         let Load::Ready(tables) = &self.tables else {
             return Vec::new();
         };
         let needle = self.search.read(cx).value().trim().to_lowercase();
-        let ours = self.our_column();
+        let ours = self.our_column(0);
         let our_type = ours.map(|ours| ours.data_type.to_lowercase());
         let mut offered: Vec<(u8, &TableRef)> = tables
             .iter()
@@ -266,30 +305,38 @@ impl AddKey {
         self.theirs = Some(Theirs {
             table: table.clone(),
             columns: Load::Loading,
-            column: None,
+            primary_key: Vec::new(),
         });
+        for pair in &mut self.pairs {
+            pair.theirs = None;
+        }
         let driver = self.driver.clone();
         let describing = krust_core::spawn(async move { driver.describe(&table).await });
         self._tasks.push(cx.spawn(async move |this, cx| {
             let result = describing.await;
             this.update(cx, |this, cx| {
-                let Some(theirs) = &mut this.theirs else {
+                if this.theirs.is_none() {
                     return;
-                };
-                match result {
+                }
+                let (columns, primary_key) = match result {
                     Ok(Ok(TableDetails {
                         columns,
                         primary_key,
                         ..
                     })) => {
-                        theirs.column = primary_key
+                        let first = primary_key
                             .first()
                             .or_else(|| columns.first().map(|info| &info.column.name))
                             .cloned();
-                        theirs.columns = Load::Ready(columns);
+                        this.pair_with_key(first, &primary_key);
+                        (Load::Ready(columns), primary_key)
                     }
-                    Ok(Err(error)) => theirs.columns = Load::Failed(error.to_string().into()),
-                    Err(error) => theirs.columns = Load::Failed(error.to_string().into()),
+                    Ok(Err(error)) => (Load::Failed(error.to_string().into()), Vec::new()),
+                    Err(error) => (Load::Failed(error.to_string().into()), Vec::new()),
+                };
+                if let Some(theirs) = &mut this.theirs {
+                    theirs.columns = columns;
+                    theirs.primary_key = primary_key;
                 }
                 this.recheck(cx);
             })
@@ -298,39 +345,70 @@ impl AddKey {
         self.recheck(cx);
     }
 
-    fn pick_their_column(&mut self, column: String, cx: &mut Context<Self>) {
-        if let Some(theirs) = &mut self.theirs {
-            theirs.column = Some(column);
+    /// Points each pair at the column of their primary key in its place,
+    /// the first pair at `first` when the key has no column there, and adds
+    /// a pair for each key column left, with our column of the same name if
+    /// there is one.
+    fn pair_with_key(&mut self, first: Option<String>, primary_key: &[String]) {
+        while self.pairs.len() < primary_key.len() {
+            let name = &primary_key[self.pairs.len()];
+            let ours = self.columns.iter().position(|ours| &ours.name == name);
+            self.pairs.push(Pair { ours, theirs: None });
+        }
+        for (place, pair) in self.pairs.iter_mut().enumerate() {
+            pair.theirs = match place {
+                0 => first.clone(),
+                _ => primary_key.get(place).cloned(),
+            };
+        }
+    }
+
+    fn pick_their_column(&mut self, pair: usize, column: String, cx: &mut Context<Self>) {
+        if let Some(picked) = self.pairs.get_mut(pair) {
+            picked.theirs = Some(column);
         }
         self.recheck(cx);
     }
 
-    /// The key as picked so far.
+    /// Each pair's column of ours and column of theirs, once every pair has
+    /// both.
+    fn picked(&self) -> Option<Vec<(&OurColumn, &String)>> {
+        (0..self.pairs.len())
+            .map(|pair| Some((self.our_column(pair)?, self.pairs[pair].theirs.as_ref()?)))
+            .collect()
+    }
+
+    /// The key as picked so far, by our columns' names now.
     fn key(&self) -> Option<ForeignKey> {
-        let ours = self.our_column()?;
+        let picked = self.picked()?;
         let theirs = self.theirs.as_ref()?;
+        let mut name = vec![self.table.name.as_str()];
+        name.extend(picked.iter().map(|(ours, _)| ours.name.as_str()));
+        name.push("fkey");
         Some(ForeignKey {
-            name: new_name(&[&self.table.name, &ours.name, "fkey"]),
-            columns: vec![ForeignKeyColumn {
-                column: ours.name.clone(),
-                referenced_column: theirs.column.clone()?,
-            }],
+            name: new_name(&name),
+            columns: picked
+                .iter()
+                .map(|(ours, theirs)| ForeignKeyColumn {
+                    column: ours.name.clone(),
+                    referenced_column: (*theirs).clone(),
+                })
+                .collect(),
             referenced_table: theirs.table.clone(),
             on_delete: self.on_delete,
             on_update: self.on_update,
         })
     }
 
-    /// Counts again after a pick, at once unless on Production.
+    /// Counts again after a pick, at once unless on Production. A key with
+    /// a column the server does not have yet has nothing to count.
     fn recheck(&mut self, cx: &mut Context<Self>) {
-        self.check = match (self.key(), self.our_column()) {
-            (Some(_), Some(ours)) if ours.exists => {
-                if self.production {
-                    Check::NotChecked
-                } else {
-                    return self.run_check(cx);
-                }
-            }
+        let exists = self
+            .picked()
+            .is_some_and(|picked| picked.iter().all(|(ours, _)| ours.exists));
+        self.check = match (self.theirs.is_some(), exists) {
+            (true, true) if self.production => Check::NotChecked,
+            (true, true) => return self.run_check(cx),
             _ => Check::NothingToCheck,
         };
         cx.notify();
@@ -367,26 +445,57 @@ impl AddKey {
     }
 
     fn add(&mut self, cx: &mut Context<Self>) {
-        if let Some(key) = self.key() {
-            let check = match &self.check {
-                Check::Checking => Check::NotChecked,
-                check => check.clone(),
-            };
-            cx.emit(AddKeyEvent::Add { key, check });
-        }
+        let (Some(key), Some(picked)) = (self.key(), self.picked()) else {
+            return;
+        };
+        let check = match &self.check {
+            Check::Checking => Check::NotChecked,
+            check => check.clone(),
+        };
+        let key = NewForeignKey {
+            name: key.name,
+            columns: picked
+                .into_iter()
+                .map(|(ours, theirs)| (ours.key.clone(), theirs.clone()))
+                .collect(),
+            referenced_table: key.referenced_table,
+            on_delete: key.on_delete,
+            on_update: key.on_update,
+        };
+        cx.emit(AddKeyEvent::Add { key, check });
     }
 
-    /// Their column's type, once read.
-    fn their_type(&self) -> Option<String> {
+    /// The type of pair `pair`'s column of theirs, once read.
+    fn their_type(&self, pair: usize) -> Option<String> {
         let theirs = self.theirs.as_ref()?;
         let Load::Ready(columns) = &theirs.columns else {
             return None;
         };
-        let column = theirs.column.as_ref()?;
+        let column = self.pairs.get(pair)?.theirs.as_ref()?;
         columns
             .iter()
             .find(|info| &info.column.name == column)
             .map(|info| info.column.db_type.clone())
+    }
+
+    /// "Types differ" for each pair whose two columns have different types.
+    fn mismatches(&self) -> Vec<String> {
+        (0..self.pairs.len())
+            .filter_map(|pair| {
+                let ours = self.our_column(pair)?;
+                let theirs = self.their_type(pair)?;
+                if ours.data_type.eq_ignore_ascii_case(&theirs) {
+                    return None;
+                }
+                Some(match (self.pairs.len(), &self.pairs[pair].theirs) {
+                    (1, _) | (_, None) => format!("Types differ: {} and {theirs}", ours.data_type),
+                    (_, Some(their_name)) => format!(
+                        "Types differ: {} {} and {their_name} {theirs}",
+                        ours.name, ours.data_type
+                    ),
+                })
+            })
+            .collect()
     }
 }
 
@@ -395,14 +504,7 @@ impl Render for AddKey {
         let palette = Palette::of(cx);
         let this = cx.entity().downgrade();
         let dialect = self.driver.dialect();
-        let ours = self.our_column().cloned();
-        let their_type = self.their_type();
-        let mismatch = match (&ours, &their_type) {
-            (Some(ours), Some(theirs)) if !ours.data_type.eq_ignore_ascii_case(theirs) => {
-                Some(format!("Types differ: {} and {theirs}", ours.data_type))
-            }
-            _ => None,
-        };
+        let mismatches = self.mismatches();
         let picked_text = self
             .theirs
             .as_ref()
@@ -418,7 +520,7 @@ impl Render for AddKey {
                 .text_size(px(11.))
                 .text_color(palette.muted)
         };
-        let ours_menu = {
+        let ours_menu = |pair: usize| {
             let (this, columns) = (this.clone(), self.columns.clone());
             move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
                 columns.iter().enumerate().fold(
@@ -427,22 +529,23 @@ impl Render for AddKey {
                         let this = this.clone();
                         menu.item(PopupMenuItem::new(column.name.clone()).on_click(
                             move |_, _, cx| {
-                                this.update(cx, |this, cx| this.pick_ours(index, cx)).ok();
+                                this.update(cx, |this, cx| this.pick_ours(pair, index, cx))
+                                    .ok();
                             },
                         ))
                     },
                 )
             }
         };
-        let theirs_menu = {
-            let this = this.clone();
-            let columns: Vec<(String, String)> = match self.theirs.as_ref().map(|t| &t.columns) {
-                Some(Load::Ready(columns)) => columns
-                    .iter()
-                    .map(|info| (info.column.name.clone(), info.column.db_type.clone()))
-                    .collect(),
-                _ => Vec::new(),
-            };
+        let their_columns: Vec<(String, String)> = match self.theirs.as_ref().map(|t| &t.columns) {
+            Some(Load::Ready(columns)) => columns
+                .iter()
+                .map(|info| (info.column.name.clone(), info.column.db_type.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let theirs_menu = |pair: usize| {
+            let (this, columns) = (this.clone(), their_columns.clone());
             move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
                 columns.iter().fold(
                     menu.scrollable(true).max_h(px(360.)),
@@ -452,7 +555,7 @@ impl Render for AddKey {
                             PopupMenuItem::new(format!("{name}  ·  {data_type}")).on_click(
                                 move |_, _, cx| {
                                     this.update(cx, |this, cx| {
-                                        this.pick_their_column(name.clone(), cx)
+                                        this.pick_their_column(pair, name.clone(), cx)
                                     })
                                     .ok();
                                 },
@@ -462,6 +565,54 @@ impl Render for AddKey {
                 )
             }
         };
+        let several = self.pairs.len() > 1;
+        let our_buttons: Vec<AnyElement> = (0..self.pairs.len())
+            .map(|pair| {
+                Button::new(("structure-key-ours", pair))
+                    .outline()
+                    .small()
+                    .label(match self.our_column(pair) {
+                        Some(ours) => format!("{}  ·  {}", ours.name, ours.data_type),
+                        None => "Pick a column".to_owned(),
+                    })
+                    .dropdown_menu(ours_menu(pair))
+                    .into_any_element()
+            })
+            .collect();
+        let their_buttons: Vec<AnyElement> = (0..self.pairs.len())
+            .map(|pair| {
+                let label = match (&self.pairs[pair].theirs, self.their_type(pair)) {
+                    (Some(column), Some(data_type)) => format!("{column}  ·  {data_type}"),
+                    (Some(column), None) => column.clone(),
+                    (None, _) if self.theirs.is_none() => "Pick a table".to_owned(),
+                    (None, _) => "Pick a column".to_owned(),
+                };
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new(("structure-key-their-column", pair))
+                            .outline()
+                            .small()
+                            .disabled(self.theirs.is_none())
+                            .label(label)
+                            .dropdown_menu(theirs_menu(pair)),
+                    )
+                    .when(several, |row| {
+                        row.child(
+                            Button::new(("structure-key-remove-pair", pair))
+                                .ghost()
+                                .xsmall()
+                                .icon(lucide("x"))
+                                .tooltip("Remove this pair")
+                                .accessibility_label("Remove column pair")
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.remove_pair(pair, cx)),
+                                ),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
         let rule_menu = |delete: bool| {
             let (this, current) = (
                 this.clone(),
@@ -496,6 +647,12 @@ impl Render for AddKey {
         let column_box = |id: &'static str, label: &'static str, button: AnyElement| {
             v_flex().id(id).gap_1().child(field(label)).child(button)
         };
+        let add_pair = Button::new("structure-key-add-pair")
+            .ghost()
+            .xsmall()
+            .icon(lucide("plus"))
+            .label("Add column pair")
+            .on_click(cx.listener(|this, _, _, cx| this.add_pair(cx)));
         let their_table = picked_text.clone().unwrap_or_default();
         let ready = self.key().is_some();
         v_flex()
@@ -517,19 +674,14 @@ impl Render for AddKey {
                 h_flex()
                     .gap_3()
                     .items_start()
-                    .child(column_box(
-                        "structure-key-ours-box",
-                        "Our column",
-                        Button::new("structure-key-ours")
-                            .outline()
-                            .small()
-                            .label(match &ours {
-                                Some(ours) => format!("{}  ·  {}", ours.name, ours.data_type),
-                                None => "Pick a column".to_owned(),
-                            })
-                            .dropdown_menu(ours_menu)
-                            .into_any_element(),
-                    ))
+                    .child(
+                        v_flex()
+                            .id("structure-key-ours-box")
+                            .gap_1()
+                            .child(field("Our column"))
+                            .children(our_buttons)
+                            .child(add_pair),
+                    )
                     .child(div().pt(px(20.)).text_color(palette.muted).child("→"))
                     .child(
                         v_flex()
@@ -619,28 +771,13 @@ impl Render for AddKey {
                                 )
                             }),
                     )
-                    .child(column_box(
-                        "structure-key-their-column-box",
-                        "Their column",
-                        Button::new("structure-key-their-column")
-                            .outline()
-                            .small()
-                            .disabled(self.theirs.is_none())
-                            .label(
-                                match (
-                                    self.theirs.as_ref().and_then(|t| t.column.clone()),
-                                    &their_type,
-                                ) {
-                                    (Some(column), Some(data_type)) => {
-                                        format!("{column}  ·  {data_type}")
-                                    }
-                                    (Some(column), None) => column,
-                                    (None, _) => "Pick a table".to_owned(),
-                                },
-                            )
-                            .dropdown_menu(theirs_menu)
-                            .into_any_element(),
-                    ))
+                    .child(
+                        v_flex()
+                            .id("structure-key-their-column-box")
+                            .gap_1()
+                            .child(field("Their column"))
+                            .children(their_buttons),
+                    )
                     .child(column_box(
                         "structure-key-on-delete-box",
                         "When theirs is deleted",
@@ -662,19 +799,17 @@ impl Render for AddKey {
                             .into_any_element(),
                     )),
             )
-            .when_some(mismatch, |card, mismatch| {
-                card.child(
-                    h_flex()
-                        .id("structure-key-mismatch")
-                        .test_support()
-                        .aria_label(SharedString::from(mismatch.clone()))
-                        .gap_1()
-                        .text_size(px(12.))
-                        .text_color(palette.warning)
-                        .child(lucide("triangle-alert").size(px(13.)))
-                        .child(mismatch),
-                )
-            })
+            .children(mismatches.into_iter().enumerate().map(|(i, mismatch)| {
+                h_flex()
+                    .id(("structure-key-mismatch", i))
+                    .test_support()
+                    .aria_label(SharedString::from(mismatch.clone()))
+                    .gap_1()
+                    .text_size(px(12.))
+                    .text_color(palette.warning)
+                    .child(lucide("triangle-alert").size(px(13.)))
+                    .child(mismatch)
+            }))
             .child(
                 h_flex()
                     .gap_2()

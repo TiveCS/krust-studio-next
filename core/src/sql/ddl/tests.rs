@@ -210,7 +210,14 @@ fn keys_and_indexes_compile_per_dialect() {
 
 /// The Postgres statements that turn `from` into `to`.
 fn pg_alter(from: ColumnDef, to: ColumnDef) -> Vec<String> {
-    sql(PG, &SchemaChange::AlterColumn { from, to })
+    sql(
+        PG,
+        &SchemaChange::AlterColumn {
+            from,
+            to,
+            cast: None,
+        },
+    )
 }
 
 #[test]
@@ -280,6 +287,56 @@ fn a_postgres_column_edit_touches_only_what_changed() {
     };
     assert_eq!(pg_alter(status(), empty), Vec::<String>::new());
     assert_eq!(pg_alter(status(), status()), Vec::<String>::new());
+}
+
+#[test]
+fn a_type_change_casts_values_only_when_told_to() {
+    let t = "ALTER TABLE \"shop\".\"orders\"";
+    let cast = |from: ColumnDef, to: ColumnDef, cast: &str| SchemaChange::AlterColumn {
+        from,
+        to,
+        cast: Some(cast.into()),
+    };
+    // The cast reads the column by its old name; the rename comes last.
+    let counted = ColumnDef {
+        name: "state".into(),
+        data_type: "integer".into(),
+        default: Some(ColumnDefault::Value("0".into())),
+        ..status()
+    };
+    assert_eq!(
+        sql(PG, &cast(status(), counted.clone(), "integer")),
+        [
+            format!(
+                "{t} ALTER COLUMN \"status\" DROP DEFAULT, \
+                 ALTER COLUMN \"status\" TYPE integer USING \"status\"::integer, \
+                 ALTER COLUMN \"status\" SET DEFAULT '0'"
+            ),
+            format!("{t} RENAME COLUMN \"status\" TO \"state\""),
+        ]
+    );
+    // Without a new type there is nothing to cast.
+    let renamed = ColumnDef {
+        name: "state".into(),
+        ..status()
+    };
+    assert_eq!(
+        sql(PG, &cast(status(), renamed, "integer")),
+        [format!("{t} RENAME COLUMN \"status\" TO \"state\"")]
+    );
+    // MariaDB converts on its own.
+    assert_eq!(
+        sql(MARIADB, &cast(status(), counted.clone(), "integer")),
+        ["ALTER TABLE `shop`.`orders` CHANGE COLUMN `status` `state` integer NOT NULL DEFAULT '0'"]
+    );
+    // The cast is SQL krust did not write, so it must be one piece.
+    assert_eq!(
+        PG.schema_change(&orders(), &cast(status(), counted, "integer; DROP TABLE x")),
+        Err(DdlError::NotSelfContained {
+            column: "state".into(),
+            text: "integer; DROP TABLE x".into(),
+        })
+    );
 }
 
 #[test]
@@ -390,13 +447,21 @@ fn a_mariadb_column_edit_restates_the_whole_column() {
     ];
     for (from, to, expected) in cases {
         assert_eq!(
-            sql(MARIADB, &SchemaChange::AlterColumn { from, to }),
+            sql(
+                MARIADB,
+                &SchemaChange::AlterColumn {
+                    from,
+                    to,
+                    cast: None,
+                }
+            ),
             [expected]
         );
     }
     let unchanged = SchemaChange::AlterColumn {
         from: status(),
         to: status(),
+        cast: None,
     };
     assert_eq!(sql(MARIADB, &unchanged), Vec::<String>::new());
 }
@@ -482,6 +547,7 @@ fn only_dropped_tables_and_columns_delete_data() {
         SchemaChange::AlterColumn {
             from: status(),
             to: note(),
+            cast: None,
         },
     ];
     assert!(deleting.iter().all(SchemaChange::deletes_data));
@@ -711,6 +777,7 @@ fn a_column_that_could_leave_its_clause_does_not_compile() {
             comment: Some("kept".into()),
             ..bad_default
         },
+        cast: None,
     };
     assert!(PG.schema_change(&orders(), &alter).is_ok());
     assert!(MARIADB.schema_change(&orders(), &alter).is_err());

@@ -11,14 +11,14 @@ use std::{
     env,
     future::Future,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use krust_core::{
     model::{Cell, RowChange, Secret, SqlConfig, TlsMode},
     sql::{
-        ColumnDefault, ColumnInfo, ForeignKey, ForeignKeyColumn, Outcome, ReferencingKey,
-        ReferentialAction, SqlDriver, SqlError, TableRef,
+        ColumnDefault, ColumnInfo, DDL_LOCK_TIMEOUT, ForeignKey, ForeignKeyColumn, Outcome,
+        ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableRef,
         ddl::{ColumnDef, SchemaChange},
         mariadb::MariaDbDriver,
         postgres::PgDriver,
@@ -239,6 +239,7 @@ async fn create_alter_and_drop_a_table(store: Store) {
         let alter = SchemaChange::AlterColumn {
             from: note,
             to: remark,
+            cast: None,
         };
         change(&db, &table, alter).await;
         // Let it hold NULL, and take its default and comment away.
@@ -249,7 +250,16 @@ async fn create_alter_and_drop_a_table(store: Store) {
             comment: None,
             ..from.clone()
         };
-        change(&db, &table, SchemaChange::AlterColumn { from, to }).await;
+        change(
+            &db,
+            &table,
+            SchemaChange::AlterColumn {
+                from,
+                to,
+                cast: None,
+            },
+        )
+        .await;
         let details = db.describe(&table).await.unwrap();
         let extra = find(&details.columns, "extra");
         assert_eq!(
@@ -352,18 +362,27 @@ async fn defaults_identity_and_type_change_together(store: Store) {
         let to_identity = SchemaChange::AlterColumn {
             from: ColumnDef::from(find(&details.columns, "id")),
             to: numbered.clone(),
+            cast: None,
         };
         change(&db, &table, to_identity).await;
         // The type and the default change in one edit. Postgres converts
-        // integer to smallint on its own; text to a number needs a USING
-        // clause, which krust does not write.
+        // integer to smallint on its own, with no cast.
         let from = ColumnDef::from(find(&details.columns, "status"));
         let to = ColumnDef {
             data_type: "smallint".into(),
             default: Some(ColumnDefault::Value("0".into())),
             ..from.clone()
         };
-        change(&db, &table, SchemaChange::AlterColumn { from, to }).await;
+        change(
+            &db,
+            &table,
+            SchemaChange::AlterColumn {
+                from,
+                to,
+                cast: None,
+            },
+        )
+        .await;
         insert_defaults(&db, &table).await;
         insert_defaults(&db, &table).await;
         assert_eq!(
@@ -383,6 +402,7 @@ async fn defaults_identity_and_type_change_together(store: Store) {
         let from_identity = SchemaChange::AlterColumn {
             from: numbered,
             to: plain_id,
+            cast: None,
         };
         change(&db, &table, from_identity).await;
         let details = db.describe(&table).await.unwrap();
@@ -636,7 +656,16 @@ async fn mariadb_column_edits_keep_collation_and_on_update_and_move_columns() {
                 comment: Some(format!("about {}", from.name)),
                 ..from.clone()
             };
-            change(&db, &table, SchemaChange::AlterColumn { from, to }).await;
+            change(
+                &db,
+                &table,
+                SchemaChange::AlterColumn {
+                    from,
+                    to,
+                    cast: None,
+                },
+            )
+            .await;
         }
         let details = db.describe(&table).await.unwrap();
         let code = find(&details.columns, "code");
@@ -754,6 +783,184 @@ async fn rows_without_a_match_are_counted_before_a_key_is_added(store: Store) {
     .await;
 }
 
+/// Changes the type of `column` of `table` to `to`, with the cast the
+/// server asks for, and returns the statements that ran.
+async fn retype(
+    db: &Arc<dyn SqlDriver>,
+    table: &TableRef,
+    column: &str,
+    to: &str,
+) -> Result<Vec<String>, SqlError> {
+    let details = db.describe(table).await.unwrap();
+    let from = ColumnDef::from(find(&details.columns, column));
+    let to = ColumnDef {
+        data_type: to.into(),
+        ..from.clone()
+    };
+    let cast = db.type_cast(&from.data_type, &to.data_type).await.unwrap();
+    let change = SchemaChange::AlterColumn { from, to, cast };
+    let statements = db
+        .dialect()
+        .schema_change(table, &change)
+        .unwrap()
+        .statements;
+    db.apply_ddl(&statements).await.map(|()| statements)
+}
+
+fn server_code(result: Result<Vec<String>, SqlError>) -> String {
+    match result {
+        Err(SqlError::Server(error)) => error.code,
+        other => panic!("expected a server error, got {other:?}"),
+    }
+}
+
+/// A type change converts the values a column holds. Postgres has no
+/// assignment cast from text to a number, so krust casts them; a value that
+/// does not convert, or does not fit, fails the whole change and nothing is
+/// cut. MariaDB converts on its own, and the dev server's strict mode fails
+/// the change the same way.
+async fn a_type_change_converts_every_value_or_none(store: Store) {
+    let table = store.table(&unique("p11c_cast"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let t = db.dialect().quote_table(&table);
+        for sql in [
+            format!(
+                "CREATE TABLE {t} (id integer PRIMARY KEY, qty varchar(20), code varchar(20), \
+                 bits varchar(20))"
+            ),
+            format!(
+                "INSERT INTO {t} (id, qty, code, bits) VALUES \
+                 (1, '12', 'abcdefgh', '10101'), (2, 'x2', 'ok', '1')"
+            ),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let before = rows(&db, &table, &["id", "qty", "code", "bits"]).await;
+        let (bad_number, too_long) = match store {
+            Store::Postgres => {
+                assert_eq!(
+                    db.type_cast("text", "integer").await.unwrap().as_deref(),
+                    Some("integer")
+                );
+                assert_eq!(db.type_cast("integer", "bigint").await.unwrap(), None);
+                assert_eq!(db.type_cast("text", "varchar(5)").await.unwrap(), None);
+                assert!(db.type_cast("text", "no_such_type").await.is_err());
+                // An explicit cast to bit(3) keeps 3 of 5 bits; to "bit" with
+                // no length it keeps them all, and the assignment fails.
+                assert_eq!(
+                    db.type_cast("text", "bit(3)").await.unwrap().as_deref(),
+                    Some("\"bit\"")
+                );
+                assert_eq!(
+                    server_code(retype(&db, &table, "bits", "bit(3)").await),
+                    "22026"
+                );
+                ("22P02", "22001")
+            }
+            Store::MariaDb => {
+                assert_eq!(db.type_cast("text", "integer").await.unwrap(), None);
+                // Without strict mode MariaDB would store 0 and the first 5
+                // characters, with a warning.
+                let mode = value(&db, "SELECT @@SESSION.sql_mode").await;
+                assert!(mode.contains("STRICT_TRANS_TABLES"), "{mode}");
+                ("1292", "1265")
+            }
+        };
+        assert_eq!(
+            server_code(retype(&db, &table, "qty", "integer").await),
+            bad_number
+        );
+        assert_eq!(
+            server_code(retype(&db, &table, "code", "varchar(5)").await),
+            too_long
+        );
+        assert_eq!(
+            rows(&db, &table, &["id", "qty", "code", "bits"]).await,
+            before,
+            "nothing was converted or cut"
+        );
+
+        db.execute(&format!("UPDATE {t} SET qty = '7' WHERE id = 2"))
+            .await
+            .unwrap();
+        let ran = retype(&db, &table, "qty", "integer").await.unwrap();
+        let cast = ran.iter().any(|sql| sql.contains("USING \"qty\"::integer"));
+        assert_eq!(cast, store == Store::Postgres, "{ran:?}");
+        let details = db.describe(&table).await.unwrap();
+        assert_eq!(
+            find(&details.columns, "qty").column.db_type,
+            store.type_name("integer")
+        );
+        assert_eq!(
+            rows(&db, &table, &["id", "qty"]).await,
+            [some(&["1", "12"]), some(&["2", "7"])]
+        );
+    })
+    .await;
+}
+
+/// The text of the first value `sql` returns.
+async fn value(db: &Arc<dyn SqlDriver>, sql: &str) -> String {
+    let outcomes = db.execute(sql).await.unwrap();
+    let Some(Outcome::Rows(set)) = outcomes.first() else {
+        panic!("no rows from {sql}: {outcomes:?}");
+    };
+    match &set.rows().next().unwrap()[0] {
+        Cell::Text(text) => text.clone(),
+        other => panic!("no text from {sql}: {other:?}"),
+    }
+}
+
+/// A change that waits for a table another session holds stops after
+/// `DDL_LOCK_TIMEOUT`: while it waits for its exclusive lock, every later
+/// read of the table queues behind it. The session's own timeout is left as
+/// it was, and the change goes through once the table is free.
+async fn a_change_waiting_on_a_held_lock_gives_up(store: Store) {
+    let table = store.table(&unique("p11c_lock"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let t = db.dialect().quote_table(&table);
+        db.execute(&format!("CREATE TABLE {t} (id integer PRIMARY KEY)"))
+            .await
+            .unwrap();
+        let timeout = match store {
+            Store::Postgres => "SHOW lock_timeout",
+            Store::MariaDb => "SELECT @@SESSION.lock_wait_timeout",
+        };
+        let before = value(&db, timeout).await;
+
+        let holder = store.connect().await;
+        holder.execute("BEGIN").await.unwrap();
+        holder.execute(&format!("SELECT * FROM {t}")).await.unwrap();
+        let add = db
+            .dialect()
+            .schema_change(
+                &table,
+                &SchemaChange::AddColumn(ColumnDef::new("note", "text")),
+            )
+            .unwrap();
+        let started = Instant::now();
+        let waited =
+            tokio::time::timeout(DDL_LOCK_TIMEOUT * 6, db.apply_ddl(&add.statements)).await;
+        let elapsed = started.elapsed();
+        eprintln!("{store:?}: the change gave up after {elapsed:?}");
+        assert!(
+            matches!(waited, Ok(Err(SqlError::LockTimeout))),
+            "{waited:?} after {elapsed:?}"
+        );
+        assert!(
+            elapsed >= DDL_LOCK_TIMEOUT && elapsed < DDL_LOCK_TIMEOUT + Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+        assert_eq!(value(&db, timeout).await, before);
+
+        holder.execute("ROLLBACK").await.unwrap();
+        db.apply_ddl(&add.statements).await.unwrap();
+        let details = db.describe(&table).await.unwrap();
+        find(&details.columns, "note");
+    })
+    .await;
+}
+
 /// One test per check and store, such as `mariadb::create_alter_and_drop_a_table`.
 macro_rules! for_each_store {
     ($($check:ident),* $(,)?) => {
@@ -785,4 +992,6 @@ for_each_store!(
     a_failed_change_set_undoes_what_it_can,
     one_statement_cannot_carry_another,
     rows_without_a_match_are_counted_before_a_key_is_added,
+    a_type_change_converts_every_value_or_none,
+    a_change_waiting_on_a_held_lock_gives_up,
 );

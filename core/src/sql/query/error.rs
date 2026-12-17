@@ -76,7 +76,7 @@ pub fn locate_error(
             hint: None,
             location: location_in_document(full_sql, statement_start_byte),
         },
-        SqlError::Canceled | SqlError::NoRow { .. } => QueryError {
+        SqlError::Canceled | SqlError::NoRow { .. } | SqlError::LockTimeout => QueryError {
             message: error.to_string(),
             code: None,
             detail: None,

@@ -27,7 +27,7 @@ use krust_core::sql::{
     ColumnDefault, ReferencingKey, SqlDriver, TableDetails, TableRef,
     ddl::{
         ColumnDef,
-        draft::{CardId, ColumnKey, ColumnState, Draft, Pending},
+        draft::{CardId, ColumnKey, ColumnState, Draft},
     },
 };
 
@@ -541,14 +541,14 @@ impl Structure {
         self.refresh(cx);
     }
 
-    /// The columns a new index or key can name: every column but the
-    /// deleted ones, in list order.
-    fn live_columns(&self) -> Vec<String> {
+    /// The columns a new index can name: every column but the deleted ones,
+    /// in list order, with their names now.
+    fn live_columns(&self) -> Vec<(ColumnKey, String)> {
         self.draft
             .columns()
             .into_iter()
             .filter(|column| column.state != ColumnState::Deleted)
-            .map(|column| column.column.name)
+            .map(|column| (column.key, column.column.name))
             .collect()
     }
 
@@ -591,6 +591,7 @@ impl Structure {
             .map(|column| OurColumn {
                 exists: !new_table
                     && matches!(&column.key, ColumnKey::Read(read) if *read == column.column.name),
+                key: column.key,
                 name: column.column.name,
                 data_type: column.column.data_type,
             })
@@ -634,14 +635,11 @@ impl Structure {
 
     /// Counts the rows card `id`'s new key would refuse.
     pub(super) fn check_key(&mut self, id: CardId, cx: &mut Context<Self>) {
-        let Some(key) = self
+        let Some((_, key)) = self
             .draft
-            .cards()
-            .iter()
-            .find_map(|card| match &card.pending {
-                Pending::AddForeignKey(key) if card.id == id => Some(key.clone()),
-                _ => None,
-            })
+            .added_keys()
+            .into_iter()
+            .find(|(card, _)| *card == id)
         else {
             return;
         };
@@ -947,23 +945,14 @@ impl Structure {
             let kind = kind(index.primary, index.unique);
             (index.name.clone(), index.columns.join(", "), kind, mark)
         });
-        let added = self
-            .draft
-            .cards()
-            .iter()
-            .filter_map(|card| match &card.pending {
-                Pending::AddIndex {
-                    name,
-                    columns,
-                    unique,
-                } => Some((
-                    name.clone(),
-                    columns.join(", "),
-                    kind(false, *unique),
-                    Mark::New,
-                )),
-                _ => None,
-            });
+        let added = self.draft.added_indexes().into_iter().map(|(_, index)| {
+            (
+                index.name,
+                index.columns.join(", "),
+                kind(false, index.unique),
+                Mark::New,
+            )
+        });
         read.chain(added)
             .filter(|(name, columns, _, mark)| self.shown(*mark, needle, &[name, columns]))
             .map(|(name, columns, kind, mark)| Line {
@@ -986,20 +975,17 @@ impl Structure {
             } else {
                 Mark::None
             };
-            (key, mark)
+            (key.clone(), mark)
         });
         let added = self
             .draft
-            .cards()
-            .iter()
-            .filter_map(|card| match &card.pending {
-                Pending::AddForeignKey(key) => Some((key, Mark::New)),
-                _ => None,
-            });
+            .added_keys()
+            .into_iter()
+            .map(|(_, key)| (key, Mark::New));
         read.chain(added)
             .filter_map(|(key, mark)| {
-                let columns = key_columns(key);
-                let target = key_target(key, schema);
+                let columns = key_columns(&key);
+                let target = key_target(&key, schema);
                 if !self.shown(mark, needle, &[&columns, &target, &key.name]) {
                     return None;
                 }
@@ -1261,24 +1247,8 @@ impl Structure {
     fn count(&self, section: Section) -> Option<usize> {
         Some(match section {
             Section::Columns => self.draft.columns().len(),
-            Section::Indexes => {
-                self.draft.indexes().len()
-                    + self
-                        .draft
-                        .cards()
-                        .iter()
-                        .filter(|card| matches!(card.pending, Pending::AddIndex { .. }))
-                        .count()
-            }
-            Section::ForeignKeys => {
-                self.draft.foreign_keys().len()
-                    + self
-                        .draft
-                        .cards()
-                        .iter()
-                        .filter(|card| matches!(card.pending, Pending::AddForeignKey(_)))
-                        .count()
-            }
+            Section::Indexes => self.draft.indexes().len() + self.draft.added_indexes().len(),
+            Section::ForeignKeys => self.draft.foreign_keys().len() + self.draft.added_keys().len(),
             Section::UsedBy => match &self.used_by {
                 Load::Ready(keys) => keys.len(),
                 Load::Loading | Load::Failed(_) => return None,
