@@ -1664,6 +1664,33 @@ The list below is an audit, not the operator's list: every key binding in `app/s
 - Suggested order: 1 (undo), then 2 to 4 (selection and bulk actions), then 5 to 9 (small bindings, one commit each).
 - Tests: each binding gets a window test, and undo gets one per kind of step (edit, delete, add) plus redo. Negative checks as usual.
 
+### F18: SQL editor shortcuts that code editors have
+
+Feedback (operator, 2026-12-17): "`Ctrl D` to select the next occurrence of the word, like VS Code or other code editors, is not there. It hurts the UX when there are common shortcuts for such things."
+
+Audit, 2026-12-17: the key bindings of gpui-kit's code editor (`gpui-base` `src/input`) plus krust's own (`Ctrl Enter`, `Ctrl Shift Enter`, `Ctrl /`), against VS Code's defaults, which most developers know.
+
+- Already there (gpui-kit): undo / redo, select all, word moves and word selection, find (`Ctrl F`) and replace (`Ctrl H`), indent / outdent, and several cursors with `Ctrl Alt Up` / `Down`. The editor keeps many selections and has a public `add_selection`, so the items below need no change in gpui-kit.
+
+| # | Missing | VS Code key | Notes |
+|---|---|---|---|
+| 1 | Select next occurrence | `Ctrl D` | No selection: select the word at the cursor. Then add the next match after the last selection, wrapping at the end; whole word when it started from a word. `Ctrl K Ctrl D` skips the last one. |
+| 2 | Select all occurrences | `Ctrl Shift L` | |
+| 3 | Add a cursor with the mouse | `Alt` click | To check in the app: not found in the bindings. |
+| 4 | Select line | `Ctrl L` | Repeat extends to the next line. |
+| 5 | Delete line | `Ctrl Shift K` | |
+| 6 | Move line up / down | `Alt Up` / `Alt Down` | |
+| 7 | Copy line up / down | `Shift Alt Up` / `Down` | gpui-kit binds these to add a cursor; krust rebinds them to copy line, since `Ctrl Alt Up` / `Down` already add cursors. |
+| 8 | Cut / copy the line when nothing is selected | `Ctrl X` / `Ctrl C` | |
+| 9 | Go to line | `Ctrl G` | |
+| 10 | Show completions | `Ctrl Space` | To check: completions open while typing; not found as a key. |
+| 11 | Format SQL | `Shift Alt F` | Needs a SQL formatter (a crate or krust's own); open, not decided. |
+
+- macOS: `Cmd` in place of `Ctrl` as usual.
+- Needs design: no, all are keys. A "Keyboard shortcuts" list in Settings or the palette, so the keys can be found, is a separate item.
+- Order: 1 and 2 first (the reported pain), then 4 to 9, then 3, 10 and 11 after checking.
+- Tests: a window test per key on a known text (for example `Ctrl D` three times on `id` in `select id from t where id = 1 and id > 0` gives three selections, and typing replaces all three). Negative checks as usual.
+
 ## What stays unproven
 
 - GPUI fit. `S0` runs first and names the fallback.
