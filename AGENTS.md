@@ -4,11 +4,13 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
 
 ## Work
 
-- Start at "Handover" in `docs/plan.md`. It lists what is already on `main`, what is still open (`P11`, `F7`, `F3`, `P12` as of 2026-12-16; the first three are designed and approved to build), the operator's decisions, and any items waiting on approval. One PR is one change with its own evidence.
+- Start at "Handover" in `docs/plan.md`. Its first block is the current state: what is on `main`, what is open (as of 2026-12-17: `F7` and `F3` designed and approved; the `0.4.0` feedback `F13` to `F19`, some of it waiting for the operator's design), the operator's decisions, and any items waiting on approval. One PR is one change with its own evidence.
 - Branch from `main` and open the PR against `main`. Stack on another branch only when your PR needs code from one that is still open, and then say so in the PR.
 - Ask the operator before anything public or hard to undo: pushing tags, publishing a release, or building an item the plan marks as waiting for approval (for example `P11`'s UI).
 - When a PR lands, tick the boxes you verified in its plan section and add a short "<PR> findings" block: what was measured, deviations, gotchas, and what stays open. Keep the "MVP status" list current.
 - Commit in small slices that each build and pass, so a cut-off loses nothing. Never push to `main` and never force-push.
+- The operator's GitHub Actions minutes are limited. Do not push after every commit or keep asking to push: work on a local branch, batch the commits, and push when the operator says so or the PR is ready. A push that changes only Markdown, `docs/**` or `design.figcraft` runs no CI.
+- Feedback rounds are for collecting, not building: record each item in `docs/plan.md` (the feedback, the cause found in code with file and line, the fix, whether it needs design, tests) and build only when the operator says go.
 - Check a new test catches the bug: remove the fix, see the test fail, put the fix back. Note this in the findings.
 
 ## Build and test
@@ -38,4 +40,28 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
 - Pending edits are keyed by primary key, never by row position.
 - Passwords and keys go to the OS keychain through `core/src/connections`. They never go into `connections.json`, logs or test output.
 - `Window::request_animation_frame` panics outside a draw; call it from `render`. gpui-kit `Label` ignores a parent's text color, so set the color on the label itself.
-- UI: dark only, compact (28 px rows, 13 px text), using the Krust colors from the UI spec. Label every control in plain words.
+- UI: dark only, compact (28 px rows, 13 px text), using the Krust colors from the UI spec. Follow "UI rules" below.
+
+## UI rules
+
+krust is a tool for developers. These rules hold for every screen and every agent that builds one, and they override any older wording in `docs/plan.md`.
+
+"Easy to understand" is about the UI: layout, flow, what is clickable, what is selected, what will happen next, search, and clear feedback. It never means simplifying the technical content. The user is a developer: database terms, SQL, types and errors stay technical and exact.
+
+- Database concepts keep the database's own terms. Write `AUTO_INCREMENT` (MariaDB) or `IDENTITY` (Postgres), `NULL` and `Nullable`, `ON DELETE` / `ON UPDATE`, `CASCADE`, `RESTRICT`, `SET NULL`, `NO ACTION`, primary key, foreign key, index, constraint, collation, transaction, and column types as the server names them. Never translate them into made-up phrases such as "Next number", "Can be empty" or "Block the delete".
+- App actions are short verbs: "Add column", "Review SQL", "Apply", "Remove item". A button never shows a raw store command (`LREM`), but a value or a setting that is a database term stays that term.
+- No explanatory notes or hand-holding text in the UI. A control speaks for itself; use a tooltip only when space is tight.
+- An option whose effect is not obvious from its term alone shows the term first and one short muted line under it, written in technical terms. For example the `ON DELETE` picker lists `CASCADE` with "Deletes the child rows" and `RESTRICT` with "Rejects the DELETE while child rows exist, checked immediately", and the button shows `ON DELETE CASCADE`.
+- The bar is "easier than the apps the user already knows", not "usable". A common edit is done where the data is shown, in one or two clicks (for example a foreign key is added or changed from the column's own row), not in a separate section the user has to scroll to.
+- A dialog that lists the user's content (pending changes, SQL, results) sizes from the window, not a fixed small box, and a list in it that can grow long gets a search box.
+- Before building or designing a feature, list what the common database clients offer for it (undo, multi-select, keyboard shortcuts, copy and paste, bulk actions) and build those in, or record in `docs/plan.md` why not. The operator should not have to find missing basics one by one.
+- SQL shown anywhere (previews, Review, history) uses the SQL editor's highlighting, read-only where it cannot be edited. Never plain text.
+- An inline editor keeps the font family, size and padding of the cell it replaces, so the text does not move or shrink when editing starts.
+- Design from the user's pain point, not from "it works": picture the real database (hundreds of tables, 50+ columns, dozens of databases) and ask how fast the user finds the thing they want.
+- Choosing one value from more than 5 options is a searchable dropdown: a `Select` with search on (as in the filter bar's column list), the search box focused when it opens. A plain `PopupMenu` is only for 5 or fewer fixed options, or for right-click action menus.
+- A picker is a dropdown that opens over the layout. Never an inline list that pushes the form open (as the first Add foreign key card did with its table search).
+- A field with common values but free input is a searchable dropdown that also takes what you type: the common values are listed and filtered, and the typed text is offered as the first option when it matches none (Type offers the store's types, Default offers `NULL`, `CURRENT_TIMESTAMP`, `AUTO_INCREMENT` / `IDENTITY`).
+- A multi-pick from a long list (index columns, databases to show) gets a search box above the list.
+- The operator designs new screens and controls on the Troupe canvas (`design.figcraft`). An agent does not invent a new layout or control: it marks the item "Needs design" in `docs/plan.md` and waits. Words, data and logic changes inside an existing layout, and reusing an existing control, need no design.
+- Lists follow what the user chose to show: a database or schema hidden by the connection's database filter stays out of every picker and search, and the current database or schema comes first.
+- Offer only what the store can do. For example a Postgres foreign key cannot point to another database (only another schema), while MariaDB can point to another database on the same server.

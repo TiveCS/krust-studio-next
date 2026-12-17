@@ -96,8 +96,8 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 - Colors come from the `Krust` token collection. Background `#07080A`, panel `#0B0C0E`, elevated `#121316`, accent rust `#F07A3A`, danger `#F2555A`, warning amber `#E5B54B`.
 - UI font Geist. Code, ids, numbers, dates, UUIDs and paths in JetBrains Mono. Names, emails, enums and notes in Geist. `NULL` is a muted mono token, so it looks different from the string `"NULL"`.
 - Icons are lucide.
-- Labels use plain words, never raw store commands ("Remove item", not "LREM").
-- Every control explains itself: a visible label, or a hover hint when space is tight (for example the S3 "ETag" hint).
+- See "UI rules" in `AGENTS.md` (operator, 2026-12-17): database concepts keep the database's own terms (`AUTO_INCREMENT`, `NULL`, `ON DELETE`, `CASCADE`), app actions are short verbs ("Remove item", not "LREM"), long lists get a search box, and there is no hand-holding text.
+- A control is labelled, or has a hover hint when space is tight (for example the S3 "ETag" hint).
 
 ### Shell (canvas row 7)
 
@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups (PR #37), the SSH tunnel reopen (PR #38) and `P12` (PR #39, with a fix for an `F10` reconnect race) merged to `main` after `v0.3.0`. Table structure editing merged to `main`: `P11a`, its `core` half (PR #41), and `P11b`, the Structure tab (PR #42). The P11 follow-ups (composite foreign keys, a rename carrying into drafted indexes and keys, value conversion on a Postgres type change, and a lock timeout for structure changes) merged in PR #44. `F3` and `F7` are designed and approved, not built. `F11` and `F12`, from the operator's `0.3.0` feedback, are noted and not designed yet, except the small part of `F12`: the text default (`F12a`) and the column search (`F12b`), merged in PR #40. See "Handover" and "0.2.0 feedback". Palette actions, the last open item of `F4c`, merged in PR #43. PR #45 bumps the workspace to `0.4.0`; after it merges, the operator tags `v0.4.0` on `main`.
+MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups (PR #37), the SSH tunnel reopen (PR #38) and `P12` (PR #39, with a fix for an `F10` reconnect race) merged to `main` after `v0.3.0`. Table structure editing merged to `main`: `P11a`, its `core` half (PR #41), and `P11b`, the Structure tab (PR #42). The P11 follow-ups (composite foreign keys, a rename carrying into drafted indexes and keys, value conversion on a Postgres type change, and a lock timeout for structure changes) merged in PR #44. `F3` and `F7` are designed and approved, not built. `F11` and `F12`, from the operator's `0.3.0` feedback, are noted and not designed yet, except the small part of `F12`: the text default (`F12a`) and the column search (`F12b`), merged in PR #40. See "Handover" and "0.2.0 feedback". Palette actions, the last open item of `F4c`, merged in PR #43. PR #45 bumped the workspace to `0.4.0`, and `v0.4.0` is tagged and published. PR #46 lets the Release workflow create the tag on a manual run, and PR #47 moves CI to the Node.js 24 actions. The `0.4.0` feedback (`F13` to `F19`) is recorded and not built; see "0.4.0 feedback".
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -672,21 +672,24 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 
 For the next agent picking up this work:
 
-- State on 2026-12-17 (read this first; the bullets after it are older and kept for history):
-  - Released: `v0.3.0` is published as Latest. `v0.4.0` is next: PR #45 bumps the workspace to `0.4.0`, and after it merges the operator tags `v0.4.0` on `main` and the Release workflow builds a draft.
-  - In `0.4.0`, all merged to `main` after `v0.3.0`, each with its own findings:
-    - the F9 follow-ups (PR #37): completion after an alias, and an "Uppercase SQL keywords as you type" setting;
-    - the SSH tunnel reopen (PR #38, findings under `F10`);
-    - `P12` reopening tabs after a reconnect or restart (PR #39, with a fix for an `F10` reconnect race);
-    - `F12a` and `F12b` (PR #40): text columns start on "contains", and a search box in the filter's column list;
-    - table structure editing: `P11a` (PR #41), `P11b` the Structure tab (PR #42), and its follow-ups (PR #44: composite foreign keys, rename carry, Postgres type conversion, a 5 s lock timeout);
-    - palette actions (PR #43), with a fix for the keyboard after the focused tab closes.
+- State on 2026-12-17, evening (read this first; the bullets after it are older and kept for history):
+  - Released: `v0.4.0` is published on GitHub (tagged at `5d7404b` by the Release workflow's manual run with a `tag` input, PR #46; tag pushes from cloud sessions get 403, so use that run). `main` is at `a4c310c`.
+  - After `v0.4.0` on `main`: PR #47 moves the workflows to the Node.js 24 actions (`checkout@v7`, `upload-artifact@v7`, `download-artifact@v8`) and adds `.github/dependabot.yml`. Open follow-up: Dependabot runs weekly and its PRs run the full CI and packaging; change it to monthly and skip packaging on Dependabot PRs, to save the operator's CI minutes.
+  - Rules: the "UI rules" in `AGENTS.md` (database terms stay technical, searchable dropdowns past 5 options, no inline picker lists, editors keep the cell's font, dialogs size from the window, SQL is always highlighted, beat the apps users know, new layouts wait for the operator's design on the Troupe canvas). `GEMINI.md` imports `AGENTS.md` for Gemini CLI, and `CLAUDE.md` does for Claude Code.
+  - `0.4.0` feedback, collected 2026-12-17, nothing built yet (see "0.4.0 feedback"):
+    - `F13` database terms and searchable pickers in the Structure tab. Ready without design: the term changes, the foreign key table list following the database filter, and the swaps of plain menus for the existing searchable `Select`.
+    - `F14` Structure tab redesign, waiting for the operator's design: add and change a foreign key from the column's row; takes in `F13`'s Add foreign key card and the Type / Default dropdowns.
+    - `F15` inline editors draw smaller text than the cell (`.xsmall()`); ready.
+    - `F16` Review dialogs too small and without search; size ready, search placement to confirm.
+    - `F17` grid basics: undo / redo, multi-row selection and bulk actions, copy many, shortcuts; the keys ready, the selection look and the changes-bar buttons need design.
+    - `F18` SQL editor shortcuts (`Ctrl D` and nine more); ready.
+    - `F19` SQL highlighting in Review; ready.
   - Designed and approved, not built: `F7` (grid select, copy, paste; canvas row "Grid: select, copy, paste", y=15600) and `F3` (value editor; row "Value editor: long text and JSON", y=14300). Build `F7` first: `F3` touches the same grid double-click and cell menu.
   - Waiting for the operator:
     - design: the rest of `F12` (mixed AND/OR, horizontal layout) and `F11` (foreign key peek and picker), and whether a click on a grid `FK` tag joins `F11`;
     - three Structure tab decisions (see "P11b findings"): the MariaDB move warning wording, the Production typed name for a column delete, and asking before a tree rename or delete drops a tab's drafts;
     - a go for `P9` (S3), `P7` (dump and restore, which needs research on downloading client tools) and `P3c` (splits and pop-out windows).
-  - Small, ready: the New table name box focus, full long SQL lines in the Review SQL preview, Ctrl P searching column names, a "Copy as" menu after `F7`.
+  - Small, ready: the New table name box focus, full long SQL lines in the Review SQL preview (with `F19`), Ctrl P searching column names, a "Copy as" menu after `F7`.
   - Talk to the operator in feature names ("table structure editing", "value editor", "grid copy and paste"), not bare codes like `P11`.
   - Ask before anything public: tags, releases, publishing.
   - Dev setup: Docker Hub may answer 429 for the bastion's `alpine:3.22`. A stand-in built from the local `postgres:17` image with the same `sshd_config`, tagged `localhost/krust-dev-bastion` and started with `docker compose … up -d --no-build`, runs the SSH tests. In a cloud container dockerd can die between turns; restart it and `docker start` the `krust-dev-*` containers before live tests.
@@ -996,7 +999,7 @@ F5b findings, 2026-12-15 (`f5b-key-cell-colors` branch, headless Linux VM, Postg
   - A "Data | Structure" switch in each table tab. Structure has a left menu: Columns, Indexes, Foreign keys, Used by other tables, each with its count, each section using the whole pane so nothing sits under a long column list.
   - One filter box in the tab's top bar (Ctrl F) filters whichever section is open, with "Keys only" and "Changed" toggles and "Add column" beside it. Lists are virtual like the data grid, so tables with hundreds of columns stay fast.
   - Columns list: Name, Type, Can be empty, Default, Key, Comment. Edits happen in place and are drafts (edited row tinted orange, new row green) until Review SQL in the top bar shows the DDL.
-  - Foreign keys: two aligned tables. "Points to other tables": this table's column, their table . column, "If that row is deleted", "If its key changes" (plain words, not CASCADE / RESTRICT), Open (opens that table's Structure tab). "Used by other tables": the reverse, read only. No relation map.
+  - Foreign keys: two aligned tables. "Points to other tables": this table's column, their table . column, "If that row is deleted", "If its key changes" (superseded 2026-12-17 by the UI rules in `AGENTS.md`: `ON DELETE` / `ON UPDATE` with `CASCADE`, `RESTRICT`, …; was: plain words, not CASCADE / RESTRICT), Open (opens that table's Structure tab). "Used by other tables": the reverse, read only. No relation map.
   - Long names are cut in the middle (start and end stay readable), hovering shows the full name and target, and column widths drag like the data grid.
   - Add foreign key: an inline card with our column (and type), their table (search across all databases; a table whose name matches the column and whose key has the same type is suggested first, a type mismatch is flagged), their column (defaults to their primary key), and the two rules. Before the key is added, krust counts rows whose value has no match in the other table and shows "N rows ... Show the N rows" in the card's footer. The count runs automatically; on a Production connection it waits for a "Check data" click.
   - A new table opens as a "New table" tab in Structure with one `id` column; nothing is created until Review SQL.
@@ -1530,6 +1533,174 @@ Built on the `f12-column-search` branch, stacked on `F12a` (PR #40), on a headle
   - Mixed AND/OR and the horizontal layout (the rest of `F12`) wait for the operator's design approval.
   - The search matches a substring of the name only: no fuzzy match, and no search by type.
   - Windows was not run.
+
+## 0.4.0 feedback
+
+The operator's feedback on `v0.4.0`, collected 2026-12-17 on a MariaDB server with a 636-table database (`lenodb_dev_audit_improvement`). The UI rules it produced are in `AGENTS.md`.
+
+### F13: database terms and searchable pickers in the Structure tab
+
+#### Feedback (operator, 2026-12-17, on `v0.4.0`)
+
+1. The Structure tab translates database terms into made-up words: "Next number" for `AUTO_INCREMENT`, "none", "Can be empty", "Block the delete", "Points to other tables". krust is for developers: show the real terms.
+2. Default (and Type) should be a dropdown that still takes free text, offering common values such as `AUTO_INCREMENT` and `NULL`.
+3. The Add foreign key card's column pickers have no search. Any list that can be long needs search.
+4. The card's table search shows tables from databases the connection's database filter hides (`lenodb_dev_lpms.table_testing` while only `lenodb_dev_audit_improvement` is shown).
+5. Question: can a foreign key point to another database? If not, why offer it?
+6. Make these rules for every agent, not only one session (done: "UI rules" in `AGENTS.md`, read by Claude through `CLAUDE.md` and by Gemini CLI through `GEMINI.md`).
+7. The Add foreign key card's table search spills an inline list into the card: use a dropdown.
+8. Type (and Default) have no dropdown of common values. Anything with more than 5 options is a searchable dropdown by default; plain dropdowns only for 5 or fewer. Design from the human pain point, not "it works". There are likely more places like this.
+9. "Easy to understand" means the UI. Technical content stays technical: the user is a developer. Picker options carry a one-line technical description (`ON DELETE CASCADE`: "Deletes the child rows").
+
+#### Answers
+
+- (5) MariaDB/MySQL: yes, InnoDB accepts `REFERENCES other_db.table(col)` on the same server, so offering shown databases there is right. Postgres: no, only another schema of the same database; the card already lists only that database's schemas there. The bug is (4), not cross-database keys as such.
+
+#### What the code does today (read 2026-12-17)
+
+- All wording is in `app/src/table_browser/structure/words.rs`: `default_text` returns "Next number" / "none" / "NULL", and `rule_text` turns each `ReferentialAction` into a phrase by direction (`Whose::Ours` / `Theirs`). `ReferentialAction::sql()` (core) already returns `CASCADE`, `RESTRICT`, ….
+- `AddKey::new` (`add_key.rs`) reads every schema's tables itself, one `driver.tables(schema)` per schema, for every schema the server has, so it ignores the database filter and costs one query per database (dozens on the operator's server).
+- The shell tree already holds the same catalog with the filter applied: `Tree::loaded_tables()` uses `shown` / `show_all`, and quick open (`Ctrl P`) reads it and loads shown schemas not yet loaded.
+- The column pickers ("Pick a column", "Their column") and the rule pickers are `Button` + `PopupMenu` (`add_key.rs` around lines 525–800). The filter bar's column list (F12b) already uses a searchable `Select` with a `ColumnOption` item.
+- Default and Type edit in a plain `InputState` (`structure/mod.rs`). gpui-kit's `InputState` accepts a `CompletionProvider` (`lsp_mut().completion_provider`, used by the SQL editor in `sql_editor/completion.rs`), but the SQL editor is a code-editor input; whether a single-line input shows the completion menu is not known yet.
+
+#### Fix plan
+
+Status: feedback collection only, nothing is built yet (operator, 2026-12-17). An item marked "Needs design" waits for the operator's screens on the Troupe canvas (`design.figcraft`); agents do not design it. The rest can be built once the operator says go.
+
+| Item | Needs design | Why |
+|---|---|---|
+| 1. Terms | No | Same layout, only the words change. The two-line `ON DELETE` / `ON UPDATE` items wait with item 2. |
+| 2. Add foreign key card | Yes, now part of F14 | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
+| 3. Type and Default | Yes, now part of F14 | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
+| 4. Sweep | Partly | SQL editor database and schema pickers, new table schema picker and filter operator picker reuse the filter bar's searchable `Select`: no design. Add index columns (chips) and the Databases to show search: need design. |
+
+Build order once go is given: the no-design parts first (terms, the FK table list filter, the searchable `Select` swaps), then each designed part as its screens land. One branch, one commit per item, pushed only when the operator says so and once all pass, so CI runs as few times as possible (the operator's CI minutes are limited).
+
+1. **Terms** (`words.rs`, headings in `list.rs` / `mod.rs` / `add_key.rs` / `review.rs`):
+   - `default_text(default, nullable, dialect)`: `AutoIncrement` → `AUTO_INCREMENT` on MariaDB, `IDENTITY` on Postgres (`GENERATED … AS IDENTITY` in the tooltip); no default on a `NOT NULL` column → empty; `NULL` stays. Expressions (`current_timestamp()`, `nextval(...)`) and literals (`'A'`) stay as read.
+   - `rule_text` is deleted; the rule columns in both key tables show `action.sql()` (`NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`), so `Whose` goes too.
+   - The `ON DELETE` / `ON UPDATE` pickers in the Add card (operator, 2026-12-17: "each selection should have a description of what it technically does"): each item is two lines, the term and a muted one-liner, built with gpui-kit's `PopupMenu::menu_element_with_check` (custom item element, check mark kept). The closed button reads `ON DELETE CASCADE`. Only the actions the store accepts are listed (`Dialect::referential_actions()`; MariaDB has no `SET DEFAULT`). One-liners, in `words.rs` as `rule_help(action, event)`:
+     - `NO ACTION`: ON DELETE "Rejects the DELETE while child rows exist, checked at the end of the statement (deferrable)"; ON UPDATE "Rejects the key UPDATE while child rows reference the old key, checked at the end of the statement (deferrable)".
+     - `RESTRICT`: "Rejects the DELETE while child rows exist, checked immediately" / "Rejects the key UPDATE while child rows exist, checked immediately".
+     - `CASCADE`: "Deletes the child rows" / "Updates the FK column in the child rows to the new key".
+     - `SET NULL`: "Sets the FK column in the child rows to NULL". Disabled with "FK column is NOT NULL" when it is.
+     - `SET DEFAULT`: "Sets the FK column in the child rows to its DEFAULT" (Postgres only).
+     - On MariaDB `NO ACTION` reads "Same as RESTRICT in InnoDB (checked immediately)" and "(deferrable)" is dropped, since InnoDB has no deferred checks.
+   - Tests: `words.rs` unit tests rewritten (each action has a one-liner per event, per store); `structure.rs` window tests that read labels updated; a window test opens the `ON DELETE` picker on a NOT NULL column and checks `SET NULL` is disabled. Negative checks: a test that reads `ON DELETE` / `CASCADE` fails on the old words; the disabled check fails with `SET NULL` enabled.
+2. **Add foreign key card pickers** (`add_key.rs`; operator, 2026-12-17: the table search spills an inline list into the card, "why not use dropdown for table list?"):
+   - Referenced table becomes a searchable `Select` (dropdown over the layout, search focused on open, items `db.table` on MariaDB / `schema.table` on Postgres, the current database or schema first). The inline search input and its list go.
+   - Its items come from the shell (`Tree::loaded_tables()`, the filtered catalog quick open uses, loading shown schemas that are not loaded yet) instead of the card querying every schema itself. Hidden databases drop out, and opening the card costs no catalog queries when the tree is loaded.
+   - Column and Referenced column become searchable `Select`s (reuse F12b's `ColumnOption`: name plus type, so a type mismatch shows before Review SQL).
+   - `ON DELETE` / `ON UPDATE` stay plain dropdowns (5 options at most) with the term and its one-liner (item 1).
+   - Tests: a window test on MariaDB with a database filter that shows one database, checking the table picker lists no table from a hidden one and lists the current database first; typing in each picker narrows it; the card's height does not change when the table picker opens. Negative checks: the old per-schema read lists the hidden table; the old inline list grows the card.
+3. **Type and Default as searchable dropdowns that take free text** (`structure/mod.rs`, `list.rs`):
+   - One control: a searchable `Select` with a custom delegate (`FreeText`) whose search prepends the typed text as the first option ("Use `int(10) unsigned`") when no option matches it exactly. Enter takes the highlighted option, so typing then Enter keeps what was typed. A throwaway probe confirms gpui-kit's `SelectDelegate` allows this before the real change; if it does not, the fallback is the input with a completion menu (`CompletionProvider`, as the SQL editor uses).
+   - Type options: every type the store has, not a short list, since search makes a long list cheap. MariaDB: the numeric, string, date, JSON, spatial and enum/set types, with the common sized forms (`varchar(255)`, `decimal(10,2)`, `tinyint(1)`) at the top. Postgres: the built-in types plus the database's own enums and domains (read from `pg_type` when the tab opens), common ones at the top. The current type stays selected.
+   - Default options: `NULL` (when `Nullable`), `CURRENT_TIMESTAMP` (date/time types), `AUTO_INCREMENT` (MariaDB) / `IDENTITY` (Postgres) (integer types), `''` (string types), `0` (numeric types), filtered by the column's type.
+   - Picking `AUTO_INCREMENT` / `IDENTITY` sets `ColumnDefault::AutoIncrement` (a column attribute, not a default expression); picking `NULL` clears the default; typed text goes through the existing value/expression parse.
+   - Tests: window tests that pick a type by search, type a free type (`int(10) unsigned`) and Enter, pick `AUTO_INCREMENT` and check the Review SQL, and type a free default. Negative check: the free-text option removed fails the free-type test.
+4. **Sweep: every other picker that breaks the rules** (found by reading every `dropdown_menu`, `Select` and option list in `app/src`, 2026-12-17):
+   | Where | Today | Fix |
+   |---|---|---|
+   | SQL editor toolbar, database picker (`sql_editor/mod.rs`) | `PopupMenu`, every database on the server | searchable `Select`, database filter applied, current first |
+   | SQL editor toolbar, schema picker (Postgres) | `PopupMenu` | searchable `Select` |
+   | Structure, new table's "in schema" picker (`structure/mod.rs`) | `PopupMenu` | searchable `Select`, database filter applied |
+   | Structure, Add index columns (`add_index.rs`) | a button per column, all columns shown | searchable `Select` that adds a column to the ordered list; picked columns show as removable chips in order |
+   | Filter bar, operator picker (`table_browser/mod.rs`) | `PopupMenu`, 13 operators | searchable `Select` (search by `LIKE`, `IS NULL`, `>=` …) |
+   | Connection dialog, Databases to show (`connections/dialog.rs`) | checkbox list, no search | search box above the list |
+   - Left as is: right-click menus (actions, not choices), store type (4), Redis new key type (5), the `ON DELETE` / `ON UPDATE` pickers (5).
+   - Tests: one window test per row that types in the picker and checks the list narrows. Negative check: one of them against the old `PopupMenu`.
+
+#### Open for the operator
+
+- Redis "Expiry" → `TTL` (and any other term the sweep finds outside the Structure tab).
+- Whether the four items ship as one PR (one CI run, the plan above) or split (more CI runs, smaller reviews).
+
+### F14: Structure tab redesign (Needs design)
+
+Feedback (operator, 2026-12-17, on `v0.4.0`): "I cannot quickly change or add a foreign key from this UI. This design is bad: usable, but not easier than the known apps. The goal of the design is to make life easier than the existing apps."
+
+- Pain point seen: the column list's Key cell shows `FK → spi_rencanaaudit(ID)` but it cannot be clicked to change it, and a column without a key cannot get one from its row. Adding or changing a foreign key means scrolling to the "Points to other tables" section and filling the separate Add foreign key card, away from the column it belongs to.
+- The redesign is the operator's, on the Troupe canvas. F13's items 2 and 3 (Add foreign key card, Type and Default controls) are folded into it, so they are designed together rather than patched one by one.
+- Input for the design, not decisions: the common edits on a column (type, nullable, default, key, foreign key, comment) should each be reachable from the column's own row in one or two clicks; and each flow should be compared with how the apps the operator knows do it, and beat them on clicks and on finding things.
+
+### F15: inline editors use smaller text than the cell they replace
+
+Feedback (operator, 2026-12-17): editing a grid cell or a Structure cell shrinks the text, clearly smaller than the rows around it: a grid value (`KPI_PERUSAHAAN_APPROVAL`), a Structure type (`int(11)`) and a Structure column name (`WorkpaperID`). The Structure tab uses one editor for every column (Name, Type, Default, Comment), so all of them shrink; Name is drawn in the default font and Type and Default in mono, and the editor matches neither.
+
+- Cause: both editors are built with `Input::new(..).xsmall()` (`table_browser/edit/mod.rs:83`, `table_browser/structure/list.rs:186`), which draws 12 px or smaller text in the default font, while the cells draw 13 px, and `Type` and number cells use the mono font. The Redis hash and list in-place edits (`redis/key_view.rs` around lines 1397 and 1583) use `.small()` and need the same check.
+- Fix (no design needed): the editor takes the cell's font family, size and left padding, so the text stays put when editing starts. Grid cells: mono for the column kinds the grid draws in mono. Structure: mono in `Type` and `Default`.
+- Tests: a window test per editor that reads the input's text style and the cell's and checks they match. Negative check: with `.xsmall()` back, the test fails.
+- Screens: `docs/screens/f15-*.png` before and after.
+
+### F16: Review changes dialog is too small, and has no search
+
+Feedback (operator, 2026-12-17): "the modal needs more height; if it needs to be higher and wider, I don't mind. Also it needs search, in case they want to undo." Seen with 24 pending deletes on `tasklisttype`: the list shows about 3.5 changes at a time.
+
+- Cause: fixed sizes. Grid Review (`table_browser/edit/review.rs`): dialog `w(px(740.))`, change list `max_h(px(280.))`, SQL preview `max_h(px(180.))`. Structure Review SQL (`table_browser/structure/review.rs`): `w(px(780.))`, list `max_h(px(300.))`, SQL `max_h(px(180.))`. They ignore the window size.
+- Fix, size (no design needed): both dialogs size from the window: wide up to about 90% of the window (capped near 1200 px so lines stay readable), tall up to about 85%. The change list takes the height left over, and the SQL preview grows when opened. The header, the transaction checkbox and the buttons stay fixed, so Apply never scrolls out of view.
+- Fix, search: a search input above the change list, the same control as the Structure tab's "Filter columns". It matches the primary key value, the change kind (`Delete`, `Update`, `Insert`) and any cell text in the change, and the header shows "8 of 24". Undo works on the shown changes. Whether there is also an "Undo shown" action for all matches is open for the operator.
+- Needs design: no for the size. The search uses an existing control in an existing spot, so the operator can say whether a canvas frame is wanted first.
+- Tests: a window test that opens Review with 24 changes in a large window and checks more than 3 are visible without scrolling; one that types a key value and checks only the matching change is listed and Undo removes it. Negative checks: the fixed `max_h` back fails the first; the search ignored fails the second.
+
+### F17: grid quality of life that common database clients have
+
+Feedback (operator, 2026-12-17): "there is no undo on the table. Why do I need to check one by one like various quality of life that is common?" The 24 deletes in F16 were made one row at a time and can only be taken back one by one in Review.
+
+The list below is an audit, not the operator's list: every key binding in `app/src` (`KeyBinding::new`) and the grid's selection and edit code, read 2026-12-17, checked against what is common in desktop database clients. "Verified" means read in the code.
+
+| # | Missing | Verified | Notes |
+|---|---|---|---|
+| 1 | Undo / redo of pending edits (`Ctrl Z`, `Ctrl Shift Z` / `Ctrl Y`) | Yes: no undo action or binding exists | One step per user action: a cell edit, a row delete, a row add, later a paste of many cells. Works in the grid and the Structure tab's drafts. Undo and Redo buttons in the "N changes" bar. |
+| 2 | Selecting many rows or cells (`Shift` click / arrows for a range, `Ctrl` click to add, `Ctrl A`) | Yes: gpui-kit's `TableSelection` is one cell, one row or one column | Needs krust's own selection model on top of the table. Unlocks 3 and 4 and makes F7 (paste) useful. |
+| 3 | Delete, Set NULL, Restore on all selected rows at once | Yes: `DeleteRow` takes the one selected row | Follows from 2. |
+| 4 | Copy many cells or rows | Yes: `CopyCell` copies one cell or one row | Tab-separated, so it pastes into a spreadsheet. "Copy as" CSV / JSON / `INSERT` is the backlog item of the same name. |
+| 5 | A key for Review & apply (`Ctrl S`) | Yes: no binding | Opens Review; Apply stays a click, or `Ctrl Enter` inside Review. |
+| 6 | Duplicate row | Yes: the row menu has Add, Restore, Delete only | New pending insert with the row's values; the auto-increment / identity key left to the database. |
+| 7 | Close tab (`Ctrl W`), next / previous tab (`Ctrl Tab`, `Ctrl Shift Tab`), reopen closed tab (`Ctrl Shift T`) | Yes: none bound in krust | |
+| 8 | `Tab` / `Shift Tab` while editing moves to the next / previous cell and keeps editing | No: to check in the app | |
+| 9 | Keys for Set NULL and Use default while a cell is selected | Yes: only the editor's button and the row menu | |
+
+- Already planned, not repeated here: F7 paste, F3 value editor, F11 foreign key peek, "Copy as".
+- Needs design: 1 and 2 partly (the buttons in the changes bar, how a range selection looks); the shortcuts themselves no.
+- Suggested order: 1 (undo), then 2 to 4 (selection and bulk actions), then 5 to 9 (small bindings, one commit each).
+- Tests: each binding gets a window test, and undo gets one per kind of step (edit, delete, add) plus redo. Negative checks as usual.
+
+### F18: SQL editor shortcuts that code editors have
+
+Feedback (operator, 2026-12-17): "`Ctrl D` to select the next occurrence of the word, like VS Code or other code editors, is not there. It hurts the UX when there are common shortcuts for such things."
+
+Audit, 2026-12-17: the key bindings of gpui-kit's code editor (`gpui-base` `src/input`) plus krust's own (`Ctrl Enter`, `Ctrl Shift Enter`, `Ctrl /`, `Ctrl Space` for completions), against VS Code's defaults, which most developers know.
+
+- Already there (gpui-kit): undo / redo, select all, word moves and word selection, find (`Ctrl F`) and replace (`Ctrl H`), indent / outdent, and several cursors with `Ctrl Alt Up` / `Down`. The editor keeps many selections and has a public `add_selection`, so the items below need no change in gpui-kit.
+
+| # | Missing | VS Code key | Notes |
+|---|---|---|---|
+| 1 | Select next occurrence | `Ctrl D` | No selection: select the word at the cursor. Then add the next match after the last selection, wrapping at the end; whole word when it started from a word. `Ctrl K Ctrl D` skips the last one. |
+| 2 | Select all occurrences | `Ctrl Shift L` | |
+| 3 | Add a cursor with the mouse | `Alt` click | To check in the app: not found in the bindings. |
+| 4 | Select line | `Ctrl L` | Repeat extends to the next line. |
+| 5 | Delete line | `Ctrl Shift K` | |
+| 6 | Move line up / down | `Alt Up` / `Alt Down` | |
+| 7 | Copy line up / down | `Shift Alt Up` / `Down` | gpui-kit binds these to add a cursor; krust rebinds them to copy line, since `Ctrl Alt Up` / `Down` already add cursors. |
+| 8 | Cut / copy the line when nothing is selected | `Ctrl X` / `Ctrl C` | |
+| 9 | Go to line | `Ctrl G` | |
+| 10 | Format SQL | `Shift Alt F` | Needs a SQL formatter (a crate or krust's own); open, not decided. |
+
+- macOS: `Cmd` in place of `Ctrl` as usual.
+- Needs design: no, all are keys. Each new key gets an entry in Settings > Keyboard (`app/src/settings/shortcuts.rs`) so it can be found. The same goes for F17's grid keys.
+- Order: 1 and 2 first (the reported pain), then 4 to 9, then 3 after checking it in the app, and 10 once a formatter is chosen.
+- Tests: a window test per key on a known text (for example `Ctrl D` three times on `id` in `select id from t where id = 1 and id > 0` gives three selections, and typing replaces all three). Negative checks as usual.
+
+### F19: SQL in Review has no syntax highlighting
+
+Feedback (operator, 2026-12-17): the "SQL that will run" preview in Review is plain text, while the SQL editor colors SQL.
+
+- Cause: both Review dialogs draw the SQL as one plain `div` per line in the mono font (`table_browser/edit/review.rs` around line 540, `table_browser/structure/review.rs` around line 925). The SQL editor uses gpui-kit's `EditorState` with `.language("sql")` and krust's highlight theme (`theme.rs`, `editor_theme()`).
+- Fix (no design needed): the preview becomes a read-only `EditorState` (`.language("sql")`, `.readonly(true)`, no gutter), so it gets the same colors as the editor, plus text selection and the editor's own copy. Same font size as the SQL editor. The `-- values: '7'` comments color as comments. Sized by F16 (grows with the dialog).
+- Anywhere else SQL is shown as text gets the same check during the build (the Redis console shows command output, not SQL, and stays as is).
+- Tests: a window test that opens Review and checks the preview is a read-only SQL editor holding the SQL (exact text kept, so the existing SQL-text tests still pass). Negative check: the old `div` preview fails it.
 
 ## What stays unproven
 
