@@ -1568,8 +1568,8 @@ Status: feedback collection only, nothing is built yet (operator, 2026-12-17). A
 | Item | Needs design | Why |
 |---|---|---|
 | 1. Terms | No | Same layout, only the words change. The two-line `ON DELETE` / `ON UPDATE` items wait with item 2. |
-| 2. Add foreign key card | Yes | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
-| 3. Type and Default | Yes | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
+| 2. Add foreign key card | Yes, now part of F14 | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
+| 3. Type and Default | Yes, now part of F14 | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
 | 4. Sweep | Partly | SQL editor database and schema pickers, new table schema picker and filter operator picker reuse the filter bar's searchable `Select`: no design. Add index columns (chips) and the Databases to show search: need design. |
 
 Build order once go is given: the no-design parts first (terms, the FK table list filter, the searchable `Select` swaps), then each designed part as its screens land. One branch, one commit per item, pushed only when the operator says so and once all pass, so CI runs as few times as possible (the operator's CI minutes are limited).
@@ -1613,6 +1613,23 @@ Build order once go is given: the no-design parts first (terms, the FK table lis
 
 - Redis "Expiry" → `TTL` (and any other term the sweep finds outside the Structure tab).
 - Whether the four items ship as one PR (one CI run, the plan above) or split (more CI runs, smaller reviews).
+
+### F14: Structure tab redesign (Needs design)
+
+Feedback (operator, 2026-12-17, on `v0.4.0`): "I cannot quickly change or add a foreign key from this UI. This design is bad: usable, but not easier than the known apps. The goal of the design is to make life easier than the existing apps."
+
+- Pain point seen: the column list's Key cell shows `FK → spi_rencanaaudit(ID)` but it cannot be clicked to change it, and a column without a key cannot get one from its row. Adding or changing a foreign key means scrolling to the "Points to other tables" section and filling the separate Add foreign key card, away from the column it belongs to.
+- The redesign is the operator's, on the Troupe canvas. F13's items 2 and 3 (Add foreign key card, Type and Default controls) are folded into it, so they are designed together rather than patched one by one.
+- Input for the design, not decisions: the common edits on a column (type, nullable, default, key, foreign key, comment) should each be reachable from the column's own row in one or two clicks; and each flow should be compared with how the apps the operator knows do it, and beat them on clicks and on finding things.
+
+### F15: inline editors use smaller text than the cell they replace
+
+Feedback (operator, 2026-12-17): editing a grid cell or a Structure cell shrinks the text (`KPI_PERUSAHAAN_APPROVAL`, `int(11)`).
+
+- Cause: both editors are built with `Input::new(..).xsmall()` (`table_browser/edit/mod.rs:83`, `table_browser/structure/list.rs:186`), which draws 12 px or smaller text in the default font, while the cells draw 13 px, and `Type` and number cells use the mono font. The Redis hash and list in-place edits (`redis/key_view.rs` around lines 1397 and 1583) use `.small()` and need the same check.
+- Fix (no design needed): the editor takes the cell's font family, size and left padding, so the text stays put when editing starts. Grid cells: mono for the column kinds the grid draws in mono. Structure: mono in `Type` and `Default`.
+- Tests: a window test per editor that reads the input's text style and the cell's and checks they match. Negative check: with `.xsmall()` back, the test fails.
+- Screens: `docs/screens/f15-*.png` before and after.
 
 ## What stays unproven
 
