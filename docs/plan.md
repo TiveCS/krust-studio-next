@@ -1690,6 +1690,15 @@ Audit, 2026-12-17: the key bindings of gpui-kit's code editor (`gpui-base` `src/
 - Order: 1 and 2 first (the reported pain), then 4 to 9, then 3 after checking it in the app, and 10 once a formatter is chosen.
 - Tests: a window test per key on a known text (for example `Ctrl D` three times on `id` in `select id from t where id = 1 and id > 0` gives three selections, and typing replaces all three). Negative checks as usual.
 
+### F19: SQL in Review has no syntax highlighting
+
+Feedback (operator, 2026-12-17): the "SQL that will run" preview in Review is plain text, while the SQL editor colors SQL.
+
+- Cause: both Review dialogs draw the SQL as one plain `div` per line in the mono font (`table_browser/edit/review.rs` around line 540, `table_browser/structure/review.rs` around line 925). The SQL editor uses gpui-kit's `EditorState` with `.language("sql")` and krust's highlight theme (`theme.rs`, `editor_theme()`).
+- Fix (no design needed): the preview becomes a read-only `EditorState` (`.language("sql")`, `.readonly(true)`, no gutter), so it gets the same colors as the editor, plus text selection and the editor's own copy. Same font size as the SQL editor. The `-- values: '7'` comments color as comments. Sized by F16 (grows with the dialog).
+- Anywhere else SQL is shown as text gets the same check during the build (the Redis console shows command output, not SQL, and stays as is).
+- Tests: a window test that opens Review and checks the preview is a read-only SQL editor holding the SQL (exact text kept, so the existing SQL-text tests still pass). Negative check: the old `div` preview fails it.
+
 ## What stays unproven
 
 - GPUI fit. `S0` runs first and names the fallback.
