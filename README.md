@@ -62,7 +62,7 @@ cargo install cargo-packager --version 0.11.8 --locked
 cargo packager --release --formats wix,nsis   # Windows; dmg on macOS, deb,appimage on Linux
 ```
 
-The installers land in `target/packages`. `.github/workflows/release.yml` builds all of them on a `v*` tag and attaches them to a draft release. `dev/perf.ps1` and `dev/perf-browse.ps1` measure start time, memory and page times of a build; the plan records the numbers from the dev machine.
+The installers land in `target/packages`. `.github/workflows/release.yml` builds all of them on a `v*` tag and attaches them to a draft release. Without pushing a tag, run the Release workflow by hand on `main` with `tag` set to `v` plus the workspace version (for example `v0.4.0`): it checks the version, creates the tag and builds the same draft release. `dev/perf.ps1` and `dev/perf-browse.ps1` measure start time, memory and page times of a build; the plan records the numbers from the dev machine.
 
 ## Layout
 

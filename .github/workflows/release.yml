@@ -10,8 +10,45 @@ on:
       - app/Cargo.toml
       - .github/workflows/release.yml
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create on this commit, such as v0.4.0. Leave empty to only build the packages."
+        required: false
+        default: ""
 
 jobs:
+  # A manual run with a tag creates the tag here, so a release does not need
+  # a tag pushed from a computer. The tag must match the workspace version
+  # and must not exist yet, and only `main` is released.
+  tag:
+    name: Create the release tag
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check and push the tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run this from main, not $GITHUB_REF."; exit 1
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The tag must look like v1.2.3."; exit 1
+          fi
+          version=$(awk '/^\[workspace.package\]/{s=1; next} /^\[/{s=0} s && /^version *=/{gsub(/[" ]/,""); split($0,v,"="); print v[2]; exit}' Cargo.toml)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Cargo.toml says $version, so the tag would be v$version, not $TAG."; exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "::error::$TAG already exists."; exit 1
+          fi
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+
   package:
     name: Package (${{ matrix.os }})
     strategy:
@@ -25,6 +62,10 @@ jobs:
           # The oldest supported runner, so the binary runs on older glibc.
           - os: ubuntu-22.04
             formats: deb,appimage
+    needs: tag
+    # Runs when the tag job passed or did not run (a tag push, a pull request,
+    # or a manual run without a tag).
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -61,8 +102,8 @@ jobs:
 
   publish:
     name: Draft release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: package
+    needs: [tag, package]
+    if: ${{ !failure() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || inputs.tag != '') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -71,7 +112,8 @@ jobs:
         with:
           path: packages
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "krust $GITHUB_REF_NAME" --generate-notes packages/*
+      - run: gh release create "$TAG" --draft --verify-tag --title "krust $TAG" --generate-notes packages/*
         env:
+          TAG: ${{ inputs.tag || github.ref_name }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
