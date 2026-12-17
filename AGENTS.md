@@ -44,10 +44,12 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
 
 krust is a tool for developers. These rules hold for every screen and every agent that builds one, and they override any older wording in `docs/plan.md`.
 
+"Easy to understand" is about the UI: layout, flow, what is clickable, what is selected, what will happen next, search, and clear feedback. It never means simplifying the technical content. The user is a developer: database terms, SQL, types and errors stay technical and exact.
+
 - Database concepts keep the database's own terms. Write `AUTO_INCREMENT` (MariaDB) or `IDENTITY` (Postgres), `NULL` and `Nullable`, `ON DELETE` / `ON UPDATE`, `CASCADE`, `RESTRICT`, `SET NULL`, `NO ACTION`, primary key, foreign key, index, constraint, collation, transaction, and column types as the server names them. Never translate them into made-up phrases such as "Next number", "Can be empty" or "Block the delete".
 - App actions are short verbs: "Add column", "Review SQL", "Apply", "Remove item". A button never shows a raw store command (`LREM`), but a value or a setting that is a database term stays that term.
 - No explanatory notes or hand-holding text in the UI. A control speaks for itself; use a tooltip only when space is tight.
-- An option whose effect is not obvious from its term shows the term first and one short muted line under it that says what it does in database terms. For example the `ON DELETE` picker lists `CASCADE` with "Deleting the referenced row deletes these rows", `RESTRICT` with "Deleting the referenced row fails while these rows exist", and the button shows `ON DELETE CASCADE`.
+- An option whose effect is not obvious from its term alone shows the term first and one short muted line under it, written in technical terms. For example the `ON DELETE` picker lists `CASCADE` with "Deletes the child rows" and `RESTRICT` with "Rejects the DELETE while child rows exist, checked immediately", and the button shows `ON DELETE CASCADE`.
 - Any list that can grow long gets a search box: columns, tables, schemas, databases, keys, indexes, connections. Use a searchable `Select` (as in the filter bar's column list), never a plain `PopupMenu`, for those.
 - A field with common values but free input is a combobox: type anything, and the common values are offered (for example Default offers `NULL`, `CURRENT_TIMESTAMP`, `AUTO_INCREMENT` / `IDENTITY`; Type offers common types).
 - Lists follow what the user chose to show: a database or schema hidden by the connection's database filter stays out of every picker and search, and the current database or schema comes first.

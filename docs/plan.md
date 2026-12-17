@@ -1566,15 +1566,12 @@ One branch, three commits, one PR, pushed once when all three pass, so CI runs o
    - `default_text(default, nullable, dialect)`: `AutoIncrement` → `AUTO_INCREMENT` on MariaDB, `IDENTITY` on Postgres (`GENERATED … AS IDENTITY` in the tooltip); no default on a `NOT NULL` column → empty; `NULL` stays. Expressions (`current_timestamp()`, `nextval(...)`) and literals (`'A'`) stay as read.
    - `rule_text` is deleted; the rule columns in both key tables show `action.sql()` (`NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT`), so `Whose` goes too.
    - The `ON DELETE` / `ON UPDATE` pickers in the Add card (operator, 2026-12-17: "each selection should have a description of what it technically does"): each item is two lines, the term and a muted one-liner, built with gpui-kit's `PopupMenu::menu_element_with_check` (custom item element, check mark kept). The closed button reads `ON DELETE CASCADE`. Only the actions the store accepts are listed (`Dialect::referential_actions()`; MariaDB has no `SET DEFAULT`). One-liners, in `words.rs` as `rule_help(action, event)`:
-     - `NO ACTION`: ON DELETE "Fails if rows here still reference it (checked at the end of the statement)"; ON UPDATE "Fails if rows here still reference the old key".
-     - `RESTRICT`: "Fails at once if rows here still reference it" / "… the old key".
-     - `CASCADE`: "Deletes the rows here that reference it" / "Updates the rows here to the new key".
-     - `SET NULL`: "Sets the column here to NULL" (only offered when the column is `Nullable`; otherwise listed disabled with "Column is NOT NULL").
-     - `SET DEFAULT`: "Sets the column here to its default" (Postgres only).
-     - On MariaDB `NO ACTION` reads "Same as RESTRICT on InnoDB", since InnoDB checks at once.
-   - Headings: "Can be empty" → `Nullable` (Yes / No), "If that row is deleted" / "If its key changes" → `ON DELETE` / `ON UPDATE` (both tables and the Add card), "Points to other tables" / "Used by other tables" → `References` / `Referenced by` (section titles and the left menu), "Their table / Their column / Our column" → `Referenced table` / `Referenced column` / `Column`.
-   - Review SQL card summaries use the same words.
-   - Sweep the rest of the app with a grep for translated terms and fix what the UI rules cover. Candidate already seen, needs the operator's yes: the Redis key view's "Expiry" → `TTL`.
+     - `NO ACTION`: ON DELETE "Rejects the DELETE while child rows exist, checked at the end of the statement (deferrable)"; ON UPDATE "Rejects the key UPDATE while child rows reference the old key, checked at the end of the statement (deferrable)".
+     - `RESTRICT`: "Rejects the DELETE while child rows exist, checked immediately" / "Rejects the key UPDATE while child rows exist, checked immediately".
+     - `CASCADE`: "Deletes the child rows" / "Updates the FK column in the child rows to the new key".
+     - `SET NULL`: "Sets the FK column in the child rows to NULL". Disabled with "FK column is NOT NULL" when it is.
+     - `SET DEFAULT`: "Sets the FK column in the child rows to its DEFAULT" (Postgres only).
+     - On MariaDB `NO ACTION` reads "Same as RESTRICT in InnoDB (checked immediately)" and "(deferrable)" is dropped, since InnoDB has no deferred checks.
    - Tests: `words.rs` unit tests rewritten (each action has a one-liner per event, per store); `structure.rs` window tests that read labels updated; a window test opens the `ON DELETE` picker on a NOT NULL column and checks `SET NULL` is disabled. Negative checks: a test that reads `ON DELETE` / `CASCADE` fails on the old words; the disabled check fails with `SET NULL` enabled.
 2. **Pickers** (`add_key.rs`):
    - The card gets its table list from the shell (`Tree::loaded_tables()`, the same filtered catalog quick open uses, loading shown schemas that are not loaded yet) instead of querying every schema itself. Hidden databases drop out, the current database or schema sorts first, and opening the card costs no catalog queries when the tree is loaded.
