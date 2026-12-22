@@ -4,7 +4,7 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
 
 ## Work
 
-- Start at "Handover" in `docs/plan.md`. Its first block is the current state: what is on `main`, what is open (as of 2026-12-17: `F7` and `F3` designed and approved; the `0.4.0` feedback `F13` to `F19`, some of it waiting for the operator's design), the operator's decisions, and any items waiting on approval. One PR is one change with its own evidence.
+- Start at "Handover" in `docs/plan.md`. Its first block is the current state: what is on `main`, what is open (as of 2026-12-22: `F3`, `F7`, `F11`, `F12`, `F14` and `F17` designed and approved, not built; the rest of the `0.4.0` feedback, `F13`, `F15`, `F16`, `F18` and `F19`, is recorded; all of it waits for the operator's go), the operator's decisions, and any items waiting on approval. One PR is one change with its own evidence.
 - Branch from `main` and open the PR against `main`. Stack on another branch only when your PR needs code from one that is still open, and then say so in the PR.
 - Ask the operator before anything public or hard to undo: pushing tags, publishing a release, or building an item the plan marks as waiting for approval (for example `P11`'s UI).
 - When a PR lands, tick the boxes you verified in its plan section and add a short "<PR> findings" block: what was measured, deviations, gotchas, and what stays open. Keep the "MVP status" list current.

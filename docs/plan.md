@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups (PR #37), the SSH tunnel reopen (PR #38) and `P12` (PR #39, with a fix for an `F10` reconnect race) merged to `main` after `v0.3.0`. Table structure editing merged to `main`: `P11a`, its `core` half (PR #41), and `P11b`, the Structure tab (PR #42). The P11 follow-ups (composite foreign keys, a rename carrying into drafted indexes and keys, value conversion on a Postgres type change, and a lock timeout for structure changes) merged in PR #44. `F3` and `F7` are designed and approved, not built. `F11` and `F12`, from the operator's `0.3.0` feedback, are noted and not designed yet, except the small part of `F12`: the text default (`F12a`) and the column search (`F12b`), merged in PR #40. See "Handover" and "0.2.0 feedback". Palette actions, the last open item of `F4c`, merged in PR #43. PR #45 bumped the workspace to `0.4.0`, and `v0.4.0` is tagged and published. PR #46 lets the Release workflow create the tag on a manual run, and PR #47 moves CI to the Node.js 24 actions. The `0.4.0` feedback (`F13` to `F19`) is recorded and not built; see "0.4.0 feedback".
+MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups (PR #37), the SSH tunnel reopen (PR #38) and `P12` (PR #39, with a fix for an `F10` reconnect race) merged to `main` after `v0.3.0`. Table structure editing merged to `main`: `P11a`, its `core` half (PR #41), and `P11b`, the Structure tab (PR #42). The P11 follow-ups (composite foreign keys, a rename carrying into drafted indexes and keys, value conversion on a Postgres type change, and a lock timeout for structure changes) merged in PR #44. `F3` and `F7` are designed and approved, not built. `F11` and `F12`, from the operator's `0.3.0` feedback, are designed and approved (2026-12-22), not built, except the small part of `F12`: the text default (`F12a`) and the column search (`F12b`), merged in PR #40. See "Handover" and "0.2.0 feedback". Palette actions, the last open item of `F4c`, merged in PR #43. PR #45 bumped the workspace to `0.4.0`, and `v0.4.0` is tagged and published. PR #46 lets the Release workflow create the tag on a manual run, and PR #47 moves CI to the Node.js 24 actions. The `0.4.0` feedback (`F13` to `F19`) is recorded and not built; see "0.4.0 feedback".
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -672,21 +672,37 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 
 For the next agent picking up this work:
 
-- State on 2026-12-17, evening (read this first; the bullets after it are older and kept for history):
+- Update, 2026-12-22 (read this first): the operator approved the designs for `F14` (Structure tab, with `F13`'s pickers), `F11` (foreign key peek and picker), the rest of `F12` (filter bar, option `A`) and `F17` (grid selection, undo and redo). Their canvas rows are listed in each section. None is built, and building them waits for the operator's go.
+  - The operator builds from a remote session, not on the laptop, which is short on disk space.
+  - Build order proposed to the operator, ranked by win for the effort (estimates, not measured). It replaces the older "build `F7` first" order below. The operator has not said go yet:
+    1. `F16` and `F19`: Review dialog size and SQL highlighting.
+    2. `F15`: inline editor text size.
+    3. `F18`, items 1 and 2: `Ctrl D` and select all occurrences. The other shortcuts come later.
+    4. `F13`, items without design: database terms, and the foreign key table list following the database filter.
+    5. `F17`, item 1: undo and redo of pending edits. It does not depend on multi-row selection.
+    6. `F7` with `F17`, items 2 and 4: grid selection, copy and paste, with the Windows `Ctrl+C` fix.
+    7. `F17`, item 3: actions on all selected rows. After 6.
+    8. `F11`: foreign key peek and picker.
+    9. `F14`: Structure tab redesign.
+    10. `F12`: filter bar, option `A`.
+    11. `F3`: value editor. After 6.
+  - Open question for the operator: whether 1 to 4 ship as one PR with a commit each, so CI runs once. Otherwise one PR per change, as usual.
+  - Also still open: where the Review dialog's search goes (`F16`), and the three Structure tab decisions listed below.
+- State on 2026-12-17, evening (the bullets after it are older and kept for history):
   - Released: `v0.4.0` is published on GitHub (tagged at `5d7404b` by the Release workflow's manual run with a `tag` input, PR #46; tag pushes from cloud sessions get 403, so use that run). `main` is at `a4c310c`.
   - After `v0.4.0` on `main`: PR #47 moves the workflows to the Node.js 24 actions (`checkout@v7`, `upload-artifact@v7`, `download-artifact@v8`) and adds `.github/dependabot.yml`. Open follow-up: Dependabot runs weekly and its PRs run the full CI and packaging; change it to monthly and skip packaging on Dependabot PRs, to save the operator's CI minutes.
   - Rules: the "UI rules" in `AGENTS.md` (database terms stay technical, searchable dropdowns past 5 options, no inline picker lists, editors keep the cell's font, dialogs size from the window, SQL is always highlighted, beat the apps users know, new layouts wait for the operator's design on the Troupe canvas). `GEMINI.md` imports `AGENTS.md` for Gemini CLI, and `CLAUDE.md` does for Claude Code.
   - `0.4.0` feedback, collected 2026-12-17, nothing built yet (see "0.4.0 feedback"):
     - `F13` database terms and searchable pickers in the Structure tab. Ready without design: the term changes, the foreign key table list following the database filter, and the swaps of plain menus for the existing searchable `Select`.
-    - `F14` Structure tab redesign, waiting for the operator's design: add and change a foreign key from the column's row; takes in `F13`'s Add foreign key card and the Type / Default dropdowns.
+    - `F14` Structure tab redesign, designed (2026-12-22): add and change a foreign key from the column's row; takes in `F13`'s Add foreign key card and the Type / Default dropdowns.
     - `F15` inline editors draw smaller text than the cell (`.xsmall()`); ready.
     - `F16` Review dialogs too small and without search; size ready, search placement to confirm.
-    - `F17` grid basics: undo / redo, multi-row selection and bulk actions, copy many, shortcuts; the keys ready, the selection look and the changes-bar buttons need design.
+    - `F17` grid basics: undo / redo, multi-row selection and bulk actions, copy many, shortcuts; designed (2026-12-22).
     - `F18` SQL editor shortcuts (`Ctrl D` and nine more); ready.
     - `F19` SQL highlighting in Review; ready.
   - Designed and approved, not built: `F7` (grid select, copy, paste; canvas row "Grid: select, copy, paste", y=15600) and `F3` (value editor; row "Value editor: long text and JSON", y=14300). Build `F7` first: `F3` touches the same grid double-click and cell menu.
   - Waiting for the operator:
-    - design: the rest of `F12` (mixed AND/OR, horizontal layout) and `F11` (foreign key peek and picker), and whether a click on a grid `FK` tag joins `F11`;
+    - whether a click on a grid `FK` tag opens the referenced table (`F11`);
     - three Structure tab decisions (see "P11b findings"): the MariaDB move warning wording, the Production typed name for a column delete, and asking before a tree rename or delete drops a tab's drafts;
     - a go for `P9` (S3), `P7` (dump and restore, which needs research on downloading client tools) and `P3c` (splits and pop-out windows).
   - Small, ready: the New table name box focus, full long SQL lines in the Review SQL preview (with `F19`), Ctrl P searching column names, a "Copy as" menu after `F7`.
@@ -1478,7 +1494,10 @@ The operator's feedback after `v0.3.0`, on a MariaDB table with foreign keys (`s
 - [ ] Change: picker. When editing a foreign key cell, the same small view opens as a picker: search, select a row, and its key becomes the cell's value as a pending edit (keyed by primary key, reviewed in Review & apply). This replaces "open the other table, copy the value, paste it".
 - [ ] Open for the design: composite foreign keys, a NULL choice for nullable keys, which columns the small view shows on wide tables, and read-only connections (peek only).
 - [ ] Related open item from `F5`: clicking an `FK` tag does not jump to the referenced table yet; the design may fold that in.
-- [ ] Design: not started. The operator asked to design it later.
+- [x] Design: approved by the operator, 2026-12-22. Canvas row "Grid: foreign key peek and picker", y=18200, frames `Foreign key / 1` and `/ 2`.
+  - Peek: a magnifier in the selected or hovered foreign key cell opens a popover under it with the referenced row first, the rows after it, a search box and "Open table".
+  - Picker: editing the cell opens the same popover; typing in the cell searches, Enter takes the highlighted row, and "Set NULL" shows on nullable columns only.
+  - The popover shows the key and the first columns that fit, with a column menu for the rest. A composite key fills all its cells from the picked row. A read-only connection gets the peek only.
 
 ### F12: filter bar: column search, mixed AND/OR, layout
 
@@ -1490,6 +1509,9 @@ The operator's feedback after `v0.3.0`, on a MariaDB table with foreign keys (`s
 - [ ] Change: mix AND and OR, for example `ID = 1 AND Name = 'A' OR Name IS NOT NULL`. Today "Match all" / "Match any" applies one connector to every condition. Design choice to make: a per-row `and` / `or` switch with SQL precedence (AND before OR), or explicit groups. Either way the bar shows the grouping it will run, so nobody guesses the precedence.
 - [ ] Change: layout. Conditions take one row each and push the grid down. Lay them out horizontally first, as compact chips that wrap to a new line only when the row is full.
 - [ ] Design: the small part (text default and column search) needs no design and can ship first. The AND/OR model and the horizontal layout need a canvas frame and the operator's approval.
+  - Design approved by the operator, 2026-12-22: option `A`. Canvas row "Filter bar: mixed AND / OR, chips on one line", y=19500.
+  - `A1` to `A3` (chosen): chips on one line that wrap, `AND` / `OR` between them switch on click, and an outline shows what `AND` binds. A chip opens a small editor. For `(a OR b) AND c`, "Group with next" in the chip's right-click menu (`A3`, with the result drawn under it) puts the chip and the one after it in their own outline.
+  - `B` (not chosen): one line per `OR` group. The grouping is plain, but each group costs a line of grid height and `(a OR b) AND c` cannot be written.
 
 #### F12a findings, text default, 2026-12-16
 
@@ -1571,8 +1593,8 @@ Status: feedback collection only, nothing is built yet (operator, 2026-12-17). A
 | Item | Needs design | Why |
 |---|---|---|
 | 1. Terms | No | Same layout, only the words change. The two-line `ON DELETE` / `ON UPDATE` items wait with item 2. |
-| 2. Add foreign key card | Yes, now part of F14 | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
-| 3. Type and Default | Yes, now part of F14 | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
+| 2. Add foreign key card | Approved 2026-12-22 in F14 | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
+| 3. Type and Default | Approved 2026-12-22 in F14 | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
 | 4. Sweep | Partly | SQL editor database and schema pickers, new table schema picker and filter operator picker reuse the filter bar's searchable `Select`: no design. Add index columns (chips) and the Databases to show search: need design. |
 
 Build order once go is given: the no-design parts first (terms, the FK table list filter, the searchable `Select` swaps), then each designed part as its screens land. One branch, one commit per item, pushed only when the operator says so and once all pass, so CI runs as few times as possible (the operator's CI minutes are limited).
@@ -1617,13 +1639,19 @@ Build order once go is given: the no-design parts first (terms, the FK table lis
 - Redis "Expiry" → `TTL` (and any other term the sweep finds outside the Structure tab).
 - Whether the four items ship as one PR (one CI run, the plan above) or split (more CI runs, smaller reviews).
 
-### F14: Structure tab redesign (Needs design)
+### F14: Structure tab redesign
 
 Feedback (operator, 2026-12-17, on `v0.4.0`): "I cannot quickly change or add a foreign key from this UI. This design is bad: usable, but not easier than the known apps. The goal of the design is to make life easier than the existing apps."
 
 - Pain point seen: the column list's Key cell shows `FK → spi_rencanaaudit(ID)` but it cannot be clicked to change it, and a column without a key cannot get one from its row. Adding or changing a foreign key means scrolling to the "Points to other tables" section and filling the separate Add foreign key card, away from the column it belongs to.
 - The redesign is the operator's, on the Troupe canvas. F13's items 2 and 3 (Add foreign key card, Type and Default controls) are folded into it, so they are designed together rather than patched one by one.
 - Input for the design, not decisions: the common edits on a column (type, nullable, default, key, foreign key, comment) should each be reachable from the column's own row in one or two clicks; and each flow should be compared with how the apps the operator knows do it, and beat them on clicks and on finding things.
+
+- Drafted at the operator's request and approved by the operator, 2026-12-22. Canvas row "Structure tab v3: edit everything from the column row", y=16900, frames `Structure v3 / 1` to `/ 3`.
+  - The column list gets a Foreign key cell beside Key. Clicking it opens one search over `table.column` that lists `PRIMARY KEY` and `UNIQUE` columns, the suggested one first and type mismatches flagged. Enter drafts the key at once, with no Add button (operator, 2026-12-22): Review SQL still comes before anything runs.
+  - The popover then shows the column pairs, `ON DELETE` / `ON UPDATE`, the constraint name, the check for rows without a match, "Open table" and "Remove foreign key". Clicking an existing key opens the same popover.
+  - `/ 3` draws the pickers: Type and Default with free text, Key, the `ON DELETE` menu, Add index columns as ordered chips, and the search in Databases to show.
+  - The Key cell adds `INDEX` or `UNIQUE` only: `SchemaChange` in `core` cannot change a primary key.
 
 ### F15: inline editors use smaller text than the cell they replace
 
@@ -1664,6 +1692,7 @@ The list below is an audit, not the operator's list: every key binding in `app/s
 
 - Already planned, not repeated here: F7 paste, F3 value editor, F11 foreign key peek, "Copy as".
 - Needs design: 1 and 2 partly (the buttons in the changes bar, how a range selection looks); the shortcuts themselves no.
+  - Design approved by the operator, 2026-12-22. Canvas row "Grid: pick separate rows, bulk actions, undo and redo", y=20800, frames `Grid actions / 1` and `/ 2`. Undo and redo sit before the change count, and the tooltip names the step ("Undo delete 6 rows"). The footer shows the selection's actions with their keys. Block selection keeps the approved `F7` look.
 - Suggested order: 1 (undo), then 2 to 4 (selection and bulk actions), then 5 to 9 (small bindings, one commit each).
 - Tests: each binding gets a window test, and undo gets one per kind of step (edit, delete, add) plus redo. Negative checks as usual.
 
