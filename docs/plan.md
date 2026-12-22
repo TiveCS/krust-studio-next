@@ -673,7 +673,7 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 For the next agent picking up this work:
 
 - Update, 2026-12-22 (read this first): the operator approved the designs for `F14` (Structure tab, with `F13`'s pickers), `F11` (foreign key peek and picker), the rest of `F12` (filter bar, option `A`) and `F17` (grid selection, undo and redo). Their canvas rows are listed in each section. None is built, and building them waits for the operator's go. The canvas work is on the `design-feedback-round` branch.
-- State on 2026-12-17, evening ( the bullets after it are older and kept for history):
+- State on 2026-12-17, evening (the bullets after it are older and kept for history):
   - Released: `v0.4.0` is published on GitHub (tagged at `5d7404b` by the Release workflow's manual run with a `tag` input, PR #46; tag pushes from cloud sessions get 403, so use that run). `main` is at `a4c310c`.
   - After `v0.4.0` on `main`: PR #47 moves the workflows to the Node.js 24 actions (`checkout@v7`, `upload-artifact@v7`, `download-artifact@v8`) and adds `.github/dependabot.yml`. Open follow-up: Dependabot runs weekly and its PRs run the full CI and packaging; change it to monthly and skip packaging on Dependabot PRs, to save the operator's CI minutes.
   - Rules: the "UI rules" in `AGENTS.md` (database terms stay technical, searchable dropdowns past 5 options, no inline picker lists, editors keep the cell's font, dialogs size from the window, SQL is always highlighted, beat the apps users know, new layouts wait for the operator's design on the Troupe canvas). `GEMINI.md` imports `AGENTS.md` for Gemini CLI, and `CLAUDE.md` does for Claude Code.
