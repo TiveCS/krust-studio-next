@@ -672,7 +672,22 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 
 For the next agent picking up this work:
 
-- Update, 2026-12-22 (read this first): the operator approved the designs for `F14` (Structure tab, with `F13`'s pickers), `F11` (foreign key peek and picker), the rest of `F12` (filter bar, option `A`) and `F17` (grid selection, undo and redo). Their canvas rows are listed in each section. None is built, and building them waits for the operator's go. The canvas work is on the `design-feedback-round` branch.
+- Update, 2026-12-22 (read this first): the operator approved the designs for `F14` (Structure tab, with `F13`'s pickers), `F11` (foreign key peek and picker), the rest of `F12` (filter bar, option `A`) and `F17` (grid selection, undo and redo). Their canvas rows are listed in each section. None is built, and building them waits for the operator's go.
+  - The operator builds from a remote session, not on the laptop, which is short on disk space.
+  - Build order proposed to the operator, ranked by win for the effort (estimates, not measured). It replaces the older "build `F7` first" order below. The operator has not said go yet:
+    1. `F16` and `F19`: Review dialog size and SQL highlighting.
+    2. `F15`: inline editor text size.
+    3. `F18`, items 1 and 2: `Ctrl D` and select all occurrences. The other shortcuts come later.
+    4. `F13`, items without design: database terms, and the foreign key table list following the database filter.
+    5. `F17`, item 1: undo and redo of pending edits. It does not depend on multi-row selection.
+    6. `F7` with `F17`, items 2 and 4: grid selection, copy and paste, with the Windows `Ctrl+C` fix.
+    7. `F17`, item 3: actions on all selected rows. After 6.
+    8. `F11`: foreign key peek and picker.
+    9. `F14`: Structure tab redesign.
+    10. `F12`: filter bar, option `A`.
+    11. `F3`: value editor. After 6.
+  - Open question for the operator: whether 1 to 4 ship as one PR with a commit each, so CI runs once. Otherwise one PR per change, as usual.
+  - Also still open: where the Review dialog's search goes (`F16`), and the three Structure tab decisions listed below.
 - State on 2026-12-17, evening (the bullets after it are older and kept for history):
   - Released: `v0.4.0` is published on GitHub (tagged at `5d7404b` by the Release workflow's manual run with a `tag` input, PR #46; tag pushes from cloud sessions get 403, so use that run). `main` is at `a4c310c`.
   - After `v0.4.0` on `main`: PR #47 moves the workflows to the Node.js 24 actions (`checkout@v7`, `upload-artifact@v7`, `download-artifact@v8`) and adds `.github/dependabot.yml`. Open follow-up: Dependabot runs weekly and its PRs run the full CI and packaging; change it to monthly and skip packaging on Dependabot PRs, to save the operator's CI minutes.
