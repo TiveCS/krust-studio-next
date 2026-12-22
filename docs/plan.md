@@ -1478,7 +1478,10 @@ The operator's feedback after `v0.3.0`, on a MariaDB table with foreign keys (`s
 - [ ] Change: picker. When editing a foreign key cell, the same small view opens as a picker: search, select a row, and its key becomes the cell's value as a pending edit (keyed by primary key, reviewed in Review & apply). This replaces "open the other table, copy the value, paste it".
 - [ ] Open for the design: composite foreign keys, a NULL choice for nullable keys, which columns the small view shows on wide tables, and read-only connections (peek only).
 - [ ] Related open item from `F5`: clicking an `FK` tag does not jump to the referenced table yet; the design may fold that in.
-- [ ] Design: not started. The operator asked to design it later.
+- [ ] Design: drafted 2026-12-22, waiting for the operator's approval. Canvas row "Grid: foreign key peek and picker", y=18200, frames `Foreign key / 1` and `/ 2`.
+  - Peek: a magnifier in the selected or hovered foreign key cell opens a popover under it with the referenced row first, the rows after it, a search box and "Open table".
+  - Picker: editing the cell opens the same popover; typing in the cell searches, Enter takes the highlighted row, and "Set NULL" shows on nullable columns only.
+  - Proposed: the popover shows the key and the first columns that fit, with a column menu for the rest. A composite key fills all its cells from the picked row. A read-only connection gets the peek only.
 
 ### F12: filter bar: column search, mixed AND/OR, layout
 
@@ -1490,6 +1493,9 @@ The operator's feedback after `v0.3.0`, on a MariaDB table with foreign keys (`s
 - [ ] Change: mix AND and OR, for example `ID = 1 AND Name = 'A' OR Name IS NOT NULL`. Today "Match all" / "Match any" applies one connector to every condition. Design choice to make: a per-row `and` / `or` switch with SQL precedence (AND before OR), or explicit groups. Either way the bar shows the grouping it will run, so nobody guesses the precedence.
 - [ ] Change: layout. Conditions take one row each and push the grid down. Lay them out horizontally first, as compact chips that wrap to a new line only when the row is full.
 - [ ] Design: the small part (text default and column search) needs no design and can ship first. The AND/OR model and the horizontal layout need a canvas frame and the operator's approval.
+  - Drafted 2026-12-22, waiting for the operator's choice. Canvas row "Filter bar: mixed AND / OR, chips on one line", y=19500.
+  - `A1` and `A2` (recommended): chips on one line that wrap, `AND` / `OR` between them switch on click, and an outline shows what `AND` binds. A chip opens a small editor. `(a OR b) AND c` needs a "Group with next" item in the chip's menu, which is not drawn.
+  - `B`: one line per `OR` group. The grouping is plain, but each group costs a line of grid height and `(a OR b) AND c` cannot be written.
 
 #### F12a findings, text default, 2026-12-16
 
@@ -1625,6 +1631,12 @@ Feedback (operator, 2026-12-17, on `v0.4.0`): "I cannot quickly change or add a 
 - The redesign is the operator's, on the Troupe canvas. F13's items 2 and 3 (Add foreign key card, Type and Default controls) are folded into it, so they are designed together rather than patched one by one.
 - Input for the design, not decisions: the common edits on a column (type, nullable, default, key, foreign key, comment) should each be reachable from the column's own row in one or two clicks; and each flow should be compared with how the apps the operator knows do it, and beat them on clicks and on finding things.
 
+- Drafted 2026-12-22 at the operator's request, waiting for approval. Canvas row "Structure tab v3: edit everything from the column row", y=16900, frames `Structure v3 / 1` to `/ 3`.
+  - The column list gets a Foreign key cell beside Key. Clicking it opens one search over `table.column` that lists `PRIMARY KEY` and `UNIQUE` columns, the suggested one first and type mismatches flagged. Enter drafts the key.
+  - The popover then shows the column pairs, `ON DELETE` / `ON UPDATE`, the constraint name, the check for rows without a match, "Open table" and "Remove foreign key". Clicking an existing key opens the same popover.
+  - `/ 3` draws the pickers: Type and Default with free text, Key, the `ON DELETE` menu, Add index columns as ordered chips, and the search in Databases to show.
+  - The Key cell adds `INDEX` or `UNIQUE` only: `SchemaChange` in `core` cannot change a primary key.
+
 ### F15: inline editors use smaller text than the cell they replace
 
 Feedback (operator, 2026-12-17): editing a grid cell or a Structure cell shrinks the text, clearly smaller than the rows around it: a grid value (`KPI_PERUSAHAAN_APPROVAL`), a Structure type (`int(11)`) and a Structure column name (`WorkpaperID`). The Structure tab uses one editor for every column (Name, Type, Default, Comment), so all of them shrink; Name is drawn in the default font and Type and Default in mono, and the editor matches neither.
@@ -1664,6 +1676,7 @@ The list below is an audit, not the operator's list: every key binding in `app/s
 
 - Already planned, not repeated here: F7 paste, F3 value editor, F11 foreign key peek, "Copy as".
 - Needs design: 1 and 2 partly (the buttons in the changes bar, how a range selection looks); the shortcuts themselves no.
+  - Drafted 2026-12-22, waiting for the operator's approval. Canvas row "Grid: pick separate rows, bulk actions, undo and redo", y=20800, frames `Grid actions / 1` and `/ 2`. Undo and redo sit before the change count, and the tooltip names the step ("Undo delete 6 rows"). The footer shows the selection's actions with their keys. Block selection keeps the approved `F7` look.
 - Suggested order: 1 (undo), then 2 to 4 (selection and bulk actions), then 5 to 9 (small bindings, one commit each).
 - Tests: each binding gets a window test, and undo gets one per kind of step (edit, delete, add) plus redo. Negative checks as usual.
 
