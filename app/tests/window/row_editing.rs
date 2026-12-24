@@ -703,3 +703,82 @@ fn a_table_without_a_primary_key_is_read_only(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn inline_editor_matches_grid_cell_text_size_and_padding(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "f15_grid");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let window = fixture.window;
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "row-count") == "3 rows"
+    });
+
+    // Check a text cell (`alpha`, 5 chars -> 5 * 0.6 * 13 = 39.0 px in test metrics)
+    // and an integer cell (`1`, 1 char -> 1 * 0.6 * 13 = 7.8 px).
+    for (col, expected_text, replacement) in [(NAME, "alpha", "alpha edited"), (QTY, "1", "42")] {
+        step(cx, window, |window, cx| {
+            window.double_click(cell_id(0, col), cx)
+        });
+        cx.update_window(window, |_, window, cx| {
+            let cell_bounds = window.find(cell_id(0, col)).bounds();
+            let editor_bounds = window.find("cell-editor").bounds();
+            let browser = fixture
+                .shell
+                .read(cx)
+                .active_table_browser()
+                .expect("table tab is active");
+            let input = browser
+                .read(cx)
+                .active_inline_input(cx)
+                .expect("grid inline editor is open");
+            let state = input.read(cx);
+            assert_eq!(state.value().as_ref(), expected_text);
+
+            let text_bounds = state
+                .range_to_bounds(&(0..expected_text.len()))
+                .expect("editor text is laid out");
+            let expected_width = gpui_kit::px(0.6 * 13.0 * expected_text.len() as f32);
+            assert!(
+                (text_bounds.size.width - expected_width).abs() < gpui_kit::px(0.1),
+                "expected 13 px glyph width {expected_width:?} for {expected_text:?}, got {:?}",
+                text_bounds.size.width
+            );
+
+            let left_inset = state
+                .text_bounds()
+                .expect("editor text bounds")
+                .origin
+                .x
+                - cell_bounds.origin.x;
+            assert!(
+                (left_inset - gpui_kit::px(8.)).abs() < gpui_kit::px(0.5),
+                "expected 8 px cell left inset (1 px border + 7 px pad), got {left_inset:?}"
+            );
+
+            let inner_height = editor_bounds.size.height - gpui_kit::px(2.);
+            let input_height = window.find("cell-input").bounds().size.height;
+            assert!(
+                (input_height - inner_height).abs() < gpui_kit::px(0.5),
+                "expected input height {inner_height:?} to fill editor interior, got {input_height:?}"
+            );
+        })
+        .unwrap();
+
+        step(cx, window, |window, cx| {
+            window.press("ctrl-a", cx);
+            window.press("backspace", cx);
+            window.input(replacement, cx);
+            window.press("enter", cx);
+        });
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("cell-editor").is_none());
+            assert_eq!(cell(window, 0, col).as_deref(), Some(replacement));
+            assert!(changed(window, 0, col));
+        })
+        .unwrap();
+    }
+}

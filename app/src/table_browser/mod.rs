@@ -233,6 +233,26 @@ impl TableBrowser {
         }
     }
 
+    /// The active inline editor's input state, in whichever view is open.
+    pub fn active_inline_input(&self, cx: &App) -> Option<Entity<InputState>> {
+        let Load::Ready(views) = &self.state else {
+            return None;
+        };
+        match self.view {
+            View::Data => views
+                .data
+                .as_ref()?
+                .read(cx)
+                .grid
+                .read(cx)
+                .delegate()
+                .editing
+                .as_ref()
+                .map(|editor| editor.input.clone()),
+            View::Structure => views.structure.read(cx).active_inline_input(),
+        }
+    }
+
     /// The structure of `table` changed: the Data view reads the new
     /// columns, and the sidebar reads the schema again. A New table tab
     /// becomes the table's tab.

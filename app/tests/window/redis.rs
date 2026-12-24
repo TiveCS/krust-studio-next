@@ -1210,3 +1210,131 @@ fn non_utf8_key_deletes_through_production_guard(cx: &mut TestAppContext) {
         "Production delete must remove the non-UTF-8 key by raw bytes"
     );
 }
+
+#[gpui_kit::test]
+fn inline_editors_match_redis_12px_mono_labels(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let verifier = dev_redis_driver(0);
+    let prefix = unique_prefix("f15");
+    let folder = prefix.trim_end_matches(':').to_owned();
+    let mut guard = RedisKeyGuard::new();
+
+    let hash_key = guard.track(0, format!("{prefix}hash"));
+    let list_key = guard.track(0, format!("{prefix}list"));
+    let zset_key = guard.track(0, format!("{prefix}zset"));
+
+    {
+        let v = verifier.clone();
+        let (hk, lk, zk) = (hash_key.clone(), list_key.clone(), zset_key.clone());
+        block(async move {
+            v.hash_set(&hk, "name", "alpha_value").await.unwrap();
+            v.list_push(&lk, "list_item_val", false).await.unwrap();
+            v.zset_add(&zk, "alice", 12345.0).await.unwrap();
+        });
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, window) = open_redis_connection(cx, dir.path(), false);
+
+    let pattern = format!("{prefix}*");
+    step(cx, window, |window, cx| {
+        window.click("redis-pattern", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input(&pattern, cx);
+        window.press("enter", cx);
+    });
+    let folder_id = ElementId::from(SharedString::from(format!("redis-folder:{folder}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(folder_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| window.click(folder_id.clone(), cx));
+
+    let assert_12px = |cx: &mut TestAppContext, expected_text: &str| {
+        cx.update_window(window, |_, _, cx| {
+            let view = fixture
+                .shell
+                .read(cx)
+                .active_redis_key_view()
+                .expect("redis key tab is active");
+            let input = view
+                .read(cx)
+                .active_inline_input()
+                .expect("redis inline editor is open");
+            let state = input.read(cx);
+            assert_eq!(state.value().as_ref(), expected_text);
+            let bounds = state
+                .range_to_bounds(&(0..expected_text.len()))
+                .expect("redis editor text is laid out");
+            let expected_width = px(0.6 * 12.0 * expected_text.len() as f32);
+            assert!(
+                (bounds.size.width - expected_width).abs() < px(0.1),
+                "expected 12 px glyph width {expected_width:?} for {expected_text:?}, got {:?}",
+                bounds.size.width
+            );
+        })
+        .unwrap();
+    };
+
+    // Hash inline editor
+    let hash_id = ElementId::from(SharedString::from(format!("redis-key:{hash_key}")));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(hash_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| window.click(hash_id.clone(), cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-hash-edit:name").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-hash-edit:name", cx)
+    });
+    assert_12px(cx, "alpha_value");
+    fill_input(cx, window, "redis-hash-edit-input", "beta_value");
+    step(cx, window, |window, cx| {
+        window.click("redis-hash-save:name", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-hash-edit-input").is_none()
+            && window.try_find("redis-hash-edit:name").is_some()
+    });
+
+    // List inline editor
+    let list_id = ElementId::from(SharedString::from(format!("redis-key:{list_key}")));
+    step(cx, window, |window, cx| window.click(list_id.clone(), cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-list-edit:0").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-list-edit:0", cx)
+    });
+    assert_12px(cx, "list_item_val");
+    fill_input(cx, window, "redis-list-edit-input", "updated_item");
+    step(cx, window, |window, cx| {
+        window.click("redis-list-save:0", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-list-edit-input").is_none()
+            && window.try_find("redis-list-edit:0").is_some()
+    });
+
+    // ZSet inline score editor
+    let zset_id = ElementId::from(SharedString::from(format!("redis-key:{zset_key}")));
+    step(cx, window, |window, cx| window.click(zset_id.clone(), cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-zset-edit:alice").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("redis-zset-edit:alice", cx)
+    });
+    assert_12px(cx, "12345");
+    fill_input(cx, window, "redis-zset-edit-score", "67890");
+    step(cx, window, |window, cx| {
+        window.click("redis-zset-save:alice", cx)
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("redis-zset-edit-score").is_none()
+            && window.try_find("redis-zset-edit:alice").is_some()
+    });
+}

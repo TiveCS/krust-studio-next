@@ -351,6 +351,11 @@ impl Structure {
         self.draft.len()
     }
 
+    /// The open inline cell editor's input state, while one is open.
+    pub fn active_inline_input(&self) -> Option<Entity<InputState>> {
+        self.editing.as_ref().map(|editing| editing.input.clone())
+    }
+
     /// Opens the inline editor on list row `row`, column `col` of the
     /// Columns list. "Can be empty" flips at once; Key does not edit.
     fn begin_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {

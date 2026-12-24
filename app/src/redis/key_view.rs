@@ -344,7 +344,33 @@ pub struct RedisKeyView {
 
 impl EventEmitter<RedisKeyEvent> for RedisKeyView {}
 
+const INLINE_VALUE_FONT_SIZE: Pixels = px(12.);
+
+/// Builds an in-place Redis value or score input matching the 12 px mono
+/// display labels while keeping `.small()`'s compact height and border.
+pub(crate) fn inline_value_input(
+    input: &Entity<InputState>,
+    id: &'static str,
+    aria_label: String,
+    mono: SharedString,
+) -> Input {
+    Input::new(input)
+        .id(id)
+        .aria_label(aria_label)
+        .small()
+        .font_family(mono)
+        .text_size(INLINE_VALUE_FONT_SIZE)
+}
+
 impl RedisKeyView {
+    pub fn active_inline_input(&self) -> Option<Entity<InputState>> {
+        self.editing_hash
+            .as_ref()
+            .map(|(_, input)| input.clone())
+            .or_else(|| self.editing_list.as_ref().map(|(_, input)| input.clone()))
+            .or_else(|| self.editing_zset.as_ref().map(|(_, input)| input.clone()))
+    }
+
     pub fn new(
         driver: Arc<RedisDriver>,
         owner: Owner,
@@ -1393,12 +1419,12 @@ impl RedisKeyView {
                                 Some(edit_input) => div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(
-                                        Input::new(&edit_input)
-                                            .id("redis-hash-edit-input")
-                                            .aria_label(format!("Value of {field_text}"))
-                                            .small(),
-                                    )
+                                    .child(inline_value_input(
+                                        &edit_input,
+                                        "redis-hash-edit-input",
+                                        format!("Value of {field_text}"),
+                                        mono.clone(),
+                                    ))
                                     .into_any_element(),
                                 None => div()
                                     .flex_1()
@@ -1579,12 +1605,12 @@ impl RedisKeyView {
                                 Some(edit_input) => div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(
-                                        Input::new(&edit_input)
-                                            .id("redis-list-edit-input")
-                                            .aria_label(format!("Item #{idx}"))
-                                            .small(),
-                                    )
+                                    .child(inline_value_input(
+                                        &edit_input,
+                                        "redis-list-edit-input",
+                                        format!("Item #{idx}"),
+                                        mono.clone(),
+                                    ))
                                     .into_any_element(),
                                 None => div()
                                     .flex_1()
@@ -1851,12 +1877,12 @@ impl RedisKeyView {
                                 Some(edit_input) => div()
                                     .w(px(110.))
                                     .min_w_0()
-                                    .child(
-                                        Input::new(&edit_input)
-                                            .id("redis-zset-edit-score")
-                                            .aria_label(format!("Score of {member_text}"))
-                                            .small(),
-                                    )
+                                    .child(inline_value_input(
+                                        &edit_input,
+                                        "redis-zset-edit-score",
+                                        format!("Score of {member_text}"),
+                                        mono.clone(),
+                                    ))
                                     .into_any_element(),
                                 None => div()
                                     .w(px(110.))
@@ -2120,5 +2146,44 @@ fn format_score(score: f64) -> String {
         format!("{score:.0}")
     } else {
         score.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        AbsoluteLength, AppContext as _, SharedString, Styled as _, TestAppContext,
+        component::input::InputState,
+    };
+
+    use super::{INLINE_VALUE_FONT_SIZE, inline_value_input};
+
+    #[gpui_kit::test]
+    fn inline_value_input_matches_redis_mono_labels(cx: &mut TestAppContext) {
+        let mono = SharedString::from("JetBrains Mono");
+        cx.add_window(|window, cx| {
+            let state = cx.new(|cx| InputState::new(window, cx));
+
+            for (id, label) in [
+                ("redis-hash-edit-input", "Value of name"),
+                ("redis-list-edit-input", "Item #0"),
+                ("redis-zset-edit-score", "Score of alice"),
+            ] {
+                let mut input = inline_value_input(&state, id, label.into(), mono.clone());
+                let style = input.style();
+                assert_eq!(
+                    style.text.font_size,
+                    Some(AbsoluteLength::Pixels(INLINE_VALUE_FONT_SIZE)),
+                    "font size for {id}"
+                );
+                assert_eq!(
+                    style.text.font_family,
+                    Some(mono.clone()),
+                    "mono font family for {id}"
+                );
+            }
+
+            gpui_kit::Empty
+        });
     }
 }

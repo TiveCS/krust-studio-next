@@ -9,17 +9,18 @@ mod review;
 
 use gpui_kit::base::input::{Copy, Cut, Paste, SelectAll};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     table::TableState,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use krust_core::model::{Cell, Value};
+use krust_core::model::{Cell, ColumnKind, Value};
 pub use krust_core::sql::edit::Target;
 
 pub use self::review::{Review, open_review};
-use super::grid::{Grid, Line};
+use super::grid::{CELL_FONT_SIZE, CELL_PAD_X, Grid, Line, mono_kind};
 use crate::theme::Palette;
 
 actions!(table_browser, [EditCell, CancelEdit, DeleteRow]);
@@ -41,17 +42,34 @@ pub struct CellEditor {
     pub(super) column: usize,
     /// The row's cells when the edit began; a new row has none.
     row: Option<Vec<Cell>>,
-    input: Entity<InputState>,
+    pub(super) input: Entity<InputState>,
     /// The user typed. Until then the editor writes nothing, so opening a
     /// `NULL` cell and pressing Enter does not turn it into empty text.
     touched: bool,
     _events: Subscription,
 }
 
+/// Builds the inline cell input matching the grid cell's font size, font
+/// family, height, and horizontal padding (accounting for the 1 px editor
+/// border).
+pub(crate) fn cell_input(
+    input: &Entity<InputState>,
+    kind: ColumnKind,
+    mono: SharedString,
+) -> Input {
+    Styled::h_full(Input::new(input).id("cell-input").appearance(false))
+        .py_0()
+        .pl(CELL_PAD_X - px(1.))
+        .pr_1()
+        .text_size(CELL_FONT_SIZE)
+        .when(mono_kind(kind), |el| el.font_family(mono))
+}
+
 impl CellEditor {
     pub(super) fn render(
         &self,
         row: usize,
+        kind: ColumnKind,
         palette: &Palette,
         cx: &mut Context<TableState<Grid>>,
     ) -> AnyElement {
@@ -78,14 +96,11 @@ impl CellEditor {
             .context_menu(move |menu, window, cx| {
                 editor_menu(menu, table.clone(), input.clone(), row, column, window, cx)
             })
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.input)
-                        .id("cell-input")
-                        .xsmall()
-                        .bordered(false),
-                ),
-            )
+            .child(div().flex_1().min_w_0().h_full().child(cell_input(
+                &self.input,
+                kind,
+                mono.clone(),
+            )))
             .child(
                 // Acts on mouse down and keeps the focus where it is, so the
                 // input does not lose it and write its text first.
@@ -619,5 +634,78 @@ fn append_cell_actions(
                 .item(add_row)
                 .item(menu_item(&state, row, column, "Delete row", delete_action))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        AbsoluteLength, AppContext as _, DefiniteLength, Length, SharedString, Styled as _,
+        TestAppContext, component::input::InputState, px, relative,
+    };
+    use krust_core::model::ColumnKind;
+
+    use super::{CELL_FONT_SIZE, CELL_PAD_X, cell_input};
+
+    #[gpui_kit::test]
+    fn cell_input_matches_cell_typography_and_padding(cx: &mut TestAppContext) {
+        let mono = SharedString::from("JetBrains Mono");
+        cx.add_window(|window, cx| {
+            let state = cx.new(|cx| InputState::new(window, cx));
+
+            let mut text = cell_input(&state, ColumnKind::Text, mono.clone());
+            let style = text.style();
+            assert_eq!(
+                style.text.font_size,
+                Some(AbsoluteLength::Pixels(CELL_FONT_SIZE))
+            );
+            assert_eq!(style.text.font_family, None);
+            assert_eq!(
+                style.padding.left,
+                Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(
+                    CELL_PAD_X - px(1.)
+                )))
+            );
+            assert_eq!(
+                style.padding.top,
+                Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(0.))))
+            );
+            assert_eq!(style.size.height, Some(Length::Definite(relative(1.))));
+
+            for kind in [
+                ColumnKind::Integer,
+                ColumnKind::Decimal,
+                ColumnKind::Float,
+                ColumnKind::Bool,
+                ColumnKind::Temporal,
+                ColumnKind::Uuid,
+                ColumnKind::Json,
+                ColumnKind::Binary,
+                ColumnKind::Array,
+                ColumnKind::Other,
+            ] {
+                let mut input = cell_input(&state, kind, mono.clone());
+                let style = input.style();
+                assert_eq!(
+                    style.text.font_size,
+                    Some(AbsoluteLength::Pixels(CELL_FONT_SIZE)),
+                    "font size for {kind:?}"
+                );
+                assert_eq!(
+                    style.text.font_family,
+                    Some(mono.clone()),
+                    "mono font family for {kind:?}"
+                );
+                assert_eq!(
+                    style.padding.left,
+                    Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(
+                        CELL_PAD_X - px(1.)
+                    ))),
+                    "left padding for {kind:?}"
+                );
+            }
+
+            gpui_kit::Empty
+        });
     }
 }

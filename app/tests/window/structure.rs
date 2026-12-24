@@ -1777,3 +1777,90 @@ fn rename_and_delete(cx: &mut TestAppContext, store: Store) {
     assert!(saved_tables(dir.path()).is_empty());
     assert!(describe(store, &renamed).columns.is_empty());
 }
+
+#[gpui_kit::test]
+fn inline_editor_matches_structure_cell_text_size_and_padding(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "f15_struct");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let window = fixture.window;
+
+    // Row 1 is `name` (col 0 = Name at 13 px), row 2 is `note` (col 1 = Type "text" at 12 px),
+    // row 3 is `qty` (col 3 = Default "0" at 12 px).
+    for (row, col, expected_text, expected_px, replacement) in [
+        (1usize, 0usize, "name", 13.0f32, "title"),
+        (2usize, 1usize, "text", 12.0f32, "varchar(80)"),
+        (3usize, 3usize, "0", 12.0f32, "10"),
+    ] {
+        step(cx, window, |window, cx| {
+            window
+                .within("structure-columns")
+                .double_click(cell_id(row, col), cx)
+        });
+        cx.update_window(window, |_, window, cx| {
+            let cell_bounds = window
+                .within("structure-columns")
+                .find(cell_id(row, col))
+                .bounds();
+            let editor_bounds = window.find("structure-editor").bounds();
+            let browser = fixture
+                .shell
+                .read(cx)
+                .active_table_browser()
+                .expect("table tab is active");
+            let input = browser
+                .read(cx)
+                .active_inline_input(cx)
+                .expect("structure inline editor is open");
+            let state = input.read(cx);
+            assert_eq!(state.value().as_ref(), expected_text);
+
+            let text_bounds = state
+                .range_to_bounds(&(0..expected_text.len()))
+                .expect("editor text is laid out");
+            let expected_width = px(0.6 * expected_px * expected_text.len() as f32);
+            assert!(
+                (text_bounds.size.width - expected_width).abs() < px(0.1),
+                "expected {expected_px} px glyph width {expected_width:?} for col {col} ({expected_text:?}), got {:?}",
+                text_bounds.size.width
+            );
+
+            let left_inset = state
+                .text_bounds()
+                .expect("editor text bounds")
+                .origin
+                .x
+                - cell_bounds.origin.x;
+            assert!(
+                (left_inset - px(8.)).abs() < px(0.5),
+                "expected 8 px cell left inset (1 px border + 7 px pad), got {left_inset:?}"
+            );
+
+            let inner_height = editor_bounds.size.height - px(2.);
+            let input_height = window.find("structure-input").bounds().size.height;
+            assert!(
+                (input_height - inner_height).abs() < px(0.5),
+                "expected input height {inner_height:?} to fill editor interior, got {input_height:?}"
+            );
+        })
+        .unwrap();
+
+        step(cx, window, |window, cx| {
+            window.press("ctrl-a", cx);
+            window.press("backspace", cx);
+            window.input(replacement, cx);
+            window.press("enter", cx);
+        });
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("structure-editor").is_none());
+            assert_eq!(
+                cell_in(window, "structure-columns", row, col).as_deref(),
+                Some(replacement)
+            );
+        })
+        .unwrap();
+    }
+}

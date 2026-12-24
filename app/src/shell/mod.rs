@@ -44,7 +44,7 @@ use crate::{
     },
     redis::{
         ConsoleEvent, NewKeyDialog, NewKeyEvent, ProdDeleteDialog, ProdDeleteEvent, RedisKeyEvent,
-        RedisKeyTree, RedisTreeEvent, open_new_key_dialog,
+        RedisKeyTree, RedisKeyView, RedisTreeEvent, open_new_key_dialog,
     },
     sessions::{SessionEvent, SessionState},
     settings::open_settings_dialog,
@@ -1063,6 +1063,24 @@ impl Shell {
         match &tab.body {
             TabBody::Query(editor) => Some(editor.clone()),
             TabBody::Table(_) | TabBody::RedisKey(_) | TabBody::RedisConsole(_) => None,
+        }
+    }
+
+    /// The currently active tab's [`TableBrowser`], if the active tab is a table tab.
+    pub fn active_table_browser(&self) -> Option<Entity<TableBrowser>> {
+        let tab = self.tabs.get(self.active_tab?)?;
+        match &tab.body {
+            TabBody::Table(browser) => Some(browser.clone()),
+            TabBody::Query(_) | TabBody::RedisKey(_) | TabBody::RedisConsole(_) => None,
+        }
+    }
+
+    /// The currently active tab's [`RedisKeyView`], if the active tab is a Redis key tab.
+    pub fn active_redis_key_view(&self) -> Option<Entity<RedisKeyView>> {
+        let tab = self.tabs.get(self.active_tab?)?;
+        match &tab.body {
+            TabBody::RedisKey(view) => Some(view.clone()),
+            TabBody::Table(_) | TabBody::Query(_) | TabBody::RedisConsole(_) => None,
         }
     }
 
