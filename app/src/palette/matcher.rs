@@ -15,6 +15,7 @@ pub enum EntryKind {
     View,
     Column,
     RedisKey,
+    S3Folder,
 }
 
 impl EntryKind {
@@ -24,6 +25,7 @@ impl EntryKind {
             Self::View => "eye",
             Self::Column => "columns-3",
             Self::RedisKey => "key-round",
+            Self::S3Folder => "folder",
         }
     }
 }
@@ -32,7 +34,7 @@ impl EntryKind {
 /// stays on it when the list refreshes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
-    /// Opens the tab of a table, view or Redis key.
+    /// Opens the tab of a table, view, Redis key or S3 folder.
     Open(EntryKind, TabTarget),
     /// Opens a table tab and jumps to a column in it.
     OpenColumn {
@@ -81,7 +83,10 @@ impl PaletteEntry {
     }
 
     pub fn uses_mono(&self) -> bool {
-        matches!(self.pick, Pick::Open(EntryKind::RedisKey, _))
+        matches!(
+            self.pick,
+            Pick::Open(EntryKind::RedisKey | EntryKind::S3Folder, _)
+        )
     }
 
     /// Where a table, column, or key lives: its schema, `schema.table` for a
@@ -148,6 +153,13 @@ impl PaletteEntry {
             TabTarget::RedisConsole { connection } => {
                 format!("quick-open-row:redis-console:{}", connection.as_str()).into()
             }
+            TabTarget::S3Folder { connection, place } => format!(
+                "quick-open-row:s3:{}:{}/{}",
+                connection.as_str(),
+                place.bucket,
+                place.prefix
+            )
+            .into(),
             TabTarget::NewTable {
                 connection, number, ..
             } => format!("quick-open-row:new-table:{}:{number}", connection.as_str()).into(),

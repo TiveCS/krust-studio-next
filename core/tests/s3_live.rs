@@ -361,3 +361,61 @@ async fn s3_goes_through_the_ssh_tunnel() {
         .unwrap();
     assert!(link.starts_with("http://minio:9000/b/k?"), "{link}");
 }
+
+#[tokio::test]
+async fn plans_find_taken_names_and_never_write_over_a_local_file() {
+    if !live() {
+        return;
+    }
+    with_bucket("plan", |client, bucket| async move {
+        for key in ["in/a.txt", "in/a (1).txt", "in/site/index.html", "in/A.txt"] {
+            put(&client, &bucket, key, key.as_bytes()).await;
+        }
+        client.create_folder(&bucket, "in/site/").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        std::fs::create_dir(&site).unwrap();
+        std::fs::write(site.join("index.html"), "new").unwrap();
+        std::fs::write(site.join("new.css"), "new").unwrap();
+        std::fs::write(dir.path().join("a.txt"), "new").unwrap();
+
+        let (uploads, taken) = client
+            .plan_upload(&bucket, "in/", vec![dir.path().join("a.txt"), site.clone()])
+            .await
+            .unwrap();
+        let keys: Vec<_> = uploads.iter().map(|upload| upload.key.as_str()).collect();
+        assert_eq!(keys, ["in/a.txt", "in/site/index.html", "in/site/new.css"]);
+        assert_eq!(
+            taken.iter().collect::<Vec<_>>(),
+            ["in/a.txt", "in/site/index.html"]
+        );
+        assert_eq!(
+            client.free_key(&bucket, "in/a.txt", &taken).await.unwrap(),
+            "in/a (2).txt"
+        );
+
+        // `a.txt` and `site` are on disk, and `A.txt` differs only by case.
+        let picks = ["in/a.txt", "in/A.txt", "in/site/"].map(str::to_owned);
+        let plan = client
+            .plan_download(&bucket, &picks, dir.path())
+            .await
+            .unwrap();
+        let paths: Vec<_> = plan
+            .iter()
+            .map(|download| {
+                let below = download.path.strip_prefix(dir.path()).unwrap();
+                below.to_str().unwrap().replace('\\', "/")
+            })
+            .collect();
+        assert!(
+            paths.contains(&"site (1)/index.html".to_owned()),
+            "{paths:?}"
+        );
+        assert_eq!(paths.len(), 3);
+        let lower: std::collections::HashSet<_> =
+            paths.iter().map(|path| path.to_lowercase()).collect();
+        assert_eq!(lower.len(), 3, "{paths:?}");
+        assert!(plan.iter().all(|download| !download.path.exists()));
+    })
+    .await;
+}

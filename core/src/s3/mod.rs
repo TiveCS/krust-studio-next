@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 pub use self::{
     client::S3Client,
     error::{Result, S3Error},
-    transfer::Transfer,
+    transfer::{Download, Transfer, Upload},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

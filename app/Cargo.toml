@@ -12,6 +12,7 @@ test = false
 
 [dependencies]
 gpui-kit = { workspace = true, features = ["tree-sitter-sql"] }
+imagesize = "0.15.0"
 krust-core.workspace = true
 lsp-types = { version = "0.97", features = ["proposed"] }
 serde_json = "1.0.157"

@@ -116,6 +116,7 @@ pub fn finished<T: 'static>(task: Task<T>) -> T {
 
 /// Runs the app until `ready` holds, waiting in real time: driver calls run
 /// on the core tokio runtime, outside the test executor's clock.
+#[track_caller]
 pub fn settle(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,

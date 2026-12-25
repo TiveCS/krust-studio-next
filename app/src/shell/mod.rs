@@ -1,6 +1,6 @@
 //! The main window: a rail with one button per connection, the object tree
 //! of the active connection, a tab strip, and a status bar. See "Shell" in
-//! the UI spec. Splits, pop-out windows and the activity tray come in `P3c`.
+//! the UI spec. Splits and pop-out windows come in `P3c`.
 
 mod discard;
 mod menus;
@@ -9,7 +9,7 @@ pub mod tabs;
 pub mod tree;
 mod workspace;
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use gpui_kit::component::{
     Disableable as _, Sizable as _, TitleBar, WindowExt as _,
@@ -46,6 +46,7 @@ use crate::{
         ConsoleEvent, NewKeyDialog, NewKeyEvent, ProdDeleteDialog, ProdDeleteEvent, RedisKeyEvent,
         RedisKeyTree, RedisKeyView, RedisTreeEvent, open_new_key_dialog,
     },
+    s3::{Place, S3Browser, S3BrowserEvent, S3Tree, S3TreeEvent},
     sessions::{SessionEvent, SessionState},
     settings::open_settings_dialog,
     sql_editor::{RunMode, SqlEditor, SqlEditorEvent},
@@ -72,6 +73,8 @@ actions!(
 
 const CONTEXT: &str = "Shell";
 const MAX_CLOSED_TABS: usize = 20;
+/// How long a closing window waits for stopped transfers to clean up.
+const STOP_WAIT: Duration = Duration::from_millis(1500);
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -112,6 +115,7 @@ pub fn init(cx: &mut App) {
 enum SidebarTree {
     Sql(Entity<ObjectTree>),
     Redis(Entity<RedisKeyTree>),
+    S3(Entity<S3Tree>),
 }
 
 impl SidebarTree {
@@ -119,6 +123,7 @@ impl SidebarTree {
         match self {
             Self::Sql(tree) => tree.clone().into(),
             Self::Redis(tree) => tree.clone().into(),
+            Self::S3(tree) => tree.clone().into(),
         }
     }
 
@@ -126,6 +131,7 @@ impl SidebarTree {
         match self {
             Self::Sql(tree) => tree.update(cx, |tree, cx| tree.reload(cx)),
             Self::Redis(tree) => tree.update(cx, |tree, cx| tree.reload(cx)),
+            Self::S3(tree) => tree.update(cx, |tree, cx| tree.reload(cx)),
         }
     }
 }
@@ -337,6 +343,15 @@ impl Shell {
                     )
                     .detach();
                     self.trees.insert(id.clone(), SidebarTree::Redis(tree));
+                } else if let Some(client) = sessions.read(cx).s3(id) {
+                    let tree = cx.new(|cx| S3Tree::new(client, window, cx));
+                    let connection = id.clone();
+                    cx.subscribe_in(&tree, window, move |this, _, event, window, cx| {
+                        let S3TreeEvent::Open { place, new_tab } = event;
+                        this.open_s3(&connection, place.clone(), *new_tab, window, cx);
+                    })
+                    .detach();
+                    self.trees.insert(id.clone(), SidebarTree::S3(tree));
                 }
                 self.restore_workspace(id, window, cx);
             }
@@ -344,6 +359,9 @@ impl Shell {
                 self.prompt_host_key(id.clone(), key.clone(), window, cx);
             }
             SessionEvent::Closed(id) => {
+                self.state
+                    .activity
+                    .update(cx, |activity, cx| activity.cancel_all(Some(id), cx));
                 self.trees.remove(id);
                 self.close_tabs_of(id, cx);
             }
@@ -516,7 +534,7 @@ impl Shell {
             .values()
             .filter_map(|tree| match tree {
                 SidebarTree::Sql(tree) => Some(tree.clone()),
-                SidebarTree::Redis(_) => None,
+                SidebarTree::Redis(_) | SidebarTree::S3(_) => None,
             })
             .collect();
         for tree in &sql_trees {
@@ -672,6 +690,21 @@ impl Shell {
                         });
                     }
                 }
+                SidebarTree::S3(tree) => {
+                    for place in tree.read(cx).loaded() {
+                        entries.push(PaletteEntry {
+                            name: format!("{}/{}", place.bucket, place.prefix),
+                            connection: Some(connection.into()),
+                            pick: Pick::Open(
+                                EntryKind::S3Folder,
+                                TabTarget::S3Folder {
+                                    connection: connection.id.clone(),
+                                    place,
+                                },
+                            ),
+                        });
+                    }
+                }
             }
         }
         (entries, loading)
@@ -691,6 +724,7 @@ impl Shell {
                 Some(SessionState::Open(_)) if sessions.redis(id).is_some() => {
                     ActiveConnection::Redis
                 }
+                Some(SessionState::Open(_)) if sessions.s3(id).is_some() => ActiveConnection::S3,
                 Some(SessionState::Open(_)) => ActiveConnection::Sql {
                     has_schema: self.new_table_schema(cx).is_some(),
                 },
@@ -707,6 +741,7 @@ impl Shell {
                 },
                 (_, TabBody::RedisKey(_)) => ActiveTab::RedisKey,
                 (_, TabBody::RedisConsole(_)) => ActiveTab::RedisConsole,
+                (_, TabBody::S3Folder(_)) => ActiveTab::S3Folder,
             });
         Situation {
             can_add_connection: self.state.connections.read(cx).load_error().is_none(),
@@ -734,7 +769,7 @@ impl Shell {
         }
         match self.trees.get(id)? {
             SidebarTree::Sql(tree) => tree.read(cx).default_schema(),
-            SidebarTree::Redis(_) => None,
+            SidebarTree::Redis(_) | SidebarTree::S3(_) => None,
         }
     }
 
@@ -1141,7 +1176,10 @@ impl Shell {
         let tab = self.tabs.get(self.active_tab?)?;
         match &tab.body {
             TabBody::Query(editor) => Some(editor.clone()),
-            TabBody::Table(_) | TabBody::RedisKey(_) | TabBody::RedisConsole(_) => None,
+            TabBody::Table(_)
+            | TabBody::RedisKey(_)
+            | TabBody::RedisConsole(_)
+            | TabBody::S3Folder(_) => None,
         }
     }
 
@@ -1150,7 +1188,10 @@ impl Shell {
         let tab = self.tabs.get(self.active_tab?)?;
         match &tab.body {
             TabBody::Table(browser) => Some(browser.clone()),
-            TabBody::Query(_) | TabBody::RedisKey(_) | TabBody::RedisConsole(_) => None,
+            TabBody::Query(_)
+            | TabBody::RedisKey(_)
+            | TabBody::RedisConsole(_)
+            | TabBody::S3Folder(_) => None,
         }
     }
 
@@ -1159,8 +1200,83 @@ impl Shell {
         let tab = self.tabs.get(self.active_tab?)?;
         match &tab.body {
             TabBody::RedisKey(view) => Some(view.clone()),
-            TabBody::Table(_) | TabBody::Query(_) | TabBody::RedisConsole(_) => None,
+            TabBody::Table(_)
+            | TabBody::Query(_)
+            | TabBody::RedisConsole(_)
+            | TabBody::S3Folder(_) => None,
         }
+    }
+
+    /// The currently active tab's [`S3Browser`], if the active tab is an S3 folder.
+    pub fn active_s3_browser(&self) -> Option<Entity<S3Browser>> {
+        let tab = self.tabs.get(self.active_tab?)?;
+        match &tab.body {
+            TabBody::S3Folder(browser) => Some(browser.clone()),
+            TabBody::Table(_)
+            | TabBody::Query(_)
+            | TabBody::RedisKey(_)
+            | TabBody::RedisConsole(_) => None,
+        }
+    }
+
+    /// Shows a folder that was picked in the sidebar: in the tab that shows
+    /// it already, else in the bucket's active tab, else in a new one.
+    fn open_s3(
+        &mut self,
+        id: &ConnectionId,
+        place: Place,
+        new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = TabTarget::S3Folder {
+            connection: id.clone(),
+            place: place.clone(),
+        };
+        let reuse = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .filter(|tab| tab.target.connection() == id)
+            .and_then(|tab| match &tab.body {
+                TabBody::S3Folder(browser) => Some(browser.clone()),
+                _ => None,
+            });
+        match reuse {
+            Some(browser) if !new_tab => self.navigate_s3(&browser, place, window, cx),
+            _ => self.open_tab(target, window, cx),
+        }
+    }
+
+    /// Shows `place` in the tab of `browser`. When another tab shows it
+    /// already, that tab becomes active, so no two tabs are the same.
+    fn navigate_s3(
+        &mut self,
+        browser: &Entity<S3Browser>,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| matches!(&tab.body, TabBody::S3Folder(body) if body == browser))
+        else {
+            return;
+        };
+        let connection = self.tabs[index].target.connection().clone();
+        let target = TabTarget::S3Folder {
+            connection: connection.clone(),
+            place: place.clone(),
+        };
+        if self.tabs.iter().any(|tab| tab.target == target) {
+            return self.open_tab(target, window, cx);
+        }
+        self.tabs[index].target = target;
+        browser.update(cx, |browser, cx| browser.show(place, window, cx));
+        self.focus_tab(index);
+        self.focus_shown(window, cx);
+        self.save_workspace(&connection, cx);
+        cx.notify();
     }
 
     /// Shows the tab of `target`, opening it if needed, and saves the
@@ -1208,6 +1324,7 @@ impl Shell {
                 connected,
                 self.state.connections.clone(),
                 self.state.preferences.clone(),
+                self.state.activity.clone(),
                 sql_tree,
                 window,
                 cx,
@@ -1238,6 +1355,26 @@ impl Shell {
                             this.on_redis_db_changed(&connection, *new_db, cx);
                         }),
                     )
+                }
+                TabBody::S3Folder(browser) => {
+                    let connection = target.connection().clone();
+                    Some(cx.subscribe_in(
+                        browser,
+                        window,
+                        move |this, browser, event: &S3BrowserEvent, window, cx| match event {
+                            S3BrowserEvent::Navigate(place) => {
+                                this.navigate_s3(browser, place.clone(), window, cx)
+                            }
+                            S3BrowserEvent::OpenInNewTab(place) => {
+                                this.open_s3(&connection, place.clone(), true, window, cx)
+                            }
+                            S3BrowserEvent::FoldersChanged(place) => {
+                                if let Some(SidebarTree::S3(tree)) = this.trees.get(&connection) {
+                                    tree.update(cx, |tree, cx| tree.refresh(place, cx));
+                                }
+                            }
+                        },
+                    ))
                 }
                 TabBody::Query(editor) => {
                     let connection = target.connection().clone();
@@ -1289,13 +1426,27 @@ impl Shell {
                 window.focus(&self.focus_handle, cx);
             }
             self.focus_tab(index);
+            self.mark_s3_folder(cx);
             Some(index)
+        }
+    }
+
+    /// Marks the shown tab's folder in its connection's bucket tree.
+    fn mark_s3_folder(&self, cx: &mut Context<Self>) {
+        if let Some(Tab {
+            target: TabTarget::S3Folder { connection, place },
+            ..
+        }) = self.active_tab.and_then(|index| self.tabs.get(index))
+            && let Some(SidebarTree::S3(tree)) = self.trees.get(connection)
+        {
+            tree.update(cx, |tree, cx| tree.set_current(Some(place.clone()), cx));
         }
     }
 
     /// Gives the keyboard to the content of the shown tab: a query's
     /// editor, or a table's rows. Another tab leaves it with the shell.
     fn focus_shown(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_s3_folder(cx);
         if let Some(editor) = self.active_sql_editor() {
             let input = editor.read(cx).editor().clone();
             input.update(cx, |input, cx| input.focus(window, cx));
@@ -1304,13 +1455,17 @@ impl Shell {
         }
     }
 
-    /// Hands the keyboard from the shell to the rows of the shown table.
+    /// Hands the keyboard from the shell to the rows of the shown table or
+    /// S3 folder.
     /// Does nothing while something else has it.
     fn focus_shown_table(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.focus_handle.is_focused(window)
-            && let Some(browser) = self.active_table_browser()
-        {
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        if let Some(browser) = self.active_table_browser() {
             browser.update(cx, |browser, cx| browser.focus_rows(window, cx));
+        } else if let Some(browser) = self.active_s3_browser() {
+            window.focus(&browser.focus_handle(cx), cx);
         }
     }
 
@@ -1348,9 +1503,36 @@ impl Shell {
             .map(|tab| (tab.target.title(), tab.body.pending_edits(cx)))
             .filter(|(_, edits)| *edits > 0)
             .collect();
-        if pending.is_empty() {
+        // Transfers belong to the connection, not to a tab.
+        let moving = match closing {
+            Closing::Tabs(_) => 0,
+            Closing::Connection(id) => self.state.activity.read(cx).active(Some(id)),
+            Closing::Window => self.state.activity.read(cx).active(None),
+        };
+        let transfers = format!(
+            "{moving} {}",
+            if moving == 1 { "transfer" } else { "transfers" }
+        );
+        if pending.is_empty() && moving == 0 {
             return true;
         }
+        if pending.is_empty() {
+            let text = Discard {
+                title: format!("Stop {transfers}?").into(),
+                detail: "Files that are not done yet are not kept.".into(),
+                action: match closing {
+                    Closing::Window => "Stop and close",
+                    _ => "Stop and disconnect",
+                },
+            };
+            self.ask_to_close(text, closing, window, cx);
+            return false;
+        }
+        let stops = if moving > 0 {
+            format!(" It also stops {transfers}.")
+        } else {
+            String::new()
+        };
         let edits: usize = pending.iter().map(|(_, edits)| edits).sum();
         let changes = format!("{edits} {}", if edits == 1 { "change" } else { "changes" });
         let tabs = and_list(pending.iter().map(|(title, _)| title.as_ref()));
@@ -1379,7 +1561,7 @@ impl Shell {
                     title: format!("Discard {changes} on {name}?").into(),
                     detail: format!(
                         "Changes in {tabs} wait for Review & apply. \
-                         Disconnecting closes the tabs and drops them."
+                         Disconnecting closes the tabs and drops them.{stops}"
                     )
                     .into(),
                     action: "Discard and disconnect",
@@ -1388,12 +1570,23 @@ impl Shell {
             Closing::Window => Discard {
                 title: format!("Discard {changes}?").into(),
                 detail: format!(
-                    "Changes in {tabs} wait for Review & apply. Closing krust drops them."
+                    "Changes in {tabs} wait for Review & apply. Closing krust drops them.{stops}"
                 )
                 .into(),
                 action: "Discard and close",
             },
         };
+        self.ask_to_close(text, closing, window, cx);
+        false
+    }
+
+    fn ask_to_close(
+        &self,
+        text: Discard,
+        closing: &Closing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let shell = cx.entity().downgrade();
         let closing = closing.clone();
         discard::confirm(text, window, cx, move |window, cx| {
@@ -1401,7 +1594,6 @@ impl Shell {
                 .update(cx, |shell, cx| shell.close_now(closing.clone(), window, cx))
                 .ok();
         });
-        false
     }
 
     fn close_now(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
@@ -1421,7 +1613,18 @@ impl Shell {
             Closing::Window => {
                 self.save_all_workspaces(cx);
                 self.cancel_all_tabs(cx);
-                window.remove_window();
+                let activity = self.state.activity.clone();
+                if activity.read(cx).active(None) == 0 {
+                    return window.remove_window();
+                }
+                // A stopped upload removes the parts it sent; give it a
+                // moment before the app goes.
+                activity.update(cx, |activity, cx| activity.cancel_all(None, cx));
+                cx.spawn_in(window, async move |_, cx| {
+                    cx.background_executor().timer(STOP_WAIT).await;
+                    cx.update(|window, _| window.remove_window()).ok();
+                })
+                .detach();
             }
         }
     }
@@ -1454,7 +1657,10 @@ impl Shell {
                 TabBody::Query(editor) => {
                     Some(editor.read(cx).editor().read(cx).text().to_string())
                 }
-                TabBody::Table(_) | TabBody::RedisKey(_) | TabBody::RedisConsole(_) => None,
+                TabBody::Table(_)
+                | TabBody::RedisKey(_)
+                | TabBody::RedisConsole(_)
+                | TabBody::S3Folder(_) => None,
             };
             self.closed_tabs.retain(|entry| entry.target != tab.target);
             self.closed_tabs.push(ClosedTab {
@@ -1724,6 +1930,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
                 this.reopen_closed_tab(window, cx)
             }))
+            .relative()
             .size_full()
             .bg(palette.background)
             .text_color(palette.text)
@@ -1749,6 +1956,13 @@ impl Render for Shell {
                     ),
             )
             .child(self.render_status_bar(&palette, cx))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(16.))
+                    .bottom(px(40.))
+                    .child(self.state.activity.clone()),
+            )
     }
 }
 
@@ -1999,6 +2213,11 @@ impl Shell {
         let open = matches!(state, Some(SessionState::Open(_)));
         let open_sql = sessions.sql(&id).is_some();
         let open_redis = sessions.redis(&id).is_some();
+        let reload_tip = if sessions.s3(&id).is_some() {
+            "Reload buckets"
+        } else {
+            "Reload schemas"
+        };
         #[cfg(target_os = "macos")]
         let new_query_tip = "New query (Cmd+N)";
         #[cfg(not(target_os = "macos"))]
@@ -2010,7 +2229,7 @@ impl Shell {
                 sql.database.clone()
             }
             ConnectionConfig::Redis(_) => None,
-            ConnectionConfig::S3(s3) => s3.bucket.clone(),
+            ConnectionConfig::S3(s3) => Some(s3.region.clone()),
         };
         let header = h_flex()
             .id("sidebar-header")
@@ -2084,8 +2303,8 @@ impl Shell {
                         .ghost()
                         .xsmall()
                         .icon(lucide("refresh-cw"))
-                        .tooltip("Reload schemas")
-                        .accessibility_label("Reload schemas")
+                        .tooltip(reload_tip)
+                        .accessibility_label(reload_tip)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if let Some(tree) = &tree {
                                 tree.reload(cx);

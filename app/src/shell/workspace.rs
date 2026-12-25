@@ -20,7 +20,7 @@ use super::{
     Shell,
     tabs::{Tab, TabBody, TabTarget},
 };
-use crate::settings::config_folder;
+use crate::{s3::Place, settings::config_folder};
 
 /// How long SQL edits wait for a pause in typing before they are saved.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
@@ -101,11 +101,18 @@ impl Shell {
             return;
         };
         let workspace = Workspace::load(&dir, id);
-        let sql_session = self.state.sessions.read(cx).sql(id).is_some();
+        let sessions = self.state.sessions.read(cx);
+        let kind = if sessions.sql(id).is_some() {
+            Kind::Sql
+        } else if sessions.redis(id).is_some() {
+            Kind::Redis
+        } else {
+            Kind::S3
+        };
         let mut shown_any = false;
         let mut active = None;
         for (index, saved) in workspace.tabs.into_iter().enumerate() {
-            let Some((target, sql)) = restored_tab(id, saved, sql_session) else {
+            let Some((target, sql)) = restored_tab(id, saved, kind) else {
                 continue;
             };
             if let TabTarget::Query { number, .. } = target {
@@ -147,9 +154,10 @@ fn saved_tab(tab: &Tab, cx: &App) -> Option<SavedTab> {
             number: *number,
             sql: match &tab.body {
                 TabBody::Query(editor) => editor.read(cx).editor().read(cx).text().to_string(),
-                TabBody::Table(_) | TabBody::RedisKey(_) | TabBody::RedisConsole(_) => {
-                    String::new()
-                }
+                TabBody::Table(_)
+                | TabBody::RedisKey(_)
+                | TabBody::RedisConsole(_)
+                | TabBody::S3Folder(_) => String::new(),
             },
         },
         TabTarget::RedisKey { database, key, .. } => SavedTab::RedisKey {
@@ -157,8 +165,20 @@ fn saved_tab(tab: &Tab, cx: &App) -> Option<SavedTab> {
             key: key.clone(),
         },
         TabTarget::RedisConsole { .. } => SavedTab::RedisConsole,
+        TabTarget::S3Folder { place, .. } => SavedTab::S3Folder {
+            bucket: place.bucket.clone(),
+            prefix: place.prefix.clone(),
+        },
         TabTarget::NewTable { .. } => return None,
     })
+}
+
+/// The store family of a session, which decides the tabs it can show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Sql,
+    Redis,
+    S3,
 }
 
 /// The tab that `saved` reopens on connection `id`, and the SQL a query tab
@@ -167,21 +187,21 @@ fn saved_tab(tab: &Tab, cx: &App) -> Option<SavedTab> {
 fn restored_tab(
     id: &ConnectionId,
     saved: SavedTab,
-    sql_session: bool,
+    kind: Kind,
 ) -> Option<(TabTarget, Option<String>)> {
     let connection = id.clone();
     match saved {
-        SavedTab::Table { schema, name } if sql_session => Some((
+        SavedTab::Table { schema, name } if kind == Kind::Sql => Some((
             TabTarget::Table {
                 connection,
                 table: TableRef::new(schema, name),
             },
             None,
         )),
-        SavedTab::Query { number, sql } if sql_session => {
+        SavedTab::Query { number, sql } if kind == Kind::Sql => {
             Some((TabTarget::Query { connection, number }, Some(sql)))
         }
-        SavedTab::RedisKey { database, key } if !sql_session => Some((
+        SavedTab::RedisKey { database, key } if kind == Kind::Redis => Some((
             TabTarget::RedisKey {
                 connection,
                 database,
@@ -189,12 +209,20 @@ fn restored_tab(
             },
             None,
         )),
-        SavedTab::RedisConsole if !sql_session => {
+        SavedTab::RedisConsole if kind == Kind::Redis => {
             Some((TabTarget::RedisConsole { connection }, None))
         }
+        SavedTab::S3Folder { bucket, prefix } if kind == Kind::S3 => Some((
+            TabTarget::S3Folder {
+                connection,
+                place: Place { bucket, prefix },
+            },
+            None,
+        )),
         SavedTab::Table { .. }
         | SavedTab::Query { .. }
         | SavedTab::RedisKey { .. }
-        | SavedTab::RedisConsole => None,
+        | SavedTab::RedisConsole
+        | SavedTab::S3Folder { .. } => None,
     }
 }

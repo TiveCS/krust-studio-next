@@ -8,9 +8,7 @@ use std::{env, sync::Arc};
 
 use krust_core::{
     connections::{ConnectionStore, MemorySecrets, PasswordChange, Session, connect},
-    model::{
-        ColorPreset, Connection, ConnectionConfig, RedisConfig, Secret, SqlConfig, TlsMode,
-    },
+    model::{ColorPreset, Connection, ConnectionConfig, RedisConfig, Secret, SqlConfig, TlsMode},
 };
 
 fn live() -> bool {

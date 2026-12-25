@@ -42,6 +42,10 @@ pub enum SavedTab {
         key: RedisKey,
     },
     RedisConsole,
+    S3Folder {
+        bucket: String,
+        prefix: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,6 +152,10 @@ mod tests {
                     key: RedisKey::from("user:1"),
                 },
                 SavedTab::RedisConsole,
+                SavedTab::S3Folder {
+                    bucket: "assets".into(),
+                    prefix: "uploads/2026/".into(),
+                },
             ],
             active: Some(1),
         }
