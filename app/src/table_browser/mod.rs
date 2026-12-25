@@ -32,7 +32,8 @@ use krust_core::{
 };
 
 use self::edit::{
-    DeleteRow, DuplicateRow, EditCell, OpenReview, Review, SetCellNull, UseCellDefault, open_review,
+    DeleteRow, DuplicateRow, EditCell, OpenReview, RedoEdit, Review, SetCellNull, UndoEdit,
+    UseCellDefault, open_review,
 };
 use self::filters::{Condition, Match, combine};
 pub use self::grid::Grid;
@@ -87,6 +88,8 @@ pub enum View {
 /// What a table tab asks of the shell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TableTabEvent {
+    /// The table's columns are known and its rows can take the keyboard.
+    Loaded,
     /// Open this table's tab in Structure.
     OpenStructure(TableRef),
     /// The table's structure changed: the sidebar reads its schema again.
@@ -192,6 +195,19 @@ impl TableBrowser {
         cx.notify();
     }
 
+    /// Gives the keyboard to the rows on screen, so the selected cell
+    /// answers its keys. A table still loading leaves it.
+    pub fn focus_rows(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Load::Ready(views) = &self.state else {
+            return;
+        };
+        let rows = match (self.view, &views.data) {
+            (View::Data, Some(data)) => data.read(cx).grid.focus_handle(cx),
+            (View::Data | View::Structure, _) => views.structure.read(cx).rows_focus(cx),
+        };
+        window.focus(&rows, cx);
+    }
+
     /// Name of the currently selected data column in Data view, if any.
     pub fn selected_column_name(&self, cx: &App) -> Option<String> {
         let Load::Ready(views) = &self.state else {
@@ -257,6 +273,7 @@ impl TableBrowser {
                                 driver, owner, parent, table, details, sql_tree, window, cx,
                             )
                         });
+                        cx.emit(TableTabEvent::Loaded);
                         Load::Ready(Views { data, structure })
                     }
                     Ok(Err(error)) => Load::Failed(error.to_string().into()),
@@ -878,13 +895,14 @@ impl Browser {
     }
 
     /// Copies the selected cell, or the selected row as tab-separated text.
-    /// A `NULL` copies as empty text.
+    /// A selected row number stands for its row. A `NULL` copies as empty
+    /// text.
     fn copy(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
         let state = self.grid.read(cx);
         let grid = state.delegate();
         let text = match state.selection() {
-            TableSelection::Cell(row, col) => grid.cell_text(row, col, cx),
-            TableSelection::Row(row) => (1..grid.columns_count(cx))
+            TableSelection::Cell(row, col) if col > 0 => grid.cell_text(row, col, cx),
+            TableSelection::Cell(row, _) | TableSelection::Row(row) => (1..grid.columns_count(cx))
                 .map(|col| grid.cell_text(row, col, cx))
                 .collect::<Vec<_>>()
                 .join("\t"),
@@ -943,6 +961,15 @@ impl Browser {
             {
                 Grid::set_cell(grid, row, col - 1, None, cx);
             }
+        });
+    }
+
+    /// The Undo and Redo buttons. The editor's text is written first, so
+    /// Undo takes it back.
+    fn cross_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            Grid::commit(grid, window, cx);
+            Grid::cross_step(grid, back, cx);
         });
     }
 
@@ -1019,6 +1046,14 @@ impl Render for Browser {
                     .on_action(cx.listener(Self::duplicate_row))
                     .on_action(cx.listener(Self::set_cell_null))
                     .on_action(cx.listener(Self::use_cell_default))
+                    .on_action(cx.listener(|this, _: &UndoEdit, _, cx| {
+                        this.grid
+                            .update(cx, |grid, cx| Grid::cross_step(grid, true, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &RedoEdit, _, cx| {
+                        this.grid
+                            .update(cx, |grid, cx| Grid::cross_step(grid, false, cx));
+                    }))
                     .child(
                         DataTable::new(&grid)
                             .focus_ring(false)
@@ -1192,6 +1227,13 @@ impl Browser {
                 .into_any_element();
         };
         let pending = edits.len();
+        let steps = (!edits.history().is_empty()).then(|| {
+            step_buttons(
+                edits.history().undo_label(),
+                edits.history().redo_label(),
+                cx.listener(|this, back: &bool, window, cx| this.cross_step(*back, window, cx)),
+            )
+        });
         let grid = self.grid.clone();
         // Grey at rest, red on hover: see "Destructive actions".
         let quiet = ButtonCustomVariant::new(cx)
@@ -1225,6 +1267,7 @@ impl Browser {
                         cx.listener(|this, _, window, cx| this.delete_row(&DeleteRow, window, cx)),
                     ),
             )
+            .children(steps)
             .when(pending > 0, |controls| {
                 let count = SharedString::from(format!(
                     "{pending} {}",
@@ -1380,6 +1423,37 @@ impl Browser {
                     ),
             )
     }
+}
+
+/// Undo and Redo, each named after the step it crosses. `cross` gets `true`
+/// for Undo.
+fn step_buttons(
+    undo: Option<&str>,
+    redo: Option<&str>,
+    cross: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let cross = std::rc::Rc::new(cross);
+    let button = |id: &'static str, icon: &str, verb: &str, step: Option<&str>, back: bool| {
+        let cross = cross.clone();
+        let text = match step {
+            Some(step) => format!("{verb} {step}"),
+            None => format!("Nothing to {}", verb.to_lowercase()),
+        };
+        let action: &dyn Action = if back { &UndoEdit } else { &RedoEdit };
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(lucide(icon))
+            .tooltip_with_action(text.clone(), action, Some("DataTable"))
+            .accessibility_label(text)
+            .disabled(step.is_none())
+            .on_click(move |_, window, cx| cross(&back, window, cx))
+    };
+    h_flex()
+        .gap_1()
+        .ml_2()
+        .child(button("undo-step", "undo-2", "Undo", undo, true))
+        .child(button("redo-step", "redo-2", "Redo", redo, false))
 }
 
 /// `~1,000,000 rows` for an estimate, `3 rows` for an exact count.

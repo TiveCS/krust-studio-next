@@ -132,13 +132,8 @@ impl Shell {
         }
         // Each query tab took the focus as it opened, so the keyboard may
         // sit in one that is now hidden, out of reach of the shortcuts.
-        match self.active_sql_editor() {
-            Some(editor) => {
-                let input = editor.read(cx).editor().clone();
-                input.update(cx, |input, cx| input.focus(window, cx));
-            }
-            None => window.focus(&self.focus_handle, cx),
-        }
+        window.focus(&self.focus_handle, cx);
+        self.focus_shown(window, cx);
     }
 }
 

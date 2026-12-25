@@ -263,3 +263,63 @@ fn a_composite_key_matches_every_key_column() {
         )]
     );
 }
+
+#[test]
+fn each_action_is_one_step_that_undo_and_redo_cross() {
+    let mut edits = edits();
+    let ada = row("1", "ada", None);
+    let bob = row("2", "bob", None);
+    edits.step("edit name", |edits| {
+        edits.set(&ada, 1, Value::Text("Ada".into()))
+    });
+    edits.step("delete 2 rows", |edits| {
+        edits.toggle_delete(&ada);
+        edits.toggle_delete(&bob);
+    });
+    let both = sql(&edits);
+    assert_eq!(edits.history().undo_label(), Some("delete 2 rows"));
+
+    assert!(edits.undo_step());
+    assert_eq!((edits.len(), edits.deletes()), (1, 0));
+    assert_eq!(
+        edits.row(&ada).and_then(|edit| edit.value(1)),
+        Some(&Value::Text("Ada".into()))
+    );
+    assert!(edits.undo_step());
+    assert!(edits.is_empty());
+    assert!(!edits.undo_step());
+
+    assert_eq!(edits.history().redo_label(), Some("edit name"));
+    assert!(edits.redo_step() && edits.redo_step());
+    assert!(!edits.redo_step());
+    assert_eq!(sql(&edits), both);
+}
+
+#[test]
+fn an_action_that_changes_nothing_is_no_step() {
+    let mut edits = edits();
+    let ada = row("1", "ada", None);
+    edits.step("edit name", |edits| {
+        edits.set(&ada, 1, Value::Text("ada".into()))
+    });
+    assert!(edits.history().is_empty());
+}
+
+#[test]
+fn undo_does_not_bring_back_an_applied_change() {
+    let mut edits = edits();
+    let ada = row("1", "ada", None);
+    edits.step("delete row", |edits| edits.toggle_delete(&ada));
+    edits.applied(&Target::Row(key("1")));
+    assert!(!edits.undo_step());
+    assert!(edits.is_empty());
+}
+
+#[test]
+fn a_new_row_after_undo_does_not_reuse_an_id() {
+    let mut edits = edits();
+    let first = edits.step("add row", Edits::add_draft);
+    edits.undo_step();
+    let second = edits.step("add row", Edits::add_draft);
+    assert_ne!(first, second);
+}

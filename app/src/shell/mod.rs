@@ -206,6 +206,7 @@ impl Shell {
                 })
                 .unwrap_or(true)
         });
+        let focus_handle = cx.focus_handle();
         let subscriptions = vec![
             cx.observe(&state.connections, |this, connections, cx| {
                 // Keep the active connection when it still exists.
@@ -222,8 +223,13 @@ impl Shell {
             cx.observe(&state.sessions, |_, _, cx| cx.notify()),
             cx.subscribe_in(&state.sessions, window, Self::on_session_event),
             cx.observe(&state.update, |_, _, cx| cx.notify()),
+            // A click on something that takes no keyboard, such as the tab
+            // strip or the sidebar, focuses the shell. The table on screen
+            // still draws its selected cell, so its keys must keep working.
+            cx.on_focus(&focus_handle, window, |this, window, cx| {
+                this.focus_shown_table(window, cx);
+            }),
         ];
-        let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let active = state
             .connections
@@ -1182,10 +1188,7 @@ impl Shell {
                 window.focus(&self.focus_handle, cx);
             }
             self.focus_tab(index);
-            if let Some(editor) = self.active_sql_editor() {
-                let input = editor.read(cx).editor().clone();
-                input.update(cx, |input, cx| input.focus(window, cx));
-            }
+            self.focus_shown(window, cx);
             Some(index)
         } else {
             let connected = self
@@ -1249,6 +1252,13 @@ impl Shell {
                         browser,
                         window,
                         move |this, browser, event: &TableTabEvent, window, cx| match event {
+                            // The tab opened before its rows could take the
+                            // keyboard.
+                            TableTabEvent::Loaded => {
+                                if this.active_table_browser().as_ref() == Some(browser) {
+                                    this.focus_shown_table(window, cx);
+                                }
+                            }
                             TableTabEvent::OpenStructure(table) => {
                                 this.open_structure(&connection, table, window, cx)
                             }
@@ -1280,6 +1290,27 @@ impl Shell {
             }
             self.focus_tab(index);
             Some(index)
+        }
+    }
+
+    /// Gives the keyboard to the content of the shown tab: a query's
+    /// editor, or a table's rows. Another tab leaves it with the shell.
+    fn focus_shown(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.active_sql_editor() {
+            let input = editor.read(cx).editor().clone();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.focus_shown_table(window, cx);
+        }
+    }
+
+    /// Hands the keyboard from the shell to the rows of the shown table.
+    /// Does nothing while something else has it.
+    fn focus_shown_table(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_handle.is_focused(window)
+            && let Some(browser) = self.active_table_browser()
+        {
+            browser.update(cx, |browser, cx| browser.focus_rows(window, cx));
         }
     }
 
@@ -1470,10 +1501,7 @@ impl Shell {
             window.focus(&self.focus_handle, cx);
         }
         self.focus_tab(next);
-        if let Some(editor) = self.active_sql_editor() {
-            let input = editor.read(cx).editor().clone();
-            input.update(cx, |input, cx| input.focus(window, cx));
-        }
+        self.focus_shown(window, cx);
         cx.notify();
     }
 
@@ -2390,8 +2418,12 @@ impl Shell {
                                             }),
                                         )
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        // The tab on screen until now may hold
+                                        // the keyboard, and it goes away.
+                                        window.focus(&this.focus_handle, cx);
                                         this.focus_tab(index);
+                                        this.focus_shown(window, cx);
                                         cx.notify();
                                     }))
                                     .context_menu({

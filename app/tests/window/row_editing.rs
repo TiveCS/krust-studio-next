@@ -1113,3 +1113,120 @@ fn grid_shortcuts_step_cells_set_null_duplicate_and_apply_review(cx: &mut TestAp
         ]
     );
 }
+
+/// F17: undo and redo take one user action at a time, from the keys and from
+/// the buttons, and stop at an apply.
+#[gpui_kit::test]
+fn undo_and_redo_step_through_edits_deletes_and_new_rows(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let (undo, redo) = if cfg!(target_os = "macos") {
+        ("cmd-z", "cmd-shift-z")
+    } else {
+        ("ctrl-z", "ctrl-shift-z")
+    };
+    let scratch = items(Store::Postgres, "f17_undo");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch.name);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "row-count") == "3 rows"
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window.try_find("undo-step").is_none(),
+            "nothing to undo yet"
+        );
+    })
+    .unwrap();
+
+    // Three steps: an edit, a delete, a new row with one value.
+    type_into(cx, window, 0, NAME, "ALPHA");
+    step(cx, window, |window, cx| {
+        window.click(cell_id(1, NAME), cx);
+        window.press("delete", cx);
+    });
+    step(cx, window, |window, cx| window.click("add-row", cx));
+    step(cx, window, |window, cx| {
+        window.input("delta", cx);
+        window.press("enter", cx);
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(label(window, "pending-count"), "3 changes");
+        assert_eq!(label(window, "undo-step"), "Undo edit name");
+        assert_eq!(label(window, "redo-step"), "Nothing to redo");
+        assert_eq!(cell(window, 0, NAME), text("delta"));
+        window.press(undo, cx);
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(cell(window, 0, NAME), text("DEFAULT"));
+        assert_eq!(label(window, "undo-step"), "Undo add row");
+        window.press(undo, cx);
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(cell(window, 0, NAME), text("ALPHA"));
+        assert!(row_marked(window, 1, "deleted"));
+        assert_eq!(label(window, "undo-step"), "Undo delete row");
+        window.press(undo, cx);
+    });
+    step(cx, window, |window, cx| {
+        assert!(!row_marked(window, 1, "deleted"));
+        assert_eq!(label(window, "pending-count"), "1 change");
+        window.press(undo, cx);
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(cell(window, 0, NAME), text("alpha"));
+        assert!(window.try_find("pending-count").is_none());
+        // Everything is undone, so only Redo has a step.
+        assert_eq!(label(window, "undo-step"), "Nothing to undo");
+        assert_eq!(label(window, "redo-step"), "Redo edit name");
+        window.press(redo, cx);
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(cell(window, 0, NAME), text("ALPHA"));
+        window.click("redo-step", cx);
+    });
+    step(cx, window, |window, cx| {
+        assert!(row_marked(window, 1, "deleted"));
+        window.click("discard-edits", cx);
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(cell(window, 0, NAME), text("alpha"));
+        assert_eq!(label(window, "undo-step"), "Undo discard 2 changes");
+        window.click("undo-step", cx);
+    });
+    // The button writes what an open editor holds first, and takes that back.
+    step(cx, window, |window, cx| {
+        assert_eq!(cell(window, 0, NAME), text("ALPHA"));
+        assert!(row_marked(window, 1, "deleted"));
+        window.double_click(cell_id(2, NAME), cx)
+    });
+    step(cx, window, |window, cx| window.input("typed", cx));
+    step(cx, window, |window, cx| window.click("undo-step", cx));
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("cell-editor").is_none());
+        assert_eq!(cell(window, 2, NAME), text("gamma"));
+        assert_eq!(label(window, "redo-step"), "Redo edit name");
+    })
+    .unwrap();
+
+    // An applied change is in the table: undo has nothing to take back.
+    review_and_apply(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, 0, NAME) == text("ALPHA")
+    });
+    step(cx, window, |window, cx| {
+        assert!(window.try_find("undo-step").is_none());
+        window.click(cell_id(0, NAME), cx);
+        window.press(undo, cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(cell(window, 0, NAME), text("ALPHA"));
+        assert!(window.try_find("pending-count").is_none());
+    })
+    .unwrap();
+    assert_eq!(
+        scratch.rows("id, name", "id"),
+        [[text("1"), text("ALPHA")], [text("3"), text("gamma")]]
+    );
+}

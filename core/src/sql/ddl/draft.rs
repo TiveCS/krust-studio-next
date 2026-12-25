@@ -174,6 +174,15 @@ impl Draft {
         draft
     }
 
+    /// Becomes the draft of another step, as undo and redo do. Card ids stay
+    /// unique: one that went away never names another card later.
+    pub fn become_step(&mut self, change: impl FnOnce(&mut Self) -> bool) -> bool {
+        let next = self.next;
+        let changed = change(self);
+        self.next = self.next.max(next);
+        changed
+    }
+
     /// Whether the table does not exist yet.
     pub fn is_new_table(&self) -> bool {
         self.new_table.is_some()

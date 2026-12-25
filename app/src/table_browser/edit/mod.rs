@@ -39,6 +39,8 @@ actions!(
         PrevCell,
         SetCellNull,
         UseCellDefault,
+        UndoEdit,
+        RedoEdit,
     ]
 );
 
@@ -47,6 +49,26 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", EditCell, Some("TableBrowser > DataTable")),
         KeyBinding::new("f2", EditCell, Some("TableBrowser > DataTable")),
         KeyBinding::new("delete", DeleteRow, Some("TableBrowser > DataTable")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-z", UndoEdit, Some("TableBrowser > DataTable")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-z", UndoEdit, Some("TableBrowser > DataTable")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-z", UndoEdit, Some("Structure > DataTable")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-z", UndoEdit, Some("Structure > DataTable")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-y", RedoEdit, Some("TableBrowser > DataTable")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-y", RedoEdit, Some("Structure > DataTable")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-z", RedoEdit, Some("TableBrowser > DataTable")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-z", RedoEdit, Some("TableBrowser > DataTable")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-z", RedoEdit, Some("Structure > DataTable")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-z", RedoEdit, Some("Structure > DataTable")),
         // Bound after the input's own Escape/Tab, so they win inside the editor.
         KeyBinding::new("escape", CancelEdit, Some("CellEditor > Input")),
         KeyBinding::new("tab", NextCell, Some("CellEditor > Input")),
@@ -414,16 +436,22 @@ impl Grid {
         column: usize,
         value: Option<Value>,
     ) {
+        let name = &self.columns()[column].column.name;
+        let label = match &value {
+            Some(Value::Text(_)) => format!("edit {name}"),
+            Some(Value::Null) => format!("set {name} to NULL"),
+            None => format!("use default for {name}"),
+        };
         let Some(edits) = &mut self.edits else {
             return;
         };
-        match (target, row, value) {
+        edits.step(label, |edits| match (target, row, value) {
             (Target::Draft(id), _, value) => edits.set_draft(*id, column, value),
             (Target::Row(_), Some(cells), Some(value)) => {
                 edits.set(cells, column, value);
             }
             (Target::Row(_), ..) => {}
-        }
+        });
     }
 
     /// The target of table row `row` and, for a row the table holds, its
@@ -462,10 +490,11 @@ impl Grid {
         cx: &mut Context<TableState<Self>>,
     ) {
         let grid = table.delegate_mut();
+        let label = format!("revert {}", grid.columns()[column].column.name);
         if let Some((_, Some(cells))) = grid.target(row)
             && let Some(edits) = &mut grid.edits
         {
-            edits.revert(&cells, column);
+            edits.step(label, |edits| edits.revert(&cells, column));
         }
         cx.notify();
     }
@@ -493,10 +522,16 @@ impl Grid {
         };
         match (&target, cells) {
             (Target::Row(_), Some(cells)) => {
-                edits.toggle_delete(&cells);
+                let restores = edits.row(&cells).is_some_and(|edit| edit.deleted);
+                let label = if restores {
+                    "restore row"
+                } else {
+                    "delete row"
+                };
+                edits.step(label, |edits| edits.toggle_delete(&cells));
             }
             (Target::Draft(_), _) => {
-                edits.undo(&target);
+                edits.step("remove new row", |edits| edits.undo(&target));
                 table.clear_selection(cx);
             }
             (Target::Row(_), None) => {}
@@ -516,7 +551,7 @@ impl Grid {
         let Some(edits) = &mut grid.edits else {
             return;
         };
-        edits.add_draft();
+        edits.step("add row", |edits| edits.add_draft());
         let row = grid.drafts() - 1;
         let column = grid
             .columns()
@@ -651,12 +686,14 @@ impl Grid {
         let Some(edits) = &mut grid.edits else {
             return;
         };
-        let id = edits.add_draft();
-        for (col, value) in values.into_iter().enumerate() {
-            if value.is_some() {
-                edits.set_draft(id, col, value);
+        edits.step("duplicate row", |edits| {
+            let id = edits.add_draft();
+            for (col, value) in values.into_iter().enumerate() {
+                if value.is_some() {
+                    edits.set_draft(id, col, value);
+                }
             }
-        }
+        });
         let draft_row = grid.drafts() - 1;
         let column = grid
             .columns()
@@ -673,7 +710,7 @@ impl Grid {
         cx: &mut Context<TableState<Self>>,
     ) {
         if let Some(edits) = &mut table.delegate_mut().edits {
-            edits.undo(target);
+            edits.step("revert change", |edits| edits.undo(target));
         }
         if matches!(target, Target::Draft(_)) {
             table.clear_selection(cx);
@@ -681,18 +718,54 @@ impl Grid {
         cx.notify();
     }
 
-    /// Drops every pending edit.
+    /// Takes back the last step (`back`), or does the last one taken back
+    /// again. An open editor keeps its own undo, so nothing happens then.
+    pub(super) fn cross_step(
+        table: &mut TableState<Self>,
+        back: bool,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = table.delegate_mut();
+        if grid.editing.is_some() {
+            return;
+        }
+        let drafts = grid.drafts();
+        let Some(edits) = &mut grid.edits else {
+            return;
+        };
+        if back {
+            edits.undo_step();
+        } else {
+            edits.redo_step();
+        }
+        // New rows sit above the others, so the selected row moved.
+        if table.delegate().drafts() != drafts {
+            table.clear_selection(cx);
+        }
+        cx.notify();
+    }
+
+    /// Drops every pending edit. Undo brings them back.
     pub(super) fn discard(table: &mut TableState<Self>, cx: &mut Context<TableState<Self>>) {
         let grid = table.delegate_mut();
         grid.editing = None;
         let had_drafts = grid.drafts() > 0;
         if let Some(edits) = &mut grid.edits {
-            edits.clear();
+            let label = discard_label(edits.len());
+            edits.step(label, |edits| edits.clear());
         }
         if had_drafts {
             table.clear_selection(cx);
         }
         cx.notify();
+    }
+}
+
+/// Names a discard of `pending` changes for undo.
+pub(super) fn discard_label(pending: usize) -> String {
+    match pending {
+        1 => "discard 1 change".into(),
+        n => format!("discard {n} changes"),
     }
 }
 

@@ -524,6 +524,18 @@ pub const COMMANDS: &[Command] = &[
         &[&[Key::Literal("Delete")]],
     ),
     Command::new(
+        "undo-edit",
+        ShortcutGroup::TableBrowser,
+        "Undo pending change",
+        &[&[Key::Primary, Key::Literal("Z")]],
+    ),
+    Command::new(
+        "redo-edit",
+        ShortcutGroup::TableBrowser,
+        "Redo pending change",
+        &[&[Key::Primary, Key::Shift, Key::Literal("Z")]],
+    ),
+    Command::new(
         "open-review",
         ShortcutGroup::TableBrowser,
         "Review & apply",

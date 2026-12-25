@@ -1,5 +1,5 @@
 use super::{
-    ChangeSql, ColumnDef, DdlError, DdlWarning, SchemaChange,
+    ChangeSql, ColumnDef, DdlError, DdlWarning, SchemaChange, draft,
     term::{self, Backslash},
 };
 use crate::sql::{
@@ -781,4 +781,16 @@ fn a_column_that_could_leave_its_clause_does_not_compile() {
     };
     assert!(PG.schema_change(&orders(), &alter).is_ok());
     assert!(MARIADB.schema_change(&orders(), &alter).is_err());
+}
+
+#[test]
+fn a_card_after_an_undo_step_gets_an_id_of_its_own() {
+    let mut history = crate::history::History::default();
+    let mut draft = draft::Draft::default();
+    history.record("add index a", draft.clone());
+    let first = draft.add_index("a".into(), Vec::new(), false);
+    assert!(draft.become_step(|draft| history.undo(draft)));
+    assert!(draft.cards().is_empty());
+    let second = draft.add_index("b".into(), Vec::new(), false);
+    assert_ne!(first, second);
 }

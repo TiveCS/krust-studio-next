@@ -5,8 +5,13 @@
 //! Rows are keyed by primary key, never by position. A sort, a filter or a
 //! reload moves rows, and each edit finds its row again by key.
 
+use std::sync::Arc;
+
 use super::{Dialect, Statement, TableRef};
-use crate::model::{Cell, RowChange, RowKey, Value};
+use crate::{
+    history::History,
+    model::{Cell, RowChange, RowKey, Value},
+};
 
 /// The edits to one table that wait for Review & apply, in the order the
 /// user first made each one.
@@ -16,9 +21,11 @@ pub struct Edits {
     columns: Vec<String>,
     /// The position in a row of each primary key column, in key order.
     key: Vec<usize>,
-    /// Every entry holds a change; an entry left empty is removed.
-    entries: Vec<Entry>,
+    /// Every entry holds a change; an entry left empty is removed. Shared
+    /// with the steps in `history`, so a step costs no copy of the rows.
+    entries: Vec<Arc<Entry>>,
     next_draft: u64,
+    history: History<Vec<Arc<Entry>>>,
 }
 
 /// One pending change.
@@ -96,6 +103,7 @@ impl Edits {
             key,
             entries: Vec::new(),
             next_draft: 0,
+            history: History::default(),
         })
     }
 
@@ -112,7 +120,7 @@ impl Edits {
         self.entries.is_empty()
     }
 
-    pub fn entries(&self) -> &[Entry] {
+    pub fn entries(&self) -> &[Arc<Entry>] {
         &self.entries
     }
 
@@ -120,13 +128,13 @@ impl Edits {
     pub fn deletes(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| matches!(entry, Entry::Row(edit) if edit.deleted))
+            .filter(|entry| matches!(&***entry, Entry::Row(edit) if edit.deleted))
             .count()
     }
 
     /// New rows, in the order the user added them.
     pub fn drafts(&self) -> impl Iterator<Item = &Draft> {
-        self.entries.iter().filter_map(|entry| match entry {
+        self.entries.iter().filter_map(|entry| match &**entry {
             Entry::Draft(draft) => Some(draft),
             Entry::Row(_) => None,
         })
@@ -151,7 +159,7 @@ impl Edits {
 
     /// The pending edit of `row`, found by its primary key.
     pub fn row(&self, row: &[Cell]) -> Option<&RowEdit> {
-        self.entries.iter().find_map(|entry| match entry {
+        self.entries.iter().find_map(|entry| match &**entry {
             Entry::Row(edit) if self.has_key(row, &edit.key) => Some(edit),
             _ => None,
         })
@@ -182,7 +190,7 @@ impl Edits {
     /// Takes back the staged value of `column` in `row`.
     pub fn revert(&mut self, row: &[Cell], column: usize) {
         if let Some(index) = self.row_index(row)
-            && let Entry::Row(edit) = &mut self.entries[index]
+            && let Entry::Row(edit) = Arc::make_mut(&mut self.entries[index])
         {
             edit.after.retain(|(staged, _)| *staged != column);
         }
@@ -204,19 +212,19 @@ impl Edits {
     pub fn add_draft(&mut self) -> DraftId {
         let id = DraftId(self.next_draft);
         self.next_draft += 1;
-        self.entries.push(Entry::Draft(Draft {
+        self.entries.push(Arc::new(Entry::Draft(Draft {
             id,
             values: vec![None; self.columns.len()],
-        }));
+        })));
         id
     }
 
     /// Sets `column` of a new row. `None` leaves it to its default.
     pub fn set_draft(&mut self, id: DraftId, column: usize, value: Option<Value>) {
-        if let Some(slot) = self.entries.iter_mut().find_map(|entry| match entry {
-            Entry::Draft(draft) if draft.id == id => draft.values.get_mut(column),
-            _ => None,
-        }) {
+        if let Some(index) = self.position(&Target::Draft(id))
+            && let Entry::Draft(draft) = Arc::make_mut(&mut self.entries[index])
+            && let Some(slot) = draft.values.get_mut(column)
+        {
             *slot = value;
         }
     }
@@ -228,7 +236,7 @@ impl Edits {
         let Some(index) = self.position(target) else {
             return;
         };
-        if let Entry::Row(edit) = &mut self.entries[index]
+        if let Entry::Row(edit) = Arc::make_mut(&mut self.entries[index])
             && edit.deleted
         {
             edit.deleted = false;
@@ -238,8 +246,38 @@ impl Edits {
         self.prune();
     }
 
-    /// Drops the entry of `target` once its change is applied.
+    /// Runs one user action that changes the edits, as one step of undo
+    /// named `label` (`delete row`). An action that changes nothing is no
+    /// step.
+    pub fn step<R>(&mut self, label: impl Into<String>, act: impl FnOnce(&mut Self) -> R) -> R {
+        let before = self.entries.clone();
+        let result = act(self);
+        if self.entries != before {
+            self.history.record(label, before);
+        }
+        result
+    }
+
+    /// Takes back the last step. Returns `false` when there is none.
+    pub fn undo_step(&mut self) -> bool {
+        self.history.undo(&mut self.entries)
+    }
+
+    /// Does the last step taken back again. Returns `false` when there is
+    /// none.
+    pub fn redo_step(&mut self) -> bool {
+        self.history.redo(&mut self.entries)
+    }
+
+    /// The steps that undo and redo can take.
+    pub fn history(&self) -> &History<Vec<Arc<Entry>>> {
+        &self.history
+    }
+
+    /// Drops the entry of `target` once its change is applied. The steps go
+    /// too: undo must not bring back a change that the table already has.
     pub fn applied(&mut self, target: &Target) {
+        self.history.clear();
         if let Some(index) = self.position(target) {
             self.entries.remove(index);
         }
@@ -306,7 +344,7 @@ impl Edits {
     fn row_index(&self, row: &[Cell]) -> Option<usize> {
         self.entries
             .iter()
-            .position(|entry| matches!(entry, Entry::Row(edit) if self.has_key(row, &edit.key)))
+            .position(|entry| matches!(&**entry, Entry::Row(edit) if self.has_key(row, &edit.key)))
     }
 
     /// The entry of `row`, made when it has none.
@@ -315,16 +353,16 @@ impl Edits {
             Some(index) => index,
             None => {
                 let key = self.key(row)?;
-                self.entries.push(Entry::Row(RowEdit {
+                self.entries.push(Arc::new(Entry::Row(RowEdit {
                     key,
                     before: row.to_vec(),
                     after: Vec::new(),
                     deleted: false,
-                }));
+                })));
                 self.entries.len() - 1
             }
         };
-        match &mut self.entries[index] {
+        match Arc::make_mut(&mut self.entries[index]) {
             Entry::Row(edit) => Some(edit),
             Entry::Draft(_) => None,
         }
@@ -338,7 +376,7 @@ impl Edits {
 
     /// Removes rows that no longer change anything.
     fn prune(&mut self) {
-        self.entries.retain(|entry| match entry {
+        self.entries.retain(|entry| match &**entry {
             Entry::Row(edit) => edit.deleted || !edit.after.is_empty(),
             Entry::Draft(_) => true,
         });
