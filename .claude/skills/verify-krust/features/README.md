@@ -34,5 +34,6 @@ Each file has an H1, one paragraph on what the user sees, and four H2 sections i
 - [Run SQL](./run-sql.md) covers a query tab, its results and a server error.
 - [S3 objects](./s3-objects.md) covers a new bucket, upload by drop, a taken name, a presigned URL and delete.
 - [Redis keys](./redis-keys.md) covers opening a key, saving a new value and the command console.
+- [Value editor](./value-editor.md) covers reading and editing long text and JSON from a cell, a Redis value and a query result.
 
 Not mapped yet: the Structure tab, the filter bar, quick open, Settings, the connection dialog, MariaDB, SSH tunnels and Production guards.

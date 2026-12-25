@@ -11,7 +11,7 @@ A user edits cells and marks rows for delete in the grid. The changes wait, can 
 
 ## How to get to it (user POV)
 
-- Double-click a cell, or select it and press Enter or F2.
+- Double-click a cell, or select it and press Enter or F2. Long, multi-line and JSON values open the [value editor](./value-editor.md) instead.
 - Select a row's cell and press Delete, or use the trash button or the right-click menu.
 - Press Ctrl+Z and Ctrl+Shift+Z, or use the buttons before the change count.
 - Press Ctrl+S, or choose `Review & apply`.
