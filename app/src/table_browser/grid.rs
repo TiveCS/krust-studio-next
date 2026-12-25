@@ -30,8 +30,14 @@ use krust_core::{
     },
 };
 
-use super::edit::{self, CellEditor};
-use crate::theme::{Palette, lucide};
+use super::{
+    Owner,
+    edit::{self, CellEditor},
+};
+use crate::{
+    theme::{Palette, lucide},
+    value_editor::ValueEditor,
+};
 
 /// Pages kept around the viewport: 10,000 rows.
 const CACHE_PAGES: usize = 20;
@@ -48,6 +54,7 @@ const CELL_PAD_Y: Pixels = px(4.);
 pub(super) const CELL_FONT_SIZE: Pixels = px(13.);
 
 pub struct Grid {
+    pub(super) owner: Owner,
     driver: Arc<dyn SqlDriver>,
     table: TableRef,
     columns: Vec<ColumnInfo>,
@@ -74,6 +81,8 @@ pub struct Grid {
     pub(super) edits: Option<Edits>,
     /// The inline editor, while one is open.
     pub(super) editing: Option<CellEditor>,
+    /// The last value editor; held so its events outlive the close.
+    pub(super) value_editor: Option<(Entity<ValueEditor>, Subscription)>,
 }
 
 /// A table row: new rows sit above the rows of the table.
@@ -84,7 +93,7 @@ pub(super) enum Line<'a> {
 }
 
 /// What a data cell shows, with its pending edit applied.
-enum Shown<'a> {
+pub(super) enum Shown<'a> {
     /// The row's page has not loaded.
     Loading,
     /// A column of a new row that the insert leaves out.
@@ -145,7 +154,12 @@ impl ColumnKey {
 }
 
 impl Grid {
-    pub fn new(driver: Arc<dyn SqlDriver>, table: TableRef, details: TableDetails) -> Self {
+    pub fn new(
+        owner: Owner,
+        driver: Arc<dyn SqlDriver>,
+        table: TableRef,
+        details: TableDetails,
+    ) -> Self {
         let read_columns: Vec<Column> = details
             .columns
             .iter()
@@ -159,6 +173,7 @@ impl Grid {
             &details.primary_key,
         );
         Self {
+            owner,
             driver,
             table,
             columns: details.columns,
@@ -175,6 +190,7 @@ impl Grid {
             widths: Vec::new(),
             edits,
             editing: None,
+            value_editor: None,
         }
     }
 
@@ -263,7 +279,7 @@ impl Grid {
 
     /// What data column `column` of table row `row` shows, and whether it
     /// holds a pending edit.
-    fn shown(&self, row: usize, column: usize) -> (Shown<'_>, bool) {
+    pub(super) fn shown(&self, row: usize, column: usize) -> (Shown<'_>, bool) {
         let cells = match self.line(row) {
             Line::Draft(draft) => {
                 return match &draft.values[column] {
@@ -734,7 +750,7 @@ impl TableDelegate for Grid {
                     .child(marker("changed", palette.accent))
             })
             .child(content);
-        if self.edits.is_none() {
+        if self.edits.is_none() && !self.has_value_editor(column) {
             return layer.into_any_element();
         }
         let table = cx.entity().downgrade();
@@ -1128,7 +1144,7 @@ fn column_hint(info: &ColumnInfo, primary: bool, fk: Option<&str>) -> SharedStri
 }
 
 /// Text on one line: line breaks become `↵`, and long text is cut.
-fn one_line(text: &str) -> SharedString {
+pub(crate) fn one_line(text: &str) -> SharedString {
     if text.len() <= SHOWN_CHARS && !text.contains(['\n', '\r', '\t']) {
         return SharedString::from(text.to_owned());
     }
@@ -1150,7 +1166,7 @@ fn one_line(text: &str) -> SharedString {
 
 /// Bytes the way Postgres prints `bytea`, with `…` when the preview is not
 /// the whole value.
-fn hex(preview: &[u8], len: u64) -> String {
+pub(super) fn hex(preview: &[u8], len: u64) -> String {
     let mut hex = String::with_capacity(2 + preview.len() * 2 + 3);
     hex.push_str(r"\x");
     for byte in preview {
@@ -1162,7 +1178,7 @@ fn hex(preview: &[u8], len: u64) -> String {
     hex
 }
 
-fn byte_size(len: u64) -> String {
+pub(super) fn byte_size(len: u64) -> String {
     match len {
         1 => "1 byte".into(),
         0..1024 => format!("{len} bytes"),

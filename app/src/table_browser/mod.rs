@@ -42,6 +42,7 @@ use crate::{
     connections::Connections,
     shell::tree::{Load, ObjectTree},
     theme::{Palette, lucide},
+    value_editor::OpenInEditor,
 };
 
 actions!(table_browser, [CopyCell]);
@@ -595,11 +596,12 @@ impl Browser {
             .count();
         let title = format!("{}.{}", table.schema, table.name).into();
         let grid = cx.new(|cx| {
-            let mut state = TableState::new(Grid::new(driver, table, details), window, cx)
-                .cell_selectable(true)
-                .row_header(false)
-                .col_selectable(false)
-                .col_movable(false);
+            let mut state =
+                TableState::new(Grid::new(owner.clone(), driver, table, details), window, cx)
+                    .cell_selectable(true)
+                    .row_header(false)
+                    .col_selectable(false)
+                    .col_movable(false);
             Grid::reload(&mut state, cx);
             state
         });
@@ -922,6 +924,17 @@ impl Browser {
         });
     }
 
+    /// Shift+Enter: opens the value editor on the selected cell.
+    fn open_value_editor(&mut self, _: &OpenInEditor, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            if let Some((row, col)) = grid.selected_cell()
+                && col > 0
+            {
+                Grid::open_value_editor(grid, row, col - 1, window, cx);
+            }
+        });
+    }
+
     /// Delete: marks the selected row for delete, or takes the mark back.
     fn delete_row(&mut self, _: &DeleteRow, _: &mut Window, cx: &mut Context<Self>) {
         self.grid.update(cx, |grid, cx| {
@@ -1042,6 +1055,7 @@ impl Render for Browser {
                     .min_h_0()
                     .on_action(cx.listener(Self::copy))
                     .on_action(cx.listener(Self::edit_cell))
+                    .on_action(cx.listener(Self::open_value_editor))
                     .on_action(cx.listener(Self::delete_row))
                     .on_action(cx.listener(Self::duplicate_row))
                     .on_action(cx.listener(Self::set_cell_null))
