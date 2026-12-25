@@ -246,8 +246,9 @@ impl Render for RedisConsole {
                                     ),
                             )
                             .child(
-                                v_flex().min_w_0().children(entry.output.lines().map(|line| {
+                                v_flex().min_w_0().children(entry.output.lines().enumerate().map(|(n, line)| {
                                     Label::new(line.to_owned())
+                                        .id(("redis-console-line", n))
                                         .text_size(px(12.))
                                         .text_color(color)
                                 })),

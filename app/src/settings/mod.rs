@@ -396,6 +396,7 @@ impl SettingsDialog {
                     .gap_2()
                     .child(
                         Label::new(group.title().to_uppercase())
+                            .id(group.title())
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.muted),
@@ -518,6 +519,7 @@ impl SettingsDialog {
 
 fn section_title(title: &'static str, palette: &Palette) -> impl IntoElement {
     Label::new(title)
+        .id(title)
         .text_size(px(14.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette.text)
@@ -534,7 +536,12 @@ fn render_shortcut_row(
     let mut keys = h_flex().gap_1().items_center().flex_none();
     for (index, chord) in command.chords.iter().enumerate() {
         if index > 0 {
-            keys = keys.child(Label::new("/").text_size(px(11.)).text_color(palette.muted));
+            keys = keys.child(
+                Label::new("/")
+                    .id(("chord-or", index))
+                    .text_size(px(11.))
+                    .text_color(palette.muted),
+            );
         }
         let text = Command::format_chord(chord, platform);
         keys = keys.child(
@@ -547,6 +554,7 @@ fn render_shortcut_row(
                 .border_color(palette.border)
                 .child(
                     Label::new(text)
+                        .id(("chord", index))
                         .font_family(mono.clone())
                         .text_size(px(11.))
                         .text_color(palette.text),

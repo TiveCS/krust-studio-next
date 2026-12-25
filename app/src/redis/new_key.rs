@@ -421,6 +421,7 @@ fn field_row(label: &'static str, input: impl IntoElement, palette: &Palette) ->
         .gap_1()
         .child(
             Label::new(label)
+                .id(label)
                 .text_size(px(12.))
                 .text_color(palette.muted),
         )

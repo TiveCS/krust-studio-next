@@ -432,11 +432,12 @@ impl Render for DeleteDialog {
                             .border_color(palette.border)
                             .bg(palette.background)
                             .font_family(mono)
-                            .children(
-                                self.picks.iter().take(SHOWN).map(|pick| {
-                                    Label::new(pick.clone()).text_size(px(12.)).truncate()
-                                }),
-                            )
+                            .children(self.picks.iter().take(SHOWN).map(|pick| {
+                                Label::new(pick.clone())
+                                    .id(SharedString::from(pick.clone()))
+                                    .text_size(px(12.))
+                                    .truncate()
+                            }))
                             .when(more > 0, |list| {
                                 list.child(
                                     Label::new(format!("{more} more"))

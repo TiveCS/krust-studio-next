@@ -14,7 +14,7 @@ use std::{
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ElementId, Entity, SharedString, Task, TestAppContext,
-    Window, test::TestWindowExt as _,
+    VisualTestContext, Window, test::TestWindowExt as _,
 };
 use krust_core::{
     connections::{ConnectionStore, MemorySecrets, PasswordChange},
@@ -96,6 +96,9 @@ pub fn open(cx: &mut TestAppContext, dir: &Path) -> Fixture {
     });
     cx.run_until_parked();
     let (window, shell) = finished(opening).expect("the main window opens");
+    // As with a screen reader connected. GPUI then builds the accessibility
+    // tree, and panics when two elements on screen have the same id.
+    VisualTestContext::from_window(window, cx).simulate_accessibility_activation();
     Fixture {
         window,
         shell,

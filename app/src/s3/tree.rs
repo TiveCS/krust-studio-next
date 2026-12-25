@@ -384,7 +384,13 @@ impl S3Tree {
         }
     }
 
-    fn render_row(&self, row: &Row, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(
+        &self,
+        index: usize,
+        row: &Row,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let indent = |depth: usize| px(6. + depth as f32 * INDENT);
         match row {
             Row::Note { text, error, depth } => h_flex()
@@ -394,6 +400,7 @@ impl S3Tree {
                 .overflow_hidden()
                 .child(
                     Label::new(text.clone())
+                        .id(("s3-note", index))
                         .text_size(px(12.))
                         .text_color(if *error {
                             palette.danger
@@ -544,8 +551,8 @@ impl Render for S3Tree {
                         let palette = Palette::of(cx);
                         let rows = this.rows(cx);
                         range
-                            .filter_map(|index| rows.get(index))
-                            .map(|row| this.render_row(row, &palette, cx))
+                            .filter_map(|index| Some((index, rows.get(index)?)))
+                            .map(|(index, row)| this.render_row(index, row, &palette, cx))
                             .collect::<Vec<_>>()
                     }),
                 )

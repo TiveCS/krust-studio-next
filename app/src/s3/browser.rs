@@ -1095,7 +1095,11 @@ impl S3Browser {
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| this.go(prefix.clone(), cx)))
         };
-        let slash = || Label::new("/").text_color(palette.muted.opacity(0.6));
+        let slash = |index: usize| {
+            Label::new("/")
+                .id(("s3-slash", index))
+                .text_color(palette.muted.opacity(0.6))
+        };
         let mut path = h_flex()
             .min_w_0()
             .overflow_hidden()
@@ -1109,12 +1113,12 @@ impl S3Browser {
             ));
         if hidden > 0 {
             path = path
-                .child(slash())
+                .child(slash(0))
                 .child(Label::new(" … ").text_color(palette.muted));
         }
         let count = above.len();
         for (index, prefix) in above.into_iter().enumerate().skip(hidden) {
-            path = path.child(slash()).child(crumb(
+            path = path.child(slash(index + 1)).child(crumb(
                 index + 1,
                 paths::name(prefix).trim_end_matches('/').to_owned(),
                 prefix.to_owned(),
@@ -1316,8 +1320,9 @@ impl S3Browser {
         let mono = cx.theme().mono_font_family.clone();
         let picked = self.picked.contains(row.key());
         let name = SharedString::from(paths::name(row.key()).to_owned());
-        let muted = |text: String| {
+        let muted = |id: &'static str, text: String| {
             Label::new(text)
+                .id(id)
                 .text_size(px(12.))
                 .text_color(palette.muted)
         };
@@ -1413,16 +1418,21 @@ impl S3Browser {
                     .px_3()
                     .justify_end()
                     .font_family(mono.clone())
-                    .child(muted(size)),
+                    .child(muted("s3-row-size", size)),
             )
             .child(
                 div()
                     .w(MODIFIED_WIDTH)
                     .px_3()
                     .font_family(mono)
-                    .child(muted(modified)),
+                    .child(muted("s3-row-modified", modified)),
             )
-            .child(div().w(CLASS_WIDTH).px_3().child(muted(class).truncate()))
+            .child(
+                div()
+                    .w(CLASS_WIDTH)
+                    .px_3()
+                    .child(muted("s3-row-class", class).truncate()),
+            )
             .on_click(
                 cx.listener(move |this, event: &ClickEvent, _, cx| this.click(index, event, cx)),
             )
@@ -1554,6 +1564,7 @@ impl S3Browser {
         let name = SharedString::from(paths::name(&shown.key).to_owned());
         let heading = |text: &'static str| {
             Label::new(text)
+                .id(text)
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.muted)
@@ -1779,6 +1790,7 @@ impl S3Browser {
                         body.child(v_flex().gap_2().child(heading("METADATA")).children(
                             metadata.into_iter().map(|(name, value)| {
                                 h_flex()
+                                    .id(SharedString::from(format!("s3-metadata:{name}")))
                                     .items_start()
                                     .gap_2()
                                     .font_family(mono.clone())
