@@ -26,7 +26,7 @@ impl OpKind {
             ColumnKind::Integer
             | ColumnKind::Decimal
             | ColumnKind::Float
-            | ColumnKind::Temporal => &[Eq, Ne, Lt, Le, Gt, Ge, In, IsNull, IsNotNull],
+            | ColumnKind::Temporal => &[Eq, Ne, Gt, Ge, Lt, Le, In, IsNull, IsNotNull],
             ColumnKind::Text => &[
                 Contains, Eq, Ne, StartsWith, EndsWith, In, IsNull, IsNotNull,
             ],
@@ -50,9 +50,9 @@ impl OpKind {
             Self::Contains => "contains",
             Self::StartsWith => "starts with",
             Self::EndsWith => "ends with",
-            Self::In => "is one of",
-            Self::IsNull => "is NULL",
-            Self::IsNotNull => "is not NULL",
+            Self::In => "IN",
+            Self::IsNull => "IS NULL",
+            Self::IsNotNull => "IS NOT NULL",
         }
     }
 
