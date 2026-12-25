@@ -272,7 +272,22 @@ fn palette_commands_follow_the_connection_and_the_active_tab(cx: &mut TestAppCon
 
     run_from_palette(cx, window, "new table", "new-table");
     common::settle(cx, window, common::LIVE_WAIT, |window, _| {
-        window.try_find("quick-open").is_none() && window.try_find("tab:New table").is_some()
+        window.try_find("quick-open").is_none()
+            && window.try_find("tab:New table").is_some()
+            && window.try_find("structure-table-name").is_some()
+    });
+    // The New table name box has keyboard focus right away, without clicking.
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(
+            window.find("structure-table-name").focused(),
+            Some(true),
+            "New table name box should be focused on open"
+        );
+        window.input("orders_focus_check", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        window.find("structure-table-name").value() == Some("orders_focus_check")
     });
     let tabs = cx.read(|cx| fixture.shell.read(cx).tab_targets());
     assert_eq!(
@@ -283,6 +298,87 @@ fn palette_commands_follow_the_connection_and_the_active_tab(cx: &mut TestAppCon
             number: 1,
         }]
     );
+}
+
+#[gpui_kit::test]
+fn tab_shortcuts_cycle_close_and_reopen_closed_tabs(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, editor) = open_connected_query_tab(cx, dir.path(), common::Store::Postgres);
+    let window = fixture.window;
+    let close_key = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
+    let reopen_key = if cfg!(target_os = "macos") {
+        "cmd-shift-t"
+    } else {
+        "ctrl-shift-t"
+    };
+
+    // Type SQL in Query 1, then open a table tab so two tabs exist.
+    cx.update_window(window, |_, window, cx| {
+        let input = editor.read(cx).editor().clone();
+        input.update(cx, |input, cx| {
+            input.set_value("SELECT 42;", window, cx);
+        });
+        window.click("table:public.type_matrix", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, common::LIVE_WAIT, |window, cx| {
+        window.try_find("tab:public.type_matrix").is_some()
+            && fixture.shell.read(cx).active_table_browser().is_some()
+    });
+    assert!(
+        cx.read(|cx| fixture.shell.read(cx).breadcrumb(cx))
+            .iter()
+            .any(|part| part.contains("type_matrix"))
+    );
+
+    // Ctrl+Tab wraps from type_matrix back to Query 1; Ctrl+Shift+Tab returns.
+    cx.update_window(window, |_, window, cx| window.press("ctrl-tab", cx))
+        .unwrap();
+    common::settle(cx, window, WAIT, |_, cx| {
+        fixture.shell.read(cx).active_sql_editor().is_some()
+    });
+    cx.update_window(window, |_, window, cx| window.press("ctrl-shift-tab", cx))
+        .unwrap();
+    common::settle(cx, window, WAIT, |_, cx| {
+        fixture.shell.read(cx).active_table_browser().is_some()
+    });
+
+    // Switch to Query 1, close it with Ctrl/Cmd+W, then reopen it with Ctrl/Cmd+Shift+T.
+    cx.update_window(window, |_, window, cx| window.press("ctrl-tab", cx))
+        .unwrap();
+    common::settle(cx, window, WAIT, |_, cx| {
+        fixture.shell.read(cx).active_sql_editor().is_some()
+    });
+    cx.update_window(window, |_, window, cx| window.press(close_key, cx))
+        .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        window.try_find("tab:Query 1").is_none()
+    });
+    cx.update_window(window, |_, window, cx| window.press(reopen_key, cx))
+        .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        window.try_find("tab:Query 1").is_some()
+    });
+    let restored_sql = cx.read(|cx| {
+        fixture
+            .shell
+            .read(cx)
+            .active_sql_editor()
+            .expect("reopened query tab is active")
+            .read(cx)
+            .editor()
+            .read(cx)
+            .text()
+            .to_string()
+    });
+    assert_eq!(restored_sql, "SELECT 42;");
 }
 
 #[gpui_kit::test]

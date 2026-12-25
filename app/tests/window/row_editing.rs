@@ -995,3 +995,121 @@ fn review_dialog_sizes_from_window_filters_changes_and_highlights_sql(cx: &mut T
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn grid_shortcuts_step_cells_set_null_duplicate_and_apply_review(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "grid_shortcuts");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch.name);
+    let set_null_key = if cfg!(target_os = "macos") {
+        "cmd-shift-backspace"
+    } else {
+        "ctrl-shift-backspace"
+    };
+    let use_default_key = if cfg!(target_os = "macos") {
+        "cmd-alt-backspace"
+    } else {
+        "ctrl-alt-backspace"
+    };
+    let duplicate_key = if cfg!(target_os = "macos") {
+        "cmd-shift-d"
+    } else {
+        "ctrl-shift-d"
+    };
+    let review_key = if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    };
+    let apply_key = if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    };
+
+    // Double-click row 0 NAME, type "stepped", press Tab to move to NOTE,
+    // type "tabbed", press Shift+Tab to step back to NAME and confirm commit.
+    step(cx, window, |window, cx| {
+        window.double_click(cell_id(0, NAME), cx);
+    });
+    step(cx, window, |window, cx| window.input("stepped", cx));
+    step(cx, window, |window, cx| window.press("tab", cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(cell(window, 0, NAME), text("stepped"));
+        assert!(
+            window.try_find("cell-editor").is_some(),
+            "Tab should keep inline editing open on the next cell"
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| window.input("tabbed", cx));
+    step(cx, window, |window, cx| window.press("shift-tab", cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(cell(window, 0, NOTE), text("tabbed"));
+        assert!(
+            window.try_find("cell-editor").is_some(),
+            "Shift+Tab should keep inline editing open on the previous cell"
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| window.press("escape", cx));
+
+    // Set NULL via shortcut on selected nullable cell (row 2, NOTE "third").
+    step(cx, window, |window, cx| {
+        window.click(cell_id(2, NOTE), cx);
+        window.press(set_null_key, cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(cell(window, 2, NOTE), text("NULL"));
+    })
+    .unwrap();
+
+    // Duplicate row 0 via shortcut: creates a draft row above with copied values and DEFAULT id.
+    step(cx, window, |window, cx| {
+        window.click(cell_id(0, NAME), cx);
+        window.press(duplicate_key, cx);
+    });
+    step(cx, window, |window, cx| window.press("escape", cx));
+    cx.update_window(window, |_, window, _| {
+        // Draft row sits at index 0: id stays DEFAULT, name/note/qty copied from row 0.
+        assert_eq!(cell(window, 0, ID), text("DEFAULT"));
+        assert_eq!(cell(window, 0, NAME), text("stepped"));
+        assert_eq!(cell(window, 0, NOTE), text("tabbed"));
+        assert_eq!(cell(window, 0, QTY), text("1"));
+    })
+    .unwrap();
+
+    // Use default via shortcut on the draft row's qty cell (defaults to 0).
+    step(cx, window, |window, cx| {
+        window.click(cell_id(0, QTY), cx);
+        window.press(use_default_key, cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(cell(window, 0, QTY), text("DEFAULT"));
+    })
+    .unwrap();
+
+    // Open Review with Ctrl/Cmd+S, then apply with Ctrl/Cmd+Enter.
+    step(cx, window, |window, cx| window.press(review_key, cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("review-dialog").is_some()
+    });
+    step(cx, window, |window, cx| window.press(apply_key, cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("review-dialog").is_none() && window.try_find("pending-count").is_none()
+    });
+
+    // Verify all 3 changes landed in Postgres.
+    assert_eq!(
+        scratch.rows("id, name, note, qty", "id"),
+        [
+            [text("1"), text("stepped"), text("tabbed"), text("1")],
+            [text("2"), text("beta"), None, text("2")],
+            [text("3"), text("gamma"), None, text("3")],
+            [text("4"), text("stepped"), text("tabbed"), text("0")],
+        ]
+    );
+}

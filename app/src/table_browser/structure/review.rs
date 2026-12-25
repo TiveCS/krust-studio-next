@@ -30,7 +30,8 @@ use super::{
 use crate::{
     shell::production_tag,
     table_browser::{
-        new_sql_preview_editor, review_dialog_max_height, review_dialog_width, review_sql_height,
+        edit::ApplyReview, new_sql_preview_editor, review_dialog_max_height, review_dialog_width,
+        review_sql_height,
     },
     theme::{Palette, lucide},
 };
@@ -83,6 +84,7 @@ pub struct ReviewSql {
     connection: SharedString,
     production: bool,
     one_transaction: bool,
+    focus_handle: FocusHandle,
     /// The table's name, typed to apply a delete on Production.
     typed: Entity<InputState>,
     search: Entity<InputState>,
@@ -108,6 +110,7 @@ pub fn open_review_sql(
     cx: &mut App,
 ) -> Entity<ReviewSql> {
     let review = cx.new(|cx| {
+        let focus_handle = cx.focus_handle();
         let typed = cx.new(|cx| InputState::new(window, cx).placeholder(table.name.clone()));
         let search = cx.new(|cx| {
             InputState::new(window, cx)
@@ -144,6 +147,7 @@ pub fn open_review_sql(
             connection,
             production,
             one_transaction: true,
+            focus_handle,
             typed,
             search,
             sql_editor,
@@ -159,17 +163,20 @@ pub fn open_review_sql(
     let content = review.clone();
     let first_build = std::cell::Cell::new(true);
     window.open_dialog(cx, move |surface, window, cx| {
-        let rename = match &content.read(cx).source {
-            Source::Rename(name) => Some(name.clone()),
-            Source::Draft(_) | Source::Drop => None,
-        };
-        if first_build.replace(false)
-            && let Some(name) = rename
-        {
-            name.update(cx, |name, cx| {
-                name.focus(window, cx);
-                name.select_all(window, cx);
-            });
+        if first_build.replace(false) {
+            let rename = match &content.read(cx).source {
+                Source::Rename(name) => Some(name.clone()),
+                Source::Draft(_) | Source::Drop => None,
+            };
+            if let Some(name) = rename {
+                name.update(cx, |name, cx| {
+                    name.focus(window, cx);
+                    name.select_all(window, cx);
+                });
+            } else {
+                let focus = content.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+            }
         }
         surface
             .w(review_dialog_width(window.viewport_size()))
@@ -550,6 +557,13 @@ impl Render for ReviewSql {
         v_flex()
             .id("structure-review")
             .test_support()
+            .key_context("ReviewDialog")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(move |this, _: &ApplyReview, window, cx| {
+                if can_apply {
+                    this.apply(window, cx);
+                }
+            }))
             .w_full()
             .max_h(max_h)
             .text_color(palette.text)

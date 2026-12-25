@@ -26,6 +26,13 @@ impl Platform {
             Self::Other => "Ctrl",
         }
     }
+
+    const fn alt_modifier(self) -> &'static str {
+        match self {
+            Self::MacOs => "Option",
+            Self::Other => "Alt",
+        }
+    }
 }
 
 /// Section heading under which a shortcut is listed.
@@ -55,6 +62,8 @@ pub enum Key {
     Primary,
     /// Always `Ctrl` on every platform.
     Ctrl,
+    /// `Option` on macOS and `Alt` on Windows and Linux.
+    Alt,
     Shift,
     Literal(&'static str),
 }
@@ -64,6 +73,7 @@ impl Key {
         match self {
             Self::Primary => platform.primary_modifier(),
             Self::Ctrl => "Ctrl",
+            Self::Alt => platform.alt_modifier(),
             Self::Shift => "Shift",
             Self::Literal(key) => key,
         }
@@ -322,7 +332,31 @@ pub const COMMANDS: &[Command] = &[
         &[&[Key::Primary, Key::Shift, Key::Literal("Enter")]],
     )
     .runs(Run::RunScript),
-    Command::new("close-tab", ShortcutGroup::General, "Close tab", NO_KEYS).runs(Run::CloseTab),
+    Command::new(
+        "close-tab",
+        ShortcutGroup::General,
+        "Close tab",
+        &[&[Key::Primary, Key::Literal("W")]],
+    )
+    .runs(Run::CloseTab),
+    Command::new(
+        "next-tab",
+        ShortcutGroup::General,
+        "Next tab",
+        &[&[Key::Ctrl, Key::Literal("Tab")]],
+    ),
+    Command::new(
+        "prev-tab",
+        ShortcutGroup::General,
+        "Previous tab",
+        &[&[Key::Ctrl, Key::Shift, Key::Literal("Tab")]],
+    ),
+    Command::new(
+        "reopen-closed-tab",
+        ShortcutGroup::General,
+        "Reopen closed tab",
+        &[&[Key::Primary, Key::Shift, Key::Literal("T")]],
+    ),
     Command::new("connect", ShortcutGroup::General, "Connect", NO_KEYS).runs(Run::Connect),
     Command::new("disconnect", ShortcutGroup::General, "Disconnect", NO_KEYS).runs(Run::Disconnect),
     Command::new(
@@ -388,16 +422,58 @@ pub const COMMANDS: &[Command] = &[
         &[&[Key::Literal("Enter")], &[Key::Literal("F2")]],
     ),
     Command::new(
+        "next-cell",
+        ShortcutGroup::TableBrowser,
+        "Next cell while editing",
+        &[&[Key::Literal("Tab")]],
+    ),
+    Command::new(
+        "prev-cell",
+        ShortcutGroup::TableBrowser,
+        "Previous cell while editing",
+        &[&[Key::Shift, Key::Literal("Tab")]],
+    ),
+    Command::new(
         "cancel-edit",
         ShortcutGroup::TableBrowser,
         "Cancel cell edit",
         &[&[Key::Literal("Esc")]],
     ),
     Command::new(
+        "set-cell-null",
+        ShortcutGroup::TableBrowser,
+        "Set NULL",
+        &[&[Key::Primary, Key::Shift, Key::Literal("Backspace")]],
+    ),
+    Command::new(
+        "use-cell-default",
+        ShortcutGroup::TableBrowser,
+        "Use default",
+        &[&[Key::Primary, Key::Alt, Key::Literal("Backspace")]],
+    ),
+    Command::new(
+        "duplicate-row",
+        ShortcutGroup::TableBrowser,
+        "Duplicate row",
+        &[&[Key::Primary, Key::Shift, Key::Literal("D")]],
+    ),
+    Command::new(
         "delete-row",
         ShortcutGroup::TableBrowser,
         "Delete row",
         &[&[Key::Literal("Delete")]],
+    ),
+    Command::new(
+        "open-review",
+        ShortcutGroup::TableBrowser,
+        "Review & apply",
+        &[&[Key::Primary, Key::Literal("S")]],
+    ),
+    Command::new(
+        "apply-review",
+        ShortcutGroup::TableBrowser,
+        "Apply in Review",
+        &[&[Key::Primary, Key::Literal("Enter")]],
     ),
 ];
 

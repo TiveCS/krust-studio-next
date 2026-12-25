@@ -40,7 +40,7 @@ use self::words::{
     Whose, default_text, key_columns, key_target, new_column_type, parse_default, rule_text,
     table_name,
 };
-use super::{Owner, TableBrowser, View, view_switch};
+use super::{Owner, TableBrowser, View, edit::OpenReview, view_switch};
 use crate::{
     shell::tree::Load,
     theme::{Palette, lucide},
@@ -129,6 +129,7 @@ struct Naming {
     name: Entity<InputState>,
     /// The schemas it can go in, once read.
     schemas: Vec<String>,
+    needs_name_focus: bool,
     _typing: Subscription,
 }
 
@@ -284,6 +285,7 @@ impl Structure {
         structure.naming = Some(Naming {
             name: name.clone(),
             schemas: vec![schema],
+            needs_name_focus: true,
             _typing: typing,
         });
         let reading = krust_core::spawn(async move { driver.schemas().await });
@@ -1283,13 +1285,20 @@ impl Structure {
 }
 
 impl Render for Structure {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(naming) = &mut self.naming
+            && naming.needs_name_focus
+        {
+            naming.needs_name_focus = false;
+            naming.name.update(cx, |name, cx| name.focus(window, cx));
+        }
         let palette = Palette::of(cx);
         v_flex()
             .id("structure")
             .test_support()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(|this, _: &OpenReview, window, cx| this.open_review(window, cx)))
             .size_full()
             .bg(palette.background)
             .text_size(px(13.))

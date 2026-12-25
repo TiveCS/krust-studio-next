@@ -1587,6 +1587,11 @@ fn new_table(cx: &mut TestAppContext, store: Store) {
         "New table",
     );
     cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("structure-table-name").focused(),
+            Some(true),
+            "New table name box should be focused after opening from the tree menu"
+        );
         assert_eq!(column_in(window, "structure-columns", 0), ["id"]);
         assert_eq!(
             cell_in(window, "structure-columns", 0, DEFAULT).as_deref(),

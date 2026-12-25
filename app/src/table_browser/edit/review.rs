@@ -28,6 +28,7 @@ use super::super::{
     grid::Grid, new_sql_preview_editor, review_dialog_max_height, review_dialog_width,
     review_sql_height,
 };
+use super::ApplyReview;
 use crate::{
     shell::production_tag,
     theme::{Palette, lucide},
@@ -62,6 +63,7 @@ pub struct Review {
     /// Production connection Apply needs it to match the deletes pending
     /// now, so a changed count asks again.
     confirmed: Option<usize>,
+    focus_handle: FocusHandle,
     search: Entity<InputState>,
     sql_editor: Entity<EditorState>,
     state: State,
@@ -78,6 +80,7 @@ pub fn open_review(
     cx: &mut App,
 ) -> Entity<Review> {
     let review = cx.new(|cx| {
+        let focus_handle = cx.focus_handle();
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Filter changes")
@@ -98,6 +101,7 @@ pub fn open_review(
             production,
             one_transaction: true,
             confirmed: None,
+            focus_handle,
             search,
             sql_editor,
             state: State::Idle,
@@ -105,7 +109,12 @@ pub fn open_review(
         }
     });
     let content = review.clone();
-    window.open_dialog(cx, move |surface, window, _| {
+    let first_build = std::cell::Cell::new(true);
+    window.open_dialog(cx, move |surface, window, cx| {
+        if first_build.replace(false) {
+            let focus = content.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+        }
         surface
             .w(review_dialog_width(window.viewport_size()))
             .p_0()
@@ -381,6 +390,13 @@ impl Render for Review {
         v_flex()
             .id("review-dialog")
             .test_support()
+            .key_context("ReviewDialog")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(move |this, _: &ApplyReview, window, cx| {
+                if can_apply {
+                    this.apply(window, cx);
+                }
+            }))
             .w_full()
             .max_h(max_h)
             .text_color(palette.text)

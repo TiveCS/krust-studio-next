@@ -197,8 +197,8 @@ impl QuickOpen {
             return;
         };
         let pick = self.entries[entry_index].pick.clone();
-        cx.emit(QuickOpenEvent::Chose(pick));
         window.close_dialog(cx);
+        cx.emit(QuickOpenEvent::Chose(pick));
     }
 
     fn render_row(

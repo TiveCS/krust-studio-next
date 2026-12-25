@@ -25,14 +25,16 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
-    model::{ColumnKind, ConnectionId},
+    model::{ColumnKind, ConnectionId, Value},
     sql::{
         SqlDriver, TableDetails, TableRef,
         browse::{OpKind, Query, RowCount, search_filter},
     },
 };
 
-use self::edit::{DeleteRow, EditCell, Review, open_review};
+use self::edit::{
+    DeleteRow, DuplicateRow, EditCell, OpenReview, Review, SetCellNull, UseCellDefault, open_review,
+};
 use self::filters::{Condition, Match, combine};
 pub use self::grid::Grid;
 use self::structure::Structure;
@@ -743,6 +745,41 @@ impl Browser {
         });
     }
 
+    fn duplicate_row(&mut self, _: &DuplicateRow, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            let row = match grid.selection() {
+                TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
+                TableSelection::Column(_) | TableSelection::None => return,
+            };
+            Grid::duplicate_row(grid, row, window, cx);
+        });
+    }
+
+    fn set_cell_null(&mut self, _: &SetCellNull, _: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            if let Some((row, col)) = grid.selected_cell()
+                && col > 0
+                && grid.delegate().columns()[col - 1].nullable
+            {
+                Grid::set_cell(grid, row, col - 1, Some(Value::Null), cx);
+            }
+        });
+    }
+
+    fn use_cell_default(&mut self, _: &UseCellDefault, _: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            if let Some((row, col)) = grid.selected_cell()
+                && col > 0
+            {
+                Grid::set_cell(grid, row, col - 1, None, cx);
+            }
+        });
+    }
+
+    fn on_open_review(&mut self, _: &OpenReview, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_review(window, cx);
+    }
+
     fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.grid
             .update(cx, |grid, cx| Grid::commit(grid, window, cx));
@@ -775,6 +812,8 @@ impl Render for Browser {
 
         v_flex()
             .id("table-browser")
+            .key_context(CONTEXT)
+            .on_action(cx.listener(Self::on_open_review))
             .size_full()
             .bg(palette.background)
             .text_size(px(13.))
@@ -804,10 +843,12 @@ impl Render for Browser {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .key_context(CONTEXT)
                     .on_action(cx.listener(Self::copy))
                     .on_action(cx.listener(Self::edit_cell))
                     .on_action(cx.listener(Self::delete_row))
+                    .on_action(cx.listener(Self::duplicate_row))
+                    .on_action(cx.listener(Self::set_cell_null))
+                    .on_action(cx.listener(Self::use_cell_default))
                     .child(
                         DataTable::new(&grid)
                             .focus_ring(false)
