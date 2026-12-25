@@ -475,11 +475,21 @@ async fn hidden_databases_stay_out_of_quick_open(cx: &mut TestAppContext) {
     });
     cx.update_window(window, |_, window, cx| {
         window.press(CTRL_P, cx);
+        window.input("big_table", cx);
+    })
+    .unwrap();
+    // The list draws 10 rows. With every database shown, the databases of
+    // tests that run at the same time can fill them, so search for each table.
+    common::settle(cx, window, common::LIVE_WAIT, |window, _| {
+        window.try_find(hidden_big.clone()).is_some()
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.press("ctrl-a", cx);
+        window.input("visible_orders", cx);
     })
     .unwrap();
     common::settle(cx, window, common::LIVE_WAIT, |window, _| {
-        window.try_find(hidden_big.clone()).is_some()
-            && window.try_find(visible_row.clone()).is_some()
+        window.try_find(visible_row.clone()).is_some()
     });
     cx.update_window(window, |_, window, cx| {
         window.press("escape", cx);

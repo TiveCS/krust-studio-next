@@ -673,6 +673,7 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 For the next agent picking up this work:
 
 - Update, 2026-12-25, evening (read this first): Tier 1 is on `main` (PR #51). The `Ctrl+C` fix of `F7` and undo and redo (`F17` item 1) are built; see the findings in each section. To confirm on Windows: `Ctrl+C` in the grid.
+  - The CI failure of `hidden_databases_stay_out_of_quick_open` on Linux (also seen on `main` and PR #51) was a race in the test: quick open draws 10 rows, and with every database shown the scratch databases of parallel tests, which sort before `krust`, could fill them. The test now searches for each table. Reproduce with a database that sorts first and holds 12 tables.
 - Update, 2026-12-25 (read this first): Tier 1 quick wins are built and verified locally on branch `tier-1-quick-wins` (8 code commits ahead of `main`: `be1c419` through `199548c`, not pushed yet). All 471 workspace tests pass with `KRUST_LIVE=1 cargo test --workspace -j 2` (73 `app` lib, 123 `app` window, 198 `krust-core` lib, 77 `krust-core` live integration tests), plus `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. See "Tier 1 quick wins findings, 2026-12-25" under `F19`.
   - Built on `tier-1-quick-wins`:
     - Dependabot monthly schedule and skipping Release packaging on Dependabot PRs (`be1c419`).
