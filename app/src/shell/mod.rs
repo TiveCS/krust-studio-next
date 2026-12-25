@@ -1399,6 +1399,13 @@ impl Shell {
                                     this.focus_shown_table(window, cx);
                                 }
                             }
+                            TableTabEvent::OpenTable(table) => {
+                                let target = TabTarget::Table {
+                                    connection: connection.clone(),
+                                    table: table.clone(),
+                                };
+                                this.open_tab(target, window, cx);
+                            }
                             TableTabEvent::OpenStructure(table) => {
                                 this.open_structure(&connection, table, window, cx)
                             }

@@ -5,6 +5,7 @@
 mod edit;
 mod filters;
 mod grid;
+mod reference;
 pub mod structure;
 
 use std::{sync::Arc, time::Duration};
@@ -32,8 +33,8 @@ use krust_core::{
 };
 
 use self::edit::{
-    DeleteRow, DuplicateRow, EditCell, OpenReview, RedoEdit, Review, SetCellNull, UndoEdit,
-    UseCellDefault, open_review,
+    DeleteRow, DuplicateRow, EditCell, OpenReview, PeekReference, RedoEdit, Review, SetCellNull,
+    UndoEdit, UseCellDefault, open_review,
 };
 use self::filters::{Condition, Match, combine};
 pub use self::grid::Grid;
@@ -58,6 +59,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-c", CopyCell, Some("TableBrowser > DataTable")),
     ]);
     edit::bind_keys(cx);
+    reference::init(cx);
     structure::init(cx);
 }
 
@@ -92,6 +94,8 @@ pub enum View {
 pub enum TableTabEvent {
     /// The table's columns are known and its rows can take the keyboard.
     Loaded,
+    /// Open this table's tab.
+    OpenTable(TableRef),
     /// Open this table's tab in Structure.
     OpenStructure(TableRef),
     /// The table's structure changed: the sidebar reads its schema again.
@@ -386,6 +390,11 @@ impl TableBrowser {
         cx.notify();
     }
 
+    /// Asks the shell to open `table`.
+    fn open_table(&mut self, table: TableRef, cx: &mut Context<Self>) {
+        cx.emit(TableTabEvent::OpenTable(table));
+    }
+
     /// Asks the shell to open `table` in Structure.
     fn open_structure(&mut self, table: TableRef, cx: &mut Context<Self>) {
         cx.emit(TableTabEvent::OpenStructure(table));
@@ -596,13 +605,13 @@ impl Browser {
             .filter(|info| info.column.kind == ColumnKind::Text)
             .count();
         let title = format!("{}.{}", table.schema, table.name).into();
+        let grid = Grid::new(owner.clone(), parent.clone(), driver, table, details);
         let grid = cx.new(|cx| {
-            let mut state =
-                TableState::new(Grid::new(owner.clone(), driver, table, details), window, cx)
-                    .cell_selectable(true)
-                    .row_header(false)
-                    .col_selectable(false)
-                    .col_movable(false);
+            let mut state = TableState::new(grid, window, cx)
+                .cell_selectable(true)
+                .row_header(false)
+                .col_selectable(false)
+                .col_movable(false);
             Grid::reload(&mut state, cx);
             state
         });
@@ -614,7 +623,13 @@ impl Browser {
             })
         });
         let subscriptions = vec![
-            cx.observe(&grid, |_, _, cx| cx.notify()),
+            cx.observe(&grid, |_, grid, cx| {
+                grid.update(cx, |grid, _| {
+                    let cell = grid.selected_cell();
+                    grid.delegate_mut().set_selected(cell);
+                });
+                cx.notify();
+            }),
             cx.subscribe_in(
                 &grid,
                 window,
@@ -936,6 +951,18 @@ impl Browser {
         });
     }
 
+    /// Alt+Enter: shows the row that the selected foreign key cell points at.
+    fn peek_reference(&mut self, _: &PeekReference, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            if let Some((row, col)) = grid.selected_cell()
+                && col > 0
+                && grid.delegate().editing.is_none()
+            {
+                Grid::open_peek(grid, row, col - 1, window, cx);
+            }
+        });
+    }
+
     /// Delete: marks the selected row for delete, or takes the mark back.
     fn delete_row(&mut self, _: &DeleteRow, _: &mut Window, cx: &mut Context<Self>) {
         self.grid.update(cx, |grid, cx| {
@@ -1015,6 +1042,7 @@ impl Render for Browser {
         let state = grid.read(cx);
         let delegate = state.delegate();
         let error = delegate.error().cloned();
+        let reference = Grid::reference_in_view(state);
         let status = status_line(
             delegate.data_rows(state.visible_range().rows().clone()),
             delegate.count(),
@@ -1057,6 +1085,7 @@ impl Render for Browser {
                     .on_action(cx.listener(Self::copy))
                     .on_action(cx.listener(Self::edit_cell))
                     .on_action(cx.listener(Self::open_value_editor))
+                    .on_action(cx.listener(Self::peek_reference))
                     .on_action(cx.listener(Self::delete_row))
                     .on_action(cx.listener(Self::duplicate_row))
                     .on_action(cx.listener(Self::set_cell_null))
@@ -1077,6 +1106,7 @@ impl Render for Browser {
                             .accessibility_label(self.title.clone()),
                     ),
             )
+            .children(reference)
             .child(
                 h_flex()
                     .id("grid-status")

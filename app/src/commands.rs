@@ -512,6 +512,12 @@ pub const COMMANDS: &[Command] = &[
         &[&[Key::Shift, Key::Literal("Enter")]],
     ),
     Command::new(
+        "peek-reference",
+        ShortcutGroup::TableBrowser,
+        "Peek at referenced row",
+        &[&[Key::Alt, Key::Literal("Enter")]],
+    ),
+    Command::new(
         "next-cell",
         ShortcutGroup::TableBrowser,
         "Next cell while editing",

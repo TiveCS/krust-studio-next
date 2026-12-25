@@ -5,12 +5,14 @@
 //! Table column 0 is the row number. Data column `i` is table column `i + 1`.
 
 use std::{
+    collections::HashMap,
     fmt::Display,
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     label::Label,
@@ -31,8 +33,9 @@ use krust_core::{
 };
 
 use super::{
-    Owner,
+    Owner, TableBrowser,
     edit::{self, CellEditor},
+    reference::{Reference, ReferenceCell},
 };
 use crate::{
     theme::{Palette, lucide},
@@ -55,6 +58,8 @@ pub(super) const CELL_FONT_SIZE: Pixels = px(13.);
 
 pub struct Grid {
     pub(super) owner: Owner,
+    /// The tab, which opens other tables.
+    pub(super) parent: WeakEntity<TableBrowser>,
     driver: Arc<dyn SqlDriver>,
     table: TableRef,
     columns: Vec<ColumnInfo>,
@@ -83,6 +88,23 @@ pub struct Grid {
     pub(super) editing: Option<CellEditor>,
     /// The last value editor; held so its events outlive the close.
     pub(super) value_editor: Option<(Entity<ValueEditor>, Subscription)>,
+    /// The peek at a referenced row, while it is open.
+    pub(super) peek: Option<Peek>,
+    /// The columns the user picked for each referenced table.
+    pub(super) reference_columns: HashMap<TableRef, Vec<String>>,
+    /// The selected cell as the table last reported it, by row and data
+    /// column.
+    selected: Option<(usize, usize)>,
+    /// The foreign key cell under the mouse, by row and data column.
+    hovered: Option<(usize, usize)>,
+}
+
+/// An open peek and the cell it belongs to, by row and data column.
+pub(super) struct Peek {
+    pub row: usize,
+    pub column: usize,
+    pub view: Entity<Reference>,
+    pub _events: Subscription,
 }
 
 /// A table row: new rows sit above the rows of the table.
@@ -115,7 +137,7 @@ enum RowMark {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ColumnKey {
+pub(super) enum ColumnKey {
     Plain,
     Primary,
     Foreign,
@@ -156,6 +178,7 @@ impl ColumnKey {
 impl Grid {
     pub fn new(
         owner: Owner,
+        parent: WeakEntity<TableBrowser>,
         driver: Arc<dyn SqlDriver>,
         table: TableRef,
         details: TableDetails,
@@ -174,6 +197,7 @@ impl Grid {
         );
         Self {
             owner,
+            parent,
             driver,
             table,
             columns: details.columns,
@@ -191,6 +215,10 @@ impl Grid {
             edits,
             editing: None,
             value_editor: None,
+            peek: None,
+            reference_columns: HashMap::new(),
+            selected: None,
+            hovered: None,
         }
     }
 
@@ -308,6 +336,90 @@ impl Grid {
                 false,
             ),
         }
+    }
+
+    /// The foreign key of data column `column`, and the column's place in it.
+    /// The first by constraint name when the column is in several. `None` for
+    /// a key with binary columns, whose cells hold only a preview.
+    pub(super) fn foreign_key(&self, column: usize) -> Option<(&ForeignKey, usize)> {
+        let name = &self.columns.get(column)?.column.name;
+        let (key, place) = self.foreign_keys.iter().find_map(|key| {
+            let place = key.columns.iter().position(|pair| pair.column == *name)?;
+            Some((key, place))
+        })?;
+        key.columns
+            .iter()
+            .all(|pair| {
+                self.columns.iter().any(|info| {
+                    info.column.name == pair.column && info.column.kind != ColumnKind::Binary
+                })
+            })
+            .then_some((key, place))
+    }
+
+    /// The foreign key of a cell with the values its row shows.
+    pub(super) fn reference_cell(&self, row: usize, column: usize) -> Option<ReferenceCell> {
+        let (key, place) = self.foreign_key(column)?;
+        let values = key
+            .columns
+            .iter()
+            .map(|pair| {
+                let index = self
+                    .columns
+                    .iter()
+                    .position(|info| info.column.name == pair.column)?;
+                match self.shown(row, index).0 {
+                    Shown::Text(text) => Some(text.to_owned()),
+                    _ => None,
+                }
+            })
+            .collect();
+        Some(ReferenceCell {
+            foreign_key: key.clone(),
+            place,
+            values,
+            own: self.columns.clone(),
+        })
+    }
+
+    /// Whether a cell points at a row: no part of its foreign key is `NULL`.
+    pub(super) fn points_at_a_row(&self, row: usize, column: usize) -> bool {
+        self.reference_cell(row, column)
+            .is_some_and(|cell| cell.values.iter().all(Option::is_some))
+    }
+
+    /// The table reports each selection here: its cells draw without a way
+    /// to ask for it.
+    pub fn set_selected(&mut self, cell: Option<(usize, usize)>) {
+        self.selected = cell.and_then(|(row, col)| Some((row, col.checked_sub(1)?)));
+    }
+
+    /// The open popover of a foreign key, while its cell is on screen.
+    pub(super) fn reference_in_view(table: &TableState<Self>) -> Option<Entity<Reference>> {
+        let grid = table.delegate();
+        let visible = table.visible_range();
+        let column = match (&grid.peek, &grid.editing) {
+            (Some(peek), _) => peek.column,
+            (None, Some(editor)) => editor.column,
+            (None, None) => return None,
+        };
+        if !visible.cols().contains(&(column + 1)) {
+            return None;
+        }
+        visible
+            .rows()
+            .clone()
+            .find_map(|row| grid.reference_at(row, column).cloned())
+    }
+
+    /// The popover open on a cell.
+    fn reference_at(&self, row: usize, column: usize) -> Option<&Entity<Reference>> {
+        if let Some(peek) = &self.peek {
+            return ((peek.row, peek.column) == (row, column)).then_some(&peek.view);
+        }
+        let editor = self.editing.as_ref()?;
+        let (view, _) = editor.reference.as_ref()?;
+        self.is_editing(editor, row, column).then_some(view)
     }
 
     fn row_mark(&self, row: usize) -> RowMark {
@@ -733,10 +845,21 @@ impl TableDelegate for Grid {
         }
         let column = col - 1;
         let kind = self.columns[column].column.kind;
+        // The popover opens beside this cell, wherever it scrolls to.
+        let reference = self.reference_at(row, column).cloned();
+        let peeking = self.peek.is_some() && reference.is_some();
+        let anchor = move |bounds: Bounds<Pixels>, cx: &mut App| {
+            if let Some(reference) = reference {
+                reference.update(cx, |reference, cx| reference.set_anchor(bounds, cx));
+            }
+        };
         if let Some(editor) = &self.editing
             && self.is_editing(editor, row, column)
         {
-            return editor.render(row, kind, &palette, cx);
+            return editor
+                .render(row, kind, &palette, cx)
+                .on_prepaint(move |bounds, _, cx| anchor(bounds, cx))
+                .into_any_element();
         }
         let fk_color = cx.theme().info;
         let key_kind = self.column_key(&self.columns[column].column.name);
@@ -749,7 +872,24 @@ impl TableDelegate for Grid {
                 cell.bg(palette.accent.opacity(0.12))
                     .child(marker("changed", palette.accent))
             })
-            .child(content);
+            .child(content)
+            .when(self.foreign_key(column).is_some(), |cell| {
+                let here = (row, column);
+                let offered = peeking || self.selected == Some(here) || self.hovered == Some(here);
+                cell.on_prepaint(move |bounds, _, cx| anchor(bounds, cx))
+                    .on_hover(cx.listener(move |table, over: &bool, _, cx| {
+                        let grid = table.delegate_mut();
+                        if *over {
+                            grid.hovered = Some(here);
+                        } else if grid.hovered == Some(here) {
+                            grid.hovered = None;
+                        }
+                        cx.notify();
+                    }))
+                    .when(offered && self.points_at_a_row(row, column), |cell| {
+                        cell.child(peek_button(row, column, right_aligned(kind), peeking, cx))
+                    })
+            });
         if self.edits.is_none() && !self.has_value_editor(column) {
             return layer.into_any_element();
         }
@@ -892,6 +1032,48 @@ fn cell_layer() -> Div {
         .overflow_hidden()
 }
 
+/// The magnifier in a foreign key cell. It sits at the edge that the value
+/// leaves free: a number ends at the right one. It acts on mouse down, when
+/// the press has closed an open peek but `open` still tells of it, so a
+/// second press closes.
+fn peek_button(
+    row: usize,
+    column: usize,
+    value_at_right: bool,
+    open: bool,
+    cx: &mut Context<TableState<Grid>>,
+) -> impl IntoElement {
+    let palette = Palette::of(cx);
+    h_flex()
+        .id("peek")
+        .test_support()
+        .role(Role::Button)
+        .aria_label("Peek at row")
+        .absolute()
+        .top(px(4.))
+        .map(|button| match value_at_right {
+            true => button.left(px(4.)),
+            false => button.right(px(4.)),
+        })
+        .size(px(20.))
+        .justify_center()
+        .rounded(px(4.))
+        .bg(palette.elevated)
+        .cursor_pointer()
+        .hover(|button| button.bg(palette.border))
+        .child(lucide("search").size(px(13.)).text_color(palette.text))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |table, _, window, cx| {
+                cx.stop_propagation();
+                window.prevent_default();
+                if !open {
+                    Grid::open_peek(table, row, column, window, cx);
+                }
+            }),
+        )
+}
+
 /// The 2 px bar on the leading edge of a changed cell, a deleted row, or a
 /// new row.
 fn marker(id: &'static str, color: Hsla) -> impl IntoElement {
@@ -975,7 +1157,7 @@ fn render_bytes_size(len: u64, palette: &Palette) -> Div {
         .child(byte_size(len))
 }
 
-fn render_value_element(
+pub(super) fn render_value_element(
     shown: Shown<'_>,
     kind: ColumnKind,
     key: ColumnKey,
@@ -1002,7 +1184,9 @@ fn render_value_element(
 }
 
 /// The outcome of a core call that ran on tokio, with its error as text.
-fn joined<T>(result: Result<Result<T, SqlError>, impl Display>) -> Result<T, SharedString> {
+pub(super) fn joined<T>(
+    result: Result<Result<T, SqlError>, impl Display>,
+) -> Result<T, SharedString> {
     match result {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(error.to_string().into()),
