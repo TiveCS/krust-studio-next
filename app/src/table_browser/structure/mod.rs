@@ -356,6 +356,16 @@ impl Structure {
         self.editing.as_ref().map(|editing| editing.input.clone())
     }
 
+    /// The open Structure Review dialog's SQL preview editor state, if any.
+    pub fn active_review_sql_editor(
+        &self,
+        cx: &App,
+    ) -> Option<Entity<gpui_kit::component::input::EditorState>> {
+        self.review
+            .as_ref()
+            .map(|review| review.read(cx).sql_editor())
+    }
+
     /// Opens the inline editor on list row `row`, column `col` of the
     /// Columns list. "Can be empty" flips at once; Key does not edit.
     fn begin_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {

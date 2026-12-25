@@ -13,7 +13,7 @@ use gpui_kit::component::{
     Disableable as _, FocusableExt as _, IndexPath, Selectable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{EditorState, Input, InputEvent, InputState},
     label::Label,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     searchable_list::SearchableListItem,
@@ -250,6 +250,23 @@ impl TableBrowser {
                 .as_ref()
                 .map(|editor| editor.input.clone()),
             View::Structure => views.structure.read(cx).active_inline_input(),
+        }
+    }
+
+    /// The open Review dialog's SQL preview editor state, if any.
+    pub fn active_review_sql_editor(&self, cx: &App) -> Option<Entity<EditorState>> {
+        let Load::Ready(views) = &self.state else {
+            return None;
+        };
+        match self.view {
+            View::Data => views
+                .data
+                .as_ref()?
+                .read(cx)
+                .review
+                .as_ref()
+                .map(|review| review.read(cx).sql_editor()),
+            View::Structure => views.structure.read(cx).active_review_sql_editor(cx),
         }
     }
 
@@ -1232,12 +1249,65 @@ fn note(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
         .child(Label::new(text.into()).text_color(color))
 }
 
+/// Width of a Review dialog for `viewport`: up to 90% of the window, capped at
+/// 1200 px, staying inside the viewport with a margin and at least 480 px when
+/// the window allows.
+pub(crate) fn review_dialog_width(viewport: Size<Pixels>) -> Pixels {
+    (viewport.width * 0.9)
+        .min(px(1200.))
+        .min((viewport.width - px(32.)).max(px(0.)))
+        .max(px(480.).min((viewport.width - px(16.)).max(px(0.))))
+}
+
+/// Maximum height of a Review dialog for `viewport`: up to 85% of the window,
+/// staying inside the viewport with a margin and at least 360 px when the
+/// window allows.
+pub(crate) fn review_dialog_max_height(viewport: Size<Pixels>) -> Pixels {
+    (viewport.height * 0.85)
+        .min((viewport.height - px(32.)).max(px(0.)))
+        .max(px(360.).min((viewport.height - px(16.)).max(px(0.))))
+}
+
+/// Height of the expanded SQL preview editor inside a Review dialog: fits short
+/// SQL without starving the change list, and grows up to 28% of the window
+/// height (clamped to 160..340 px) for longer SQL.
+pub(crate) fn review_sql_height(sql: &str, viewport: Size<Pixels>) -> Pixels {
+    let max_h = (viewport.height * 0.28).clamp(px(160.), px(340.));
+    let visual_lines: usize = sql
+        .lines()
+        .map(|line| line.chars().count().div_ceil(100).max(1))
+        .sum::<usize>()
+        .max(1);
+    let content_h = px(visual_lines as f32 * 20. + 20.);
+    content_h.clamp(px(64.), max_h)
+}
+
+/// Builds a read-only SQL preview editor state with syntax highlighting and
+/// soft wrapping so long SQL lines do not clip at the dialog edge.
+pub(crate) fn new_sql_preview_editor(
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) -> EditorState {
+    EditorState::new(window, cx)
+        .language("sql")
+        .line_number(false)
+        .folding(false)
+        .indent_guides(false)
+        .active_line_only_when_focused(true)
+        .soft_wrap(true)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use gpui_kit::{px, size};
+
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
-    use super::{RowCount, row_count_text, status_line, thousands};
+    use super::{
+        RowCount, review_dialog_max_height, review_dialog_width, review_sql_height, row_count_text,
+        status_line, thousands,
+    };
 
     #[test]
     fn counts_read_with_thousands_separators() {
@@ -1268,5 +1338,43 @@ mod tests {
         );
         assert_eq!(status_line(0..0, RowCount::Exact(0), None), "No rows");
         assert_eq!(status_line(0..0, RowCount::Unknown, None), "");
+    }
+
+    #[test]
+    fn review_dialog_sizing_scales_with_viewport_and_clamps() {
+        let many_lines = (0..30)
+            .map(|i| format!("DELETE FROM \"t\" WHERE \"id\" = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let short_sql = "BEGIN;\nDELETE FROM \"t\" WHERE \"id\" = 1;\nCOMMIT;";
+
+        // Default 1280x800 window: 90% width (1152), 85% height (680), 28% SQL cap (224).
+        let standard = size(px(1280.), px(800.));
+        assert_eq!(review_dialog_width(standard), px(1152.));
+        assert_eq!(review_dialog_max_height(standard), px(680.));
+        assert_eq!(review_sql_height(&many_lines, standard), px(224.));
+        assert_eq!(review_sql_height(short_sql, standard), px(80.));
+
+        // Large 1920x1200 window: width caps at 1200, SQL height caps at 340.
+        let large = size(px(1920.), px(1200.));
+        assert_eq!(review_dialog_width(large), px(1200.));
+        assert_eq!(review_dialog_max_height(large), px(1020.));
+        assert_eq!(review_sql_height(&many_lines, large), px(336.));
+        assert_eq!(
+            review_sql_height(&many_lines, size(px(1920.), px(1400.))),
+            px(340.)
+        );
+
+        // Small 500x400 window: respects floor (480 / 360) and viewport margins.
+        let small = size(px(500.), px(400.));
+        assert_eq!(review_dialog_width(small), px(480.));
+        assert_eq!(review_dialog_max_height(small), px(360.));
+        assert_eq!(review_sql_height(&many_lines, small), px(160.));
+
+        // Tiny 400x300 window: stays inside viewport - 16 px.
+        let tiny = size(px(400.), px(300.));
+        assert_eq!(review_dialog_width(tiny), px(384.));
+        assert_eq!(review_dialog_max_height(tiny), px(284.));
+        assert_eq!(review_sql_height(&many_lines, tiny), px(160.));
     }
 }

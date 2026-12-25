@@ -1864,3 +1864,153 @@ fn inline_editor_matches_structure_cell_text_size_and_padding(cx: &mut TestAppCo
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn structure_review_sizes_filters_and_highlights_sql(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = Scratch::create(
+        "f16_struct",
+        "id integer PRIMARY KEY, \
+         alpha_col text, \
+         beta_col text, \
+         gamma_col text, \
+         long_structure_column_name_for_wrapping_sql_preview text",
+        "INSERT INTO {table} (id, alpha_col) VALUES (1, 'a')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let window = fixture.window;
+
+    // Stage 4 changes: edit 3 existing columns (including a very long comment on the
+    // long-named column so the ALTER/COMMENT SQL wraps) and delete beta_col.
+    edit(cx, window, 1, TYPE, "varchar(64)");
+    edit(cx, window, 3, COMMENT, "gamma note");
+    edit(
+        cx,
+        window,
+        4,
+        COMMENT,
+        "A deliberately long column comment explaining the business purpose in full detail so the generated COMMENT ON COLUMN statement wraps cleanly inside the review SQL editor",
+    );
+    menu(
+        cx,
+        window,
+        "structure-columns",
+        cell_id(2, NAME),
+        "Delete column",
+    );
+
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        let dialog_bounds = window.find("structure-review").bounds();
+        assert!(
+            dialog_bounds.size.width > px(780.),
+            "structure review dialog should widen past fixed 780 px, got {:?}",
+            dialog_bounds.size.width
+        );
+        assert_eq!(
+            review_cards(window),
+            [
+                "Delete column beta_col",
+                "Change column alpha_col",
+                "Change column gamma_col",
+                "Change column long_structure_column_name_for_wrapping_sql_preview",
+            ]
+        );
+    })
+    .unwrap();
+
+    // Filter to gamma_col, check count suffix and original card index, then Undo.
+    step(cx, window, |window, cx| {
+        window.click("structure-review-search", cx);
+        window.input("gamma_col", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "structure-review-search-count"), "1 of 4");
+        assert!(
+            window
+                .try_find(ElementId::from(("structure-review-card", 2usize)))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(ElementId::from(("structure-review-card", 0usize)))
+                .is_none()
+        );
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click(ElementId::from(("structure-review-undo", 2usize)), cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "structure-review-search-count"), "0 of 3");
+        assert_eq!(label(window, "structure-pending"), "3 changes");
+    })
+    .unwrap();
+
+    // Clear search and expand SQL preview.
+    step(cx, window, |window, cx| {
+        window.click("structure-review-search", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    });
+    step(cx, window, |window, cx| {
+        if window.try_find("structure-review-sql").is_none() {
+            window.click("structure-review-sql-toggle", cx);
+        }
+    });
+
+    let expected_sql = cx
+        .update_window(window, |_, window, cx| {
+            assert!(window.try_find("structure-review-search-count").is_none());
+            let expected = label(window, "structure-review-sql");
+            assert!(expected.contains("COMMENT ON COLUMN"));
+            let editor_el = window
+                .within("structure-review-sql")
+                .try_find("input-state")
+                .expect("Structure SQL preview must render an Editor, not plain divs");
+            assert_eq!(editor_el.role(), Some(gpui_kit::Role::MultilineTextInput));
+            assert_eq!(editor_el.value(), Some(expected.as_str()));
+
+            let browser = fixture
+                .shell
+                .read(cx)
+                .active_table_browser()
+                .expect("table tab is active");
+            let sql_editor = browser
+                .read(cx)
+                .active_review_sql_editor(cx)
+                .expect("structure review SQL editor is active");
+            let state = sql_editor.read(cx);
+            assert_eq!(state.language_name(), "sql");
+            assert!(
+                state.line_number_width() <= px(8.),
+                "expected no line-number gutter, got {:?}",
+                state.line_number_width()
+            );
+            assert!(
+                state.display_map().wrap_row_count() > expected.lines().count(),
+                "long DDL statement should soft-wrap inside the Structure SQL preview editor"
+            );
+            expected
+        })
+        .unwrap();
+
+    // Typing into the read-only SQL preview leaves its text unchanged.
+    step(cx, window, |window, cx| {
+        window
+            .within("structure-review-sql")
+            .click("input-state", cx);
+        window.input("ZZZ", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        let editor_el = window.within("structure-review-sql").find("input-state");
+        assert_eq!(editor_el.value(), Some(expected_sql.as_str()));
+    })
+    .unwrap();
+}

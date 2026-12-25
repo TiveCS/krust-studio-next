@@ -782,3 +782,216 @@ fn inline_editor_matches_grid_cell_text_size_and_padding(cx: &mut TestAppContext
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn review_dialog_sizes_from_window_filters_changes_and_highlights_sql(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let values = (1..=26)
+        .map(|i| format!("('row_{i:02}', 'note_{i:02}', 'extra_{i:02}', 'detail_{i:02}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let scratch = Scratch::create(
+        "f16_review",
+        "id serial PRIMARY KEY, \
+         long_primary_description_column text NOT NULL, \
+         long_secondary_description_column text, \
+         long_tertiary_description_column text, \
+         long_quaternary_description_column text",
+        &format!(
+            "INSERT INTO {{table}} (\
+             long_primary_description_column, \
+             long_secondary_description_column, \
+             long_tertiary_description_column, \
+             long_quaternary_description_column\
+             ) VALUES {values}"
+        ),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let window = fixture.window;
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "row-count") == "26 rows"
+    });
+
+    // Edit row 0 across three long-named columns so its UPDATE line is long
+    // enough to soft-wrap inside the SQL preview editor.
+    type_into(cx, window, 0, 2, "edited_alpha_value_for_wrap_check");
+    type_into(cx, window, 0, 3, "edited_beta_value_for_wrap_check");
+    type_into(cx, window, 0, 4, "edited_gamma_value_for_wrap_check");
+
+    // Stage deletes on rows 1..24 (total = 24 pending changes).
+    // Scroll back to the left edge first (editing col 4 may scroll horizontally),
+    // then scroll down partway once we pass row 14 so bottom rows stay clear of
+    // the horizontal scrollbar.
+    step(cx, window, |window, cx| {
+        window.scroll(
+            "table",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(4000.), gpui_kit::px(0.))),
+            cx,
+        );
+    });
+    for row in 1..24usize {
+        if row == 15 {
+            step(cx, window, |window, cx| {
+                window.scroll(
+                    "table",
+                    gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                        gpui_kit::px(0.),
+                        gpui_kit::px(-400.),
+                    )),
+                    cx,
+                );
+            });
+        }
+        step(cx, window, |window, cx| window.click(cell_id(row, 1), cx));
+        step(cx, window, |window, cx| window.press("delete", cx));
+        cx.update_window(window, |_, window, _| {
+            assert!(
+                row_marked(window, row, "deleted"),
+                "row {row} should be marked deleted"
+            );
+        })
+        .unwrap();
+    }
+
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "pending-count"), "24 changes");
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| window.click("review-open", cx));
+    // Collapse SQL if a prior test left it open so we measure the full list height.
+    step(cx, window, |window, cx| {
+        if window.try_find("review-sql").is_some() {
+            window.click("review-sql-toggle", cx);
+        }
+    });
+
+    cx.update_window(window, |_, window, _| {
+        let dialog_bounds = window.find("review-dialog").bounds();
+        let list_bounds = window.find("review-changes").bounds();
+        let apply_bounds = window.find("review-apply").bounds();
+        assert!(
+            dialog_bounds.size.width > gpui_kit::px(740.),
+            "dialog should widen past fixed 740 px, got {:?}",
+            dialog_bounds.size.width
+        );
+        assert!(
+            list_bounds.size.height > gpui_kit::px(280.),
+            "change list should grow past fixed 280 px, got {:?}",
+            list_bounds.size.height
+        );
+        assert!(
+            apply_bounds.bottom() <= window.viewport_size().height,
+            "Apply button must remain inside viewport: {:?} vs {:?}",
+            apply_bounds.bottom(),
+            window.viewport_size().height
+        );
+        let fully_visible = (0..24usize)
+            .filter(|&i| {
+                window.try_find(("review-change", i)).is_some_and(|card| {
+                    let b = card.bounds();
+                    b.top() >= list_bounds.top() && b.bottom() <= list_bounds.bottom()
+                })
+            })
+            .count();
+        assert!(
+            fully_visible > 4,
+            "expected more than 4 cards visible without scrolling, got {fully_visible} \
+             (list height {:?})",
+            list_bounds.size.height
+        );
+    })
+    .unwrap();
+
+    // Search narrows the 24 changes to row 17, keeping its original index for Undo.
+    step(cx, window, |window, cx| {
+        window.click("review-search", cx);
+        window.input("id = 17", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "review-search-count"), "1 of 24");
+        assert!(window.try_find(("review-change", 16usize)).is_some());
+        assert_eq!(label(window, ("review-change", 16usize)), "Delete id = 17");
+        assert!(window.try_find(("review-change", 0usize)).is_none());
+        assert!(window.try_find(("review-change", 1usize)).is_none());
+    })
+    .unwrap();
+
+    // Undo on the filtered card removes that exact change.
+    step(cx, window, |window, cx| {
+        window.click(("review-undo", 16usize), cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "pending-count"), "23 changes");
+        assert_eq!(label(window, "review-search-count"), "0 of 23");
+        assert!(window.try_find(("review-change", 16usize)).is_none());
+    })
+    .unwrap();
+
+    // Clear search: the remaining 23 changes reappear.
+    step(cx, window, |window, cx| {
+        window.click("review-search", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("review-search-count").is_none());
+        assert!(window.try_find(("review-change", 0usize)).is_some());
+        assert!(window.try_find(("review-change", 22usize)).is_some());
+        assert!(window.try_find(("review-change", 23usize)).is_none());
+    })
+    .unwrap();
+
+    // Expand SQL preview: verify it uses a read-only SQL-highlighted Editor with soft wrap.
+    step(cx, window, |window, cx| {
+        window.click("review-sql-toggle", cx);
+    });
+    let expected_sql = cx
+        .update_window(window, |_, window, cx| {
+            let expected = label(window, "review-sql");
+            assert!(expected.contains("UPDATE "));
+            let editor_el = window
+                .within("review-sql")
+                .try_find("input-state")
+                .expect("SQL preview must render an Editor, not plain divs");
+            assert_eq!(editor_el.role(), Some(gpui_kit::Role::MultilineTextInput));
+            assert_eq!(editor_el.value(), Some(expected.as_str()));
+
+            let browser = fixture
+                .shell
+                .read(cx)
+                .active_table_browser()
+                .expect("table tab is active");
+            let sql_editor = browser
+                .read(cx)
+                .active_review_sql_editor(cx)
+                .expect("review SQL editor is active");
+            let state = sql_editor.read(cx);
+            assert_eq!(state.language_name(), "sql");
+            assert!(
+                state.line_number_width() <= gpui_kit::px(8.),
+                "expected no line-number gutter, got {:?}",
+                state.line_number_width()
+            );
+            assert!(
+                state.display_map().wrap_row_count() > expected.lines().count(),
+                "long UPDATE statement should soft-wrap inside the SQL preview editor"
+            );
+            expected
+        })
+        .unwrap();
+
+    // Typing into the read-only SQL preview leaves its text unchanged.
+    step(cx, window, |window, cx| {
+        window.within("review-sql").click("input-state", cx);
+        window.input("ZZZ", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        let editor_el = window.within("review-sql").find("input-state");
+        assert_eq!(editor_el.value(), Some(expected_sql.as_str()));
+    })
+    .unwrap();
+}
