@@ -4,7 +4,7 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
 
 ## Work
 
-- Start at "Handover" in `docs/plan.md`. Its first block is the current state: what is on `main`, what is open (as of 2026-12-22: `F3`, `F7`, `F11`, `F12`, `F14` and `F17` designed and approved, not built; the rest of the `0.4.0` feedback, `F13`, `F15`, `F16`, `F18` and `F19`, is recorded; all of it waits for the operator's go), the operator's decisions, and any items waiting on approval. One PR is one change with its own evidence.
+- Start at "Handover" in `docs/plan.md`. Its first block is the current state: what is on `main`, what is open (as of 2026-12-25: `F7`, `F11`, `F12`, `F14`, `F3` and `F17` items 2 to 4 designed and approved, not built; `P7` and `P3c` planned; all of it waits for the operator's go), the operator's decisions, and any items waiting on approval. One PR is one change with its own evidence.
 - Branch from `main` and open the PR against `main`. Stack on another branch only when your PR needs code from one that is still open, and then say so in the PR.
 - Ask the operator before anything public or hard to undo: pushing tags, publishing a release, or building an item the plan marks as waiting for approval (for example `P11`'s UI).
 - When a PR lands, tick the boxes you verified in its plan section and add a short "<PR> findings" block: what was measured, deviations, gotchas, and what stays open. Keep the "MVP status" list current.
@@ -24,7 +24,9 @@ krust is a desktop data studio in Rust and GPUI for Postgres, MariaDB, Redis and
 - Live tests run only with `KRUST_LIVE=1` and need the dev databases. Start them with `podman compose -f dev/compose.yaml up -d --wait`, and check them with `bash dev/check.sh`. On Windows run it with Git Bash (`"C:\Program Files\Git\bin\bash.exe" dev/check.sh`); plain `bash` can resolve to WSL, which cannot see the Podman containers. The ports and dev passwords are listed in `dev/compose.yaml`.
 - A test that writes to a database creates its own scratch table and drops it. Never change the seeded `type_matrix` or `big_table`.
 - Window tests use gpui-kit's test support (`app/tests/window/common/mod.rs`). They build into one test binary, `window`, because each test binary links GPUI again and its debug info takes ~300 MB (even with `line-tables-only` on dependencies in `Cargo.toml`). Add a new window test file as a module in `app/tests/window/main.rs`, not as a file directly under `app/tests/`. Run one file with `cargo test -p app --test window row_editing::`. When you need the real app, run it with `KRUST_CONFIG_DIR` set to a temp folder so the operator's connections stay untouched. Drive only the krust window, never the real mouse or keyboard. Save screenshots under `docs/screens/<pr>-*.png`.
+- To drive the real app as a user does (focus, clipboard, file drop, screenshots), use the `verify-krust` skill in `.claude/skills/verify-krust/`. It runs on Linux on a private display. When a change alters a control's name or a flow that its `features/` map covers, update the map in the same PR.
 - Window test gotchas:
+  - Window tests run with accessibility on, so two elements with the same id panic with `Duplicate a11y node id`. A gpui-kit `Label` takes its id from the line that creates it: give labels made in a loop or by a helper an `.id(...)` of their own.
   - `window.try_find(id)` only finds elements that call `.test_support()` after `.id(...)`.
   - Effects such as input change subscriptions run after `cx.update_window` returns. Check their result in a later `common::settle(...)`, not in the same closure.
   - The title bar is not painted on the test platform; read such state from the view (for example `Shell::breadcrumb`).

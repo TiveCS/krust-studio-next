@@ -11,6 +11,7 @@ pub mod history;
 pub mod model;
 pub mod preferences;
 pub mod redis;
+pub mod s3;
 pub mod sql;
 pub mod ssh;
 pub mod update;

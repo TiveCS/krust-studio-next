@@ -68,6 +68,11 @@ impl RedisConsole {
         }
     }
 
+    /// Gives the keyboard to the command field.
+    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn run_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running {
             return;
@@ -246,8 +251,9 @@ impl Render for RedisConsole {
                                     ),
                             )
                             .child(
-                                v_flex().min_w_0().children(entry.output.lines().map(|line| {
+                                v_flex().min_w_0().children(entry.output.lines().enumerate().map(|(n, line)| {
                                     Label::new(line.to_owned())
+                                        .id(("redis-console-line", n))
                                         .text_size(px(12.))
                                         .text_color(color)
                                 })),

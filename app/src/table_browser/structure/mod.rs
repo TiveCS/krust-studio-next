@@ -1847,5 +1847,5 @@ fn section_title(title: &'static str, palette: &Palette) -> impl IntoElement {
         .border_color(palette.border)
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
-        .child(Label::new(title).text_color(palette.text))
+        .child(Label::new(title).id(title).text_color(palette.text))
 }

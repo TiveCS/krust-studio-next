@@ -1338,3 +1338,28 @@ fn inline_editors_match_redis_12px_mono_labels(cx: &mut TestAppContext) {
             && window.try_find("redis-zset-edit:alice").is_some()
     });
 }
+
+/// The shell took the keyboard back from a console as it opened, so what the
+/// user typed went nowhere.
+#[gpui_kit::test]
+fn the_console_takes_the_keyboard_when_it_shows(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (_fixture, window) = open_redis_connection(cx, dir.path(), false);
+    let type_and_read = |cx: &mut TestAppContext, command: &str, reply: &str| {
+        step(cx, window, |window, cx| window.input(command, cx));
+        step(cx, window, |window, cx| window.press("enter", cx));
+        settle(cx, window, LIVE_WAIT, |window, _| {
+            label(window, "redis-console-output").contains(reply)
+        });
+    };
+    step(cx, window, |window, cx| window.click("redis-console", cx));
+    type_and_read(cx, "PING", "PONG");
+
+    // From the sidebar's pattern field back to the tab.
+    step(cx, window, |window, cx| window.click("redis-pattern", cx));
+    step(cx, window, |window, cx| window.click("tab:Console", cx));
+    type_and_read(cx, "ECHO back", "back");
+}

@@ -429,7 +429,7 @@ impl ConnectionDialog {
             )
             .await?;
             let Session::Sql(driver) = &connected.session else {
-                return Err(ConnectError::ComingSoon(config.kind()));
+                return Err(ConnectError::NotSql(config.kind()));
             };
             driver.schemas().await.map_err(ConnectError::Sql)
         });
@@ -925,21 +925,6 @@ impl ConnectionDialog {
                                     .child(subtitle(kind)),
                             ),
                     )
-                    .when(matches!(kind, StoreKind::S3), |row| {
-                        row.child(
-                            div()
-                                .id("kind-soon")
-                                .test_support()
-                                .aria_label("Soon")
-                                .px_1()
-                                .rounded(px(3.))
-                                .border_1()
-                                .border_color(palette.border)
-                                .text_size(px(10.))
-                                .text_color(palette.muted)
-                                .child("Soon"),
-                        )
-                    })
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.set_kind(kind, window, cx)),
                     )

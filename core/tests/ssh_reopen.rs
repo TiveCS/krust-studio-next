@@ -101,7 +101,7 @@ fn end_ssh_sessions() {
 fn sql(connected: &Connected) -> Arc<dyn SqlDriver> {
     match &connected.session {
         Session::Sql(driver) => driver.clone(),
-        Session::Redis(_) => unreachable!(),
+        Session::Redis(_) | Session::S3(_) => unreachable!(),
     }
 }
 

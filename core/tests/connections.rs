@@ -7,11 +7,8 @@
 use std::{env, sync::Arc};
 
 use krust_core::{
-    connections::{ConnectError, ConnectionStore, MemorySecrets, PasswordChange, Session, connect},
-    model::{
-        ColorPreset, Connection, ConnectionConfig, RedisConfig, S3Config, Secret, SqlConfig,
-        SshAuth, SshTunnel, StoreKind, TlsMode,
-    },
+    connections::{ConnectionStore, MemorySecrets, PasswordChange, Session, connect},
+    model::{ColorPreset, Connection, ConnectionConfig, RedisConfig, Secret, SqlConfig, TlsMode},
 };
 
 fn live() -> bool {
@@ -32,45 +29,6 @@ fn dev_postgres() -> SqlConfig {
         ca_file: None,
         ssh: None,
         shown_schemas: None,
-    }
-}
-
-#[tokio::test]
-async fn stores_krust_cannot_open_yet_say_so_instead_of_connecting() {
-    let tunnel = SshTunnel {
-        host: "127.0.0.1".into(),
-        port: 12222,
-        user: "krust".into(),
-        auth: SshAuth::Password,
-    };
-    let cases = [
-        (
-            ConnectionConfig::S3(S3Config {
-                endpoint: "http://127.0.0.1:19000".into(),
-                region: "us-east-1".into(),
-                access_key_id: "krust".into(),
-                bucket: None,
-                path_style: true,
-                ssh: None,
-            }),
-            StoreKind::S3,
-        ),
-        (
-            ConnectionConfig::S3(S3Config {
-                endpoint: "http://127.0.0.1:19000".into(),
-                region: "us-east-1".into(),
-                access_key_id: "krust".into(),
-                bucket: None,
-                path_style: true,
-                ssh: Some(tunnel),
-            }),
-            StoreKind::S3,
-        ),
-    ];
-    for (config, kind) in cases {
-        let error = connect(&config, None, None, None).await.err().unwrap();
-        assert_eq!(error, ConnectError::ComingSoon(kind));
-        assert!(error.to_string().starts_with("Coming soon"), "{error}");
     }
 }
 

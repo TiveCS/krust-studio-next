@@ -549,6 +549,7 @@ impl Render for AddKey {
         };
         let field = |label: &'static str| {
             Label::new(label)
+                .id(label)
                 .text_size(px(11.))
                 .text_color(palette.muted)
         };

@@ -41,16 +41,23 @@ pub enum ShortcutGroup {
     General,
     SqlEditor,
     TableBrowser,
+    S3Browser,
 }
 
 impl ShortcutGroup {
-    pub const ALL: [Self; 3] = [Self::General, Self::SqlEditor, Self::TableBrowser];
+    pub const ALL: [Self; 4] = [
+        Self::General,
+        Self::SqlEditor,
+        Self::TableBrowser,
+        Self::S3Browser,
+    ];
 
     pub const fn title(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::SqlEditor => "SQL editor",
             Self::TableBrowser => "Table browser",
+            Self::S3Browser => "S3 browser",
         }
     }
 }
@@ -214,7 +221,10 @@ impl Run {
             Self::NewQuery => matches!(now.connection, Some(C::Sql { .. })),
             Self::NewTable => matches!(now.connection, Some(C::Sql { has_schema: true })),
             Self::NewKey | Self::CommandConsole => matches!(now.connection, Some(C::Redis)),
-            Self::RefreshTab => matches!(now.tab, Some(ActiveTab::Table | ActiveTab::RedisKey)),
+            Self::RefreshTab => matches!(
+                now.tab,
+                Some(ActiveTab::Table | ActiveTab::RedisKey | ActiveTab::S3Folder)
+            ),
             Self::RunQuery | Self::RunScript => {
                 matches!(now.tab, Some(ActiveTab::Query { can_run: true }))
             }
@@ -222,7 +232,7 @@ impl Run {
             Self::Connect => matches!(now.connection, Some(C::Closed | C::Failed)),
             Self::Disconnect => matches!(
                 now.connection,
-                Some(C::Connecting | C::Sql { .. } | C::Redis)
+                Some(C::Connecting | C::Sql { .. } | C::Redis | C::S3)
             ),
             Self::NewConnection => now.can_add_connection,
             Self::OpenSettings => true,
@@ -254,6 +264,7 @@ pub enum ActiveConnection {
         has_schema: bool,
     },
     Redis,
+    S3,
     Failed,
 }
 
@@ -269,6 +280,7 @@ pub enum ActiveTab {
     },
     RedisKey,
     RedisConsole,
+    S3Folder,
 }
 
 /// The commands the palette offers in `now`, in table order.
@@ -546,6 +558,36 @@ pub const COMMANDS: &[Command] = &[
         ShortcutGroup::TableBrowser,
         "Apply in Review",
         &[&[Key::Primary, Key::Literal("Enter")]],
+    ),
+    Command::new(
+        "s3-open-folder",
+        ShortcutGroup::S3Browser,
+        "Open folder",
+        &[&[Key::Literal("Enter")]],
+    ),
+    Command::new(
+        "s3-parent-folder",
+        ShortcutGroup::S3Browser,
+        "Parent folder",
+        &[&[Key::Literal("Backspace")]],
+    ),
+    Command::new(
+        "s3-select-all",
+        ShortcutGroup::S3Browser,
+        "Select all",
+        &[&[Key::Primary, Key::Literal("A")]],
+    ),
+    Command::new(
+        "s3-copy-uri",
+        ShortcutGroup::S3Browser,
+        "Copy S3 URI",
+        &[&[Key::Primary, Key::Literal("C")]],
+    ),
+    Command::new(
+        "s3-delete",
+        ShortcutGroup::S3Browser,
+        "Delete object",
+        &[&[Key::Literal("Delete")]],
     ),
 ];
 

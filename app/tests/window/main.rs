@@ -11,6 +11,7 @@ mod quick_open;
 mod reconnect;
 mod redis;
 mod row_editing;
+mod s3;
 mod settings;
 mod sql_editor;
 mod ssh_tunnels;

@@ -199,10 +199,10 @@ MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Review the changes and their SQL, then apply them in one transaction. A Production delete needs its tick first. A failure rolls back and keeps the edits.
   - Browse Redis: find keys by pattern in a `:` tree loaded by `SCAN`, view and edit string, hash, list, set, sorted set and stream values, set or remove a TTL, switch databases, and run commands in a console. A Production connection sends key deletes through Review & apply.
   - Open SQL editor tabs on Postgres and MariaDB with SQL syntax highlighting, schema-backed completions, statement/selection/script execution, multi-statement result tabs, error line diagnostics, query cancellation, and per-connection query history.
+  - Browse S3 buckets and folders, preview, upload (also by drag and drop), download and delete objects, and copy presigned URLs, with an activity tray (`P9`, on a branch).
 - Deferred:
-  - `P3c` splits, pop-out windows and the activity tray.
+  - `P3c` splits and pop-out windows.
   - `P7` dump and restore.
-  - `P9` S3.
   - The `Ctrl K` palette and side inspectors (`P3` findings).
 - Decided, 2026-12-14:
   - No paid signing certificates. Releases ship unsigned (`P10`).
@@ -626,12 +626,28 @@ P8 findings, 2026-12-14 (Windows 11, Redis 7.4.9 in Podman, `redis` crate 1.8.5)
 
 ### P9: S3 browser
 
-- [ ] Depends on: `P3`.
-- [ ] UI: "S3" and "Activity tray" in the UI spec.
-- [ ] Files: `core/src/s3/`, `app/src/s3/`.
-- [ ] Change: list buckets, browse prefixes with paging, search by prefix, preview text and images, upload with multipart for large files, download, delete, and copy a presigned URL.
-- [ ] Result: the user manages objects on MinIO.
-- [ ] Live: definition of done step 7.
+- [x] Depends on: `P3`.
+- [x] UI: "S3" and "Activity tray" in the UI spec. The frames are canvas row 4 (`A+C / S3 object browser`, `S3 upload in progress`, `S3 uploads done`).
+- [x] Files: `core/src/s3/`, `app/src/s3/`, `app/src/activity.rs`.
+- [x] Change: list buckets, browse prefixes with paging, search by prefix, preview text and images, upload with multipart for large files, download, delete, and copy a presigned URL.
+- [x] Result: the user manages objects on MinIO.
+- [x] Live: definition of done step 7 (bytes compared whole, which covers the SHA-256).
+
+#### P9 findings, 2026-12-25
+
+- Client: `aws-sdk-s3` 1.167 without its default HTTPS client, which needs `aws-lc-rs`. `aws-smithy-http-client` with `rustls-ring` replaces it; `cargo tree` shows no `aws-lc` for Windows or macOS. Checksums are sent only where S3 requires one, because some S3-compatible stores refuse the SDK's new defaults.
+- SSH tunnel: a DNS resolver sends every name to the tunnel, and only the port in the URL changes, so TLS still checks the endpoint's name. Presigned URLs are signed by a second client with the real endpoint. Tested through the bastion to `minio:9000`.
+- `https://s3.amazonaws.com`, the form's example, serves only `us-east-1`. krust turns it into the region's address.
+- Transfers: files over 16 MiB go up in parts of 8 MiB, 4 at a time, 3 files at once. A cancel or failure aborts the multipart upload. A download goes to a `.krust-part` file first, so a failure keeps the file that was there. A key cannot write outside the chosen folder (`../`, `C:\`, reserved Windows names).
+- MinIO lists unfinished multipart uploads only when asked with the object's exact key. Without it the cleanup test passed even with the abort removed.
+- gpui-kit dialogs: Enter runs the dialog's OK, which closes it, and an input's `PressEnter` event comes later. A dialog that waits for an answer or shows an error needs `.on_ok(..)` returning `false`. The older name dialog (Rename connection) still uses `PressEnter`, so an error after Enter may not show; not checked.
+- Negative checks: without the abort `a_cancelled_transfer_leaves_nothing_behind` fails; with Enter on `PressEnter` `files_upload_download_and_delete` fails.
+- Real app (Xvfb, Linux): folders, image and text preview, a name that is taken, and a drag and drop of 1.2 GB in 6 files including a folder. Screenshots: `docs/screens/p9-image-details.png`, `p9-upload-activity.png`, `p9-name-taken.png`.
+- Built on top of the plan's list, as other S3 clients have it: drag and drop, folder upload and download, multi-select with `Ctrl` / `Shift` / `Ctrl A`, sort by size and date, New folder and New bucket, Copy S3 URI, quick open, and folder tabs that reopen.
+- On the canvas, not built: Show old versions and version history, editing metadata, the "Private" line (it needs `GetObjectAcl`, which many stores and keys refuse), and Pause all.
+- Deviations: database terms instead of the canvas's words ("Key", "Storage class", "Presigned URL"), per the UI rules. The details panel shows only while one object is picked. Times are UTC.
+- Not built, common elsewhere: rename and move (S3 has none: a copy and a delete), server-side copy, back and forward.
+- Not run: AWS, R2 or any store other than MinIO; HTTPS with a real certificate; Windows and macOS, including their file pickers and drag and drop.
 
 ### P10: packaging and release
 
@@ -672,7 +688,15 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 
 For the next agent picking up this work:
 
-- Update, 2026-12-25, evening (read this first): Tier 1 is on `main` (PR #51). The `Ctrl+C` fix of `F7` and undo and redo (`F17` item 1) are built; see the findings in each section. To confirm on Windows: `Ctrl+C` in the grid.
+- Update, 2026-12-25, evening (read this first): Tier 1 is on `main` (PR #51). On branch `claude/dreamy-darwin-8ux2k3`, not merged: the `Ctrl+C` fix of `F7`, undo and redo (`F17` item 1), and the S3 browser with the activity tray (`P9`). See the findings in each section.
+  - Next, in the order the operator got (win for the effort): `F7` with `F17` items 2 to 4 (selection, copy, paste, bulk actions), `F11`, `F14`, `F3`, `F12`, then `P7` and `P3c`. Each waits for the operator's go.
+  - To confirm on Windows: `Ctrl+C` in the grid, and S3 file pickers and drag and drop (also right after typing, see below).
+  - `verify-krust` (`.claude/skills/verify-krust/`) drives the real app on Linux by accessible names, with five recipes that run as scripts (`krustctl recipe <name>`). Building it found two bugs, both fixed with a test that fails without the fix:
+    - Repeated labels shared an accessibility id. With assistive technology connected a debug build panicked, and a release build left the text out. S3, Structure, Settings, the Redis console and New key had it. 19 window tests failed once accessibility was on for all of them.
+    - A file dropped from another app after a key press was lost. GPUI (`gpui-pre` 0.3.16, `Window::dispatch_event`) stops hovering after a key until the mouse moves, and does not count a file drag as a move. The shell works around it (`wake_mouse_for_file_drags`). Worth reporting to GPUI.
+  - The Redis command console opened without the keyboard in its field: `Shell::show_tab` took it back. Fixed; coming back to the tab gives it again too. Negative check: without the fix `the_console_takes_the_keyboard_when_it_shows` fails.
+  - In a cloud container `verify_checks_the_certificate_and_takes_a_ca_file` can fail with `BadSignature` (probably another `CN=localhost` root in the system store), and `reads_the_latest_release_of_a_public_repo` fails where GitHub's API is blocked. Both failed the same way without these changes or do not touch them.
+  - The canvas can be read without Troupe: `design.figcraft` is a zip with a `document.json` of absolute positions.
   - The CI failure of `hidden_databases_stay_out_of_quick_open` on Linux (also seen on `main` and PR #51) was a race in the test: quick open draws 10 rows, and with every database shown the scratch databases of parallel tests, which sort before `krust`, could fill them. The test now searches for each table. Reproduce with a database that sorts first and holds 12 tables.
 - Update, 2026-12-25 (read this first): Tier 1 quick wins are built and verified locally on branch `tier-1-quick-wins` (8 code commits ahead of `main`: `be1c419` through `199548c`, not pushed yet). All 471 workspace tests pass with `KRUST_LIVE=1 cargo test --workspace -j 2` (73 `app` lib, 123 `app` window, 198 `krust-core` lib, 77 `krust-core` live integration tests), plus `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. See "Tier 1 quick wins findings, 2026-12-25" under `F19`.
   - Built on `tier-1-quick-wins`:

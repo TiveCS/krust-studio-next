@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""Drives a private copy of the real krust app on Linux.
+
+Each run has its own X display, D-Bus, keychain, home and config folder, so
+it never touches the user's connections, keyboard or mouse. Controls are
+found by their accessible name, never by pixel. Run `krustctl -h`.
+"""
+import argparse, json, os, re, shutil, signal, socket, subprocess, sys, time
+from pathlib import Path
+from urllib.parse import quote
+
+REPO = Path(__file__).resolve().parents[4]
+BINARY = REPO / "target/debug/krust"
+RUNS = Path(os.environ.get("KRUST_VERIFY_DIR", "/tmp/krust-verify"))
+NAME = os.environ.get("KRUST_VERIFY_RUN", "main")
+RUN = RUNS / NAME
+STATE = RUN / "state.json"
+EVIDENCE = REPO / "target/verify" / NAME
+
+PASSWORD = "krust-dev"  # the local dev value in dev/compose.yaml
+SQL = {"host": "127.0.0.1", "user": "krust", "database": "krust", "tls": "prefer"}
+CONNECTIONS = [
+    ("v-postgres", "verify-postgres", "blue", "database", {"kind": "postgres", "port": 15432, **SQL}),
+    ("v-mariadb", "verify-mariadb", "teal", "database", {"kind": "mariadb", "port": 13306, **SQL}),
+    ("v-redis", "verify-redis", "red", "layers", {"kind": "redis", "host": "127.0.0.1", "port": 16379, "database": 0, "tls": False}),
+    ("v-s3", "verify-s3", "amber", "cloud", {"kind": "s3", "endpoint": "http://127.0.0.1:19000", "region": "us-east-1", "access_key_id": "krust", "path_style": True}),
+]
+TOOLS = {
+    "Xvfb": "xvfb", "openbox": "openbox", "xdotool": "xdotool", "xclip": "xclip", "import": "imagemagick",
+    "dbus-daemon": "dbus-daemon", "gnome-keyring-daemon": "gnome-keyring", "secret-tool": "libsecret-tools",
+}
+
+
+def die(text):
+    sys.exit(f"krustctl: {text}")
+
+
+def use_system_python():
+    """PyGObject comes from apt, built for one Python: run on that one."""
+    for python in ["/usr/bin/python3"] + sorted(map(str, Path("/usr/bin").glob("python3.[0-9]*[0-9]"))):
+        probe = "import gi; gi.require_version('Atspi','2.0'); from gi.repository import Atspi"
+        if subprocess.run([python, "-I", "-c", probe], capture_output=True).returncode == 0:
+            os.environ["KRUSTCTL_PYTHON"] = python
+            os.execv(python, [python, "-I", __file__, *sys.argv[1:]])
+    die("missing PyGObject. Run: apt-get install -y python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 at-spi2-core")
+
+
+# --- processes -------------------------------------------------------------
+
+def started(pid):
+    """The start time of a process, so a reused pid is not taken for ours."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def alive(process):
+    try:
+        state = Path(f"/proc/{process['pid']}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return state != "Z" and started(process["pid"]) == process["started"]
+
+
+def load():
+    if not STATE.exists():
+        die(f"run '{NAME}' is not up. Start it: krustctl up")
+    state = json.loads(STATE.read_text())
+    os.environ.update(state["env"])
+    krust = state["processes"].get("krust")
+    if krust and not alive(krust) and sys.argv[1] != "doctor":
+        log = (RUN / "krust.log").read_text(errors="replace")
+        saved = EVIDENCE / "crash.log"
+        saved.write_text(log)
+        panic = re.search(r"panicked at .*\n.*", log)
+        die(f"krust is gone. {panic.group(0) if panic else 'No panic in its log.'}\nThe log is {saved}")
+    return state
+
+
+def spawn(state, name, command, **options):
+    log = open(RUN / f"{name}.log", "wb")
+    process = subprocess.Popen(
+        command, env={**os.environ, **state["env"]}, stdout=options.pop("stdout", log),
+        stderr=log, start_new_session=True, **options)
+    state["processes"][name] = {"pid": process.pid, "started": started(process.pid)}
+    STATE.write_text(json.dumps(state, indent=1))
+    return process
+
+
+def until(what, check, timeout=15.0):
+    end = time.monotonic() + timeout
+    while True:
+        found = check()
+        if found:
+            return found
+        if time.monotonic() > end:
+            die(f"timed out after {timeout:g} s: {what}")
+        time.sleep(0.1)
+
+
+def run(*command, **options):
+    return subprocess.run(command, check=True, text=True, capture_output=True, **options).stdout
+
+
+# --- the accessibility tree ------------------------------------------------
+
+def atspi():
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+    return Atspi
+
+
+def nodes():
+    """(node, role, name, bounds, depth) of krust, in tree order."""
+    Atspi = atspi()
+    pid = load()["processes"]["krust"]["pid"]
+    desktop = Atspi.get_desktop(0)
+    for index in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(index)
+        if app is None or app.get_process_id() != pid:
+            continue
+        stack = [(app, 0)]
+        while stack:
+            node, depth = stack.pop()
+            try:
+                role, name = node.get_role_name(), node.get_name() or ""
+                try:
+                    box = node.get_extents(Atspi.CoordType.WINDOW)
+                    bounds = (box.x, box.y, box.width, box.height)
+                except Exception:
+                    bounds = None
+                yield node, role, name, bounds, depth
+                children = [node.get_child_at_index(i) for i in range(node.get_child_count())]
+            except Exception:
+                continue  # the view changed while we read it
+            stack.extend((child, depth + 1) for child in reversed(children) if child)
+
+
+def states(node):
+    Atspi = atspi()
+    found = node.get_state_set()
+    return [name for name in ("SELECTED", "CHECKED", "FOCUSED", "EXPANDED")
+            if found.contains(getattr(Atspi.StateType, name))]
+
+
+def value(node, role):
+    """What a text field holds; its name is only its placeholder."""
+    if role != "entry":
+        return ""
+    try:
+        text = atspi().Text.get_text(node, 0, -1)
+    except Exception:
+        return ""
+    return f" = {text!r}" if text else ""
+
+
+def matching(name, role=None, part=False):
+    for node, node_role, node_name, bounds, _ in nodes():
+        if role and node_role != role:
+            continue
+        if (name.lower() in node_name.lower()) if part else node_name == name:
+            if bounds and bounds[2] > 0 and bounds[3] > 0:
+                yield node, node_role, node_name, bounds
+
+
+def krust_window():
+    pid = load()["processes"]["krust"]["pid"]
+    return run("xdotool", "search", "--onlyvisible", "--pid", str(pid)).split()[-1]
+
+
+def move(window, x, y):
+    """Moves the pointer to a point inside `window`. xdotool's own window
+    position counts the title bar twice, so nothing here converts to the
+    screen's coordinates."""
+    run("xdotool", "mousemove", "--window", window, str(x), str(y))
+
+
+def locate(args):
+    """The middle of the control that args name, inside the window."""
+    def look():
+        found = list(matching(args.name, args.role, args.part))
+        return found[args.nth] if -len(found) <= args.nth < len(found) else None
+    _, role, name, (x, y, width, height) = until(
+        f"no control named {args.name!r}" + (f" with role {args.role!r}" if args.role else ""), look, args.timeout)
+    return role, name, x + width // 2, y + height // 2
+
+
+# --- commands --------------------------------------------------------------
+
+def up(args):
+    missing = sorted({package for tool, package in TOOLS.items() if not shutil.which(tool)})
+    if missing:
+        die("missing tools. Run: apt-get install -y " + " ".join(missing))
+    if not BINARY.exists():
+        die("no build. Run: cargo build -p app")
+    if STATE.exists():
+        die(f"run '{NAME}' is already up. Use it, stop it with: krustctl down, or set KRUST_VERIFY_RUN")
+    for folder in ("home", "config", "runtime"):
+        (RUN / folder).mkdir(parents=True, exist_ok=True)
+    (RUN / "runtime").chmod(0o700)
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    env = {
+        "HOME": str(RUN / "home"), "XDG_RUNTIME_DIR": str(RUN / "runtime"),
+        "XDG_DATA_HOME": str(RUN / "home/.local/share"), "XDG_CONFIG_HOME": str(RUN / "home/.config"),
+        "KRUST_CONFIG_DIR": str(RUN / "config"), "RUST_BACKTRACE": "1",
+    }
+    state = {"env": env, "processes": {}}
+    os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    os.environ.pop("WAYLAND_DISPLAY", None)
+    STATE.write_text(json.dumps(state))
+    try:
+        launch(state, args)
+    except BaseException:
+        stop()
+        raise
+
+
+def launch(state, args):
+    env = state["env"]
+    # Xvfb picks a free display, so two runs never share one.
+    read, write = os.pipe()
+    spawn(state, "xvfb", ["Xvfb", "-displayfd", str(write), "-screen", "0", "1440x900x24", "-nolisten", "tcp"],
+          pass_fds=[write])
+    os.close(write)
+    display = os.read(read, 16).decode().strip()
+    if not display:
+        die(f"Xvfb did not start: {RUN}/xvfb.log")
+    env["DISPLAY"] = f":{display}"
+    bus = spawn(state, "dbus", ["dbus-daemon", "--session", "--nofork", "--print-address=1"], stdout=subprocess.PIPE)
+    env["DBUS_SESSION_BUS_ADDRESS"] = bus.stdout.readline().decode().strip()
+    os.environ.update(env)
+    spawn(state, "openbox", ["openbox"])
+    keyring = spawn(state, "keyring", ["gnome-keyring-daemon", "--foreground", "--unlock", "--components=secrets"],
+                    stdin=subprocess.PIPE)
+    keyring.stdin.write(b"verify")
+    keyring.stdin.close()
+    # Without this krust does not publish its accessibility tree.
+    run("gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method",
+        "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>")
+    if not args.empty:
+        saved = [{"id": id, "name": name, "color": color, "icon": icon, "production": False, "config": config}
+                 for id, name, color, icon, config in CONNECTIONS]
+        (RUN / "config/connections.json").write_text(json.dumps({"version": 1, "connections": saved}, indent=1))
+        for connection in saved:
+            store = ["secret-tool", "store", "--label=krust", "service", "krust", "username",
+                     f"{connection['id']}:password", "target", "default"]
+            until("the private keychain opens", lambda: subprocess.run(
+                store, input=PASSWORD, text=True, capture_output=True).returncode == 0)
+    krust = spawn(state, "krust", [str(BINARY)], cwd=RUN)
+    def ready():
+        if krust.poll() is not None:
+            die(f"krust exited with {krust.returncode}: {RUN}/krust.log")
+        return next(matching("Settings", part=True), None)
+    until("krust shows its controls", ready, 40)
+    print(f"run '{NAME}' is up on DISPLAY=:{display}. Evidence goes to {EVIDENCE}")
+
+
+def stop():
+    """Ends what this run started, newest first, and removes its scratch."""
+    if not STATE.exists():
+        return False
+    processes = json.loads(STATE.read_text())["processes"]
+    for sign in (signal.SIGTERM, signal.SIGKILL):
+        for process in reversed(list(processes.values())):
+            if alive(process):
+                try:
+                    os.killpg(process["pid"], sign)
+                except ProcessLookupError:
+                    pass
+        end = time.monotonic() + 3
+        while time.monotonic() < end and any(map(alive, processes.values())):
+            time.sleep(0.05)
+    shutil.rmtree(RUN, ignore_errors=True)
+    return True
+
+
+def down(_):
+    print(f"run '{NAME}' stopped. Evidence stays in {EVIDENCE}" if stop() else f"run '{NAME}' was not up")
+
+
+def doctor(_):
+    failed = False
+    def report(good, text):
+        nonlocal failed
+        failed |= not good
+        print(("ok    " if good else "FAIL  ") + text)
+    state = load()
+    for name, process in state["processes"].items():
+        report(alive(process), f"{name} runs (pid {process['pid']})")
+    krust = state["processes"].get("krust")
+    if krust and alive(krust):
+        report(Path(f"/proc/{krust['pid']}/exe").resolve() == BINARY, f"krust is this checkout's build, {BINARY}")
+        began = STATE.parent.joinpath("krust.log").stat().st_ctime
+        sources = [file for folder in ("app/src", "core/src") for file in (REPO / folder).rglob("*.rs")]
+        newest = max(sources, key=lambda file: file.stat().st_mtime)
+        report(newest.stat().st_mtime <= BINARY.stat().st_mtime,
+               f"the build is newer than the sources (newest: {newest.relative_to(REPO)})")
+        report(BINARY.stat().st_mtime <= began or f"{BINARY} (deleted)" not in os.readlink(f"/proc/{krust['pid']}/exe"),
+               "krust runs the current build")
+        report(sum(1 for _ in nodes()) > 5, "the accessibility tree answers")
+    for name, port in (("postgres", 15432), ("mariadb", 13306), ("redis", 16379), ("minio", 19000)):
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            report(probe.connect_ex(("127.0.0.1", port)) == 0, f"dev {name} listens on {port}")
+    sys.exit(1 if failed else 0)
+
+
+def tree(args):
+    load()
+    lines = []
+    for node, role, name, bounds, depth in nodes():
+        if args.role and role != args.role:
+            continue
+        if args.match and args.match.lower() not in name.lower():
+            continue
+        if not (name or args.all):
+            continue
+        marks = "".join(f" [{state.lower()}]" for state in states(node))
+        lines.append(f"{'  ' * (0 if args.match or args.role else depth)}{role} {name!r}{value(node, role)}{marks}")
+    text = "\n".join(lines)
+    if args.save:
+        path = EVIDENCE / f"{args.save}.tree.txt"
+        path.write_text(text + "\n")
+        print(path)
+    else:
+        print(text)
+
+
+def click(args):
+    load()
+    role, name, x, y = locate(args)
+    held = [arg for key in args.hold for arg in ("keydown", key)]
+    freed = [arg for key in args.hold for arg in ("keyup", key)]
+    move(krust_window(), x, y)
+    time.sleep(0.1)  # the hover state paints first, as for a person
+    presses = ["click", "--repeat", "2", "--delay", "60"] if args.double else ["click"]
+    run("xdotool", *held, *presses, "3" if args.right else "1", *freed)
+    time.sleep(0.25)
+    print(f"clicked {role} {name!r} at {x},{y}")
+
+
+def key(args):
+    load()
+    for keys in args.keys:
+        run("xdotool", "key", "--clearmodifiers", keys)
+        time.sleep(0.15)
+
+
+def type_text(args):
+    load()
+    run("xdotool", "type", "--delay", "15", args.text)
+    time.sleep(0.2)
+
+
+def wait(args):
+    load()
+    look = lambda: any(True for _ in matching(args.name, args.role, args.part))
+    until(f"{args.name!r} {'goes' if args.gone else 'shows'}", (lambda: not look()) if args.gone else look, args.timeout)
+    print(f"{'gone' if args.gone else 'shown'}: {args.name!r}")
+
+
+def shot(args):
+    load()
+    path = EVIDENCE / f"{args.label}.png"
+    run("import", "-window", krust_window(), str(path))
+    print(path)
+
+
+def answer(text, args):
+    """Prints `text`; with --is, fails unless it is exactly that."""
+    text = text.rstrip("\n")
+    print(text)
+    if args.expected is not None and text != args.expected.replace("\\n", "\n"):
+        die(f"expected {args.expected!r}")
+
+
+def engine():
+    for name in ("docker", "podman"):
+        if shutil.which(name) and "krust-dev-postgres-1" in subprocess.run(
+                [name, "ps", "--format", "{{.Names}}"], text=True, capture_output=True).stdout:
+            return name
+    die("the dev databases are not running. Run: docker compose -f dev/compose.yaml up -d --wait")
+
+
+def pg(args):
+    answer(run(engine(), "exec", "krust-dev-postgres-1", "psql", "-U", "krust", "-d", "krust", "-v", "ON_ERROR_STOP=1",
+               "-qAtc", args.sql), args)
+
+
+def redis(args):
+    answer(run(engine(), "exec", "krust-dev-redis-1", "redis-cli", "-a", PASSWORD, "--no-auth-warning", *args.words), args)
+
+
+def s3(args):
+    answer(run("curl", "-s", "--noproxy", "*", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", f"krust:{PASSWORD}",
+               "-X", args.method, *(["-w", "%{http_code}", "-o", "/dev/null"] if args.status else []),
+               f"http://127.0.0.1:19000/{quote(args.path, safe='/')}"), args)
+
+
+def recipe(args):
+    """Runs the commands of a feature's "Driving it" section, in order."""
+    path = REPO / ".claude/skills/verify-krust/features" / f"{args.feature}.md"
+    if not path.exists():
+        die(f"no {path}")
+    section = path.read_text().split("## Driving it with krustctl", 1)[1].split("\n## ", 1)[0]
+    steps = [(title, re.findall(r"`(krustctl [^`]+|printf [^`]+)`", body))
+             for title, body in re.findall(r"- \*\*(.+?)\.\*\* (.+)", section)]
+    env = {**os.environ, "PATH": f"{Path(__file__).parent}:{os.environ['PATH']}"}
+    env.pop("KRUSTCTL_PYTHON", None)
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    with open(EVIDENCE / f"{args.feature}.transcript.txt", "w") as transcript:
+        def say(text):
+            print(text, flush=True)
+            transcript.write(text + "\n")
+        for title, commands in steps:
+            say(f"\n# {title}")
+            for command in commands:
+                say(f"$ {command}")
+                done = subprocess.run(["bash", "-c", command], env=env, cwd=REPO, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT)
+                say(done.stdout.rstrip())
+                if done.returncode:
+                    say(f"FAILED at \"{title}\" (exit {done.returncode})")
+                    sys.exit(1)
+        say(f"\nPASSED {args.feature}: {sum(len(commands) for _, commands in steps)} commands")
+
+
+def clip(args):
+    load()
+    if args.set is not None:
+        # xclip stays to serve the text, so it must not hold our pipes.
+        subprocess.run(["xclip", "-selection", "clipboard", "-i"], input=args.set, text=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return
+    answer(subprocess.run(["xclip", "-selection", "clipboard", "-o"], text=True, capture_output=True, timeout=3).stdout, args)
+
+
+def drop(args):
+    """Drags files from another window onto a control, as from a file manager."""
+    state = load()
+    _, name, x, y = locate(args)
+    source = spawn(state, "drag-source", [sys.executable, "-I", __file__, "drag-source",
+                                          *[str(Path(path).resolve(strict=True)) for path in args.paths]])
+    window = until("the drag source opens", lambda: subprocess.run(
+        ["xdotool", "search", "--onlyvisible", "--name", "^krustctl-drag$"], text=True, capture_output=True).stdout.split())
+    move(window[-1], 80, 80)
+    time.sleep(0.3)
+    run("xdotool", "mousedown", "1")
+    # A drag starts only after the pointer has moved a little.
+    for nudge in (84, 90, 100):
+        move(window[-1], nudge, 80)
+        time.sleep(0.05)
+    for step in range(6, 0, -1):
+        move(krust_window(), x - 8 * step, y)
+        time.sleep(0.1)
+    move(krust_window(), x, y)
+    time.sleep(0.3)
+    if args.shot:
+        run("import", "-window", "root", str(EVIDENCE / f"{args.shot}.png"))
+    time.sleep(0.3)
+    run("xdotool", "mouseup", "1")
+    try:
+        refused = source.wait(10) != 0
+    except subprocess.TimeoutExpired:
+        os.killpg(source.pid, signal.SIGKILL)
+        die("the drop did not finish")
+    finally:
+        state["processes"].pop("drag-source", None)
+        STATE.write_text(json.dumps(state, indent=1))
+    if refused:
+        die(f"{name!r} did not take the files")
+    print(f"dropped {len(args.paths)} on {name!r}")
+
+
+def drag_source(args):
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, Gtk
+    window = Gtk.Window(title="krustctl-drag")
+    window.set_default_size(160, 160)
+    window.set_keep_above(True)
+    handle = Gtk.Button(label="drag")
+    handle.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], Gdk.DragAction.COPY)
+    handle.drag_source_add_uri_targets()
+    taken = []
+    def give(_widget, _context, data, _info, _time):
+        taken.append(True)
+        data.set_uris([Path(path).as_uri() for path in args.paths])
+    handle.connect("drag-data-get", give)
+    handle.connect("drag-failed", lambda *_: taken.clear())
+    handle.connect("drag-end", lambda *_: Gtk.main_quit())
+    window.add(handle)
+    window.show_all()
+    window.move(0, 700)
+    Gtk.main()
+    sys.exit(0 if taken else 1)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="krustctl", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def command(name, call, help):
+        sub = commands.add_parser(name, help=help)
+        sub.set_defaults(call=call)
+        return sub
+
+    def target(sub, timeout=10.0):
+        sub.add_argument("name", help="the control's accessible name")
+        sub.add_argument("--role", help="its role, as `tree` prints it")
+        sub.add_argument("--part", action="store_true", help="match any part of the name, ignoring case")
+        sub.add_argument("--nth", type=int, default=0, help="which match, from 0; -1 is the last, such as the button of an open dialog")
+        sub.add_argument("--timeout", type=float, default=timeout)
+
+    def expects(sub):
+        sub.add_argument("--is", dest="expected", metavar="TEXT", help=r"fail unless the answer is this; \n is a line break")
+
+    sub = command("up", up, "start a private krust with the dev connections")
+    sub.add_argument("--empty", action="store_true", help="start with no saved connections")
+    command("doctor", doctor, "check that the run is worth driving")
+    sub = command("tree", tree, "print the controls on screen")
+    sub.add_argument("--match", help="only names that contain this")
+    sub.add_argument("--role")
+    sub.add_argument("--all", action="store_true", help="also controls without a name")
+    sub.add_argument("--save", metavar="LABEL", help="write to the evidence folder instead")
+    sub = command("click", click, "click a control")
+    target(sub)
+    sub.add_argument("--double", action="store_true")
+    sub.add_argument("--right", action="store_true")
+    sub.add_argument("--hold", action="append", default=[], metavar="KEY", help="ctrl or shift, held while clicking")
+    sub = command("key", key, "press keys, such as ctrl+z or Escape")
+    sub.add_argument("keys", nargs="+")
+    sub = command("type", type_text, "type text where the keyboard is")
+    sub.add_argument("text")
+    sub = command("wait", wait, "wait until a control shows, or goes")
+    target(sub, 20.0)
+    sub.add_argument("--gone", action="store_true")
+    sub = command("shot", shot, "save a screenshot of the krust window")
+    sub.add_argument("label")
+    sub = command("clip", clip, "print the clipboard, or set it")
+    sub.add_argument("--set", metavar="TEXT")
+    expects(sub)
+    sub = command("pg", pg, "run SQL on the dev Postgres, past krust")
+    sub.add_argument("sql")
+    expects(sub)
+    sub = command("redis", redis, "run a command on the dev Redis, past krust")
+    sub.add_argument("words", nargs="+")
+    expects(sub)
+    sub = command("s3", s3, "send a signed request to MinIO, past krust")
+    sub.add_argument("method")
+    sub.add_argument("path", help="bucket or bucket/key, not encoded")
+    sub.add_argument("--status", action="store_true", help="answer the HTTP status, not the body")
+    expects(sub)
+    sub = command("recipe", recipe, "run a feature's recipe from features/<name>.md")
+    sub.add_argument("feature")
+    sub = command("drop", drop, "drag local files onto a control")
+    target(sub)
+    sub.add_argument("--shot", metavar="LABEL", help="also save the screen just before the drop")
+    sub.add_argument("paths", nargs="+")
+    sub = commands.add_parser("drag-source")
+    sub.set_defaults(call=drag_source)
+    sub.add_argument("paths", nargs="+")
+    command("down", down, "stop the run; evidence stays")
+
+    if os.environ.get("KRUSTCTL_PYTHON") != sys.executable and not any(a in ("-h", "--help") for a in sys.argv):
+        use_system_python()
+    args = parser.parse_args()
+    args.call(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,38 @@
+# krust verification map
+
+This directory is the maintained source for verifying what a user does in krust. Read the index before driving the app, then use the matching feature file as the recipe.
+
+## Baseline preconditions
+
+- `krustctl up` has started the run, and `krustctl doctor` prints no `FAIL`.
+- The connections `verify-postgres`, `verify-mariadb`, `verify-redis` and `verify-s3` are saved and not Production.
+- Each recipe makes the table, key or bucket it needs, named `verify…`, and removes it. Never change `type_matrix` or `big_table`: the seed and other tests rely on them.
+- Never drive a krust that this run did not start.
+
+## Driving conventions
+
+- Start a recipe from a fresh `krustctl up`. Tabs that an earlier recipe left open add controls with the same names.
+- Every command in a `Driving it with krustctl` section runs as it stands, in order. `krustctl recipe <name>` runs exactly those.
+- Name controls by accessible name, and add `--role` when a name appears twice.
+- Wait for a control, never for a time.
+
+## Proof and skip reporting
+
+- A step passes when its `wait` or `--is` passes. A screenshot alone proves nothing.
+- A change to data is proved past krust, with `krustctl pg`, `redis` or `s3`.
+- Record the feature, the entry point and the run's folder with every artifact.
+- Report an entry point that was not driven as not verified, with the reason.
+
+## Feature entry contract
+
+Each file has an H1, one paragraph on what the user sees, and four H2 sections in this order: `Sub-features`, `How to get to it (user POV)`, `Driving it with krustctl` and `Gotchas`. A step is one line: `- **Title.** What the user does.`, then its commands in backticks, then what shows. Keep code details out.
+
+## Features
+
+- [Edit rows](./edit-rows.md) covers inline edits, deletes, undo and redo, and Review & apply on Postgres.
+- [Copy cells](./copy-cells.md) covers copying a cell and a row, also after clicks outside the grid.
+- [Run SQL](./run-sql.md) covers a query tab, its results and a server error.
+- [S3 objects](./s3-objects.md) covers a new bucket, upload by drop, a taken name, a presigned URL and delete.
+- [Redis keys](./redis-keys.md) covers opening a key, saving a new value and the command console.
+
+Not mapped yet: the Structure tab, the filter bar, quick open, Settings, the connection dialog, MariaDB, SSH tunnels and Production guards.

@@ -118,7 +118,7 @@ impl Render for AddIndex {
                 .w(px(110.))
                 .flex_none()
                 .text_color(palette.muted)
-                .child(Label::new(label).text_color(palette.muted))
+                .child(Label::new(label).id(label).text_color(palette.muted))
         };
         v_flex()
             .id("structure-index-card")

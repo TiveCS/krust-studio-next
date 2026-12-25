@@ -1,9 +1,11 @@
 //! The krust desktop app: GPUI views over `krust_core`.
 
+pub mod activity;
 pub mod commands;
 pub mod connections;
 pub mod palette;
 pub mod redis;
+pub mod s3;
 pub mod sessions;
 pub mod settings;
 pub mod shell;
@@ -20,7 +22,10 @@ use krust_core::{
     update::{Release, Version, latest_release},
 };
 
-use crate::{connections::Connections, sessions::Sessions, settings::config_folder, shell::Shell};
+use crate::{
+    activity::Activity, connections::Connections, sessions::Sessions, settings::config_folder,
+    shell::Shell,
+};
 
 /// Initializes gpui-kit with the Krust dark theme. krust has no light mode.
 pub fn init(cx: &mut App) {
@@ -30,6 +35,7 @@ pub fn init(cx: &mut App) {
     palette::init(cx);
     table_browser::init(cx);
     sql_editor::init(cx);
+    s3::init(cx);
 }
 
 /// State that every window shares: the saved connections, open sessions, the
@@ -45,6 +51,8 @@ pub struct AppState {
     /// Loaded from the config folder at start. Settings changes and saves
     /// them; views read them when they act.
     pub preferences: Entity<Preferences>,
+    /// Uploads and downloads of every connection.
+    pub activity: Entity<Activity>,
 }
 
 impl AppState {
@@ -79,6 +87,7 @@ impl AppState {
             known_hosts,
             update: cx.new(|_| None),
             preferences: cx.new(|_| preferences),
+            activity: cx.new(|_| Activity::default()),
         }
     }
 }
