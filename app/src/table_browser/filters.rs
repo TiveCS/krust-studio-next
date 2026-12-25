@@ -661,9 +661,12 @@ mod tests {
     #[test]
     fn a_duplicate_passes_the_same_rows_until_it_changes() {
         let flat = bar("a OR b AND c OR d");
-        let mut grouped = flat.clone();
-        grouped.group_with_next(0);
-        for original in [flat, grouped] {
+        let grouped = |chip: usize| {
+            let mut bar = flat.clone();
+            bar.group_with_next(chip);
+            bar
+        };
+        for original in [flat.clone(), grouped(0), grouped(1)] {
             for chip in 0..original.len() {
                 let mut copied = original.clone();
                 copied.duplicate(chip);
