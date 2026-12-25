@@ -68,6 +68,11 @@ impl RedisConsole {
         }
     }
 
+    /// Gives the keyboard to the command field.
+    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
     fn run_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.running {
             return;

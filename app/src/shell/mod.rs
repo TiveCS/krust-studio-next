@@ -1316,9 +1316,12 @@ impl Shell {
                 Some(SidebarTree::Sql(tree)) => Some(tree.clone()),
                 _ => None,
             };
-            let take_shell_focus =
-                !matches!(target, TabTarget::Query { .. } | TabTarget::NewTable { .. })
-                    && self.focus_handle.contains_focused(window, cx);
+            let take_shell_focus = !matches!(
+                target,
+                TabTarget::Query { .. }
+                    | TabTarget::NewTable { .. }
+                    | TabTarget::RedisConsole { .. }
+            ) && self.focus_handle.contains_focused(window, cx);
             let body = tab_body(
                 &target,
                 connected,
@@ -1444,12 +1447,19 @@ impl Shell {
     }
 
     /// Gives the keyboard to the content of the shown tab: a query's
-    /// editor, or a table's rows. Another tab leaves it with the shell.
+    /// editor, a Redis console's command field, or a table's rows. Another
+    /// tab leaves it with the shell.
     fn focus_shown(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.mark_s3_folder(cx);
         if let Some(editor) = self.active_sql_editor() {
             let input = editor.read(cx).editor().clone();
             input.update(cx, |input, cx| input.focus(window, cx));
+        } else if let Some(TabBody::RedisConsole(console)) = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| &tab.body)
+        {
+            console.update(cx, |console, cx| console.focus_input(window, cx));
         } else {
             self.focus_shown_table(window, cx);
         }
