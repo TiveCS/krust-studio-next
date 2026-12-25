@@ -8,6 +8,7 @@ use krust_core::{
     connections::{ConnectError, Connected, Session},
     model::{Connection, ConnectionId, Secret},
     redis::RedisDriver,
+    s3::S3Client,
     sql::SqlDriver,
     ssh::{HostKey, KnownHosts, SshError},
 };
@@ -58,7 +59,7 @@ impl Sessions {
                 ..
             }) => Some(driver.clone()),
             SessionState::Open(Connected {
-                session: Session::Redis(_),
+                session: Session::Redis(_) | Session::S3(_),
                 ..
             })
             | SessionState::Connecting { .. }
@@ -75,7 +76,24 @@ impl Sessions {
                 ..
             }) => Some(driver.clone()),
             SessionState::Open(Connected {
-                session: Session::Sql(_),
+                session: Session::Sql(_) | Session::S3(_),
+                ..
+            })
+            | SessionState::Connecting { .. }
+            | SessionState::TrustHostKey(_)
+            | SessionState::Failed(_) => None,
+        }
+    }
+
+    /// The client of an open S3 session.
+    pub fn s3(&self, id: &ConnectionId) -> Option<Arc<S3Client>> {
+        match self.states.get(id)? {
+            SessionState::Open(Connected {
+                session: Session::S3(client),
+                ..
+            }) => Some(client.clone()),
+            SessionState::Open(Connected {
+                session: Session::Sql(_) | Session::Redis(_),
                 ..
             })
             | SessionState::Connecting { .. }

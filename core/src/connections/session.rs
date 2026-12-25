@@ -3,6 +3,7 @@ use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc};
 use crate::{
     model::{Cell, ConnectionConfig, Secret, SqlConfig, SshTunnel, StoreKind},
     redis::{RedisDriver, RedisError},
+    s3::{S3Client, S3Error, host_and_port},
     sql::{
         Outcome, SqlDriver, SqlError, mariadb::MariaDbDriver, postgres::PgDriver,
         reconnect::ReconnectingDriver,
@@ -14,6 +15,7 @@ use crate::{
 pub enum Session {
     Sql(Arc<dyn SqlDriver>),
     Redis(Arc<RedisDriver>),
+    S3(Arc<S3Client>),
 }
 
 /// A dedicated SQL session for a SQL editor tab, isolated from the shared
@@ -69,7 +71,7 @@ impl Connected {
         let (kind, sql) = match config {
             ConnectionConfig::Postgres(sql) => (SqlKind::Postgres, sql),
             ConnectionConfig::MariaDb(sql) => (SqlKind::MariaDb, sql),
-            other => return Err(ConnectError::ComingSoon(other.kind())),
+            other => return Err(ConnectError::NotSql(other.kind())),
         };
         let first = open_sql(kind, sql, password, tunnel_addr)
             .await
@@ -100,24 +102,22 @@ impl Connected {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectError {
-    /// krust cannot open this store type yet.
-    ComingSoon(StoreKind),
+    /// This store type has no SQL session.
+    NotSql(StoreKind),
     Ssh(SshError),
     Sql(SqlError),
     Redis(RedisError),
+    S3(S3Error),
 }
 
 impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ComingSoon(kind) => write!(
-                f,
-                "Coming soon: krust cannot open {} connections yet",
-                kind.label()
-            ),
+            Self::NotSql(kind) => write!(f, "{} has no SQL editor", kind.label()),
             Self::Ssh(error) => error.fmt(f),
             Self::Sql(error) => error.fmt(f),
             Self::Redis(error) => error.fmt(f),
+            Self::S3(error) => error.fmt(f),
         }
     }
 }
@@ -203,7 +203,19 @@ pub async fn connect(
                 tunnel: tunnel.map(Arc::new),
             })
         }
-        other => Err(ConnectError::ComingSoon(other.kind())),
+        ConnectionConfig::S3(s3) => {
+            let (host, port) = host_and_port(s3).map_err(ConnectError::S3)?;
+            let tunnel = open_tunnel(s3.ssh.as_ref(), ssh_secret, &host, port, known_hosts).await?;
+            let tunnel_addr = tunnel.as_ref().map(Tunnel::local_addr);
+            let client = S3Client::connect(s3, password, tunnel_addr)
+                .await
+                .map_err(ConnectError::S3)?;
+            Ok(Connected {
+                session: Session::S3(Arc::new(client)),
+                server: "S3".into(),
+                tunnel: tunnel.map(Arc::new),
+            })
+        }
     }
 }
 
@@ -386,7 +398,7 @@ mod tests {
         });
         assert_eq!(
             connected.open_sql_driver(&redis, None).await.err(),
-            Some(ConnectError::ComingSoon(StoreKind::Redis))
+            Some(ConnectError::NotSql(StoreKind::Redis))
         );
 
         let s3 = ConnectionConfig::S3(S3Config {
@@ -399,7 +411,7 @@ mod tests {
         });
         assert_eq!(
             connected.open_sql_driver(&s3, None).await.err(),
-            Some(ConnectError::ComingSoon(StoreKind::S3))
+            Some(ConnectError::NotSql(StoreKind::S3))
         );
     }
 }

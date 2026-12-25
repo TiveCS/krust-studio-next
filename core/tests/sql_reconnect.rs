@@ -95,7 +95,7 @@ fn password() -> Secret {
 fn sql(connected: &Connected) -> std::sync::Arc<dyn SqlDriver> {
     match &connected.session {
         Session::Sql(driver) => driver.clone(),
-        Session::Redis(_) => unreachable!(),
+        Session::Redis(_) | Session::S3(_) => unreachable!(),
     }
 }
 

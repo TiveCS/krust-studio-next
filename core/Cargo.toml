@@ -6,9 +6,15 @@ license.workspace = true
 
 [dependencies]
 async-trait = "0.1.92"
+# The default HTTPS client pulls in aws-lc-rs, which needs CMake and NASM on
+# Windows, so the features stay off and the client below uses ring.
+aws-sdk-s3 = { version = "1.167.0", default-features = false, features = ["rt-tokio"] }
+aws-smithy-http-client = { version = "1.6.2", default-features = false, features = ["rustls-ring"] }
+# Only for the DNS trait that sends S3 requests through an SSH tunnel.
+aws-smithy-runtime-api = { version = "1.23.1", default-features = false, features = ["client"] }
 bytes = "1.12.2"
 dirs = "6.0.0"
-futures-util = { version = "0.3.34", default-features = false }
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 hmac = "0.13.0"
 # rustls with ring, as for Postgres, and the pure-Rust compression backend, so
 # nothing here needs a C toolchain beyond what the workspace already builds.
@@ -37,11 +43,14 @@ russh = { version = "0.66.1", default-features = false, features = [
     "hash-sha1",
 ] }
 serde = { version = "1.0.230", features = ["derive"] }
+mime_guess = "2.0.5"
 serde_json = "1.0.157"
 sha1 = "0.11.0"
-tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+time = { version = "0.3.55", default-features = false }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "sync", "time"] }
 tokio-postgres = "0.7.19"
 tokio-postgres-rustls = "0.14.0"
+url = "2.5.9"
 # `rustls-no-provider` leaves out the default aws-lc-rs provider, which needs
 # CMake and NASM on Windows.
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "win-system-proxy"] }

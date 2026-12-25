@@ -341,29 +341,13 @@ async fn verify_checks_the_certificate_and_takes_a_ca_file(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
-async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &mut TestAppContext) {
+async fn every_store_connects_and_ssh_checks_its_fields(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let fixture = common::open(cx, dir.path());
     let window = fixture.window;
     open_new_connection_dialog(cx, window).await;
 
     cx.update_window(window, |_, window, cx| {
-        assert!(
-            window
-                .within("dialog")
-                .within("kind-redis")
-                .try_find("kind-soon")
-                .is_none(),
-            "Redis is supported and does not show the Soon tag"
-        );
-        assert!(
-            window
-                .within("dialog")
-                .within("kind-s3-compatible")
-                .try_find("kind-soon")
-                .is_some(),
-            "S3 still shows the Soon tag"
-        );
         window.within("dialog").click("kind-redis", cx);
         window.render_frame(cx);
         assert_eq!(
@@ -375,12 +359,19 @@ async fn stores_krust_cannot_open_yet_and_ssh_say_so_in_the_dialog_footer(cx: &m
         window.render_frame(cx);
         fill(window, "field-endpoint", "http://127.0.0.1:19000", cx);
         fill(window, "field-access-key", "krust", cx);
+        fill(window, "field-password", "krust-dev", cx);
+        let down = ScrollDelta::Pixels(point(px(0.), px(-600.)));
+        window.within("dialog").scroll("connection-form", down, cx);
+        window.render_frame(cx);
+        window.within("dialog").click("path-style-switch", cx);
         window.within("dialog").click("test", cx);
     })
     .unwrap();
-    common::settle(cx, window, WAIT, |window, _| {
-        dialog_label(window, "footer-status").starts_with("Coming soon")
-    });
+    if common::live() {
+        common::settle(cx, window, LIVE_WAIT, |window, _| {
+            dialog_label(window, "footer-status").starts_with("Connected · S3")
+        });
+    }
 
     // Enabling SSH reveals the tunnel fields and auth methods, and validates
     // required SSH inputs before connecting.
