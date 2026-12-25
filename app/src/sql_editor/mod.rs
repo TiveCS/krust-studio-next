@@ -40,7 +40,7 @@ use gpui_kit::{
 };
 use krust_core::{
     connections::{Connected, QuerySession, Session},
-    model::{ConnectionConfig, SqlConfig},
+    model::{Cell as ResultCell, ColumnKind, ConnectionConfig, SqlConfig},
     preferences::Preferences,
     sql::{
         Dialect, Outcome, SqlDriver, SqlError,
@@ -59,8 +59,9 @@ use self::{
 };
 use crate::{
     shell::{production_tag, tree::ObjectTree},
-    table_browser::Owner,
+    table_browser::{Owner, thousands},
     theme::{Palette, lucide},
+    value_editor::{Access, OpenInEditor, OpenValue, ValueEditor},
 };
 
 actions!(
@@ -154,6 +155,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-c", CopyCell, Some("SqlEditor > DataTable")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-c", CopyCell, Some("SqlEditor > DataTable")),
+        KeyBinding::new("shift-enter", OpenInEditor, Some("SqlEditor > DataTable")),
     ]);
 }
 
@@ -1605,15 +1607,8 @@ impl SqlEditor {
                                             let sub = cx.subscribe_in(
                                                 &table,
                                                 window,
-                                                |_, table, event: &TableEvent, _, cx| {
-                                                    if let TableEvent::ColumnWidthsChanged(widths) =
-                                                        event
-                                                    {
-                                                        let widths = widths.clone();
-                                                        table.update(cx, |table, _| {
-                                                            table.delegate_mut().set_widths(widths)
-                                                        });
-                                                    }
+                                                |this, table, event: &TableEvent, window, cx| {
+                                                    this.on_result_event(table, event, window, cx)
                                                 },
                                             );
                                             this.result_subscriptions.push(sub);
@@ -1714,6 +1709,80 @@ impl SqlEditor {
             });
         })
         .detach();
+    }
+
+    fn on_result_event(
+        &mut self,
+        table: &Entity<TableState<ResultGrid>>,
+        event: &TableEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TableEvent::ColumnWidthsChanged(widths) => {
+                let widths = widths.clone();
+                table.update(cx, |table, _| table.delegate_mut().set_widths(widths));
+            }
+            TableEvent::DoubleClickedCell(..) => {
+                self.open_result_cell(&OpenInEditor, window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Shift+Enter or a double-click: shows the selected result cell in the
+    /// value editor. A query result has no row to write back to.
+    fn open_result_cell(&mut self, _: &OpenInEditor, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(StatementResult {
+            outcome: StatementOutcome::Rows { table, .. },
+            index,
+            ..
+        }) = self.results.get(self.active_result)
+        else {
+            return;
+        };
+        let state = table.read(cx);
+        let TableSelection::Cell(row, col) = state.selection() else {
+            return;
+        };
+        let Some((column, cell)) = state.delegate().cell(row, col) else {
+            return;
+        };
+        let (connection, production) = self.owner.name_and_production(cx);
+        let (text, placeholder) = match cell {
+            ResultCell::Null => (String::new(), "NULL"),
+            ResultCell::Text(_) | ResultCell::Bytes { .. } => {
+                (state.delegate().cell_text(row, col, cx), "")
+            }
+        };
+        let value = OpenValue {
+            title: format!("{} · row {}", column.name, row + 1).into(),
+            subtitle: [
+                &format!("Result {}", index + 1),
+                &column.db_type,
+                connection.as_ref(),
+            ]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+            .into(),
+            production,
+            text,
+            typed: None,
+            placeholder,
+            json: column.kind == ColumnKind::Json,
+            access: Access::ReadOnly(match cell {
+                ResultCell::Bytes { len, preview } if (preview.len() as u64) < *len => format!(
+                    "Binary value, first {} of {} bytes",
+                    preview.len(),
+                    thousands(*len)
+                )
+                .into(),
+                _ => "Query results are read only".into(),
+            }),
+        };
+        ValueEditor::open(value, window, cx);
     }
 
     fn copy_result_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
@@ -1863,6 +1932,7 @@ impl Render for SqlEditor {
             .on_action(cx.listener(Self::cancel_action))
             .on_action(cx.listener(Self::cancel_on_input_escape))
             .on_action(cx.listener(Self::copy_result_cell))
+            .on_action(cx.listener(Self::open_result_cell))
             .on_action(cx.listener(Self::toggle_line_comment))
             .on_action(cx.listener(Self::select_next_occurrence))
             .on_action(cx.listener(Self::select_all_occurrences))

@@ -90,6 +90,15 @@ impl ResultGrid {
         self.widths = widths;
     }
 
+    /// The result cell under table column `col`, with its column.
+    pub fn cell(&self, row: usize, col: usize) -> Option<(&Column, &Cell)> {
+        let data_col = col.checked_sub(1)?;
+        Some((
+            self.result.columns().get(data_col)?,
+            self.result.row(row).get(data_col)?,
+        ))
+    }
+
     fn width(&self, col: usize) -> Option<Pixels> {
         self.widths.get(col).copied()
     }
