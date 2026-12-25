@@ -31,6 +31,7 @@ Each file has an H1, one paragraph on what the user sees, and four H2 sections i
 
 - [Edit rows](./edit-rows.md) covers inline edits, deletes, undo and redo, and Review & apply on Postgres.
 - [Copy cells](./copy-cells.md) covers copying a cell and a row, also after clicks outside the grid.
+- [Foreign keys](./foreign-keys.md) covers peeking at a referenced row, picking another one by searching, typed keys and composite keys on Postgres.
 - [Run SQL](./run-sql.md) covers a query tab, its results and a server error.
 - [S3 objects](./s3-objects.md) covers a new bucket, upload by drop, a taken name, a presigned URL and delete.
 - [Redis keys](./redis-keys.md) covers opening a key, saving a new value and the command console.
