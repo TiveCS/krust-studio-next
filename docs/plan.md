@@ -672,6 +672,7 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 
 For the next agent picking up this work:
 
+- Update, 2026-12-25, evening (read this first): Tier 1 is on `main` (PR #51). The `Ctrl+C` fix of `F7` and undo and redo (`F17` item 1) are built; see the findings in each section. To confirm on Windows: `Ctrl+C` in the grid.
 - Update, 2026-12-25 (read this first): Tier 1 quick wins are built and verified locally on branch `tier-1-quick-wins` (8 code commits ahead of `main`: `be1c419` through `199548c`, not pushed yet). All 471 workspace tests pass with `KRUST_LIVE=1 cargo test --workspace -j 2` (73 `app` lib, 123 `app` window, 198 `krust-core` lib, 77 `krust-core` live integration tests), plus `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. See "Tier 1 quick wins findings, 2026-12-25" under `F19`.
   - Built on `tier-1-quick-wins`:
     - Dependabot monthly schedule and skipping Release packaging on Dependabot PRs (`be1c419`).
@@ -1260,7 +1261,11 @@ F6 findings, 2026-12-15 (`f6-table-ux-refresh` branch, headless Linux VM, Postgr
 ### F7: grid copy, multi-cell selection, and paste
 
 - [ ] Depends on: `P6`.
-- [ ] Bug: single-cell `Ctrl+C` fails on the real Windows build when a cell is selected (not editing), despite `ctrl_c_copies_the_selected_cell` passing in headless tests (`app/src/table_browser/mod.rs` binds `ctrl-c` under `"TableBrowser > DataTable"`). Diagnose focus / keybinding precedence and fix it.
+- [ ] Bug: single-cell `Ctrl+C` fails on the real Windows build when a cell is selected (not editing). A cause is fixed (2026-12-25), to confirm on Windows:
+  - Found by driving the real app on Linux (Xvfb): a click on the tab, on the open table in the sidebar, or on a blank part of the window left the cell drawn as selected but moved the keyboard to the shell. `Ctrl+C` then did nothing. The shell now hands the keyboard to the rows of the shown table (`Shell::focus_shown`). Structure lists get it too.
+  - Copying a selected row number emptied the clipboard; it now copies the row.
+  - Negative check: without the fix `ctrl_c_copies_after_clicks_outside_the_grid` fails.
+  - If it still fails on Windows: gpui's Windows backend opens the clipboard once and only logs when another app holds it (`gpui-pre-windows/src/clipboard.rs`, `ClipboardGuard::open`). Read in the code, not seen happen.
 - [ ] Change: row copy & context menu. Selecting or clicking the `#` row-number column currently selects `Cell(row, 0)` where `cell_text` returns `""`; support selecting and copying whole rows, and add `Copy`, `Copy row`, and `Paste` items to the cell right-click menu.
 - [ ] Change: multi-cell and multi-row ("block") selection. Support drag, `Shift+click`, and `Shift+arrow` rectangular cell ranges and multi-row selection (beyond gpui-kit's single-cell `TableSelection`), copying as TSV.
 - [ ] Change: grid paste (`Ctrl+V`). Paste a single value or multi-cell/multi-row TSV block into existing cells or new rows. Operator decision: when pasted rows overflow past the bottom of the table, auto-create draft rows (`Add row`) for the extra rows.
@@ -1705,6 +1710,12 @@ The list below is an audit, not the operator's list: every key binding in `app/s
 - Already planned, not repeated here: F7 paste, F3 value editor, F11 foreign key peek, "Copy as".
 - Needs design: 1 and 2 partly (the buttons in the changes bar, how a range selection looks); the shortcuts themselves no.
   - Design approved by the operator, 2026-12-22. Canvas row "Grid: pick separate rows, bulk actions, undo and redo", y=20800, frames `Grid actions / 1` and `/ 2`. Undo and redo sit before the change count, and the tooltip names the step ("Undo delete 6 rows"). The footer shows the selection's actions with their keys. Block selection keeps the approved `F7` look.
+- Item 1 (undo and redo) is built, 2026-12-25:
+  - `core/src/history.rs` keeps up to 200 snapshots, each named after its step. Row edits (`Edits::step`) share their entries through `Arc`, so a step copies no rows. Structure drafts use the same type.
+  - One step per user action: cell edit, Set NULL, Use default, delete, restore, add, duplicate, Revert, Undo in Review, Discard, and every Structure draft. Undo and Redo buttons sit before the change count with the step in the tooltip.
+  - An apply clears the steps, also a partial one, so undo never brings back a change the table has. An open cell editor keeps its own text undo.
+  - Negative checks: without the clear on apply, or with card ids reused after an undo, a test fails.
+  - Screenshot: `docs/screens/f17-undo.png`.
 - Suggested order: 1 (undo), then 2 to 4 (selection and bulk actions), then 5 to 9 (small bindings, one commit each).
 - Tests: each binding gets a window test, and undo gets one per kind of step (edit, delete, add) plus redo. Negative checks as usual.
 
