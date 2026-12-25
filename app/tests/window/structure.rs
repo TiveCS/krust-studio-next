@@ -2191,3 +2191,180 @@ fn add_key_respects_database_filter_and_disables_set_null_on_not_null(cx: &mut T
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn new_table_schema_picker_is_searchable_and_filtered(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    struct ScratchDbs {
+        names: Vec<String>,
+        driver: std::sync::Arc<dyn krust_core::sql::SqlDriver>,
+    }
+    impl Drop for ScratchDbs {
+        fn drop(&mut self) {
+            for name in &self.names {
+                let sql = format!(
+                    "DROP DATABASE IF EXISTS {}",
+                    self.driver.dialect().quote_ident(name)
+                );
+                let driver = self.driver.clone();
+                let _ = common::block(async move { driver.execute(&sql).await });
+            }
+        }
+    }
+    let root_config = krust_core::model::SqlConfig {
+        port: 13306,
+        user: "root".into(),
+        database: Some("krust".into()),
+        ..common::dev_postgres()
+    };
+    let root_driver = common::block({
+        let cfg = root_config.clone();
+        async move {
+            let driver = krust_core::sql::mariadb::MariaDbDriver::connect(
+                &cfg,
+                Some(&krust_core::model::Secret::new("krust-dev-root")),
+            )
+            .await?;
+            Ok::<_, krust_core::sql::SqlError>(
+                std::sync::Arc::new(driver) as std::sync::Arc<dyn krust_core::sql::SqlDriver>
+            )
+        }
+    })
+    .expect("connect to dev MariaDB as root");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000;
+    let shown_alt = format!("nt_alt_{}_{unique}", std::process::id());
+    let hidden_db = format!("nt_hid_{}_{unique}", std::process::id());
+    let _dbs = ScratchDbs {
+        names: vec![shown_alt.clone(), hidden_db.clone()],
+        driver: root_driver.clone(),
+    };
+    {
+        let q1 = root_driver.dialect().quote_ident(&shown_alt);
+        let q2 = root_driver.dialect().quote_ident(&hidden_db);
+        common::block(async move {
+            root_driver
+                .execute(&format!("CREATE DATABASE {q1}"))
+                .await?;
+            root_driver
+                .execute(&format!("CREATE DATABASE {q2}"))
+                .await?;
+            Ok::<_, krust_core::sql::SqlError>(())
+        })
+        .expect("create scratch MariaDB databases");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    let config = krust_core::model::SqlConfig {
+        shown_schemas: Some(std::collections::BTreeSet::from([
+            "krust".to_string(),
+            shown_alt.clone(),
+        ])),
+        ..root_config
+    };
+    let conn_id = krust_core::model::ConnectionId::new("c-nt-schema");
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections
+                .save(
+                    krust_core::model::Connection {
+                        id: conn_id.clone(),
+                        name: "Filtered MariaDB".into(),
+                        color: krust_core::model::ColorPreset::Teal,
+                        icon: "database".into(),
+                        production: false,
+                        config: krust_core::model::ConnectionConfig::MariaDb(config),
+                    },
+                    krust_core::connections::PasswordChange::Set(krust_core::model::Secret::new(
+                        "krust-dev-root",
+                    )),
+                    krust_core::connections::PasswordChange::Keep,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(format!("rail:{}", conn_id.as_str()), cx);
+    })
+    .unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("schema:krust").is_some()
+    });
+    let quick_open = if cfg!(target_os = "macos") {
+        "cmd-p"
+    } else {
+        "ctrl-p"
+    };
+    step(cx, window, |window, cx| {
+        window.press(quick_open, cx);
+    });
+    step(cx, window, |window, cx| {
+        window.input("New table", cx);
+    });
+    step(cx, window, |window, cx| {
+        window.press("enter", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-table-schema").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("structure-table-schema").value(),
+            Some("in krust")
+        );
+    })
+    .unwrap();
+
+    // Open searchable schema dropdown, confirm hidden DB is absent, type to narrow, press Enter.
+    step(cx, window, |window, cx| {
+        window.click("structure-table-schema", cx);
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("structure-table-schema-option:{hidden_db}"))
+                .is_none(),
+            "hidden database `{hidden_db}` must stay out of New table schema picker"
+        );
+        window.input(&shown_alt, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("structure-table-schema-option:{shown_alt}"))
+                .is_some(),
+            "matching schema `{shown_alt}` should remain visible"
+        );
+        assert!(
+            window
+                .try_find("structure-table-schema-option:krust")
+                .is_none(),
+            "non-matching schema `krust` should be filtered out"
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let expected = format!("in {shown_alt}");
+        assert_eq!(
+            window.find("structure-table-schema").value(),
+            Some(expected.as_str())
+        );
+    })
+    .unwrap();
+}

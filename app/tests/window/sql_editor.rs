@@ -723,6 +723,14 @@ impl Drop for PostgresScratch {
     }
 }
 
+fn select_value(window: &Window, id: impl Into<ElementId>) -> String {
+    window
+        .find(id.into())
+        .value()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 fn pick_context_item(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
@@ -730,25 +738,38 @@ fn pick_context_item(
     target: &str,
     excluded: Option<&str>,
 ) {
+    let option_prefix = match trigger_id {
+        "sql-db-select" => "sql-db-option",
+        "sql-schema-select" => "sql-schema-option",
+        other => panic!("unexpected context selector id: {other}"),
+    };
     cx.update_window(window, |_, window, cx| {
         window.click(trigger_id, cx);
-        let item_id: ElementId = {
-            let menu = window.within("popup-menu");
-            if let Some(excluded) = excluded {
-                assert!(
-                    menu.try_find_by_label(excluded).is_none(),
-                    "{excluded} should not appear in {trigger_id}"
-                );
-            }
-            menu.find_by_label(target)
-                .path()
-                .last()
-                .cloned()
-                .expect("menu item has ElementId")
-        };
-        window.within("popup-menu").click(item_id, cx);
+        window.render_frame(cx);
+        if let Some(excluded) = excluded {
+            assert!(
+                window
+                    .try_find(format!("{option_prefix}:{excluded}"))
+                    .is_none(),
+                "{excluded} should not appear in {trigger_id}"
+            );
+        }
+        window.input(target, cx);
     })
     .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("{option_prefix}:{target}"))
+                .is_some(),
+            "typing {target:?} in {trigger_id} should keep {target:?} visible"
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 }
 
 fn completion_labels(
@@ -846,7 +867,7 @@ fn mariadb_editor_filters_catalog_and_switches_focused_database(cx: &mut TestApp
     let window = fixture.window;
 
     cx.update_window(window, |_, window, _| {
-        assert_eq!(label(window, "sql-db-select"), "No database");
+        assert_eq!(select_value(window, "sql-db-select"), "No database");
         assert!(window.try_find("sql-schema-select").is_none());
     })
     .unwrap();
@@ -862,7 +883,7 @@ fn mariadb_editor_filters_catalog_and_switches_focused_database(cx: &mut TestApp
     // Pick db_a from the database selector (asserting hidden DB is absent) and run unqualified SQL.
     pick_context_item(cx, window, "sql-db-select", &db_a, Some(&db_hidden));
     settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "sql-db-select") == db_a && label(window, "sql-status") == "Ready"
+        select_value(window, "sql-db-select") == db_a && label(window, "sql-status") == "Ready"
     });
 
     let a_labels = completion_labels(cx, window, &sql_editor, "SELECT * FROM orders_");
@@ -881,7 +902,7 @@ fn mariadb_editor_filters_catalog_and_switches_focused_database(cx: &mut TestApp
     // Switch focused database to db_b and run unqualified query against items_b.
     pick_context_item(cx, window, "sql-db-select", &db_b, Some(&db_hidden));
     settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "sql-db-select") == db_b && label(window, "sql-status") == "Ready"
+        select_value(window, "sql-db-select") == db_b && label(window, "sql-status") == "Ready"
     });
 
     set_editor_sql(cx, window, &sql_editor, "SELECT label FROM items_b");
@@ -932,7 +953,7 @@ fn mariadb_editor_auto_selects_single_shown_database(cx: &mut TestAppContext) {
     let window = fixture.window;
 
     cx.update_window(window, |_, window, _| {
-        assert_eq!(label(window, "sql-db-select"), db_only);
+        assert_eq!(select_value(window, "sql-db-select"), db_only);
     })
     .unwrap();
 
@@ -991,8 +1012,8 @@ fn postgres_editor_switches_database_and_schema_and_filters_schemas(cx: &mut Tes
     let window = fixture.window;
 
     cx.update_window(window, |_, window, _| {
-        assert_eq!(label(window, "sql-db-select"), "krust");
-        assert_eq!(label(window, "sql-schema-select"), "public");
+        assert_eq!(select_value(window, "sql-db-select"), "krust");
+        assert_eq!(select_value(window, "sql-schema-select"), "public");
     })
     .unwrap();
 
@@ -1015,7 +1036,8 @@ fn postgres_editor_switches_database_and_schema_and_filters_schemas(cx: &mut Tes
     // Switch focused schema to s_shown and run unqualified query.
     pick_context_item(cx, window, "sql-schema-select", &s_shown, Some(&s_hidden));
     settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "sql-schema-select") == s_shown && label(window, "sql-status") == "Ready"
+        select_value(window, "sql-schema-select") == s_shown
+            && label(window, "sql-status") == "Ready"
     });
 
     set_editor_sql(cx, window, &sql_editor, "SELECT f8_note FROM orders_pg");
@@ -1029,11 +1051,11 @@ fn postgres_editor_switches_database_and_schema_and_filters_schemas(cx: &mut Tes
     // Switch focused database to db_other, verify schema resets to public, catalog reloads, and query runs on db_other.
     pick_context_item(cx, window, "sql-db-select", &db_other, None);
     settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "sql-db-select") == db_other && label(window, "sql-status") == "Ready"
+        select_value(window, "sql-db-select") == db_other && label(window, "sql-status") == "Ready"
     });
 
     cx.update_window(window, |_, window, _| {
-        assert_eq!(label(window, "sql-schema-select"), "public");
+        assert_eq!(select_value(window, "sql-schema-select"), "public");
     })
     .unwrap();
     let other_labels = completion_labels(cx, window, &sql_editor, "SELECT * FROM other_");
@@ -1173,7 +1195,7 @@ fn mariadb_table_completion_inserts_bare_name_only_in_the_focused_database(
     // With db_a focused, its table goes in bare; db_b's stays qualified.
     pick_context_item(cx, window, "sql-db-select", &db_a, None);
     settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "sql-db-select") == db_a && label(window, "sql-status") == "Ready"
+        select_value(window, "sql-db-select") == db_a && label(window, "sql-status") == "Ready"
     });
     set_editor_sql(cx, window, &sql_editor, "");
     type_into_editor(cx, window, &sql_editor, "SELECT * FROM orders_");

@@ -15,7 +15,6 @@ use gpui_kit::component::{
     h_flex,
     input::{EditorState, Input, InputEvent, InputState},
     label::Label,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     searchable_list::SearchableListItem,
     select::{SearchableVec, Select, SelectEvent, SelectState},
     table::{DataTable, TableDelegate as _, TableEvent, TableSelection, TableState},
@@ -426,8 +425,10 @@ struct Draft {
     /// The column list, with a search box. Picking a column sets `column`.
     column_select: Entity<SelectState<SearchableVec<ColumnOption>>>,
     op: OpKind,
+    /// The operator list, searchable by label or SQL keyword (`LIKE`, `IS NULL`, `>=`, `!=`).
+    op_select: Entity<SelectState<SearchableVec<OpOption>>>,
     value: Entity<InputState>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// A column in a condition's column list; it picks its data column index.
@@ -454,6 +455,71 @@ impl SearchableListItem for ColumnOption {
             .test_support()
             .aria_label(self.name.clone())
             .child(self.name.clone())
+    }
+}
+
+/// An operator in a condition's operator list.
+#[derive(Clone)]
+struct OpOption {
+    op: OpKind,
+}
+
+fn op_search_terms(op: OpKind) -> &'static [&'static str] {
+    match op {
+        OpKind::Eq => &["=", "eq", "equals"],
+        OpKind::Ne => &["≠", "!=", "<>", "ne", "not equal"],
+        OpKind::Lt => &["<", "lt", "less"],
+        OpKind::Le => &["≤", "<=", "le", "less or equal"],
+        OpKind::Gt => &[">", "gt", "greater"],
+        OpKind::Ge => &["≥", ">=", "ge", "greater or equal"],
+        OpKind::Contains => &["contains", "like", "ilike"],
+        OpKind::StartsWith => &["starts with", "like", "prefix"],
+        OpKind::EndsWith => &["ends with", "like", "suffix"],
+        OpKind::In => &["is one of", "in"],
+        OpKind::IsNull => &["is null", "null"],
+        OpKind::IsNotNull => &["is not null", "not null"],
+    }
+}
+
+fn op_options_for_kind(kind: ColumnKind) -> Vec<OpOption> {
+    OpKind::for_kind(kind)
+        .iter()
+        .copied()
+        .map(|op| OpOption { op })
+        .collect()
+}
+
+impl SearchableListItem for OpOption {
+    type Value = OpKind;
+
+    fn title(&self) -> SharedString {
+        self.op.label().into()
+    }
+
+    fn value(&self) -> &OpKind {
+        &self.op
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        self.op.label().to_lowercase().contains(&q)
+            || op_search_terms(self.op)
+                .iter()
+                .any(|term| term.contains(&q))
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!(
+                "filter-op-option:{}",
+                self.op.label()
+            )))
+            .test_support()
+            .aria_label(self.op.label())
+            .child(self.op.label())
     }
 }
 
@@ -620,29 +686,57 @@ impl Browser {
             )
             .searchable(true)
         });
-        let pick = cx.subscribe(&column_select, |this, select, event, cx| {
-            let SelectEvent::Confirm(Some(column)) = event else {
+        let pick_column =
+            cx.subscribe_in(&column_select, window, |this, select, event, window, cx| {
+                let SelectEvent::Confirm(Some(column)) = event else {
+                    return;
+                };
+                if let Some(index) = this
+                    .drafts
+                    .iter()
+                    .position(|draft| draft.column_select == *select)
+                {
+                    this.set_draft_column(index, *column, window, cx);
+                }
+            });
+        let op_options = op_options_for_kind(self.kind(column, cx));
+        let op_index = op_options
+            .iter()
+            .position(|option| option.op == op)
+            .map(|row| IndexPath::default().row(row));
+        let op_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(op_options), op_index, window, cx).searchable(true)
+        });
+        let pick_op = cx.subscribe(&op_select, |this, select, event, cx| {
+            let SelectEvent::Confirm(Some(op)) = event else {
                 return;
             };
             if let Some(index) = this
                 .drafts
                 .iter()
-                .position(|draft| draft.column_select == select)
+                .position(|draft| draft.op_select == select)
             {
-                this.set_draft_column(index, *column, cx);
+                this.set_draft_op(index, *op, cx);
             }
         });
         self.drafts.push(Draft {
             column,
             column_select,
             op,
+            op_select,
             value: input,
-            _subscriptions: [enter, pick],
+            _subscriptions: [enter, pick_column, pick_op],
         });
         cx.notify();
     }
 
-    fn set_draft_column(&mut self, index: usize, column: usize, cx: &mut Context<Self>) {
+    fn set_draft_column(
+        &mut self,
+        index: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let to = self.kind(column, cx);
         let Some(from) = self
             .drafts
@@ -653,7 +747,17 @@ impl Browser {
         };
         if let Some(draft) = self.drafts.get_mut(index) {
             draft.column = column;
-            draft.op = filters::op_for_new_column(draft.op, from, to);
+            let next_op = filters::op_for_new_column(draft.op, from, to);
+            draft.op = next_op;
+            let op_options = op_options_for_kind(to);
+            let op_index = op_options
+                .iter()
+                .position(|option| option.op == next_op)
+                .map(|row| IndexPath::default().row(row));
+            draft.op_select.update(cx, |select, cx| {
+                select.set_items(SearchableVec::new(op_options), window, cx);
+                select.set_selected_index(op_index, window, cx);
+            });
         }
         cx.notify();
     }
@@ -1103,7 +1207,6 @@ impl Browser {
     }
 
     fn render_filters(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity().downgrade();
         v_flex()
             .id("filter-panel")
             .flex_none()
@@ -1114,25 +1217,6 @@ impl Browser {
             .border_color(palette.border)
             .bg(palette.panel)
             .children(self.drafts.iter().enumerate().map(|(index, draft)| {
-                let kind = self.kind(draft.column, cx);
-                let op_menu = {
-                    let (this, current) = (this.clone(), draft.op);
-                    move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-                        OpKind::for_kind(kind).iter().fold(menu, |menu, op| {
-                            let (this, op) = (this.clone(), *op);
-                            menu.item(
-                                PopupMenuItem::new(op.label())
-                                    .checked(op == current)
-                                    .on_click(move |_, _, cx| {
-                                        this.update(cx, |this, cx| {
-                                            this.set_draft_op(index, op, cx)
-                                        })
-                                        .ok();
-                                    }),
-                            )
-                        })
-                    }
-                };
                 h_flex()
                     .gap_2()
                     .child(
@@ -1158,11 +1242,15 @@ impl Browser {
                         ),
                     )
                     .child(
-                        Button::new(("filter-op", index))
-                            .outline()
-                            .small()
-                            .label(draft.op.label())
-                            .dropdown_menu(op_menu),
+                        div().w(px(155.)).child(
+                            Select::new(&draft.op_select)
+                                .id(("filter-op", index))
+                                .small()
+                                .accessibility_label("Operator")
+                                .search_placeholder("Search operators")
+                                .menu_width(px(220.))
+                                .menu_max_h(px(360.)),
+                        ),
                     )
                     .when(draft.op.takes_value(), |row| {
                         row.child(
@@ -1357,8 +1445,8 @@ mod tests {
 
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
     use super::{
-        RowCount, review_dialog_max_height, review_dialog_width, review_sql_height, row_count_text,
-        status_line, thousands,
+        OpKind, OpOption, RowCount, SearchableListItem as _, review_dialog_max_height,
+        review_dialog_width, review_sql_height, row_count_text, status_line, thousands,
     };
 
     #[test]
@@ -1428,5 +1516,34 @@ mod tests {
         assert_eq!(review_dialog_width(tiny), px(384.));
         assert_eq!(review_dialog_max_height(tiny), px(284.));
         assert_eq!(review_sql_height(&many_lines, tiny), px(160.));
+    }
+
+    #[test]
+    fn op_option_matches_labels_and_sql_tokens() {
+        assert!(
+            OpOption {
+                op: OpKind::Contains
+            }
+            .matches("LIKE")
+        );
+        assert!(
+            OpOption {
+                op: OpKind::Contains
+            }
+            .matches("contains")
+        );
+        assert!(OpOption { op: OpKind::IsNull }.matches("IS NULL"));
+        assert!(
+            OpOption {
+                op: OpKind::IsNotNull
+            }
+            .matches("not null")
+        );
+        assert!(OpOption { op: OpKind::Ge }.matches(">="));
+        assert!(OpOption { op: OpKind::Le }.matches("<="));
+        assert!(OpOption { op: OpKind::Ne }.matches("!="));
+        assert!(OpOption { op: OpKind::Ne }.matches("<>"));
+        assert!(OpOption { op: OpKind::In }.matches("IN"));
+        assert!(!OpOption { op: OpKind::Eq }.matches("LIKE"));
     }
 }

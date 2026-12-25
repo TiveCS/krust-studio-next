@@ -12,12 +12,14 @@ pub mod words;
 use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::component::{
-    Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
+    Disableable as _, FocusableExt as _, IndexPath, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{PopupMenu, PopupMenuItem},
+    searchable_list::SearchableListItem,
+    select::{SearchableVec, Select, SelectEvent, SelectState},
     table::{DataTable, TableEvent, TableState},
     v_flex,
 };
@@ -123,13 +125,60 @@ enum Adding {
     },
 }
 
+/// One schema/database entry in the new-table schema dropdown.
+#[derive(Clone, PartialEq, Eq)]
+struct SchemaOption {
+    name: String,
+}
+
+impl SearchableListItem for SchemaOption {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.name.clone().into()
+    }
+
+    fn value(&self) -> &String {
+        &self.name
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!(
+                "structure-table-schema-option:{}",
+                self.name
+            )))
+            .test_support()
+            .aria_label(self.name.clone())
+            .child(self.name.clone())
+    }
+}
+
+/// Orders `schemas` with `current` first (inserting `current` if absent).
+fn schemas_current_first(schemas: &[String], current: &str) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(schemas.len() + 1);
+    if !current.is_empty() {
+        ordered.push(current.to_owned());
+    }
+    for schema in schemas {
+        if schema != current {
+            ordered.push(schema.clone());
+        }
+    }
+    ordered
+}
+
 /// The name and schema of a table that does not exist yet.
 struct Naming {
     name: Entity<InputState>,
     /// The schemas it can go in, once read.
     schemas: Vec<String>,
+    /// Searchable dropdown for picking the schema/database.
+    schema_select: Entity<SelectState<SearchableVec<SchemaOption>>>,
+    /// Snapshot of `(ordered_schemas, selected)` already pushed into `schema_select`.
+    synced_schemas: (Vec<String>, String),
     needs_name_focus: bool,
-    _typing: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// A new table's draft: one column, `id`, a number the database counts
@@ -295,27 +344,67 @@ impl Structure {
         structure.draft = first_draft();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Table name"));
         let typing = cx.subscribe(&name, |_, _, _: &InputEvent, cx| cx.notify());
+        let initial_schemas = structure
+            .sql_tree
+            .as_ref()
+            .map(|tree| tree.read(cx).visible_schemas())
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| vec![schema.clone()]);
+        let ordered = schemas_current_first(&initial_schemas, &schema);
+        let options: Vec<SchemaOption> = ordered
+            .iter()
+            .cloned()
+            .map(|name| SchemaOption { name })
+            .collect();
+        let selected_index = ordered
+            .iter()
+            .position(|item| item == &schema)
+            .map(|row| IndexPath::default().row(row));
+        let schema_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(options), selected_index, window, cx)
+                .searchable(true)
+        });
+        let pick_schema = cx.subscribe(&schema_select, |this, _, event, cx| {
+            if let SelectEvent::Confirm(Some(picked)) = event {
+                this.set_schema(picked.clone(), cx);
+            }
+        });
+        let mut subscriptions = vec![typing, pick_schema];
+        if let Some(tree) = structure.sql_tree.clone() {
+            subscriptions.push(cx.observe(&tree, |this, tree, cx| {
+                let visible = tree.read(cx).visible_schemas();
+                if let Some(naming) = &mut this.naming
+                    && !visible.is_empty()
+                {
+                    naming.schemas = visible;
+                    cx.notify();
+                }
+            }));
+        } else {
+            let reading = krust_core::spawn(async move { driver.schemas().await });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(schemas)) = reading.await {
+                    this.update(cx, |this, cx| {
+                        if let Some(naming) = &mut this.naming
+                            && !schemas.is_empty()
+                        {
+                            naming.schemas = schemas;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
         structure.naming = Some(Naming {
             name: name.clone(),
-            schemas: vec![schema],
+            schemas: initial_schemas,
+            schema_select,
+            synced_schemas: (ordered, schema),
             needs_name_focus: true,
-            _typing: typing,
+            _subscriptions: subscriptions,
         });
-        let reading = krust_core::spawn(async move { driver.schemas().await });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(schemas)) = reading.await {
-                this.update(cx, |this, cx| {
-                    if let Some(naming) = &mut this.naming
-                        && !schemas.is_empty()
-                    {
-                        naming.schemas = schemas;
-                        cx.notify();
-                    }
-                })
-                .ok();
-            }
-        })
-        .detach();
         name.update(cx, |name, cx| name.focus(window, cx));
         structure.refresh(cx);
         structure
@@ -1305,11 +1394,29 @@ impl Structure {
 
 impl Render for Structure {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(naming) = &mut self.naming
-            && naming.needs_name_focus
-        {
-            naming.needs_name_focus = false;
-            naming.name.update(cx, |name, cx| name.focus(window, cx));
+        if let Some(naming) = &mut self.naming {
+            if naming.needs_name_focus {
+                naming.needs_name_focus = false;
+                naming.name.update(cx, |name, cx| name.focus(window, cx));
+            }
+            let ordered = schemas_current_first(&naming.schemas, &self.table.schema);
+            let current = self.table.schema.clone();
+            if naming.synced_schemas.0 != ordered || naming.synced_schemas.1 != current {
+                let options: Vec<SchemaOption> = ordered
+                    .iter()
+                    .cloned()
+                    .map(|name| SchemaOption { name })
+                    .collect();
+                let selected_index = ordered
+                    .iter()
+                    .position(|item| item == &current)
+                    .map(|row| IndexPath::default().row(row));
+                naming.schema_select.update(cx, |select, cx| {
+                    select.set_items(SearchableVec::new(options), window, cx);
+                    select.set_selected_index(selected_index, window, cx);
+                });
+                naming.synced_schemas = (ordered, current);
+            }
         }
         let palette = Palette::of(cx);
         v_flex()
@@ -1356,9 +1463,6 @@ impl Structure {
                 palette,
             ))
             .when_some(self.naming.as_ref(), |toolbar, naming| {
-                let this = cx.entity().downgrade();
-                let schemas = naming.schemas.clone();
-                let current = self.table.schema.clone();
                 toolbar
                     .child(
                         div()
@@ -1366,28 +1470,16 @@ impl Structure {
                             .child(Input::new(&naming.name).id("structure-table-name").small()),
                     )
                     .child(
-                        Button::new("structure-table-schema")
-                            .ghost()
-                            .small()
-                            .label(format!("in {current}"))
-                            .dropdown_menu(move |menu: PopupMenu, _, _| {
-                                schemas.iter().fold(
-                                    menu.scrollable(true).max_h(px(360.)),
-                                    |menu, schema| {
-                                        let (this, schema) = (this.clone(), schema.clone());
-                                        menu.item(
-                                            PopupMenuItem::new(schema.clone())
-                                                .checked(schema == current)
-                                                .on_click(move |_, _, cx| {
-                                                    this.update(cx, |this, cx| {
-                                                        this.set_schema(schema.clone(), cx)
-                                                    })
-                                                    .ok();
-                                                }),
-                                        )
-                                    },
-                                )
-                            }),
+                        div().w(px(170.)).child(
+                            Select::new(&naming.schema_select)
+                                .id("structure-table-schema")
+                                .small()
+                                .title_prefix("in ")
+                                .accessibility_label("Schema")
+                                .search_placeholder("Search schemas")
+                                .menu_width(px(240.))
+                                .menu_max_h(px(360.)),
+                        ),
                     )
             })
             .child(

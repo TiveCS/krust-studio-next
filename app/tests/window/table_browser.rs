@@ -378,7 +378,7 @@ fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
         window.click("filter-toggle", cx);
         window.render_frame(cx);
         assert_eq!(window.find(("filter-column", 0usize)).value(), Some("id"));
-        assert_eq!(window.find(("filter-op", 0usize)).label(), Some("="));
+        assert_eq!(window.find(("filter-op", 0usize)).value(), Some("="));
         window.click(("filter-column", 0usize), cx);
         window.input("c_text", cx);
     })
@@ -393,7 +393,7 @@ fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
             window.find(("filter-column", 0usize)).value(),
             Some("c_text")
         );
-        assert_eq!(window.find(("filter-op", 0usize)).label(), Some("contains"));
+        assert_eq!(window.find(("filter-op", 0usize)).value(), Some("contains"));
     })
     .unwrap();
     cx.run_until_parked();
@@ -505,7 +505,7 @@ fn column_search(cx: &mut TestAppContext, store: Store) {
             window.find(("filter-column", 0usize)).value(),
             Some("c_text")
         );
-        assert_eq!(window.find(("filter-op", 0usize)).label(), Some("contains"));
+        assert_eq!(window.find(("filter-op", 0usize)).value(), Some("contains"));
         // The next open shows every column again, not the last search.
         window.click(("filter-column", 0usize), cx);
     })
@@ -514,6 +514,43 @@ fn column_search(cx: &mut TestAppContext, store: Store) {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find(option("c_varchar")).is_some());
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("filter-op", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("IS NULL", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("filter-op-option:is NULL").is_some(),
+            "typing IS NULL should keep `is NULL` visible"
+        );
+        assert!(
+            window.try_find("filter-op-option:=").is_none(),
+            "typing IS NULL should filter out `=`"
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("filter-op", 0usize)).value(), Some("is NULL"));
+        assert!(
+            window.try_find(("filter-value", 0usize)).is_none(),
+            "is NULL hides the value input"
+        );
     })
     .unwrap();
 }

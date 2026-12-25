@@ -20,7 +20,8 @@ use std::{
 use gpui_kit::{
     base::input::{Copy as InputCopy, Cut as InputCut, Diagnostic, DiagnosticSeverity},
     component::{
-        ActiveTheme as _, Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, FocusableExt as _, IndexPath, Selectable as _,
+        Sizable as _,
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
         input::{
@@ -28,8 +29,9 @@ use gpui_kit::{
             InputEditsEvent, InputEvent, InputState, Position, ShowCompletions, highlight_contains,
         },
         label::Label,
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         resizable::{resizable_panel, v_resizable},
+        searchable_list::SearchableListItem,
+        select::{SearchableVec, Select, SelectEvent, SelectState},
         table::{DataTable, TableDelegate as _, TableEvent, TableSelection, TableState},
         v_flex,
     },
@@ -347,6 +349,49 @@ struct GoToLineBar {
     _subscription: Subscription,
 }
 
+/// One database or schema item in the SQL editor's context selector.
+#[derive(Clone, PartialEq, Eq)]
+struct ScopeOption {
+    prefix: &'static str,
+    name: String,
+}
+
+impl SearchableListItem for ScopeOption {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.name.clone().into()
+    }
+
+    fn value(&self) -> &String {
+        &self.name
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!("{}:{}", self.prefix, self.name)))
+            .test_support()
+            .aria_label(self.name.clone())
+            .child(self.name.clone())
+    }
+}
+
+/// Orders `items` so the active selection comes first while preserving relative order.
+fn ordered_with_current_first(items: &[String], selected: Option<&str>) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(items.len());
+    if let Some(current) = selected
+        && items.iter().any(|item| item == current)
+    {
+        ordered.push(current.to_owned());
+    }
+    for item in items {
+        if selected != Some(item.as_str()) {
+            ordered.push(item.clone());
+        }
+    }
+    ordered
+}
+
 pub struct SqlEditor {
     owner: Owner,
     connected: Connected,
@@ -363,6 +408,11 @@ pub struct SqlEditor {
     preferences: Entity<Preferences>,
     catalog: Arc<RwLock<SchemaCatalog>>,
     scope: FocusScope,
+    db_select: Entity<SelectState<SearchableVec<ScopeOption>>>,
+    schema_select: Entity<SelectState<SearchableVec<ScopeOption>>>,
+    synced_db: (Vec<String>, Option<String>, u64),
+    synced_schema: (Vec<String>, Option<String>, u64),
+    sync_nonce: u64,
     last_show_all: bool,
     initial_database: Option<String>,
     context_generation: u64,
@@ -428,7 +478,40 @@ impl SqlEditor {
         let init_show_all = sql_tree
             .as_ref()
             .is_some_and(|tree| tree.read(cx).show_all());
-        let mut subscriptions = vec![cx.subscribe_in(&editor, window, Self::on_editor_edits)];
+        let db_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::<ScopeOption>::new(Vec::new()),
+                None,
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let schema_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::<ScopeOption>::new(Vec::new()),
+                None,
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let mut subscriptions = vec![
+            cx.subscribe_in(&editor, window, Self::on_editor_edits),
+            cx.subscribe(&db_select, |this, _, event, cx| {
+                if let SelectEvent::Confirm(Some(picked)) = event {
+                    match this.dialect {
+                        Dialect::MariaDb => this.switch_mariadb_database(picked.clone(), cx),
+                        Dialect::Postgres => this.switch_postgres_database(picked.clone(), cx),
+                    }
+                }
+            }),
+            cx.subscribe(&schema_select, |this, _, event, cx| {
+                if let SelectEvent::Confirm(Some(picked)) = event {
+                    this.switch_postgres_schema(picked.clone(), cx);
+                }
+            }),
+        ];
         if let Some(tree) = &sql_tree {
             subscriptions.push(cx.observe(tree, Self::on_tree_changed));
         }
@@ -507,6 +590,11 @@ impl SqlEditor {
             preferences,
             catalog,
             scope: FocusScope::empty(dialect),
+            db_select,
+            schema_select,
+            synced_db: (Vec::new(), None, 0),
+            synced_schema: (Vec::new(), None, 0),
+            sync_nonce: 0,
             last_show_all: init_show_all,
             initial_database: None,
             context_generation: 0,
@@ -777,9 +865,11 @@ impl SqlEditor {
                     }
                     Ok(Err(error)) => {
                         this.context_error = Some(error.to_string().into());
+                        this.sync_nonce = this.sync_nonce.wrapping_add(1);
                     }
                     Err(error) => {
                         this.context_error = Some(format!("switch task stopped: {error}").into());
+                        this.sync_nonce = this.sync_nonce.wrapping_add(1);
                     }
                 }
                 cx.notify();
@@ -837,9 +927,11 @@ impl SqlEditor {
                     }
                     Ok(Err(error)) => {
                         this.context_error = Some(error.to_string().into());
+                        this.sync_nonce = this.sync_nonce.wrapping_add(1);
                     }
                     Err(error) => {
                         this.context_error = Some(format!("switch task stopped: {error}").into());
+                        this.sync_nonce = this.sync_nonce.wrapping_add(1);
                     }
                 }
                 cx.notify();
@@ -876,6 +968,7 @@ impl SqlEditor {
             Ok(inputs) => inputs,
             Err(message) => {
                 self.context_error = Some(message.into());
+                self.sync_nonce = self.sync_nonce.wrapping_add(1);
                 cx.notify();
                 return;
             }
@@ -919,10 +1012,12 @@ impl SqlEditor {
                         // Keep the current session intact if opening the target DB fails.
                         this.scope.set_switching(false);
                         this.context_error = Some(error.into());
+                        this.sync_nonce = this.sync_nonce.wrapping_add(1);
                     }
                     Err(error) => {
                         this.scope.set_switching(false);
                         this.context_error = Some(format!("switch task stopped: {error}").into());
+                        this.sync_nonce = this.sync_nonce.wrapping_add(1);
                     }
                 }
                 cx.notify();
@@ -1697,8 +1792,9 @@ impl Focusable for SqlEditor {
 }
 
 impl Render for SqlEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.notice_reconnects();
+        self.sync_context_selects(window, cx);
         let palette = Palette::of(cx);
         let editor_pane = v_flex()
             .size_full()
@@ -1791,63 +1887,82 @@ impl Render for SqlEditor {
     }
 }
 
-struct ContextDropdown {
-    id: &'static str,
-    icon: &'static str,
-    label: String,
-    tooltip: &'static str,
-    items: Vec<String>,
-    selected: Option<String>,
-    enabled: bool,
-}
-
-fn render_context_dropdown(
-    spec: ContextDropdown,
-    on_select: impl Fn(String, &mut SqlEditor, &mut Context<SqlEditor>) + 'static,
-    cx: &mut Context<SqlEditor>,
-) -> AnyElement {
-    let ContextDropdown {
-        id,
-        icon,
-        label,
-        tooltip,
-        items,
-        selected,
-        enabled,
-    } = spec;
-    let button = Button::new(id)
-        .outline()
-        .xsmall()
-        .icon(lucide(icon))
-        .label(label)
-        .tooltip(tooltip);
-    if !enabled || items.is_empty() {
-        return button.disabled(true).into_any_element();
-    }
-    let entity = cx.entity().downgrade();
-    let on_select = Rc::new(on_select);
-    button
-        .dropdown_menu(move |menu: PopupMenu, _, _| {
-            items
-                .iter()
-                .fold(menu.scrollable(true).max_h(px(360.)), |menu, item| {
-                    let checked = selected.as_deref() == Some(item.as_str());
-                    let entity = entity.clone();
-                    let on_select = on_select.clone();
-                    let value = item.clone();
-                    menu.item(PopupMenuItem::new(item.clone()).checked(checked).on_click(
-                        move |_, _, cx| {
-                            let value = value.clone();
-                            let on_select = on_select.clone();
-                            let _ = entity.update(cx, |this, cx| on_select(value, this, cx));
-                        },
-                    ))
-                })
-        })
-        .into_any_element()
-}
-
 impl SqlEditor {
+    fn sync_context_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (db_items, db_selected, schema_items, schema_selected) = match &self.scope {
+            FocusScope::MariaDb {
+                databases,
+                selected,
+                ..
+            } => (
+                ordered_with_current_first(databases, selected.as_deref()),
+                selected.clone(),
+                Vec::new(),
+                None,
+            ),
+            FocusScope::Postgres {
+                databases,
+                selected_database,
+                schemas,
+                selected_schema,
+                ..
+            } => (
+                ordered_with_current_first(databases, selected_database.as_deref()),
+                selected_database.clone(),
+                ordered_with_current_first(schemas, selected_schema.as_deref()),
+                selected_schema.clone(),
+            ),
+        };
+        let next_db = (db_items, db_selected, self.sync_nonce);
+        if self.synced_db != next_db {
+            let options: Vec<ScopeOption> = next_db
+                .0
+                .iter()
+                .cloned()
+                .map(|name| ScopeOption {
+                    prefix: "sql-db-option",
+                    name,
+                })
+                .collect();
+            let selected_index = next_db.1.as_deref().and_then(|sel| {
+                next_db
+                    .0
+                    .iter()
+                    .position(|item| item == sel)
+                    .map(|row| IndexPath::default().row(row))
+            });
+            self.db_select.update(cx, |select, cx| {
+                select.set_items(SearchableVec::new(options), window, cx);
+                select.set_selected_index(selected_index, window, cx);
+            });
+            self.synced_db = next_db;
+        }
+        let next_schema = (schema_items, schema_selected, self.sync_nonce);
+        if self.synced_schema != next_schema {
+            let options: Vec<ScopeOption> = next_schema
+                .0
+                .iter()
+                .cloned()
+                .map(|name| ScopeOption {
+                    prefix: "sql-schema-option",
+                    name,
+                })
+                .collect();
+            let selected_index = next_schema.1.as_deref().and_then(|sel| {
+                next_schema
+                    .0
+                    .iter()
+                    .position(|item| item == sel)
+                    .map(|row| IndexPath::default().row(row))
+            });
+            self.schema_select.update(cx, |select, cx| {
+                select.set_items(SearchableVec::new(options), window, cx);
+                select.set_selected_index(selected_index, window, cx);
+            });
+            self.synced_schema = next_schema;
+        }
+    }
+
     fn render_toolbar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let can_run = self.can_run();
         let can_switch = self.can_switch_context();
@@ -1974,7 +2089,7 @@ impl SqlEditor {
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
             )
             .child(div().w(px(1.)).h(px(16.)).bg(palette.border))
-            .children(self.render_context_controls(can_switch, cx))
+            .children(self.render_context_controls(can_switch))
             .child(div().w(px(1.)).h(px(16.)).bg(palette.border))
             .child(
                 Button::new("sql-history")
@@ -2029,64 +2144,70 @@ impl SqlEditor {
             )
     }
 
-    fn render_context_controls(&self, enabled: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_context_controls(&self, enabled: bool) -> Vec<AnyElement> {
         match &self.scope {
             FocusScope::MariaDb {
                 databases,
-                selected,
                 switching,
-            } => vec![render_context_dropdown(
-                ContextDropdown {
-                    id: "sql-db-select",
-                    icon: "database",
-                    label: selected.clone().unwrap_or_else(|| "No database".to_owned()),
-                    tooltip: "Focused database",
-                    items: databases.clone(),
-                    selected: selected.clone(),
-                    enabled: enabled && !*switching,
-                },
-                |db, this, cx| this.switch_mariadb_database(db, cx),
-                cx,
-            )],
+                ..
+            } => {
+                let active = enabled && !*switching && !databases.is_empty();
+                vec![
+                    div()
+                        .w(px(170.))
+                        .child(
+                            Select::new(&self.db_select)
+                                .id("sql-db-select")
+                                .xsmall()
+                                .icon(lucide("database"))
+                                .placeholder("No database")
+                                .accessibility_label("Focused database")
+                                .search_placeholder("Search databases")
+                                .menu_width(px(260.))
+                                .menu_max_h(px(360.))
+                                .disabled(!active),
+                        )
+                        .into_any_element(),
+                ]
+            }
             FocusScope::Postgres {
                 databases,
-                selected_database,
                 schemas,
-                selected_schema,
                 switching,
+                ..
             } => {
                 let active = enabled && !*switching;
                 vec![
-                    render_context_dropdown(
-                        ContextDropdown {
-                            id: "sql-db-select",
-                            icon: "database",
-                            label: selected_database
-                                .clone()
-                                .unwrap_or_else(|| "Database".to_owned()),
-                            tooltip: "Focused database",
-                            items: databases.clone(),
-                            selected: selected_database.clone(),
-                            enabled: active,
-                        },
-                        |db, this, cx| this.switch_postgres_database(db, cx),
-                        cx,
-                    ),
-                    render_context_dropdown(
-                        ContextDropdown {
-                            id: "sql-schema-select",
-                            icon: "folder",
-                            label: selected_schema
-                                .clone()
-                                .unwrap_or_else(|| "Schema".to_owned()),
-                            tooltip: "Focused schema",
-                            items: schemas.clone(),
-                            selected: selected_schema.clone(),
-                            enabled: active,
-                        },
-                        |schema, this, cx| this.switch_postgres_schema(schema, cx),
-                        cx,
-                    ),
+                    div()
+                        .w(px(170.))
+                        .child(
+                            Select::new(&self.db_select)
+                                .id("sql-db-select")
+                                .xsmall()
+                                .icon(lucide("database"))
+                                .placeholder("Database")
+                                .accessibility_label("Focused database")
+                                .search_placeholder("Search databases")
+                                .menu_width(px(260.))
+                                .menu_max_h(px(360.))
+                                .disabled(!active || databases.is_empty()),
+                        )
+                        .into_any_element(),
+                    div()
+                        .w(px(150.))
+                        .child(
+                            Select::new(&self.schema_select)
+                                .id("sql-schema-select")
+                                .xsmall()
+                                .icon(lucide("folder"))
+                                .placeholder("Schema")
+                                .accessibility_label("Focused schema")
+                                .search_placeholder("Search schemas")
+                                .menu_width(px(260.))
+                                .menu_max_h(px(360.))
+                                .disabled(!active || schemas.is_empty()),
+                        )
+                        .into_any_element(),
                 ]
             }
         }
