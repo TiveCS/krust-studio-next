@@ -649,11 +649,8 @@ impl Grid {
             return;
         };
         let touched = editor.touched;
-        let choice = editor.reference.as_ref().map(|(reference, _)| {
-            reference
-                .clone()
-                .update(cx, |reference, cx| reference.choose(cx))
-        });
+        let reference = editor.reference.as_ref();
+        let choice = reference.map(|(reference, _)| reference.read(cx).choice());
         match choice {
             Some(Choice::Row(key)) => {
                 let key = key.into_iter().map(Value::Text).collect();

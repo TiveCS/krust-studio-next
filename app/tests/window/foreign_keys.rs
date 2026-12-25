@@ -316,10 +316,22 @@ fn peeks(cx: &mut TestAppContext, store: Store) {
         assert!(rows[0].starts_with("2073 · Ratna"));
         assert!(rows[1].starts_with("2090 · Ratih"));
         assert!(rows[2].starts_with("2120 · Brata"));
+        assert_eq!(highlighted(window), None, "a peek picks nothing");
         assert!(window.try_find("reference-set-null").is_none());
     });
     type_over(cx, window, "mail");
     searched(cx, window, "50+ matches in id, name, email");
+    // Scrolling the old rows to their end does not take the place of the
+    // search that is about to start.
+    type_over(cx, window, "brata");
+    step(cx, window, |window, cx| {
+        window.scroll(
+            "reference-table",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-2_000.))),
+            cx,
+        )
+    });
+    searched(cx, window, "1 match in id, name, email");
 
     // Escape gives the keyboard back to the grid, on the peeked cell.
     press(cx, window, "escape");
@@ -488,6 +500,23 @@ fn types_keys(cx: &mut TestAppContext, store: Store) {
         assert_eq!(shown(cx, window, 0, CUSTOMER), "2999", "{key}");
         undo(cx);
     }
+    // The peek says that no row has the typed key, and the picker shows the
+    // row of a key typed before any other row was read.
+    edit(cx, window, 0, CUSTOMER);
+    step(cx, window, |window, cx| window.input("2999", cx));
+    press(cx, window, "enter");
+    press(cx, window, "alt-enter");
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "reference-empty") == "No row has id = 2999"
+    });
+    type_over(cx, window, "2130");
+    searched(cx, window, "1 match in id, name, email");
+    assert_eq!(
+        see(cx, window, |window| reference_row(window, 0)).as_deref(),
+        Some("2130 · Person 130 · p130@mail.test · 7")
+    );
+    press(cx, window, "escape");
+    undo(cx);
     // Down still reaches the match.
     edit(cx, window, 0, CUSTOMER);
     step(cx, window, |window, cx| window.input("2999", cx));
@@ -512,9 +541,7 @@ fn types_words(cx: &mut TestAppContext, store: Store) {
     });
     assert!(!closed(cx, window));
     assert_eq!(pending(cx, window), "");
-    settle(cx, window, LIVE_WAIT, |window, _| {
-        highlighted(window).is_some()
-    });
+    searched(cx, window, "1 match in id, name, email");
     press(cx, window, "enter");
     assert_eq!(shown(cx, window, 0, CUSTOMER), "2090");
     press(cx, window, "ctrl-z");
@@ -620,6 +647,39 @@ fn picks_composite(cx: &mut TestAppContext, store: Store) {
         sites.rows("id, tenant_id, region", "id"),
         [[text("1"), text("2"), text("5")], [text("2"), None, None],]
     );
+}
+
+/// Set NULL would clear every column of the key, and one is `NOT NULL`. The
+/// column that allows it still takes `NULL` alone from its cell's menu keys.
+#[gpui_kit::test]
+fn a_key_with_a_not_null_column_offers_no_set_null(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let regions = Scratch::create(
+        "f11_regions",
+        "tenant integer NOT NULL, code integer NOT NULL, PRIMARY KEY (tenant, code)",
+        "INSERT INTO {table} VALUES (1, 5)",
+    );
+    let sites = Scratch::create(
+        "f11_sites",
+        &format!(
+            "id integer PRIMARY KEY, region integer, tenant_id integer NOT NULL, \
+             FOREIGN KEY (tenant_id, region) REFERENCES public.{} (tenant, code)",
+            regions.name
+        ),
+        "INSERT INTO {table} VALUES (1, 5, 1)",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &sites);
+    edit(cx, window, 0, 2);
+    assert!(see(cx, window, |window| {
+        window.try_find("reference-set-null").is_none()
+    }));
+    press(cx, window, "ctrl-shift-backspace");
+    assert!(closed(cx, window));
+    assert_eq!(shown(cx, window, 0, 2), "NULL");
+    assert_eq!(shown(cx, window, 0, 3), "1");
 }
 
 /// Holds the search for `rat` on the server, types on, and lets it answer.
@@ -887,6 +947,18 @@ fn the_column_menu_picks_the_columns(cx: &mut TestAppContext) {
         see(cx, window, |window| reference_row(window, 0)).unwrap(),
         after
     );
+    // The peek closes its menu first too, and goes on with its own search.
+    step(cx, window, |window, cx| {
+        window.click("reference-columns-open", cx)
+    });
+    step(cx, window, |window, cx| window.input("_27", cx));
+    press(cx, window, "escape");
+    see(cx, window, |window| {
+        assert!(window.try_find("reference-columns-search").is_none());
+        assert_eq!(window.find("reference-search").focused(), Some(true));
+    });
+    press(cx, window, "escape");
+    assert!(closed(cx, window));
 }
 
 /// The referenced table is in another schema, or on MariaDB in another

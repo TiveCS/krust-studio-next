@@ -14,6 +14,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     label::Label,
     popover::Popover,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -36,6 +37,7 @@ actions!(reference, [ClosePeek, ScrollUp, ScrollDown]);
 
 const CONTEXT: &str = "Reference";
 const ROW_HEIGHT: Pixels = px(28.);
+const ROW_PAD_X: Pixels = px(4.);
 const HEADER_HEIGHT: Pixels = px(42.);
 /// The header, the column names, the footer and the borders.
 const CHROME_HEIGHT: Pixels = px(42. + 28. + 28. + 2.);
@@ -44,10 +46,11 @@ const GAP: Pixels = px(4.);
 const WINDOW_MARGIN: Pixels = px(8.);
 const MIN_ROWS: usize = 3;
 const MAX_ROWS: usize = 8;
-/// The width that the first columns fill, until the user picks others.
-const USUAL_WIDTH: Pixels = px(660.);
-const MIN_WIDTH: Pixels = px(560.);
+/// The least width, which the first columns fill until the user picks others.
+const MIN_WIDTH: Pixels = px(660.);
 const MAX_WIDTH: Pixels = px(960.);
+/// The room for `Current value` after the last value of a picker's row.
+const CURRENT_VALUE_WIDTH: Pixels = px(92.);
 /// Rows left below the viewport when the next page is read.
 const LOOKAHEAD: usize = 10;
 
@@ -283,6 +286,10 @@ impl Reference {
         cx.notify();
     }
 
+    fn picks(&self) -> bool {
+        matches!(self.mode, Mode::Pick { .. })
+    }
+
     /// Whether the rows answer the text typed now.
     fn settled(&self) -> bool {
         match &self.rows {
@@ -292,9 +299,8 @@ impl Reference {
         }
     }
 
-    /// What Enter writes. While words are typed and their rows are not here
-    /// yet, it only hurries the search.
-    pub fn choose(&mut self, cx: &mut Context<Self>) -> Choice {
+    /// What Enter writes.
+    pub fn choice(&self) -> Choice {
         if let Some(key) = self
             .highlight
             .and_then(|index| self.row(index))
@@ -302,13 +308,10 @@ impl Reference {
         {
             return Choice::Row(key);
         }
-        if self.typed_as() != Typed::Words {
-            return Choice::Typed;
+        match self.typed_as() {
+            Typed::Words => Choice::Nothing,
+            Typed::Key | Typed::Either => Choice::Typed,
         }
-        if !self.settled() {
-            self.read(Duration::ZERO, cx);
-        }
-        Choice::Nothing
     }
 
     /// Whether to keep the typed text when the user goes on to the next cell
@@ -380,7 +383,7 @@ impl Reference {
             return None;
         };
         let current = self.current.as_ref()?;
-        let listed = matches!(self.mode, Mode::Pick { .. })
+        let listed = self.picks()
             && matches!(found.tail, Tail::End)
             && !found.text.trim().is_empty()
             && !found.rows.iter().any(|row| self.is_current(row));
@@ -519,7 +522,7 @@ impl Reference {
 
     /// Shows the first rows of an answer in place of the older rows.
     fn start(&mut self, found: Found, cx: &mut Context<Self>) {
-        self.highlight = found.exact.then_some(0);
+        self.highlight = (found.exact && self.picks()).then_some(0);
         self.rows = Rows::Ready(Box::new(found));
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
@@ -527,7 +530,9 @@ impl Reference {
 
     /// Adds a page to the rows of the search that asked for it.
     fn append(&mut self, page: ResultSet, cx: &mut Context<Self>) {
-        let typed_as = self.typed_as();
+        // A typed key that no row has is not a search for the rows that
+        // contain it, so Enter must not pick one of them.
+        let highlights = self.picks() && self.typed_as() != Typed::Key;
         let Rows::Ready(found) = &self.rows else {
             return;
         };
@@ -538,11 +543,6 @@ impl Reference {
             .map(<[Cell]>::to_vec)
             .collect();
         let first = found.returned == 0;
-        if self.widths.is_empty()
-            && let Some(reads) = &self.reads
-        {
-            self.widths = column_widths(reads.columns(), &rows);
-        }
         if first && found.text.trim().is_empty() {
             self.current = rows.first().filter(|row| self.is_current(row)).cloned();
         }
@@ -551,18 +551,22 @@ impl Reference {
         };
         found.returned += page.len();
         found.rows.extend(rows);
+        if self.widths.is_empty()
+            && !found.rows.is_empty()
+            && let Some(reads) = &self.reads
+        {
+            self.widths = column_widths(reads.columns(), &found.rows);
+        }
         found.tail = if page.len() < REFERENCED_PAGE_ROWS as usize {
             Tail::End
         } else {
             Tail::More
         };
-        // A typed key that no row has is not a search for the rows that
-        // contain it, so Enter must not pick one of them.
         if first
+            && highlights
             && self.highlight.is_none()
             && !found.rows.is_empty()
             && !found.text.trim().is_empty()
-            && typed_as != Typed::Key
         {
             self.highlight = Some(0);
         }
@@ -574,7 +578,9 @@ impl Reference {
         let (Rows::Ready(found), Some(reads)) = (&mut self.rows, &self.reads) else {
             return;
         };
-        if !matches!(found.tail, Tail::More) || visible.end + LOOKAHEAD < found.rows.len() {
+        // Once the user types on, the next read is the one for the new text.
+        let more = matches!(found.tail, Tail::More) && found.text == self.typed;
+        if !more || visible.end + LOOKAHEAD < found.rows.len() {
             return;
         }
         let Some(last) = found.rows.last() else {
@@ -604,6 +610,20 @@ impl Reference {
         cx.notify();
     }
 
+    /// The columns on screen with their widths.
+    fn sized_columns(&self) -> Vec<(usize, Pixels)> {
+        let columns = self.shown_columns().into_iter();
+        let mut columns: Vec<(usize, Pixels)> = columns
+            .filter_map(|index| Some((index, *self.widths.get(index)?)))
+            .collect();
+        if self.picks()
+            && let Some((_, width)) = columns.last_mut()
+        {
+            *width += CURRENT_VALUE_WIDTH;
+        }
+        columns
+    }
+
     /// The columns on screen, the key first.
     fn shown_columns(&self) -> Vec<usize> {
         let Some(reads) = &self.reads else {
@@ -619,7 +639,7 @@ impl Reference {
                     .map(|(index, _)| index);
                 reads.key().iter().copied().chain(picked).collect()
             }
-            None => first_columns(&self.widths, reads.key(), USUAL_WIDTH),
+            None => first_columns(&self.widths, reads.key(), MIN_WIDTH),
         }
     }
 
@@ -762,14 +782,11 @@ impl Render for Reference {
         };
         let palette = Palette::of(cx);
         let (side, fitting) = place(anchor, window.viewport_size());
-        let columns = self.shown_columns();
-        let total: Pixels = columns
-            .iter()
-            .filter_map(|&index| self.widths.get(index))
-            .copied()
-            .sum();
+        let columns = self.sized_columns();
+        let shown = columns.len();
+        let total: Pixels = columns.iter().map(|(_, width)| *width).sum();
         let max_width = MAX_WIDTH.min(window.viewport_size().width - WINDOW_MARGIN * 2.);
-        let width = total.clamp(MIN_WIDTH.min(max_width), max_width);
+        let width = (total + ROW_PAD_X * 2. + px(2.)).clamp(MIN_WIDTH.min(max_width), max_width);
         let table = &self.cell.foreign_key.referenced_table;
         let title = SharedString::from(format!("{}.{}", table.schema, table.name));
 
@@ -794,8 +811,17 @@ impl Render for Reference {
             .on_any_mouse_down(|_, window, _| window.prevent_default())
             .map(|panel| match &self.mode {
                 Mode::Peek { .. } => panel
-                    .on_action(cx.listener(|_, _: &ClosePeek, _, cx| {
-                        cx.emit(ReferenceEvent::Close);
+                    .on_action(cx.listener(|this, _: &ClosePeek, window, cx| {
+                        // The search box of the column menu gets here too.
+                        match &this.mode {
+                            Mode::Peek { search } if this.choosing_columns() => {
+                                search
+                                    .clone()
+                                    .update(cx, |search, cx| search.focus(window, cx));
+                                this.open_column_menu(false, window, cx);
+                            }
+                            _ => cx.emit(ReferenceEvent::Close),
+                        }
                     }))
                     .on_action(cx.listener(|this, _: &ScrollUp, _, cx| this.scroll_by(-1., cx)))
                     .on_action(cx.listener(|this, _: &ScrollDown, _, cx| this.scroll_by(1., cx)))
@@ -808,8 +834,8 @@ impl Render for Reference {
                 Mode::Pick { .. } => panel,
             })
             .child(self.render_header(title, &palette, cx))
-            .child(self.render_rows(&columns, width - px(2.), fitting, &palette, cx))
-            .child(self.render_footer(columns.len(), &palette, cx));
+            .child(self.render_rows(columns, width - px(2.), fitting, &palette, cx))
+            .child(self.render_footer(shown, &palette, cx));
         deferred(
             Positioner::side(anchor)
                 .placement(side)
@@ -859,6 +885,12 @@ impl Reference {
         (text.into(), false)
     }
 
+    /// Says that no row has the cell's key, as after a delete that skipped the
+    /// constraint, or for a key the user typed.
+    fn missing(&self) -> SharedString {
+        format!("No row has {}", self.status().0).into()
+    }
+
     fn render_header(
         &self,
         title: SharedString,
@@ -893,7 +925,12 @@ impl Reference {
                     .min_w(px(96.))
                     .truncate()
                     .text_color(color)
-                    .child(status),
+                    .child(status.clone())
+                    .when(!status.is_empty(), |line| {
+                        line.tooltip(move |window, cx| {
+                            Tooltip::new(status.clone()).build(window, cx)
+                        })
+                    }),
             )
             .map(|header| match &self.mode {
                 Mode::Peek { search } => {
@@ -932,7 +969,7 @@ impl Reference {
 
     fn render_rows(
         &self,
-        columns: &[usize],
+        columns: Vec<(usize, Pixels)>,
         width: Pixels,
         fitting: usize,
         palette: &Palette,
@@ -962,39 +999,33 @@ impl Reference {
         };
         let len = self.len();
         if len == 0 {
-            let text = if self.typed.trim().is_empty() {
-                "This table has no rows."
-            } else {
-                "No matches"
+            let text = match (self.typed.trim().is_empty(), self.current_key()) {
+                (false, _) => "No matches".into(),
+                (true, None) => "This table has no rows.".into(),
+                (true, Some(_)) => self.missing(),
             };
-            return line("reference-empty", text.into(), palette.muted).into_any_element();
+            return line("reference-empty", text, palette.muted).into_any_element();
         }
-        let widths: Vec<Pixels> = columns.iter().map(|&index| self.widths[index]).collect();
-        let total: Pixels = widths.iter().copied().sum();
-        let names = columns
-            .iter()
-            .zip(&widths)
-            .enumerate()
-            .map(|(at, (&index, width))| {
-                let column = &reads.columns()[index];
-                let color = if reads.key().contains(&index) {
-                    palette.warning
-                } else {
-                    palette.text
-                };
-                cell_box(at + 1 == columns.len(), *width)
-                    .text_size(px(12.))
-                    .text_color(color)
-                    .child(SharedString::from(column.name.clone()))
-            });
+        let total: Pixels = columns.iter().map(|(_, width)| *width).sum();
+        let names = columns.iter().enumerate().map(|(at, &(index, width))| {
+            let column = &reads.columns()[index];
+            let color = if reads.key().contains(&index) {
+                palette.warning
+            } else {
+                palette.text
+            };
+            cell_box(at + 1 == columns.len(), width)
+                .text_size(px(12.))
+                .text_color(color)
+                .child(SharedString::from(column.name.clone()))
+        });
         let names = h_flex()
             .h(ROW_HEIGHT)
             .flex_none()
-            .px_1()
+            .px(ROW_PAD_X)
             .border_y_1()
             .border_color(palette.border)
             .children(names);
-        let columns: Vec<(usize, Pixels)> = columns.iter().copied().zip(widths).collect();
         let rows = uniform_list(
             "reference-rows",
             len,
@@ -1014,7 +1045,12 @@ impl Reference {
             .aria_label("Rows")
             .overflow_x_scroll()
             .restrict_scroll_to_axis()
-            .child(v_flex().w(total.max(width)).child(names).child(rows))
+            .child(
+                v_flex()
+                    .w((total + ROW_PAD_X * 2.).max(width))
+                    .child(names)
+                    .child(rows),
+            )
             .into_any_element()
     }
 
@@ -1029,7 +1065,7 @@ impl Reference {
         let info = cx.theme().info;
         let reads = self.reads.as_ref()?;
         let row = self.row(index)?;
-        let picks = matches!(self.mode, Mode::Pick { .. });
+        let picks = self.picks();
         let current = self.is_current(row);
         let highlighted = self.highlight == Some(index);
         let label: Vec<String> = columns
@@ -1053,17 +1089,16 @@ impl Reference {
                 Cell::Bytes { len, preview } => Shown::Bytes { len: *len, preview },
             };
             let kind = reads.columns()[column].kind;
-            cell_box(last, width).id(("reference-cell", column)).child(
-                if picks && current && last && at > 0 {
-                    div()
-                        .text_size(px(12.))
-                        .text_color(info)
-                        .child("Current value")
-                        .into_any_element()
-                } else {
-                    render_value_element(shown, kind, key, &palette, info, mono.clone())
-                },
-            )
+            let value = render_value_element(shown, kind, key, &palette, info, mono.clone());
+            cell_box(last, width)
+                .id(("reference-cell", column))
+                .flex()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(value))
+                .when(picks && current && last, |cell| {
+                    let tag = div().flex_none().text_size(px(12.)).text_color(info);
+                    cell.child(tag.child("Current value"))
+                })
         });
         let tint = if highlighted {
             Some(palette.accent.opacity(0.18))
@@ -1080,7 +1115,7 @@ impl Reference {
                 .when(current, |row| row.aria_description("Current value"))
                 .h(ROW_HEIGHT)
                 .w_full()
-                .px_1()
+                .px(ROW_PAD_X)
                 .children(cells)
                 .map(|row| match tint {
                     Some(tint) => row.bg(tint),
@@ -1109,11 +1144,11 @@ impl Reference {
             Rows::Ready(found) => match &found.tail {
                 Tail::Failed(error) => Some((error.clone(), palette.danger)),
                 _ if found.text.trim().is_empty()
+                    && !found.rows.is_empty()
                     && self.current_key().is_some()
                     && self.current.is_none() =>
                 {
-                    let text = format!("No row has {}", self.status().0);
-                    Some((text.into(), palette.warning))
+                    Some((self.missing(), palette.warning))
                 }
                 _ => None,
             },
