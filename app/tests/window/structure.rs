@@ -2368,3 +2368,75 @@ fn new_table_schema_picker_is_searchable_and_filtered(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+/// F17: undo and redo work on Structure drafts too, one user action at a
+/// time, and a discard can be taken back.
+#[gpui_kit::test]
+fn undo_and_redo_step_through_structure_drafts(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let (undo, redo) = if cfg!(target_os = "macos") {
+        ("cmd-z", "cmd-shift-z")
+    } else {
+        ("ctrl-z", "ctrl-shift-z")
+    };
+    let scratch = items(Store::Postgres, "f17_structure");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_structure(cx, dir.path(), Store::Postgres, &scratch.name, false).window;
+
+    let note = row_of(cx, window, "note");
+    edit(cx, window, note, NAME, "remark");
+    let qty = row_of(cx, window, "qty");
+    menu(
+        cx,
+        window,
+        "structure-columns",
+        cell_id(qty, NAME),
+        "Delete column",
+    );
+    step(cx, window, |window, cx| {
+        assert_eq!(label(window, "structure-pending"), "2 changes");
+        assert_eq!(label(window, "undo-step"), "Undo delete column qty");
+        window.press(undo, cx);
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(label(window, "structure-pending"), "1 change");
+        assert_eq!(label(window, "undo-step"), "Undo rename note");
+        assert_eq!(label(window, "redo-step"), "Redo delete column qty");
+        window.press(undo, cx);
+    });
+    step(cx, window, |window, cx| {
+        assert!(window.try_find("structure-pending").is_none());
+        assert_eq!(
+            cell_in(window, "structure-columns", note, NAME).as_deref(),
+            Some("note")
+        );
+        window.press(redo, cx);
+    });
+    step(cx, window, |window, cx| window.click("redo-step", cx));
+    step(cx, window, |window, cx| {
+        assert_eq!(label(window, "structure-pending"), "2 changes");
+        window.click("structure-discard", cx);
+    });
+    step(cx, window, |window, cx| {
+        assert!(window.try_find("structure-pending").is_none());
+        assert_eq!(label(window, "undo-step"), "Undo discard 2 changes");
+        window.press(undo, cx);
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(label(window, "structure-pending"), "2 changes");
+        assert_eq!(
+            cell_in(window, "structure-columns", note, NAME).as_deref(),
+            Some("remark")
+        );
+        window.click("structure-review-open", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            review_cards(window),
+            ["Delete column qty", "Change column note"]
+        );
+    })
+    .unwrap();
+}

@@ -25,6 +25,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use krust_core::history::History;
 use krust_core::sql::{
     ColumnDefault, ReferencingKey, SqlDriver, TableDetails, TableRef,
     ddl::{
@@ -41,7 +42,11 @@ use self::review::{ReviewSql, Source, open_review_sql};
 use self::words::{
     default_text, key_columns, key_target, new_column_type, parse_default, table_name,
 };
-use super::{Owner, TableBrowser, View, edit::OpenReview, view_switch};
+use super::{
+    Owner, TableBrowser, View,
+    edit::{OpenReview, RedoEdit, UndoEdit, discard_label},
+    step_buttons, view_switch,
+};
 use crate::{
     shell::tree::{Load, ObjectTree},
     theme::{Palette, lucide},
@@ -209,6 +214,8 @@ pub struct Structure {
     details: TableDetails,
     used_by: Load<Vec<ReferencingKey>>,
     draft: Draft,
+    /// The steps of the draft that undo and redo can take.
+    history: History<Draft>,
     section: Section,
     filter: Entity<InputState>,
     keys_only: bool,
@@ -280,6 +287,7 @@ impl Structure {
         ];
         let mut structure = Self {
             draft: Draft::of(&details),
+            history: History::default(),
             driver,
             owner,
             parent,
@@ -455,6 +463,50 @@ impl Structure {
         self.draft.len()
     }
 
+    /// Runs one user action that changes the draft, as one step of undo
+    /// named `label` (`delete column note`). An action that changes nothing
+    /// is no step.
+    fn step<R>(&mut self, label: impl Into<String>, act: impl FnOnce(&mut Draft) -> R) -> R {
+        let before = self.draft.clone();
+        let result = act(&mut self.draft);
+        if self.draft != before {
+            self.history.record(label, before);
+        }
+        result
+    }
+
+    /// Takes back the last step (`back`), or does the last one taken back
+    /// again. An open editor keeps its own undo, so nothing happens then.
+    fn cross_step(&mut self, back: bool, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            return;
+        }
+        // An open card offers the columns of the draft it opened on.
+        self.adding = None;
+        let history = &mut self.history;
+        self.draft.become_step(|draft| {
+            if back {
+                history.undo(draft)
+            } else {
+                history.redo(draft)
+            }
+        });
+        self.refresh(cx);
+    }
+
+    /// Column `key`'s name, for a step's label.
+    fn column_name(&self, key: &ColumnKey) -> String {
+        self.draft
+            .column(key)
+            .map(|column| column.name)
+            .unwrap_or_default()
+    }
+
+    /// The keyboard of the open section's list.
+    pub(super) fn rows_focus(&self, cx: &App) -> FocusHandle {
+        self.list(self.section).focus_handle(cx)
+    }
+
     /// The open inline cell editor's input state, while one is open.
     pub fn active_inline_input(&self) -> Option<Entity<InputState>> {
         self.editing.as_ref().map(|editing| editing.input.clone())
@@ -481,8 +533,10 @@ impl Structure {
         };
         if col == NULLABLE {
             self.commit_edit(window, cx);
-            self.draft
-                .edit_column(&key, |column| column.nullable = !column.nullable);
+            let label = format!("change Nullable of {}", self.column_name(&key));
+            self.step(label, |draft| {
+                draft.edit_column(&key, |column| column.nullable = !column.nullable)
+            });
             self.refresh(cx);
             return;
         }
@@ -570,14 +624,22 @@ impl Structure {
         if editing.touched {
             let text = editing.input.read(cx).value().to_string();
             let trimmed = text.trim().to_string();
-            self.draft
-                .edit_column(&editing.key, |column| match editing.col {
+            let name = self.column_name(&editing.key);
+            let label = match editing.col {
+                NAME => format!("rename {name}"),
+                TYPE => format!("edit type of {name}"),
+                DEFAULT => format!("edit default of {name}"),
+                _ => format!("edit comment of {name}"),
+            };
+            self.step(label, |draft| {
+                draft.edit_column(&editing.key, |column| match editing.col {
                     NAME if !trimmed.is_empty() => column.name = trimmed,
                     TYPE if !trimmed.is_empty() => column.data_type = trimmed,
                     DEFAULT => column.default = parse_default(&text),
                     COMMENT => column.comment = (!text.is_empty()).then_some(text),
                     _ => {}
-                });
+                })
+            });
         }
         self.close_editor(window, cx);
     }
@@ -640,7 +702,7 @@ impl Structure {
             .find(|name| !names.contains(name))
             .unwrap_or_default();
         let column = ColumnDef::new(name, new_column_type(self.driver.dialect()));
-        let key = self.draft.add_column(column);
+        let key = self.step("add column", |draft| draft.add_column(column));
         self.set_section(Section::Columns, window, cx);
         self.refresh(cx);
         self.edit_cell(&key, NAME, window, cx);
@@ -648,17 +710,21 @@ impl Structure {
 
     fn delete_column(&mut self, key: &ColumnKey, window: &mut Window, cx: &mut Context<Self>) {
         self.close_editor(window, cx);
-        self.draft.delete_column(key);
+        let label = format!("delete column {}", self.column_name(key));
+        self.step(label, |draft| draft.delete_column(key));
         self.refresh(cx);
     }
 
     fn restore_column(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.draft.restore_column(name);
+        self.step(format!("restore column {name}"), |draft| {
+            draft.restore_column(name)
+        });
         self.refresh(cx);
     }
 
     fn move_column(&mut self, key: &ColumnKey, after: Option<ColumnKey>, cx: &mut Context<Self>) {
-        self.draft.move_column(key, after);
+        let label = format!("move column {}", self.column_name(key));
+        self.step(label, |draft| draft.move_column(key, after));
         self.refresh(cx);
     }
 
@@ -687,7 +753,9 @@ impl Structure {
                 unique,
             } = event
             {
-                this.draft.add_index(name.clone(), columns.clone(), *unique);
+                this.step(format!("add index {name}"), |draft| {
+                    draft.add_index(name.clone(), columns.clone(), *unique)
+                });
             }
             this.adding = None;
             this.refresh(cx);
@@ -730,7 +798,9 @@ impl Structure {
         let events = cx.subscribe(&card, |this, _, event: &AddKeyEvent, cx| {
             match event {
                 AddKeyEvent::Add { key, check } => {
-                    let id = this.draft.add_foreign_key(key.clone());
+                    let id = this.step(format!("add foreign key {}", key.name), |draft| {
+                        draft.add_foreign_key(key.clone())
+                    });
                     this.checks.insert(id, check.clone());
                 }
                 AddKeyEvent::ShowRows(sql) => {
@@ -782,12 +852,14 @@ impl Structure {
     }
 
     fn drop_key(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.draft.drop_foreign_key(name);
-        self.forget_checks();
+        self.step(format!("delete foreign key {name}"), |draft| {
+            draft.drop_foreign_key(name)
+        });
         self.refresh(cx);
     }
 
-    /// Drops the checks of cards that are gone.
+    /// Drops the checks of cards that are gone for good. A card that undo or
+    /// redo can bring back keeps its check.
     fn forget_checks(&mut self) {
         let cards = self.draft.cards();
         self.checks
@@ -795,26 +867,32 @@ impl Structure {
     }
 
     fn drop_index(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.draft.drop_index(name);
+        self.step(format!("delete index {name}"), |draft| {
+            draft.drop_index(name)
+        });
         self.refresh(cx);
     }
 
-    /// Drops every pending change.
+    /// Drops every pending change. Undo brings them back.
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_editor(window, cx);
         self.adding = None;
-        self.draft = if self.draft.is_new_table() {
+        let empty = if self.draft.is_new_table() {
             first_draft()
         } else {
             Draft::of(&self.details)
         };
-        self.checks.clear();
+        self.step(discard_label(self.draft.len()), |draft| {
+            draft.become_step(|draft| {
+                *draft = empty;
+                true
+            })
+        });
         self.refresh(cx);
     }
 
     pub(super) fn undo(&mut self, id: CardId, cx: &mut Context<Self>) {
-        self.draft.undo(id);
-        self.forget_checks();
+        self.step("revert change", |draft| draft.undo(id));
         self.refresh(cx);
     }
 
@@ -852,6 +930,8 @@ impl Structure {
             return;
         }
         self.draft.applied(ran);
+        // Undo must not bring back a change that the table already has.
+        self.history.clear();
         self.forget_checks();
         self.reload(window, cx);
     }
@@ -869,6 +949,7 @@ impl Structure {
                     Ok(Ok(details)) if !details.columns.is_empty() => {
                         this.notice = None;
                         this.draft.rebase(&details);
+                        this.history.clear();
                         this.details = details.clone();
                         if !this.draft.is_new_table() {
                             this.naming = None;
@@ -1259,8 +1340,10 @@ impl Structure {
                 item(
                     "Nullable",
                     Box::new(move |this, _, cx| {
-                        this.draft
-                            .edit_column(&key, |column| column.nullable = !column.nullable);
+                        let label = format!("change Nullable of {}", this.column_name(&key));
+                        this.step(label, |draft| {
+                            draft.edit_column(&key, |column| column.nullable = !column.nullable)
+                        });
                         this.refresh(cx);
                     }),
                 )
@@ -1273,7 +1356,7 @@ impl Structure {
                 item(
                     "Primary key",
                     Box::new(move |this, _, cx| {
-                        this.draft.toggle_primary_key(&key);
+                        this.step("change primary key", |draft| draft.toggle_primary_key(&key));
                         this.refresh(cx);
                     }),
                 )
@@ -1425,6 +1508,8 @@ impl Render for Structure {
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::focus_filter))
             .on_action(cx.listener(|this, _: &OpenReview, window, cx| this.open_review(window, cx)))
+            .on_action(cx.listener(|this, _: &UndoEdit, _, cx| this.cross_step(true, cx)))
+            .on_action(cx.listener(|this, _: &RedoEdit, _, cx| this.cross_step(false, cx)))
             .size_full()
             .bg(palette.background)
             .text_size(px(13.))
@@ -1568,6 +1653,16 @@ impl Structure {
                 )
             })
             .child(div().flex_1())
+            .children((!self.history.is_empty()).then(|| {
+                step_buttons(
+                    self.history.undo_label(),
+                    self.history.redo_label(),
+                    cx.listener(|this, back: &bool, window, cx| {
+                        this.commit_edit(window, cx);
+                        this.cross_step(*back, cx);
+                    }),
+                )
+            }))
             .when(pending > 0, |toolbar| {
                 let count = SharedString::from(format!(
                     "{pending} {}",
