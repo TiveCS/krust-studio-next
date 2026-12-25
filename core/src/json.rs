@@ -72,24 +72,6 @@ pub fn minify(text: &str) -> Result<String, JsonError> {
     write(text, Style::Compact)
 }
 
-/// `edited` written the way `stored` is: on one line with the same spacing
-/// and the same whitespace around it. A `stored` document that spans lines
-/// has a layout of its own, so `edited` comes back as it is.
-pub fn restyle(stored: &str, edited: &str) -> Result<String, JsonError> {
-    match check(stored)? {
-        Kind::Document(style @ (Style::Compact | Style::Spaced)) => {
-            let body = stored.trim_matches(SPACE);
-            let start = stored.len() - stored.trim_start_matches(SPACE).len();
-            let written = write(edited, style)?;
-            Ok([&stored[..start], &written, &stored[start + body.len()..]].concat())
-        }
-        Kind::Document(Style::MultiLine) | Kind::Scalar => {
-            check(edited)?;
-            Ok(edited.to_owned())
-        }
-    }
-}
-
 /// Whether `text` begins like an object or an array of JSON, so a value that
 /// does not parse is worth an error instead of being taken for prose.
 pub fn looks_like_document(text: &str) -> bool {
@@ -104,7 +86,7 @@ pub fn looks_like_document(text: &str) -> bool {
 
 /// JSON's own whitespace; `str::trim` would also take characters that JSON
 /// does not allow between tokens.
-const SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+pub const SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Gap {
@@ -125,7 +107,8 @@ impl Gap {
     }
 }
 
-fn write(text: &str, style: Style) -> Result<String, JsonError> {
+/// `text` with the whitespace of `style`, and none around it.
+pub fn write(text: &str, style: Style) -> Result<String, JsonError> {
     fn new_line(out: &mut String, depth: usize) {
         out.push('\n');
         for _ in 0..depth.min(MAX_INDENT) {
@@ -514,33 +497,17 @@ mod tests {
     }
 
     #[test]
-    fn restyle_writes_an_edit_as_the_stored_text_is_written() {
-        let edited = "{\n  \"a\": 2,\n  \"b\": [\n    1,\n    2\n  ]\n}";
-        assert_eq!(
-            restyle(r#"{"a":1}"#, edited).unwrap(),
-            r#"{"a":2,"b":[1,2]}"#
-        );
-        assert_eq!(
-            restyle(r#"{"a": 1}"#, edited).unwrap(),
-            r#"{"a": 2, "b": [1, 2]}"#
-        );
-        // `echo … | redis-cli -x` stores the line end too.
-        assert_eq!(
-            restyle(" {\"a\":1}\n", edited).unwrap(),
-            " {\"a\":2,\"b\":[1,2]}\n"
-        );
-        assert_eq!(restyle("{\n\t\"a\": 1\n}", edited).unwrap(), edited);
-        assert!(restyle(r#"{"a":1}"#, "{").is_err());
-    }
-
-    #[test]
     fn a_value_comes_back_unchanged_from_reading_it_formatted() {
-        for stored in [
-            DOTNET,
-            r#"{"a": 1, "b": {"c": [1, 2, {}], "d": []}}"#,
-            "[1,2,3]\n",
+        for (stored, style) in [
+            (DOTNET, Style::Compact),
+            (
+                r#"{"a": 1, "b": {"c": [1, 2, {}], "d": []}}"#,
+                Style::Spaced,
+            ),
         ] {
-            assert_eq!(restyle(stored, &format(stored).unwrap()).unwrap(), stored);
+            assert_eq!(check(stored), Ok(Kind::Document(style)));
+            let formatted = format(stored).unwrap();
+            assert_eq!(write(&formatted, style).unwrap(), stored);
         }
     }
 

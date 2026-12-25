@@ -331,6 +331,7 @@ dependencies = [
  "krust-core",
  "lsp-types",
  "serde_json",
+ "similar",
  "tempfile",
 ]
 

@@ -6,7 +6,7 @@ use std::{borrow::Cow, rc::Rc, sync::Arc};
 
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{ActiveTheme as _, Icon, Theme, ThemeMode, ThemeSet};
-use gpui_kit::{App, Hsla, SharedString, TextSystem, rgb};
+use gpui_kit::{App, Hsla, SharedString, TextSystem, rgb, rgba};
 use krust_core::model::ColorPreset;
 
 const THEME: &str = include_str!("krust-theme.json");
@@ -53,9 +53,13 @@ fn editor_theme() -> Arc<HighlightTheme> {
     style.editor_background = Some(rgb(0x07080A).into());
     style.editor_gutter_background = Some(rgb(0x07080A).into());
     style.editor_foreground = Some(rgb(0xEDEEF0).into());
-    style.editor_active_line = Some(rgb(0x0F1013).into());
+    // `#0F1013` over the background. It is painted above line decorations, so
+    // it lets the tint of an error line through.
+    style.editor_active_line = Some(rgba(0xEDEEF009).into());
     style.editor_line_number = Some(rgb(0x5C6069).into());
     style.editor_active_line_number = Some(rgb(0x8A8E97).into());
+    // JSON keys; gpui-kit's own color hardly differs from plain text.
+    style.syntax.property = serde_json::from_str(r##"{ "color": "#6C9EF8" }"##).ok();
     Arc::new(editor)
 }
 
