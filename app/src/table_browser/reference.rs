@@ -46,17 +46,20 @@ const MIN_ROWS: usize = 3;
 const MAX_ROWS: usize = 8;
 /// The width that the first columns fill, until the user picks others.
 const USUAL_WIDTH: Pixels = px(660.);
-const MIN_WIDTH: Pixels = px(460.);
+const MIN_WIDTH: Pixels = px(560.);
 const MAX_WIDTH: Pixels = px(960.);
 /// Rows left below the viewport when the next page is read.
 const LOOKAHEAD: usize = 10;
 
 pub(super) fn init(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("escape", ClosePeek, Some("Reference > Input")),
-        KeyBinding::new("up", ScrollUp, Some("Reference > Input")),
-        KeyBinding::new("down", ScrollDown, Some("Reference > Input")),
-    ]);
+    // The search box has its own Escape, Up and Down.
+    for context in ["Reference", "Reference > Input"] {
+        cx.bind_keys([
+            KeyBinding::new("escape", ClosePeek, Some(context)),
+            KeyBinding::new("up", ScrollUp, Some(context)),
+            KeyBinding::new("down", ScrollDown, Some(context)),
+        ]);
+    }
 }
 
 pub(super) enum Mode {
@@ -786,6 +789,9 @@ impl Render for Reference {
             .overflow_hidden()
             .text_size(px(13.))
             .text_color(palette.text)
+            // The search box keeps the keyboard. For a picker that is the
+            // inline editor, which writes its text when it loses it.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .map(|panel| match &self.mode {
                 Mode::Peek { .. } => panel
                     .on_action(cx.listener(|_, _: &ClosePeek, _, cx| {
@@ -799,11 +805,7 @@ impl Render for Reference {
                             cx.emit(ReferenceEvent::Close);
                         }
                     })),
-                // The inline editor keeps the keyboard, so it does not write
-                // the search text when a row is clicked.
-                Mode::Pick { .. } => {
-                    panel.on_any_mouse_down(|_, window, _| window.prevent_default())
-                }
+                Mode::Pick { .. } => panel,
             })
             .child(self.render_header(title, &palette, cx))
             .child(self.render_rows(&columns, width - px(2.), fitting, &palette, cx))
@@ -877,7 +879,8 @@ impl Reference {
             .child(
                 Label::new(title)
                     .id("reference-title")
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .font_weight(FontWeight::SEMIBOLD),
             )
             .child(
@@ -887,7 +890,7 @@ impl Reference {
                     .role(Role::Status)
                     .aria_label(status.clone())
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(96.))
                     .truncate()
                     .text_color(color)
                     .child(status),

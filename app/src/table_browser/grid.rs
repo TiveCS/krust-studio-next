@@ -403,7 +403,7 @@ impl Grid {
             (None, Some(editor)) => editor.column,
             (None, None) => return None,
         };
-        if !visible.cols().contains(&(column + 1)) {
+        if !visible.cols().contains(&column) {
             return None;
         }
         visible
