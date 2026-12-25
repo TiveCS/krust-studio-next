@@ -37,6 +37,7 @@ use self::edit::{
 };
 use self::filters::{Condition, Match, combine};
 pub use self::grid::Grid;
+pub(crate) use self::grid::one_line;
 use self::structure::Structure;
 use crate::{
     connections::Connections,
