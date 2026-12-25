@@ -103,6 +103,7 @@ pub struct TableBrowser {
     table: TableRef,
     sql_tree: Option<Entity<ObjectTree>>,
     view: View,
+    pending_column: Option<String>,
     state: Load<Views>,
 }
 
@@ -130,6 +131,7 @@ impl TableBrowser {
             table,
             sql_tree,
             view: View::Data,
+            pending_column: None,
             state: Load::Loading,
         };
         browser.load(window, cx);
@@ -158,6 +160,7 @@ impl TableBrowser {
             table: TableRef::new(schema, ""),
             sql_tree,
             view: View::Structure,
+            pending_column: None,
             state: Load::Ready(Views {
                 data: None,
                 structure,
@@ -172,6 +175,36 @@ impl TableBrowser {
 
     pub fn table(&self) -> &TableRef {
         &self.table
+    }
+
+    /// Switches to Data view and scrolls/selects `column`, deferring if the
+    /// table metadata is still loading.
+    pub fn focus_column(&mut self, column: String, cx: &mut Context<Self>) {
+        self.view = View::Data;
+        if let Load::Ready(views) = &self.state
+            && let Some(data) = &views.data
+        {
+            self.pending_column = None;
+            data.update(cx, |browser, cx| browser.focus_column(&column, cx));
+        } else {
+            self.pending_column = Some(column);
+        }
+        cx.notify();
+    }
+
+    /// Name of the currently selected data column in Data view, if any.
+    pub fn selected_column_name(&self, cx: &App) -> Option<String> {
+        let Load::Ready(views) = &self.state else {
+            return None;
+        };
+        let data = views.data.as_ref()?.read(cx);
+        let grid = data.grid.read(cx);
+        let (_, col) = grid.selected_cell()?;
+        let data_col = col.checked_sub(1)?;
+        grid.delegate()
+            .columns()
+            .get(data_col)
+            .map(|info| info.column.name.clone())
     }
 
     /// The table was renamed: the tab reads it again under `table`.
@@ -214,6 +247,11 @@ impl TableBrowser {
                                 cx,
                             )
                         }));
+                        if let Some(column) = this.pending_column.take()
+                            && let Some(data) = &data
+                        {
+                            data.update(cx, |browser, cx| browser.focus_column(&column, cx));
+                        }
                         let structure = cx.new(|cx| {
                             Structure::new(
                                 driver, owner, parent, table, details, sql_tree, window, cx,
@@ -602,6 +640,23 @@ impl Browser {
             applied: Vec::new(),
             applied_how: Match::All,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn focus_column(&mut self, column: &str, cx: &mut Context<Self>) {
+        let col_idx = self
+            .grid
+            .read(cx)
+            .delegate()
+            .columns()
+            .iter()
+            .position(|info| info.column.name == column);
+        if let Some(col_idx) = col_idx {
+            self.grid.update(cx, |table, cx| {
+                table.scroll_to_col(col_idx + 1, cx);
+                table.set_selected_cell(0, col_idx + 1, cx);
+            });
+            cx.notify();
         }
     }
 

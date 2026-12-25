@@ -1,5 +1,8 @@
 use gpui_kit::SharedString;
-use krust_core::model::{ColorPreset, Connection};
+use krust_core::{
+    model::{ColorPreset, Connection, ConnectionId},
+    sql::TableRef,
+};
 
 use crate::{
     commands::{Platform, Run},
@@ -10,6 +13,7 @@ use crate::{
 pub enum EntryKind {
     Table,
     View,
+    Column,
     RedisKey,
 }
 
@@ -18,6 +22,7 @@ impl EntryKind {
         match self {
             Self::Table => "table",
             Self::View => "eye",
+            Self::Column => "columns-3",
             Self::RedisKey => "key-round",
         }
     }
@@ -29,6 +34,12 @@ impl EntryKind {
 pub enum Pick {
     /// Opens the tab of a table, view or Redis key.
     Open(EntryKind, TabTarget),
+    /// Opens a table tab and jumps to a column in it.
+    OpenColumn {
+        connection: ConnectionId,
+        table: TableRef,
+        column: String,
+    },
     /// Runs a command, such as New query.
     Run(Run),
 }
@@ -53,7 +64,7 @@ impl From<&Connection> for EntryConnection {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaletteEntry {
-    /// What the query matches: a table or key name, or a command's label.
+    /// What the query matches: a table, column, or key name, or a command's label.
     pub name: String,
     /// `None` for a command that acts on the app, such as Open settings.
     pub connection: Option<EntryConnection>,
@@ -64,6 +75,7 @@ impl PaletteEntry {
     pub fn icon(&self) -> &'static str {
         match &self.pick {
             Pick::Open(kind, _) => kind.icon(),
+            Pick::OpenColumn { .. } => EntryKind::Column.icon(),
             Pick::Run(run) => run.icon(),
         }
     }
@@ -72,10 +84,12 @@ impl PaletteEntry {
         matches!(self.pick, Pick::Open(EntryKind::RedisKey, _))
     }
 
-    /// Where a table or key lives: its schema, or `DB n` for Redis.
+    /// Where a table, column, or key lives: its schema, `schema.table` for a
+    /// column, or `DB n` for Redis.
     pub fn database(&self) -> Option<String> {
         match &self.pick {
             Pick::Open(_, TabTarget::Table { table, .. }) => Some(table.schema.clone()),
+            Pick::OpenColumn { table, .. } => Some(format!("{}.{}", table.schema, table.name)),
             Pick::Open(_, TabTarget::RedisKey { database, .. }) => Some(format!("DB {database}")),
             Pick::Open(_, _) | Pick::Run(_) => None,
         }
@@ -93,6 +107,20 @@ impl PaletteEntry {
     pub fn row_id(&self) -> SharedString {
         let target = match &self.pick {
             Pick::Run(run) => return format!("quick-open-row:action:{}", run.command().id).into(),
+            Pick::OpenColumn {
+                connection,
+                table,
+                column,
+            } => {
+                return format!(
+                    "quick-open-row:column:{}:{}.{}:{}",
+                    connection.as_str(),
+                    table.schema,
+                    table.name,
+                    column
+                )
+                .into();
+            }
             Pick::Open(_, target) => target,
         };
         match target {
@@ -154,6 +182,16 @@ pub enum MatchRank {
     },
 }
 
+impl MatchRank {
+    const fn tier(self) -> u8 {
+        match self {
+            Self::Prefix { .. } => 0,
+            Self::Substring { .. } => 1,
+            Self::Fuzzy { .. } => 2,
+        }
+    }
+}
+
 pub fn match_name(name: &str, query: &str) -> Option<MatchRank> {
     let needle: Vec<char> = query.trim().to_lowercase().chars().collect();
     score_against_needle(name, &needle)
@@ -162,19 +200,44 @@ pub fn match_name(name: &str, query: &str) -> Option<MatchRank> {
 pub fn filter_entries(entries: &[PaletteEntry], query: &str) -> Vec<usize> {
     let query = query.trim();
     if query.is_empty() {
-        return (0..entries.len()).collect();
+        return entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !matches!(entry.pick, Pick::OpenColumn { .. }))
+            .map(|(index, _)| index)
+            .collect();
     }
+    let has_dot = query.contains('.');
     let needle: Vec<char> = query.to_lowercase().chars().collect();
-    let mut ranked: Vec<(MatchRank, String, usize)> = entries
+    let mut ranked: Vec<(u8, bool, MatchRank, String, usize)> = entries
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            let rank = score_against_needle(&entry.name, &needle)?;
-            Some((rank, entry.name.to_lowercase(), index))
+            let is_column = matches!(entry.pick, Pick::OpenColumn { .. });
+            let rank = score_against_needle(&entry.name, &needle).or_else(|| {
+                if !has_dot {
+                    return None;
+                }
+                let Pick::OpenColumn { table, column, .. } = &entry.pick else {
+                    return None;
+                };
+                let qualified = format!("{}.{}", table.name, column);
+                score_against_needle(&qualified, &needle)
+            })?;
+            Some((
+                rank.tier(),
+                is_column,
+                rank,
+                entry.name.to_lowercase(),
+                index,
+            ))
         })
         .collect();
     ranked.sort();
-    ranked.into_iter().map(|(_, _, index)| index).collect()
+    ranked
+        .into_iter()
+        .map(|(_, _, _, _, index)| index)
+        .collect()
 }
 
 pub fn select_after_refresh(
@@ -520,5 +583,62 @@ mod tests {
             select_after_refresh(&after, &matches, Some(&chosen)),
             Some(2)
         );
+    }
+
+    #[test]
+    fn column_entries_stay_out_of_empty_query_and_match_by_name_or_table() {
+        let column = PaletteEntry {
+            name: "c_jsonb".into(),
+            connection: Some(EntryConnection {
+                name: "Dev Postgres".into(),
+                color: ColorPreset::Teal,
+                production: false,
+            }),
+            pick: Pick::OpenColumn {
+                connection: ConnectionId::new("pg"),
+                table: TableRef::new("public", "type_matrix"),
+                column: "c_jsonb".into(),
+            },
+        };
+        assert_eq!(column.icon(), "columns-3");
+        assert_eq!(column.database().as_deref(), Some("public.type_matrix"));
+        assert_eq!(
+            column.row_id(),
+            "quick-open-row:column:pg:public.type_matrix:c_jsonb"
+        );
+        assert_eq!(
+            column.aria_label(Platform::Other),
+            "c_jsonb · Dev Postgres · public.type_matrix"
+        );
+
+        let entries = vec![
+            action_entry(Run::NewQuery, Some("Dev Postgres")),
+            table_entry("pg", "public", "type_matrix"),
+            table_entry("pg", "public", "big_table"),
+            column,
+            PaletteEntry {
+                name: "c_bit".into(),
+                connection: Some(EntryConnection {
+                    name: "Dev Postgres".into(),
+                    color: ColorPreset::Teal,
+                    production: false,
+                }),
+                pick: Pick::OpenColumn {
+                    connection: ConnectionId::new("pg"),
+                    table: TableRef::new("public", "type_matrix"),
+                    column: "c_bit".into(),
+                },
+            },
+        ];
+        // Empty query shows actions and tables, never flooding with columns.
+        assert_eq!(filter_entries(&entries, ""), vec![0, 1, 2]);
+        // Typing the column name finds the column.
+        assert_eq!(filter_entries(&entries, "c_jsonb"), vec![3]);
+        // Typing table.column also finds the column.
+        assert_eq!(filter_entries(&entries, "type_matrix.c_jsonb"), vec![3]);
+        // Searching a table name without a dot does not flood with its columns.
+        assert_eq!(filter_entries(&entries, "matr"), vec![1]);
+        // Within the same match tier (fuzzy), tables rank ahead of columns.
+        assert_eq!(filter_entries(&entries, "bt"), vec![2, 4]);
     }
 }

@@ -514,7 +514,10 @@ impl Shell {
             })
             .collect();
         for tree in &sql_trees {
-            tree.update(cx, |tree, cx| tree.load_visible_schemas(cx));
+            tree.update(cx, |tree, cx| {
+                tree.load_visible_schemas(cx);
+                tree.load_visible_columns(cx);
+            });
         }
         let (entries, loading) = self.palette_snapshot(cx);
         let palette = open_quick_open(entries, loading, window, cx);
@@ -525,6 +528,11 @@ impl Shell {
                     this.quick_open_dialog = None;
                     match pick.clone() {
                         Pick::Open(_, target) => this.open_tab(target, window, cx),
+                        Pick::OpenColumn {
+                            connection,
+                            table,
+                            column,
+                        } => this.open_table_column(&connection, table, column, window, cx),
                         Pick::Run(run) => this.run(run, window, cx),
                     }
                 }
@@ -542,6 +550,28 @@ impl Shell {
         });
     }
 
+    fn open_table_column(
+        &mut self,
+        connection: &ConnectionId,
+        table: krust_core::sql::TableRef,
+        column: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = TabTarget::Table {
+            connection: connection.clone(),
+            table,
+        };
+        self.open_tab(target.clone(), window, cx);
+        if let Some(Tab {
+            body: TabBody::Table(browser),
+            ..
+        }) = self.tabs.iter().find(|tab| tab.target == target)
+        {
+            browser.update(cx, |browser, cx| browser.focus_column(column, cx));
+        }
+    }
+
     fn sync_quick_open(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self
             .quick_open_dialog
@@ -555,7 +585,7 @@ impl Shell {
     }
 
     /// What the palette lists: the commands that apply now, then the
-    /// loaded tables and keys of every open connection, in rail order.
+    /// loaded tables, columns, and keys of every open connection, in rail order.
     fn palette_snapshot(&self, cx: &App) -> (Vec<PaletteEntry>, LoadingProgress) {
         let connections = self.state.connections.read(cx);
         let active = self.active_connection(cx).map(EntryConnection::from);
@@ -578,6 +608,7 @@ impl Shell {
                         loading.connections += 1;
                     }
                     loading.databases += tree.loading_visible_schemas();
+                    let entry_conn = EntryConnection::from(connection);
                     for (table, kind) in tree.loaded_tables() {
                         let entry_kind = match kind {
                             TableKind::Table | TableKind::ForeignTable => EntryKind::Table,
@@ -585,7 +616,7 @@ impl Shell {
                         };
                         entries.push(PaletteEntry {
                             name: table.name.clone(),
-                            connection: Some(connection.into()),
+                            connection: Some(entry_conn.clone()),
                             pick: Pick::Open(
                                 entry_kind,
                                 TabTarget::Table {
@@ -593,6 +624,17 @@ impl Shell {
                                     table,
                                 },
                             ),
+                        });
+                    }
+                    for (table, column) in tree.loaded_columns() {
+                        entries.push(PaletteEntry {
+                            name: column.clone(),
+                            connection: Some(entry_conn.clone()),
+                            pick: Pick::OpenColumn {
+                                connection: connection.id.clone(),
+                                table,
+                                column,
+                            },
                         });
                     }
                 }

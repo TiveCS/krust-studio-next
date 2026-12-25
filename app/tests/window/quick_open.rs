@@ -643,3 +643,93 @@ async fn closed_shown_database_loads_on_open_without_expanding_tree(cx: &mut Tes
         window.try_find(late_hidden_tree.clone()).is_some()
     });
 }
+
+#[gpui_kit::test]
+fn quick_open_searches_column_names_and_focuses_the_column(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    let pg_id = ConnectionId::new("c-pg-cols");
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections
+                .save(
+                    Connection {
+                        id: pg_id.clone(),
+                        name: "Dev Postgres".into(),
+                        color: ColorPreset::Teal,
+                        icon: "database".into(),
+                        production: false,
+                        config: ConnectionConfig::Postgres(common::dev_postgres()),
+                    },
+                    PasswordChange::Set(Secret::new("krust-dev")),
+                    PasswordChange::Keep,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(format!("rail:{}", pg_id.as_str()), cx);
+    })
+    .unwrap();
+    common::settle(cx, window, common::LIVE_WAIT, |window, _| {
+        window.try_find("table:public.type_matrix").is_some()
+    });
+
+    // Open Quick Open; empty query must NOT list column rows.
+    cx.update_window(window, |_, window, cx| {
+        window.press(CTRL_P, cx);
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        window.try_find("quick-open").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window
+                .try_find("quick-open-row:column:c-pg-cols:public.type_matrix:c_jsonb")
+                .is_none(),
+            "empty Quick Open must not flood with column rows"
+        );
+    })
+    .unwrap();
+
+    // Typing a column name finds the column and names its table in aria_label.
+    cx.update_window(window, |_, window, cx| {
+        window.input("c_jsonb", cx);
+    })
+    .unwrap();
+    let column_row = "quick-open-row:column:c-pg-cols:public.type_matrix:c_jsonb";
+    common::settle(cx, window, common::LIVE_WAIT, |window, _| {
+        window.try_find(column_row).is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find(column_row).label(),
+            Some("c_jsonb · Dev Postgres · public.type_matrix")
+        );
+    })
+    .unwrap();
+
+    // Pressing Enter opens `type_matrix` and selects the `c_jsonb` column.
+    cx.update_window(window, |_, window, cx| {
+        window.press("enter", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, common::LIVE_WAIT, |window, cx| {
+        window.try_find("quick-open").is_none()
+            && fixture
+                .shell
+                .read(cx)
+                .active_table_browser()
+                .and_then(|browser| browser.read(cx).selected_column_name(cx))
+                .as_deref()
+                == Some("c_jsonb")
+    });
+}

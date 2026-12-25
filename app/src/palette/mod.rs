@@ -128,7 +128,7 @@ impl QuickOpen {
                 this.recompute_matches(cx);
             }
         });
-        let matches: Vec<usize> = (0..entries.len()).collect();
+        let matches = filter_entries(&entries, "");
         let selected = (!matches.is_empty()).then_some(0);
         Self {
             focus_handle: cx.focus_handle(),
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn bundled_icons_used_by_palette_exist() {
-        for name in ["search", "table", "eye", "key-round"] {
+        for name in ["search", "table", "eye", "columns-3", "key-round"] {
             let path = format!("icons/{name}.svg");
             assert!(
                 AllAssets.load(&path).unwrap().is_some(),

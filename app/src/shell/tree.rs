@@ -27,11 +27,15 @@ pub enum Load<T> {
     Failed(SharedString),
 }
 
+type SchemaColumns = Vec<(TableRef, Vec<String>)>;
+
 struct Schema {
     name: String,
     open: bool,
     /// `None` until the schema first opens.
     objects: Option<Load<Vec<TableInfo>>>,
+    /// Bulk-loaded table column names for Quick Open (`None` until first requested).
+    columns: Option<Load<SchemaColumns>>,
     tables_open: bool,
     views_open: bool,
 }
@@ -129,6 +133,7 @@ pub struct ObjectTree {
     schemas: Load<Vec<Schema>>,
     generation: u64,
     load_visible_when_ready: bool,
+    load_columns_when_ready: bool,
     filter: Entity<InputState>,
     selected: Option<TableRef>,
     scroll: UniformListScrollHandle,
@@ -166,6 +171,7 @@ impl ObjectTree {
             schemas: Load::Loading,
             generation: 0,
             load_visible_when_ready: false,
+            load_columns_when_ready: false,
             filter,
             selected: None,
             scroll: UniformListScrollHandle::new(),
@@ -184,6 +190,14 @@ impl ObjectTree {
             return Vec::new();
         };
         loaded_tables_from(schemas, self.shown.as_ref(), self.show_all)
+    }
+
+    /// Loaded `(table, column_name)` pairs across visible schemas for Quick Open.
+    pub fn loaded_columns(&self) -> Vec<(TableRef, String)> {
+        let Load::Ready(schemas) = &self.schemas else {
+            return Vec::new();
+        };
+        loaded_columns_from(schemas, self.shown.as_ref(), self.show_all)
     }
 
     /// Names of schemas currently visible under the connection's database filter.
@@ -229,6 +243,88 @@ impl ObjectTree {
         }
     }
 
+    /// Lazily bulk-loads column names for every visible schema not yet cached,
+    /// using one `catalog_tables` call per batch.
+    pub fn load_visible_columns(&mut self, cx: &mut Context<Self>) {
+        let Load::Ready(schemas) = &mut self.schemas else {
+            if matches!(self.schemas, Load::Loading) {
+                self.load_columns_when_ready = true;
+            }
+            return;
+        };
+        let mut requested = Vec::new();
+        for schema in schemas.iter_mut() {
+            let visible = object_filter(schema, self.shown.as_ref(), self.show_all, "").is_some();
+            if visible && matches!(schema.columns, None | Some(Load::Failed(_))) {
+                schema.columns = Some(Load::Loading);
+                requested.push(schema.name.clone());
+            }
+        }
+        if requested.is_empty() {
+            return;
+        }
+        let generation = self.generation;
+        let driver = self.driver.clone();
+        let names = requested.clone();
+        let loading = krust_core::spawn(async move { driver.catalog_tables(&names).await });
+        cx.spawn(async move |this, cx| {
+            let result = loading.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let Load::Ready(schemas) = &mut this.schemas else {
+                    return;
+                };
+                match result {
+                    Ok(Ok(catalog_tables)) => {
+                        let mut by_schema: std::collections::HashMap<
+                            String,
+                            Vec<(TableRef, Vec<String>)>,
+                        > = requested
+                            .into_iter()
+                            .map(|name| (name, Vec::new()))
+                            .collect();
+                        for table in catalog_tables {
+                            if let Some(list) = by_schema.get_mut(&table.schema) {
+                                let cols = table
+                                    .columns
+                                    .into_iter()
+                                    .map(|col| col.column.name)
+                                    .collect();
+                                list.push((TableRef::new(table.schema, table.name), cols));
+                            }
+                        }
+                        for schema in schemas.iter_mut() {
+                            if let Some(tables) = by_schema.remove(&schema.name) {
+                                schema.columns = Some(Load::Ready(tables));
+                            }
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        let msg: SharedString = error.to_string().into();
+                        for schema in schemas.iter_mut() {
+                            if requested.iter().any(|name| name == &schema.name) {
+                                schema.columns = Some(Load::Failed(msg.clone()));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let msg: SharedString = format!("the call stopped: {error}").into();
+                        for schema in schemas.iter_mut() {
+                            if requested.iter().any(|name| name == &schema.name) {
+                                schema.columns = Some(Load::Failed(msg.clone()));
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn loading_visible_schemas(&self) -> usize {
         let Load::Ready(schemas) = &self.schemas else {
             return 0;
@@ -267,6 +363,7 @@ impl ObjectTree {
                                 name,
                                 open: false,
                                 objects: None,
+                                columns: None,
                                 tables_open: true,
                                 views_open: false,
                             })
@@ -282,6 +379,9 @@ impl ObjectTree {
                         if std::mem::take(&mut this.load_visible_when_ready) {
                             this.load_visible_schemas(cx);
                         }
+                        if std::mem::take(&mut this.load_columns_when_ready) {
+                            this.load_visible_columns(cx);
+                        }
                         cx.notify();
                         return;
                     }
@@ -289,6 +389,7 @@ impl ObjectTree {
                     Err(error) => Load::Failed(error.to_string().into()),
                 };
                 this.load_visible_when_ready = false;
+                this.load_columns_when_ready = false;
                 cx.notify();
             })
             .ok();
@@ -306,6 +407,7 @@ impl ObjectTree {
             return;
         };
         schemas[index].objects = None;
+        schemas[index].columns = None;
         if schemas[index].open {
             self.load_schema(index, cx);
         }
@@ -672,6 +774,27 @@ fn loaded_tables_from(
         .collect()
 }
 
+fn loaded_columns_from(
+    schemas: &[Schema],
+    shown: Option<&BTreeSet<String>>,
+    show_all: bool,
+) -> Vec<(TableRef, String)> {
+    schemas
+        .iter()
+        .filter(|schema| object_filter(schema, shown, show_all, "").is_some())
+        .filter_map(|schema| match &schema.columns {
+            Some(Load::Ready(tables)) => Some(tables),
+            _ => None,
+        })
+        .flat_map(|tables| {
+            tables.iter().flat_map(|(table, cols)| {
+                cols.iter()
+                    .map(move |column| (table.clone(), column.clone()))
+            })
+        })
+        .collect()
+}
+
 fn unloaded_visible_schemas(
     schemas: &[Schema],
     shown: Option<&BTreeSet<String>>,
@@ -873,8 +996,8 @@ mod tests {
     use krust_core::sql::{TableInfo, TableKind, TableRef};
 
     use super::{
-        Load, Schema, default_schema_from, loaded_tables_from, loading_visible_schema_count,
-        unloaded_visible_schemas,
+        Load, Schema, default_schema_from, loaded_columns_from, loaded_tables_from,
+        loading_visible_schema_count, unloaded_visible_schemas,
     };
 
     fn ready_schema(name: &str, open: bool, objects: Vec<(&str, TableKind)>) -> Schema {
@@ -890,6 +1013,7 @@ mod tests {
                     })
                     .collect(),
             )),
+            columns: None,
             tables_open: true,
             views_open: false,
         }
@@ -911,6 +1035,7 @@ mod tests {
                 name: "unloaded".into(),
                 open: false,
                 objects: None,
+                columns: None,
                 tables_open: true,
                 views_open: false,
             },
@@ -938,6 +1063,38 @@ mod tests {
     }
 
     #[test]
+    fn loaded_columns_excludes_hidden_schemas_and_reveals_on_show_all() {
+        let mut visible = ready_schema("billing", true, vec![("invoices", TableKind::Table)]);
+        visible.columns = Some(Load::Ready(vec![(
+            TableRef::new("billing", "invoices"),
+            vec!["id".into(), "total_cents".into()],
+        )]));
+        let mut hidden = ready_schema("internal", false, vec![("audit", TableKind::Table)]);
+        hidden.columns = Some(Load::Ready(vec![(
+            TableRef::new("internal", "audit"),
+            vec!["secret_token".into()],
+        )]));
+        let schemas = vec![visible, hidden];
+        let shown = BTreeSet::from(["billing".to_owned()]);
+
+        assert_eq!(
+            loaded_columns_from(&schemas, Some(&shown), false),
+            vec![
+                (TableRef::new("billing", "invoices"), "id".into()),
+                (TableRef::new("billing", "invoices"), "total_cents".into()),
+            ]
+        );
+        assert_eq!(
+            loaded_columns_from(&schemas, Some(&shown), true),
+            vec![
+                (TableRef::new("billing", "invoices"), "id".into()),
+                (TableRef::new("billing", "invoices"), "total_cents".into()),
+                (TableRef::new("internal", "audit"), "secret_token".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn loaded_tables_keeps_tables_from_collapsed_visible_schema() {
         let schemas = vec![ready_schema(
             "public",
@@ -960,6 +1117,7 @@ mod tests {
                 name: "closed_visible".into(),
                 open: false,
                 objects: None,
+                columns: None,
                 tables_open: true,
                 views_open: false,
             },
@@ -967,6 +1125,7 @@ mod tests {
                 name: "loading_visible".into(),
                 open: false,
                 objects: Some(Load::Loading),
+                columns: None,
                 tables_open: true,
                 views_open: false,
             },
@@ -974,6 +1133,7 @@ mod tests {
                 name: "failed_visible".into(),
                 open: false,
                 objects: Some(Load::Failed("permission denied".into())),
+                columns: None,
                 tables_open: true,
                 views_open: false,
             },
@@ -981,6 +1141,7 @@ mod tests {
                 name: "hidden_unloaded".into(),
                 open: false,
                 objects: None,
+                columns: None,
                 tables_open: true,
                 views_open: false,
             },
@@ -988,6 +1149,7 @@ mod tests {
                 name: "hidden_loading".into(),
                 open: false,
                 objects: Some(Load::Loading),
+                columns: None,
                 tables_open: true,
                 views_open: false,
             },
