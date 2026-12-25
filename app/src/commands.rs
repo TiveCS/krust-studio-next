@@ -392,6 +392,12 @@ pub const COMMANDS: &[Command] = &[
         &[&[Key::Literal("Esc")]],
     ),
     Command::new(
+        "save-value",
+        ShortcutGroup::General,
+        "Save in value editor",
+        &[&[Key::Primary, Key::Literal("S")]],
+    ),
+    Command::new(
         "cancel-query",
         ShortcutGroup::SqlEditor,
         "Cancel query",
@@ -482,6 +488,12 @@ pub const COMMANDS: &[Command] = &[
         &[&[Key::Primary, Key::Literal("C")]],
     ),
     Command::new(
+        "open-result-cell",
+        ShortcutGroup::SqlEditor,
+        "Open result cell in editor",
+        &[&[Key::Shift, Key::Literal("Enter")]],
+    ),
+    Command::new(
         "copy-cell",
         ShortcutGroup::TableBrowser,
         "Copy cell",
@@ -492,6 +504,18 @@ pub const COMMANDS: &[Command] = &[
         ShortcutGroup::TableBrowser,
         "Edit cell",
         &[&[Key::Literal("Enter")], &[Key::Literal("F2")]],
+    ),
+    Command::new(
+        "open-cell-in-editor",
+        ShortcutGroup::TableBrowser,
+        "Open cell in editor",
+        &[&[Key::Shift, Key::Literal("Enter")]],
+    ),
+    Command::new(
+        "peek-reference",
+        ShortcutGroup::TableBrowser,
+        "Peek at referenced row",
+        &[&[Key::Alt, Key::Literal("Enter")]],
     ),
     Command::new(
         "next-cell",

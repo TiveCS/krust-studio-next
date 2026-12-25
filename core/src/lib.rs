@@ -8,6 +8,7 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 mod atomic_write;
 pub mod connections;
 pub mod history;
+pub mod json;
 pub mod model;
 pub mod preferences;
 pub mod redis;

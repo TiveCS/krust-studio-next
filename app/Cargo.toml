@@ -16,6 +16,8 @@ imagesize = "0.15.0"
 krust-core.workspace = true
 lsp-types = { version = "0.97", features = ["proposed"] }
 serde_json = "1.0.157"
+# Counts the changed lines in the value editor. gpui-component builds it too.
+similar = { version = "2.7.0", default-features = false }
 
 [build-dependencies]
 embed-resource = "3.0.12"

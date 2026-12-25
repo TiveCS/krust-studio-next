@@ -5,10 +5,12 @@
 mod count;
 mod ops;
 mod pages;
+mod referenced;
 
 pub use count::RowCount;
 pub use ops::{OpKind, search_filter};
 pub use pages::{PageCache, Ticket};
+pub use referenced::{REFERENCED_PAGE_ROWS, ReferencedRows, Typed};
 
 use super::{Browse, Seek, TableRef};
 use crate::model::{Cell, Column, ColumnKind, Direction, Filter, Sort};
@@ -107,6 +109,7 @@ fn seek(
         values,
         not_null,
         backward,
+        inclusive: false,
     })
 }
 
@@ -230,6 +233,7 @@ mod tests {
                 values: vec![None, Some("41".into())],
                 not_null: vec![false, true],
                 backward: false,
+                inclusive: false,
             })
         );
         let before = query.page(&table, &columns(), &key, 7, Some(Anchor::Before(&anchor)));

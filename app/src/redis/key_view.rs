@@ -19,8 +19,9 @@ use krust_core::redis::{
 use super::{key_type_color, quiet_danger_variant};
 use crate::{
     shell::{production_tag, tree::Load},
-    table_browser::Owner,
+    table_browser::{Owner, one_line},
     theme::{Palette, lucide},
+    value_editor::{Access, OpenValue, ValueEditor, ValueEditorEvent, needs_value_editor},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,6 +316,17 @@ impl Render for ProdDeleteDialog {
     }
 }
 
+/// One text inside a key, to open in the value editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    String,
+    HashField(RedisBytes),
+    ListItem(usize),
+    SetMember(RedisBytes),
+    ZSetMember(RedisBytes),
+    StreamField { entry: String, index: usize },
+}
+
 pub struct RedisKeyView {
     driver: Arc<RedisDriver>,
     owner: Owner,
@@ -339,6 +351,10 @@ pub struct RedisKeyView {
     editing_zset: Option<(RedisBytes, Entity<InputState>)>,
     stream_new_field: Entity<InputState>,
     stream_new_value: Entity<InputState>,
+    /// The last value editor; held so its events outlive the close.
+    value_editor: Option<(Entity<ValueEditor>, Subscription)>,
+    /// The value editor that waits for the running save.
+    saving: Option<Entity<ValueEditor>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -427,6 +443,8 @@ impl RedisKeyView {
             editing_zset: None,
             stream_new_field,
             stream_new_value,
+            value_editor: None,
+            saving: None,
             _subscriptions: subscriptions,
         };
         view.reload(window, cx);
@@ -509,21 +527,26 @@ impl RedisKeyView {
 
         cx.spawn_in(window, async move |this, cx| {
             let result = running.await;
-            this.update_in(cx, |this, window, cx| match result {
-                Ok(Ok(details)) => {
-                    this.status = Some(ok_status);
-                    this.apply_load_result(Ok(details), window, cx);
+            this.update_in(cx, |this, window, cx| {
+                let editor = this.saving.take();
+                let error: SharedString = match result {
+                    Ok(Ok(details)) => {
+                        this.status = Some(ok_status);
+                        this.apply_load_result(Ok(details), window, cx);
+                        if let Some(editor) = editor {
+                            editor.update(cx, |editor, cx| editor.saved(window, cx));
+                        }
+                        return;
+                    }
+                    Ok(Err(error)) => error.to_string().into(),
+                    Err(error) => format!("save task stopped: {error}").into(),
+                };
+                this.busy = false;
+                match editor {
+                    Some(editor) => editor.update(cx, |editor, cx| editor.failed(error, cx)),
+                    None => this.error = Some(error),
                 }
-                Ok(Err(error)) => {
-                    this.busy = false;
-                    this.error = Some(error.to_string().into());
-                    cx.notify();
-                }
-                Err(error) => {
-                    this.busy = false;
-                    this.error = Some(format!("save task stopped: {error}").into());
-                    cx.notify();
-                }
+                cx.notify();
             })
             .ok();
         })
@@ -532,6 +555,10 @@ impl RedisKeyView {
 
     fn save_string(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.string_input.read(cx).value().to_string();
+        self.write_string(value, window, cx);
+    }
+
+    fn write_string(&mut self, value: String, window: &mut Window, cx: &mut Context<Self>) {
         self.run_mutation(
             "Saved value",
             move |driver, db, key| async move {
@@ -540,6 +567,149 @@ impl RedisKeyView {
             window,
             cx,
         );
+    }
+
+    /// Opens the value editor on one text of the key: to edit what this view
+    /// can change in place, and only to read the rest.
+    fn open_part(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
+        let Load::Ready(Some(details)) = &self.details else {
+            return;
+        };
+        let read_only = |why: &'static str| Access::ReadOnly(why.into());
+        let found = match (&part, &details.value) {
+            (Part::String, RedisValue::String(value)) => {
+                Some(("Value".to_owned(), value, Access::Edit))
+            }
+            (Part::HashField(field), RedisValue::Hash(entries)) => entries
+                .iter()
+                .find(|(name, _)| name == field)
+                .map(|(name, value)| (format!("Field {}", name.display()), value, Access::Edit)),
+            (Part::ListItem(index), RedisValue::List(items)) => items
+                .get(*index)
+                .map(|value| (format!("Item {index}"), value, Access::Edit)),
+            (Part::SetMember(member), RedisValue::Set(_)) => Some((
+                "Member".to_owned(),
+                member,
+                read_only("A set member cannot be changed in place"),
+            )),
+            (Part::ZSetMember(member), RedisValue::ZSet(_)) => Some((
+                "Member".to_owned(),
+                member,
+                read_only("A sorted set member cannot be changed in place"),
+            )),
+            (Part::StreamField { entry, index }, RedisValue::Stream(entries)) => entries
+                .iter()
+                .find(|found| found.id == *entry)
+                .and_then(|found| found.fields.get(*index))
+                .map(|(name, value)| {
+                    (
+                        format!("Field {} · entry {entry}", name.display()),
+                        value,
+                        read_only("Redis cannot change a stream entry"),
+                    )
+                }),
+            _ => None,
+        };
+        let Some((title, value, access)) = found else {
+            return;
+        };
+        let access = if value.is_text() {
+            access
+        } else {
+            read_only("Binary value: it is not UTF-8 text")
+        };
+        let typed = (part == Part::String && access == Access::Edit)
+            .then(|| self.string_input.read(cx).value().to_string())
+            .filter(|typed| Some(typed.as_str()) != value.as_text());
+        let (connection, production) = self.owner.name_and_production(cx);
+        let value = OpenValue {
+            title: title.into(),
+            subtitle: format!(
+                "{} · {} · {connection}",
+                self.key,
+                details.kind.label().to_lowercase()
+            )
+            .into(),
+            production,
+            text: value.display().into_owned(),
+            typed,
+            placeholder: "Empty string",
+            json: false,
+            access,
+        };
+        let editor = ValueEditor::open(value, window, cx);
+        let events = cx.subscribe_in(&editor, window, move |this, editor, event, window, cx| {
+            let ValueEditorEvent::Save(text) = event;
+            this.save_part(&part, text.clone(), editor, window, cx);
+        });
+        self.value_editor = Some((editor, events));
+    }
+
+    /// Writes what the value editor holds, through the same calls as the
+    /// inline editors. The editor hears how it went.
+    fn save_part(
+        &mut self,
+        part: &Part,
+        text: String,
+        editor: &Entity<ValueEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            editor.update(cx, |editor, cx| {
+                editor.failed("Another change to this key is still running", cx)
+            });
+            return;
+        }
+        self.saving = Some(editor.clone());
+        match part {
+            Part::String => self.write_string(text, window, cx),
+            Part::HashField(field) => self.write_hash_field(field.clone(), text, window, cx),
+            Part::ListItem(index) => self.write_list_item(*index, text, window, cx),
+            Part::SetMember(_) | Part::ZSetMember(_) | Part::StreamField { .. } => {
+                unreachable!("these open read-only")
+            }
+        }
+    }
+
+    fn open_button(&self, id: String, part: Part, cx: &mut Context<Self>) -> Button {
+        Button::new(SharedString::from(id))
+            .ghost()
+            .xsmall()
+            .icon(lucide("maximize-2"))
+            .tooltip("Open in editor")
+            .accessibility_label("Open in editor")
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.open_part(part.clone(), window, cx)),
+            )
+    }
+
+    /// A value in its row, cut to one line: laying out a large value whole
+    /// stalls the window. A double-click opens it in the value editor.
+    fn value_label(
+        &self,
+        id: String,
+        text: &str,
+        color: Hsla,
+        part: Part,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + Styled + use<> {
+        div()
+            .id(SharedString::from(id))
+            .test_support()
+            .min_w_0()
+            .font_family(cx.theme().mono_font_family.clone())
+            .child(
+                Label::new(one_line(text))
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .truncate(),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    this.open_part(part.clone(), window, cx);
+                }
+            }))
     }
 
     fn save_ttl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -607,6 +777,9 @@ impl RedisKeyView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if needs_value_editor(&current_value) {
+            return self.open_part(Part::HashField(field), window, cx);
+        }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(current_value));
         input.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -620,8 +793,17 @@ impl RedisKeyView {
         let Some((field, input)) = self.editing_hash.as_ref() else {
             return;
         };
-        let field = field.clone();
-        let value = input.read(cx).value().to_string();
+        let (field, value) = (field.clone(), input.read(cx).value().to_string());
+        self.write_hash_field(field, value, window, cx);
+    }
+
+    fn write_hash_field(
+        &mut self,
+        field: RedisBytes,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.run_mutation(
             "Saved field",
             move |driver, db, key| async move {
@@ -667,6 +849,9 @@ impl RedisKeyView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if needs_value_editor(&current_value) {
+            return self.open_part(Part::ListItem(index), window, cx);
+        }
         let input = cx.new(|cx| InputState::new(window, cx).default_value(current_value));
         input.update(cx, |input, cx| {
             input.focus(window, cx);
@@ -680,8 +865,18 @@ impl RedisKeyView {
         let Some((index, input)) = self.editing_list.as_ref() else {
             return;
         };
-        let index = *index as i64;
-        let value = input.read(cx).value().to_string();
+        let (index, value) = (*index, input.read(cx).value().to_string());
+        self.write_list_item(index, value, window, cx);
+    }
+
+    fn write_list_item(
+        &mut self,
+        index: usize,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = index as i64;
         self.run_mutation(
             "Saved item",
             move |driver, db, key| async move {
@@ -1239,7 +1434,7 @@ impl RedisKeyView {
                     self.render_list_editor(items, details.total_len, palette, mono, cx)
                 }
                 RedisValue::Set(members) => {
-                    self.render_set_editor(members, details.total_len, palette, mono, cx)
+                    self.render_set_editor(members, details.total_len, palette, cx)
                 }
                 RedisValue::ZSet(entries) => {
                     self.render_zset_editor(entries, details.total_len, palette, mono, cx)
@@ -1313,6 +1508,7 @@ impl RedisKeyView {
                                 cx.listener(|this, _, window, cx| this.save_string(window, cx)),
                             ),
                     )
+                    .child(self.open_button("redis-string-open".into(), Part::String, cx))
                     .child(
                         Label::new("Existing expiry is preserved when saving.")
                             .text_size(px(12.))
@@ -1426,18 +1622,22 @@ impl RedisKeyView {
                                         mono.clone(),
                                     ))
                                     .into_any_element(),
-                                None => div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(mono.clone())
-                                    .child(
-                                        Label::new(value_text.clone())
-                                            .text_size(px(12.))
-                                            .text_color(palette.muted)
-                                            .truncate(),
+                                None => self
+                                    .value_label(
+                                        format!("redis-hash-value:{field_text}"),
+                                        &value_text,
+                                        palette.muted,
+                                        Part::HashField(field.clone()),
+                                        cx,
                                     )
+                                    .flex_1()
                                     .into_any_element(),
                             })
+                            .child(self.open_button(
+                                format!("redis-hash-open:{field_text}"),
+                                Part::HashField(field.clone()),
+                                cx,
+                            ))
                             .child(
                                 if self.editing_hash.as_ref().is_some_and(|(f, _)| f == field) {
                                     h_flex()
@@ -1612,18 +1812,22 @@ impl RedisKeyView {
                                         mono.clone(),
                                     ))
                                     .into_any_element(),
-                                None => div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(mono.clone())
-                                    .child(
-                                        Label::new(value_text.clone())
-                                            .text_size(px(12.))
-                                            .text_color(palette.text)
-                                            .truncate(),
+                                None => self
+                                    .value_label(
+                                        format!("redis-list-value:{idx}"),
+                                        &value_text,
+                                        palette.text,
+                                        Part::ListItem(idx),
+                                        cx,
                                     )
+                                    .flex_1()
                                     .into_any_element(),
                             })
+                            .child(self.open_button(
+                                format!("redis-list-open:{idx}"),
+                                Part::ListItem(idx),
+                                cx,
+                            ))
                             .child(
                                 if self.editing_list.as_ref().is_some_and(|(i, _)| *i == idx) {
                                     h_flex()
@@ -1695,7 +1899,6 @@ impl RedisKeyView {
         members: &[RedisBytes],
         total_len: u64,
         palette: &Palette,
-        mono: SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let quiet = quiet_danger_variant(palette, cx);
@@ -1753,13 +1956,20 @@ impl RedisKeyView {
                             .items_center()
                             .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
                             .child(
-                                div().flex_1().min_w_0().font_family(mono.clone()).child(
-                                    Label::new(member_text.clone())
-                                        .text_size(px(12.))
-                                        .text_color(palette.text)
-                                        .truncate(),
-                                ),
+                                self.value_label(
+                                    format!("redis-set-value:{member_text}"),
+                                    &member_text,
+                                    palette.text,
+                                    Part::SetMember(member.clone()),
+                                    cx,
+                                )
+                                .flex_1(),
                             )
+                            .child(self.open_button(
+                                format!("redis-set-open:{member_text}"),
+                                Part::SetMember(member.clone()),
+                                cx,
+                            ))
                             .child(
                                 Button::new(SharedString::from(format!(
                                     "redis-set-remove:{member_text}"
@@ -1866,13 +2076,20 @@ impl RedisKeyView {
                             .items_center()
                             .when(idx > 0, |row| row.border_t_1().border_color(palette.border))
                             .child(
-                                div().flex_1().min_w_0().font_family(mono.clone()).child(
-                                    Label::new(member_text.clone())
-                                        .text_size(px(12.))
-                                        .text_color(palette.text)
-                                        .truncate(),
-                                ),
+                                self.value_label(
+                                    format!("redis-zset-value:{member_text}"),
+                                    &member_text,
+                                    palette.text,
+                                    Part::ZSetMember(member.clone()),
+                                    cx,
+                                )
+                                .flex_1(),
                             )
+                            .child(self.open_button(
+                                format!("redis-zset-open:{member_text}"),
+                                Part::ZSetMember(member.clone()),
+                                cx,
+                            ))
                             .child(match editing {
                                 Some(edit_input) => div()
                                     .w(px(110.))
@@ -2026,12 +2243,6 @@ impl RedisKeyView {
                     })
                     .children(entries.iter().enumerate().map(|(idx, entry)| {
                         let id_remove = entry.id.clone();
-                        let fields_text = entry
-                            .fields
-                            .iter()
-                            .map(|(k, v)| format!("{} = {}", k.display(), v.display()))
-                            .collect::<Vec<_>>()
-                            .join("   ");
                         h_flex()
                             .id(SharedString::from(format!("redis-stream-row:{}", entry.id)))
                             .test_support()
@@ -2054,11 +2265,40 @@ impl RedisKeyView {
                                     ),
                             )
                             .child(
-                                div().flex_1().min_w_0().font_family(mono.clone()).child(
-                                    Label::new(fields_text)
-                                        .text_size(px(12.))
-                                        .text_color(palette.text)
-                                        .truncate(),
+                                h_flex().flex_1().min_w_0().gap_3().children(
+                                    entry.fields.iter().enumerate().map(
+                                        |(index, (name, value))| {
+                                            let part = Part::StreamField {
+                                                entry: entry.id.clone(),
+                                                index,
+                                            };
+                                            h_flex()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(self.value_label(
+                                                    format!(
+                                                        "redis-stream-value:{}:{index}",
+                                                        entry.id
+                                                    ),
+                                                    &format!(
+                                                        "{} = {}",
+                                                        name.display(),
+                                                        value.display()
+                                                    ),
+                                                    palette.text,
+                                                    part.clone(),
+                                                    cx,
+                                                ))
+                                                .child(self.open_button(
+                                                    format!(
+                                                        "redis-stream-open:{}:{index}",
+                                                        entry.id
+                                                    ),
+                                                    part,
+                                                    cx,
+                                                ))
+                                        },
+                                    ),
                                 ),
                             )
                             .child(

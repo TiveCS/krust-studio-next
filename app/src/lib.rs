@@ -12,6 +12,7 @@ pub mod shell;
 pub mod sql_editor;
 pub mod table_browser;
 mod theme;
+pub mod value_editor;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -36,6 +37,7 @@ pub fn init(cx: &mut App) {
     table_browser::init(cx);
     sql_editor::init(cx);
     s3::init(cx);
+    value_editor::init(cx);
 }
 
 /// State that every window shares: the saved connections, open sessions, the

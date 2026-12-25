@@ -3,20 +3,20 @@
 //! browser" in the UI spec and "P11: table management" in `docs/plan.md`.
 
 mod edit;
+mod filter_bar;
 mod filters;
 mod grid;
+mod reference;
 pub mod structure;
 
 use std::{sync::Arc, time::Duration};
 
 use gpui_kit::component::{
-    Disableable as _, FocusableExt as _, IndexPath, Selectable as _, Sizable as _,
+    Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{EditorState, Input, InputEvent, InputState},
     label::Label,
-    searchable_list::SearchableListItem,
-    select::{SearchableVec, Select, SelectEvent, SelectState},
     table::{DataTable, TableDelegate as _, TableEvent, TableSelection, TableState},
     tooltip::Tooltip,
     v_flex,
@@ -27,21 +27,23 @@ use krust_core::{
     model::{ColumnKind, ConnectionId, Value},
     sql::{
         SqlDriver, TableDetails, TableRef,
-        browse::{OpKind, Query, RowCount, search_filter},
+        browse::{Query, RowCount, search_filter},
     },
 };
 
 use self::edit::{
-    DeleteRow, DuplicateRow, EditCell, OpenReview, RedoEdit, Review, SetCellNull, UndoEdit,
-    UseCellDefault, open_review,
+    DeleteRow, DuplicateRow, EditCell, OpenReview, PeekReference, RedoEdit, Review, SetCellNull,
+    UndoEdit, UseCellDefault, open_review,
 };
-use self::filters::{Condition, Match, combine};
+use self::filter_bar::{FilterBar, FilterBarEvent};
 pub use self::grid::Grid;
+pub(crate) use self::grid::one_line;
 use self::structure::Structure;
 use crate::{
     connections::Connections,
     shell::tree::{Load, ObjectTree},
     theme::{Palette, lucide},
+    value_editor::OpenInEditor,
 };
 
 actions!(table_browser, [CopyCell]);
@@ -56,6 +58,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-c", CopyCell, Some("TableBrowser > DataTable")),
     ]);
     edit::bind_keys(cx);
+    filter_bar::init(cx);
+    reference::init(cx);
     structure::init(cx);
 }
 
@@ -90,6 +94,8 @@ pub enum View {
 pub enum TableTabEvent {
     /// The table's columns are known and its rows can take the keyboard.
     Loaded,
+    /// Open this table's tab.
+    OpenTable(TableRef),
     /// Open this table's tab in Structure.
     OpenStructure(TableRef),
     /// The table's structure changed: the sidebar reads its schema again.
@@ -384,6 +390,11 @@ impl TableBrowser {
         cx.notify();
     }
 
+    /// Asks the shell to open `table`.
+    fn open_table(&mut self, table: TableRef, cx: &mut Context<Self>) {
+        cx.emit(TableTabEvent::OpenTable(table));
+    }
+
     /// Asks the shell to open `table` in Structure.
     fn open_structure(&mut self, table: TableRef, cx: &mut Context<Self>) {
         cx.emit(TableTabEvent::OpenStructure(table));
@@ -463,119 +474,8 @@ pub struct Browser {
     /// The search text the grid shows.
     searched: String,
     search_delay: Task<()>,
-    filters_open: bool,
-    /// The conditions in the filter builder, applied or not.
-    drafts: Vec<Draft>,
-    how: Match,
-    /// The conditions the grid shows, as chips.
-    applied: Vec<Condition>,
-    applied_how: Match,
+    filters: Entity<FilterBar>,
     _subscriptions: Vec<Subscription>,
-}
-
-/// One row of the filter builder.
-struct Draft {
-    /// Data column index.
-    column: usize,
-    /// The column list, with a search box. Picking a column sets `column`.
-    column_select: Entity<SelectState<SearchableVec<ColumnOption>>>,
-    op: OpKind,
-    /// The operator list, searchable by label or SQL keyword (`LIKE`, `IS NULL`, `>=`, `!=`).
-    op_select: Entity<SelectState<SearchableVec<OpOption>>>,
-    value: Entity<InputState>,
-    _subscriptions: [Subscription; 3],
-}
-
-/// A column in a condition's column list; it picks its data column index.
-#[derive(Clone)]
-struct ColumnOption {
-    index: usize,
-    name: SharedString,
-}
-
-impl SearchableListItem for ColumnOption {
-    type Value = usize;
-
-    fn title(&self) -> SharedString {
-        self.name.clone()
-    }
-
-    fn value(&self) -> &usize {
-        &self.index
-    }
-
-    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div()
-            .id(("filter-column-option", self.index))
-            .test_support()
-            .aria_label(self.name.clone())
-            .child(self.name.clone())
-    }
-}
-
-/// An operator in a condition's operator list.
-#[derive(Clone)]
-struct OpOption {
-    op: OpKind,
-}
-
-fn op_search_terms(op: OpKind) -> &'static [&'static str] {
-    match op {
-        OpKind::Eq => &["=", "eq", "equals"],
-        OpKind::Ne => &["≠", "!=", "<>", "ne", "not equal"],
-        OpKind::Lt => &["<", "lt", "less"],
-        OpKind::Le => &["≤", "<=", "le", "less or equal"],
-        OpKind::Gt => &[">", "gt", "greater"],
-        OpKind::Ge => &["≥", ">=", "ge", "greater or equal"],
-        OpKind::Contains => &["contains", "like", "ilike"],
-        OpKind::StartsWith => &["starts with", "like", "prefix"],
-        OpKind::EndsWith => &["ends with", "like", "suffix"],
-        OpKind::In => &["is one of", "in"],
-        OpKind::IsNull => &["is null", "null"],
-        OpKind::IsNotNull => &["is not null", "not null"],
-    }
-}
-
-fn op_options_for_kind(kind: ColumnKind) -> Vec<OpOption> {
-    OpKind::for_kind(kind)
-        .iter()
-        .copied()
-        .map(|op| OpOption { op })
-        .collect()
-}
-
-impl SearchableListItem for OpOption {
-    type Value = OpKind;
-
-    fn title(&self) -> SharedString {
-        self.op.label().into()
-    }
-
-    fn value(&self) -> &OpKind {
-        &self.op
-    }
-
-    fn matches(&self, query: &str) -> bool {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return true;
-        }
-        self.op.label().to_lowercase().contains(&q)
-            || op_search_terms(self.op)
-                .iter()
-                .any(|term| term.contains(&q))
-    }
-
-    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        div()
-            .id(SharedString::from(format!(
-                "filter-op-option:{}",
-                self.op.label()
-            )))
-            .test_support()
-            .aria_label(self.op.label())
-            .child(self.op.label())
-    }
 }
 
 impl Browser {
@@ -594,8 +494,13 @@ impl Browser {
             .filter(|info| info.column.kind == ColumnKind::Text)
             .count();
         let title = format!("{}.{}", table.schema, table.name).into();
+        let filters = cx.new(|_| {
+            let columns = details.columns.iter().map(|info| info.column.clone());
+            FilterBar::new(columns.collect())
+        });
+        let grid = Grid::new(owner.clone(), parent.clone(), driver, table, details);
         let grid = cx.new(|cx| {
-            let mut state = TableState::new(Grid::new(driver, table, details), window, cx)
+            let mut state = TableState::new(grid, window, cx)
                 .cell_selectable(true)
                 .row_header(false)
                 .col_selectable(false)
@@ -611,7 +516,13 @@ impl Browser {
             })
         });
         let subscriptions = vec![
-            cx.observe(&grid, |_, _, cx| cx.notify()),
+            cx.observe(&grid, |_, grid, cx| {
+                grid.update(cx, |grid, _| {
+                    let cell = grid.selected_cell();
+                    grid.delegate_mut().set_selected(cell);
+                });
+                cx.notify();
+            }),
             cx.subscribe_in(
                 &grid,
                 window,
@@ -641,6 +552,14 @@ impl Browser {
                 }
                 _ => {}
             }),
+            // The Filter button in the toolbar shows the state of the bar.
+            cx.observe(&filters, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&filters, window, |this, _, event, window, cx| match event {
+                FilterBarEvent::Changed => this.requery(cx),
+                FilterBarEvent::Released => {
+                    window.focus(&this.grid.focus_handle(cx), cx);
+                }
+            }),
         ];
         Self {
             title,
@@ -651,11 +570,7 @@ impl Browser {
             search,
             searched: String::new(),
             search_delay: Task::ready(()),
-            filters_open: false,
-            drafts: Vec::new(),
-            how: Match::All,
-            applied: Vec::new(),
-            applied_how: Match::All,
+            filters,
             _subscriptions: subscriptions,
         }
     }
@@ -687,11 +602,11 @@ impl Browser {
             .map(|info| info.column.clone())
             .collect();
         let query = Query {
-            filter: combine(
-                &self.applied,
-                self.applied_how,
-                search_filter(&columns, &self.searched),
-            ),
+            filter: self
+                .filters
+                .read(cx)
+                .conditions()
+                .filter(search_filter(&columns, &self.searched)),
             sort: grid.query().sort.clone(),
         };
         if &query != grid.query() {
@@ -703,194 +618,6 @@ impl Browser {
 
     fn apply_search(&mut self, cx: &mut Context<Self>) {
         self.searched = self.search.read(cx).value().to_string();
-        self.requery(cx);
-    }
-
-    fn toggle_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.filters_open = !self.filters_open;
-        if self.filters_open && self.drafts.is_empty() {
-            self.add_draft(0, OpKind::for_kind(self.kind(0, cx))[0], "", window, cx);
-        }
-        cx.notify();
-    }
-
-    /// The kind of a data column.
-    fn kind(&self, column: usize, cx: &App) -> ColumnKind {
-        self.grid.read(cx).delegate().columns()[column].column.kind
-    }
-
-    fn add_draft(
-        &mut self,
-        column: usize,
-        op: OpKind,
-        value: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("value")
-                .default_value(value.to_string())
-        });
-        let enter = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.apply_filters(cx);
-            }
-        });
-        let options: Vec<ColumnOption> = self
-            .grid
-            .read(cx)
-            .delegate()
-            .columns()
-            .iter()
-            .enumerate()
-            .map(|(index, info)| ColumnOption {
-                index,
-                name: info.column.name.clone().into(),
-            })
-            .collect();
-        let column_select = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(options),
-                Some(IndexPath::default().row(column)),
-                window,
-                cx,
-            )
-            .searchable(true)
-        });
-        let pick_column =
-            cx.subscribe_in(&column_select, window, |this, select, event, window, cx| {
-                let SelectEvent::Confirm(Some(column)) = event else {
-                    return;
-                };
-                if let Some(index) = this
-                    .drafts
-                    .iter()
-                    .position(|draft| draft.column_select == *select)
-                {
-                    this.set_draft_column(index, *column, window, cx);
-                }
-            });
-        let op_options = op_options_for_kind(self.kind(column, cx));
-        let op_index = op_options
-            .iter()
-            .position(|option| option.op == op)
-            .map(|row| IndexPath::default().row(row));
-        let op_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(op_options), op_index, window, cx).searchable(true)
-        });
-        let pick_op = cx.subscribe(&op_select, |this, select, event, cx| {
-            let SelectEvent::Confirm(Some(op)) = event else {
-                return;
-            };
-            if let Some(index) = this
-                .drafts
-                .iter()
-                .position(|draft| draft.op_select == select)
-            {
-                this.set_draft_op(index, *op, cx);
-            }
-        });
-        self.drafts.push(Draft {
-            column,
-            column_select,
-            op,
-            op_select,
-            value: input,
-            _subscriptions: [enter, pick_column, pick_op],
-        });
-        cx.notify();
-    }
-
-    fn set_draft_column(
-        &mut self,
-        index: usize,
-        column: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let to = self.kind(column, cx);
-        let Some(from) = self
-            .drafts
-            .get(index)
-            .map(|draft| self.kind(draft.column, cx))
-        else {
-            return;
-        };
-        if let Some(draft) = self.drafts.get_mut(index) {
-            draft.column = column;
-            let next_op = filters::op_for_new_column(draft.op, from, to);
-            draft.op = next_op;
-            let op_options = op_options_for_kind(to);
-            let op_index = op_options
-                .iter()
-                .position(|option| option.op == next_op)
-                .map(|row| IndexPath::default().row(row));
-            draft.op_select.update(cx, |select, cx| {
-                select.set_items(SearchableVec::new(op_options), window, cx);
-                select.set_selected_index(op_index, window, cx);
-            });
-        }
-        cx.notify();
-    }
-
-    fn set_draft_op(&mut self, index: usize, op: OpKind, cx: &mut Context<Self>) {
-        if let Some(draft) = self.drafts.get_mut(index) {
-            draft.op = op;
-        }
-        cx.notify();
-    }
-
-    fn remove_draft(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.drafts.len() {
-            self.drafts.remove(index);
-        }
-        cx.notify();
-    }
-
-    fn apply_filters(&mut self, cx: &mut Context<Self>) {
-        let grid = self.grid.read(cx).delegate();
-        self.applied = self
-            .drafts
-            .iter()
-            .map(|draft| Condition {
-                column: grid.columns()[draft.column].column.name.clone(),
-                op: draft.op,
-                value: draft.value.read(cx).value().to_string(),
-            })
-            .collect();
-        self.applied_how = self.how;
-        self.filters_open = false;
-        self.requery(cx);
-    }
-
-    /// Removes one applied condition; the builder follows the chips.
-    fn remove_condition(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.applied.len() {
-            return;
-        }
-        self.applied.remove(index);
-        let applied = self.applied.clone();
-        let grid = self.grid.read(cx).delegate();
-        let columns: Vec<String> = grid
-            .columns()
-            .iter()
-            .map(|info| info.column.name.clone())
-            .collect();
-        self.drafts.clear();
-        for condition in applied {
-            if let Some(column) = columns.iter().position(|name| *name == condition.column) {
-                self.add_draft(column, condition.op, &condition.value, window, cx);
-            }
-        }
-        self.how = self.applied_how;
-        self.requery(cx);
-    }
-
-    fn clear_filters(&mut self, cx: &mut Context<Self>) {
-        self.drafts.clear();
-        self.applied.clear();
-        self.filters_open = false;
         self.requery(cx);
     }
 
@@ -918,6 +645,29 @@ impl Browser {
                 && col > 0
             {
                 Grid::begin_edit(grid, row, col - 1, window, cx);
+            }
+        });
+    }
+
+    /// Shift+Enter: opens the value editor on the selected cell.
+    fn open_value_editor(&mut self, _: &OpenInEditor, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            if let Some((row, col)) = grid.selected_cell()
+                && col > 0
+            {
+                Grid::open_value_editor(grid, row, col - 1, window, cx);
+            }
+        });
+    }
+
+    /// Alt+Enter: shows the row that the selected foreign key cell points at.
+    fn peek_reference(&mut self, _: &PeekReference, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            if let Some((row, col)) = grid.selected_cell()
+                && col > 0
+                && grid.delegate().editing.is_none()
+            {
+                Grid::open_peek(grid, row, col - 1, window, cx);
             }
         });
     }
@@ -1001,10 +751,12 @@ impl Render for Browser {
         let state = grid.read(cx);
         let delegate = state.delegate();
         let error = delegate.error().cloned();
+        let reference = Grid::reference_in_view(state);
         let status = status_line(
             delegate.data_rows(state.visible_range().rows().clone()),
             delegate.count(),
             delegate.last_read(),
+            self.filters.read(cx).conditions().len(),
         );
 
         v_flex()
@@ -1015,9 +767,7 @@ impl Render for Browser {
             .bg(palette.background)
             .text_size(px(13.))
             .child(self.render_toolbar(&palette, cx))
-            .when(self.filters_open, |browser| {
-                browser.child(self.render_filters(&palette, cx))
-            })
+            .child(self.filters.clone())
             .when_some(error, |browser, error| {
                 browser.child(
                     h_flex()
@@ -1042,6 +792,8 @@ impl Render for Browser {
                     .min_h_0()
                     .on_action(cx.listener(Self::copy))
                     .on_action(cx.listener(Self::edit_cell))
+                    .on_action(cx.listener(Self::open_value_editor))
+                    .on_action(cx.listener(Self::peek_reference))
                     .on_action(cx.listener(Self::delete_row))
                     .on_action(cx.listener(Self::duplicate_row))
                     .on_action(cx.listener(Self::set_cell_null))
@@ -1062,6 +814,7 @@ impl Render for Browser {
                             .accessibility_label(self.title.clone()),
                     ),
             )
+            .children(reference)
             .child(
                 h_flex()
                     .id("grid-status")
@@ -1102,54 +855,7 @@ impl Browser {
             .border_color(palette.border)
             .bg(palette.panel)
             .child(view_switch(self.parent.clone(), View::Data, true, palette))
-            .when(
-                self.applied.len() > 1 && self.applied_how == Match::Any,
-                |toolbar| {
-                    toolbar.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(palette.muted)
-                            .child("any of"),
-                    )
-                },
-            )
-            .children(self.applied.iter().enumerate().map(|(index, condition)| {
-                let chip = SharedString::from(condition.chip());
-                h_flex()
-                    .id(("filter-chip", index))
-                    .test_support()
-                    .aria_label(chip.clone())
-                    .h(px(24.))
-                    .pl_2()
-                    .gap_1()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.elevated)
-                    .text_size(px(12.))
-                    .child(Label::new(chip))
-                    .child(
-                        Button::new(("filter-chip-remove", index))
-                            .ghost()
-                            .xsmall()
-                            .icon(lucide("x"))
-                            .tooltip("Remove this condition")
-                            .accessibility_label("Remove this condition")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.remove_condition(index, window, cx)
-                            })),
-                    )
-            }))
-            .child(
-                Button::new("filter-toggle")
-                    .ghost()
-                    .small()
-                    .icon(lucide("list-filter"))
-                    .label("Filter")
-                    .selected(self.filters_open)
-                    .tooltip("Show only rows that match conditions")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_filters(window, cx))),
-            )
+            .child(FilterBar::render_button(&self.filters, cx))
             .child(
                 div().w(px(260.)).child(
                     Input::new(&self.search)
@@ -1303,126 +1009,6 @@ impl Browser {
             })
             .into_any_element()
     }
-
-    fn render_filters(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .id("filter-panel")
-            .flex_none()
-            .px_2()
-            .py_2()
-            .gap_2()
-            .border_b_1()
-            .border_color(palette.border)
-            .bg(palette.panel)
-            .children(self.drafts.iter().enumerate().map(|(index, draft)| {
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(40.))
-                            .text_size(px(11.))
-                            .text_color(palette.muted)
-                            .child(match (index, self.how) {
-                                (0, _) => "where",
-                                (_, Match::All) => "and",
-                                (_, Match::Any) => "or",
-                            }),
-                    )
-                    .child(
-                        div().w(px(200.)).child(
-                            Select::new(&draft.column_select)
-                                .id(("filter-column", index))
-                                .small()
-                                .accessibility_label("Column")
-                                .search_placeholder("Search columns")
-                                .menu_width(px(280.))
-                                .menu_max_h(px(360.)),
-                        ),
-                    )
-                    .child(
-                        div().w(px(155.)).child(
-                            Select::new(&draft.op_select)
-                                .id(("filter-op", index))
-                                .small()
-                                .accessibility_label("Operator")
-                                .search_placeholder("Search operators")
-                                .menu_width(px(220.))
-                                .menu_max_h(px(360.)),
-                        ),
-                    )
-                    .when(draft.op.takes_value(), |row| {
-                        row.child(
-                            div().w(px(240.)).child(
-                                Input::new(&draft.value).id(("filter-value", index)).small(),
-                            ),
-                        )
-                    })
-                    .child(
-                        Button::new(("filter-remove", index))
-                            .ghost()
-                            .xsmall()
-                            .icon(lucide("x"))
-                            .tooltip("Remove this condition")
-                            .accessibility_label("Remove this condition")
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.remove_draft(index, cx)),
-                            ),
-                    )
-            }))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("filter-add")
-                            .ghost()
-                            .small()
-                            .icon(lucide("plus"))
-                            .label("Add condition")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let column = this.drafts.last().map_or(0, |draft| draft.column);
-                                let op = OpKind::for_kind(this.kind(column, cx))[0];
-                                this.add_draft(column, op, "", window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("filter-match-all")
-                            .ghost()
-                            .small()
-                            .label("Match all")
-                            .selected(self.how == Match::All)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.how = Match::All;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("filter-match-any")
-                            .ghost()
-                            .small()
-                            .label("Match any")
-                            .selected(self.how == Match::Any)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.how = Match::Any;
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("filter-clear")
-                            .ghost()
-                            .small()
-                            .label("Clear")
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_filters(cx))),
-                    )
-                    .child(
-                        Button::new("filter-apply")
-                            .primary()
-                            .small()
-                            .label("Apply")
-                            .on_click(cx.listener(|this, _, _, cx| this.apply_filters(cx))),
-                    ),
-            )
-    }
 }
 
 /// Undo and Redo, each named after the step it crosses. `cross` gets `true`
@@ -1466,11 +1052,13 @@ fn row_count_text(count: RowCount) -> SharedString {
     }
 }
 
-/// The status line: the rows on screen, the total, and the last read time.
+/// The status line: the rows on screen, the total, the number of filters, and
+/// the last read time.
 fn status_line(
     visible: std::ops::Range<usize>,
     count: RowCount,
     last_read: Option<std::time::Duration>,
+    filters: usize,
 ) -> SharedString {
     let mut parts = Vec::new();
     match count {
@@ -1492,13 +1080,18 @@ fn status_line(
             ));
         }
     }
+    match filters {
+        0 => {}
+        1 => parts.push("1 filter".to_string()),
+        n => parts.push(format!("{n} filters")),
+    }
     if let Some(took) = last_read {
         parts.push(format!("last page {} ms", took.as_millis()));
     }
     parts.join("  ·  ").into()
 }
 
-fn thousands(n: u64) -> String {
+pub(crate) fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, ch) in digits.chars().enumerate() {
@@ -1574,8 +1167,8 @@ mod tests {
 
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
     use super::{
-        OpKind, OpOption, RowCount, SearchableListItem as _, review_dialog_max_height,
-        review_dialog_width, review_sql_height, row_count_text, status_line, thousands,
+        RowCount, review_dialog_max_height, review_dialog_width, review_sql_height, row_count_text,
+        status_line, thousands,
     };
 
     #[test]
@@ -1597,16 +1190,20 @@ mod tests {
             status_line(
                 0..30,
                 RowCount::Estimate(1_000_000),
-                Some(Duration::from_millis(38))
+                Some(Duration::from_millis(38)),
+                2
             ),
-            "Rows 1–30 of about 1,000,000  ·  last page 38 ms"
+            "Rows 1–30 of about 1,000,000  ·  2 filters  ·  last page 38 ms"
         );
         assert_eq!(
-            status_line(0..30, RowCount::Exact(3), None),
+            status_line(0..30, RowCount::Exact(3), None, 0),
             "Rows 1–3 of 3"
         );
-        assert_eq!(status_line(0..0, RowCount::Exact(0), None), "No rows");
-        assert_eq!(status_line(0..0, RowCount::Unknown, None), "");
+        assert_eq!(
+            status_line(0..0, RowCount::Exact(0), None, 1),
+            "No rows  ·  1 filter"
+        );
+        assert_eq!(status_line(0..0, RowCount::Unknown, None, 0), "");
     }
 
     #[test]
@@ -1645,34 +1242,5 @@ mod tests {
         assert_eq!(review_dialog_width(tiny), px(384.));
         assert_eq!(review_dialog_max_height(tiny), px(284.));
         assert_eq!(review_sql_height(&many_lines, tiny), px(160.));
-    }
-
-    #[test]
-    fn op_option_matches_labels_and_sql_tokens() {
-        assert!(
-            OpOption {
-                op: OpKind::Contains
-            }
-            .matches("LIKE")
-        );
-        assert!(
-            OpOption {
-                op: OpKind::Contains
-            }
-            .matches("contains")
-        );
-        assert!(OpOption { op: OpKind::IsNull }.matches("IS NULL"));
-        assert!(
-            OpOption {
-                op: OpKind::IsNotNull
-            }
-            .matches("not null")
-        );
-        assert!(OpOption { op: OpKind::Ge }.matches(">="));
-        assert!(OpOption { op: OpKind::Le }.matches("<="));
-        assert!(OpOption { op: OpKind::Ne }.matches("!="));
-        assert!(OpOption { op: OpKind::Ne }.matches("<>"));
-        assert!(OpOption { op: OpKind::In }.matches("IN"));
-        assert!(!OpOption { op: OpKind::Eq }.matches("LIKE"));
     }
 }

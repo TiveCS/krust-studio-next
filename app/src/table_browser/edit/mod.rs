@@ -18,13 +18,21 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 pub use krust_core::sql::edit::Target;
 use krust_core::{
-    model::{Cell, ColumnKind, Value},
+    model::{BYTES_PREVIEW_LEN, Cell, ColumnKind, Value},
     sql::{ColumnDefault, ColumnInfo},
 };
 
 pub use self::review::{Review, open_review};
-use super::grid::{CELL_FONT_SIZE, CELL_PAD_X, Grid, Line, mono_kind};
-use crate::theme::Palette;
+use super::{
+    grid::{CELL_FONT_SIZE, CELL_PAD_X, Grid, Line, Peek, Shown, byte_size, hex, mono_kind},
+    reference::{Choice, Reference, ReferenceCell, ReferenceEvent},
+};
+use crate::{
+    theme::Palette,
+    value_editor::{
+        Access, OpenInEditor, OpenValue, ValueEditor, ValueEditorEvent, needs_value_editor,
+    },
+};
 
 actions!(
     table_browser,
@@ -41,6 +49,9 @@ actions!(
         UseCellDefault,
         UndoEdit,
         RedoEdit,
+        PeekReference,
+        PrevReference,
+        NextReference,
     ]
 );
 
@@ -48,6 +59,15 @@ pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", EditCell, Some("TableBrowser > DataTable")),
         KeyBinding::new("f2", EditCell, Some("TableBrowser > DataTable")),
+        KeyBinding::new(
+            "shift-enter",
+            OpenInEditor,
+            Some("TableBrowser > DataTable"),
+        ),
+        KeyBinding::new("shift-enter", OpenInEditor, Some("CellEditor > Input")),
+        KeyBinding::new("alt-enter", PeekReference, Some("TableBrowser > DataTable")),
+        KeyBinding::new("up", PrevReference, Some("ReferenceEditor > Input")),
+        KeyBinding::new("down", NextReference, Some("ReferenceEditor > Input")),
         KeyBinding::new("delete", DeleteRow, Some("TableBrowser > DataTable")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-z", UndoEdit, Some("TableBrowser > DataTable")),
@@ -167,6 +187,8 @@ pub struct CellEditor {
     /// The user typed. Until then the editor writes nothing, so opening a
     /// `NULL` cell and pressing Enter does not turn it into empty text.
     touched: bool,
+    /// The picker of a foreign key cell. It searches for what the user types.
+    pub(super) reference: Option<(Entity<Reference>, Subscription)>,
     _events: Subscription,
 }
 
@@ -193,7 +215,7 @@ impl CellEditor {
         kind: ColumnKind,
         palette: &Palette,
         cx: &mut Context<TableState<Grid>>,
-    ) -> AnyElement {
+    ) -> impl IntoElement + ParentElement + use<> {
         let mono = cx.theme().mono_font_family.clone();
         let table = cx.entity().downgrade();
         let input = self.input.clone();
@@ -201,7 +223,10 @@ impl CellEditor {
         div()
             .id("cell-editor")
             .test_support()
-            .key_context("CellEditor")
+            .key_context(match self.reference {
+                Some(_) => "CellEditor ReferenceEditor",
+                None => "CellEditor",
+            })
             .absolute()
             .inset_0()
             .flex()
@@ -213,6 +238,15 @@ impl CellEditor {
             .border_color(palette.accent)
             .on_action(cx.listener(|table, _: &CancelEdit, window, cx| {
                 Grid::close_editor(table, window, cx)
+            }))
+            .on_action(cx.listener(|table, _: &PrevReference, _, cx| {
+                Grid::move_reference(table, -1, cx);
+            }))
+            .on_action(cx.listener(|table, _: &NextReference, _, cx| {
+                Grid::move_reference(table, 1, cx);
+            }))
+            .on_action(cx.listener(move |table, _: &OpenInEditor, window, cx| {
+                Grid::open_value_editor(table, row, column, window, cx)
             }))
             .on_action(cx.listener(|table, _: &NextCell, window, cx| {
                 Grid::step_edit(table, true, window, cx)
@@ -242,40 +276,48 @@ impl CellEditor {
                 kind,
                 mono.clone(),
             )))
-            .child(
-                // Acts on mouse down and keeps the focus where it is, so the
-                // input does not lose it and write its text first.
-                div()
-                    .id("cell-set-null")
-                    .test_support()
-                    .role(Role::Button)
-                    .aria_label("Set NULL")
-                    .flex_none()
-                    .px_1()
-                    .rounded(px(3.))
-                    .font_family(mono)
-                    .text_size(px(10.))
-                    .text_color(palette.muted)
-                    .cursor_pointer()
-                    .hover(|chip| chip.bg(palette.hover).text_color(palette.text))
-                    .child("NULL")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|table, _, window, cx| {
-                            cx.stop_propagation();
-                            window.prevent_default();
-                            Grid::write_editor(table, Some(Value::Null), window, cx);
-                        }),
-                    ),
-            )
-            .into_any_element()
+            // The picker of a foreign key has its own Set NULL.
+            .when(self.reference.is_none(), |editor| {
+                editor.child(set_null_chip(palette, mono, cx))
+            })
     }
 }
 
+/// The `NULL` chip of the inline editor. It acts on mouse down and keeps the
+/// focus where it is, so the input does not lose it and write its text first.
+fn set_null_chip(
+    palette: &Palette,
+    mono: SharedString,
+    cx: &mut Context<TableState<Grid>>,
+) -> impl IntoElement + use<> {
+    let (hover, text) = (palette.hover, palette.text);
+    div()
+        .id("cell-set-null")
+        .test_support()
+        .role(Role::Button)
+        .aria_label("Set NULL")
+        .flex_none()
+        .px_1()
+        .rounded(px(3.))
+        .font_family(mono)
+        .text_size(px(10.))
+        .text_color(palette.muted)
+        .cursor_pointer()
+        .hover(|chip| chip.bg(hover).text_color(text))
+        .child("NULL")
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|table, _, window, cx| {
+                cx.stop_propagation();
+                window.prevent_default();
+                Grid::write_editor(table, Some(Value::Null), window, cx);
+            }),
+        )
+}
+
 impl Grid {
-    /// Opens the inline editor on table row `row`, data column `column`. Does
-    /// nothing on a read-only table, on a row marked for delete, or on a row
-    /// whose page has not loaded.
+    /// Opens the editor of table row `row`, data column `column`: inline, or
+    /// the value editor for a value that an input cannot hold.
     pub(super) fn begin_edit(
         table: &mut TableState<Self>,
         row: usize,
@@ -283,43 +325,100 @@ impl Grid {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
+        match table.delegate().editor_for(row, column) {
+            Some(EditorKind::Inline | EditorKind::Pick) => {
+                Self::begin_inline(table, row, column, window, cx)
+            }
+            Some(EditorKind::Value) => Self::open_value_editor(table, row, column, window, cx),
+            Some(EditorKind::Peek) => Self::open_peek(table, row, column, window, cx),
+            None => {}
+        }
+    }
+
+    /// Goes on editing in the cell at `row` and `column`, after Tab or in a
+    /// new row. A cell for the value editor is only selected: a dialog that
+    /// opens on Tab would be in the way.
+    fn continue_edit(
+        table: &mut TableState<Self>,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        match table.delegate().editor_for(row, column) {
+            Some(EditorKind::Inline | EditorKind::Pick) => {
+                Self::begin_inline(table, row, column, window, cx)
+            }
+            Some(EditorKind::Value) => {
+                Self::commit(table, window, cx);
+                Self::show_cell(table, row, column, cx);
+            }
+            Some(EditorKind::Peek) | None => {}
+        }
+    }
+
+    /// Which editor a cell opens in. This is the one place that decides it.
+    /// `None` for a cell that has nothing to open: its row has not loaded, or
+    /// it cannot be edited and shows its whole value already.
+    fn editor_for(&self, row: usize, column: usize) -> Option<EditorKind> {
+        let json = self.columns().get(column)?.column.kind == ColumnKind::Json;
+        let kind = match self.start(row, column)? {
+            Start::Bytes { .. } => EditorKind::Inline,
+            _ if json => EditorKind::Value,
+            Start::Text(text) if self.has_value_editor(column) && needs_value_editor(&text) => {
+                EditorKind::Value
+            }
+            _ if self.foreign_key(column).is_some() => EditorKind::Pick,
+            Start::Text(_) | Start::Null | Start::Default => EditorKind::Inline,
+        };
+        if kind == EditorKind::Value || self.row_is_editable(row) {
+            return Some(kind);
+        }
+        (kind == EditorKind::Pick && self.points_at_a_row(row, column)).then_some(EditorKind::Peek)
+    }
+
+    /// What an editor on a cell starts from, with its pending edit applied.
+    /// `None` when the row's page has not loaded.
+    fn start(&self, row: usize, column: usize) -> Option<Start> {
+        Some(match self.shown(row, column).0 {
+            Shown::Loading => return None,
+            Shown::Default => Start::Default,
+            Shown::Null => Start::Null,
+            Shown::Text(text) => Start::Text(text.to_owned()),
+            Shown::Bytes { len, preview } => Start::Bytes {
+                len,
+                preview: hex(preview, len),
+            },
+        })
+    }
+
+    /// Selects a cell and scrolls it into view.
+    fn show_cell(
+        table: &mut TableState<Self>,
+        row: usize,
+        column: usize,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        table.set_selected_cell(row, column + 1, cx);
+        if !table.visible_range().rows().contains(&row) {
+            table.scroll_to_row(row, cx);
+        }
+        table.scroll_to_col(column + 1, cx);
+    }
+
+    fn begin_inline(
+        table: &mut TableState<Self>,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
         let grid = table.delegate();
-        let Some(edits) = grid.edits() else {
+        let Some((target, cells)) = grid.target(row) else {
             return;
         };
-        if column >= grid.columns().len() {
+        let Some(shown) = grid.start(row, column) else {
             return;
-        }
-        let (target, cells, shown) = match grid.line(row) {
-            Line::Draft(draft) => (
-                Target::Draft(draft.id),
-                None,
-                match &draft.values[column] {
-                    None => Start::Default,
-                    Some(value) => Start::from_value(value),
-                },
-            ),
-            Line::Row(_) => {
-                let Some(cells) = grid.row_cells(row) else {
-                    return;
-                };
-                let Some(key) = edits.key(cells) else {
-                    return;
-                };
-                let edit = edits.row(cells);
-                if edit.is_some_and(|edit| edit.deleted) {
-                    return;
-                }
-                let shown = match edit.and_then(|edit| edit.value(column)) {
-                    Some(value) => Start::from_value(value),
-                    None => match &cells[column] {
-                        Cell::Null => Start::Null,
-                        Cell::Text(text) => Start::Text(text.clone()),
-                        Cell::Bytes { .. } => Start::Bytes,
-                    },
-                };
-                (Target::Row(key), Some(cells.to_vec()), shown)
-            }
         };
         if grid
             .editing
@@ -328,14 +427,15 @@ impl Grid {
         {
             return;
         }
+        let picks = grid.editor_for(row, column) == Some(EditorKind::Pick);
         // An editor open on another cell writes what it holds first.
         Self::commit(table, window, cx);
+        table.delegate_mut().peek = None;
 
-        let (text, placeholder) = match shown {
-            Start::Text(text) => (text, ""),
-            Start::Null => (String::new(), "NULL"),
-            Start::Default => (String::new(), "DEFAULT"),
-            Start::Bytes => (String::new(), r"\x… replaces the whole value"),
+        let placeholder = shown.placeholder();
+        let text = match shown {
+            Start::Text(text) => text,
+            Start::Null | Start::Default | Start::Bytes { .. } => String::new(),
         };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -348,38 +448,163 @@ impl Grid {
                 // A click elsewhere keeps what the user typed: it is only
                 // staged, and Review & apply can take it back. Right-clicking
                 // moves focus to the popup menu, which keeps selection focus.
-                InputEvent::PressEnter { .. } => Self::commit(table, window, cx),
+                InputEvent::PressEnter { .. } => Self::confirm(table, window, cx),
                 InputEvent::Blur => {
-                    if !input.read(cx).has_selection_focus(window, cx) {
+                    let choosing =
+                        |(view, _): &(Entity<Reference>, _)| view.read(cx).choosing_columns();
+                    let editor = table.delegate().editing.as_ref();
+                    let reference = editor.and_then(|editor| editor.reference.as_ref());
+                    if !input.read(cx).has_selection_focus(window, cx)
+                        && !reference.is_some_and(choosing)
+                    {
                         Self::commit(table, window, cx);
                     }
                 }
                 InputEvent::Change => {
                     if let Some(editor) = &mut table.delegate_mut().editing {
                         editor.touched = true;
+                        if let Some((reference, _)) = &editor.reference {
+                            let text = input.read(cx).value().to_string();
+                            reference.update(cx, |reference, cx| reference.search(text, cx));
+                        }
                     }
                 }
                 InputEvent::Focus => {}
             }
         });
+        let reference = picks
+            .then(|| Self::picker(table, row, column, window, cx))
+            .flatten();
         table.delegate_mut().editing = Some(CellEditor {
             target,
             column,
             row: cells,
             input: input.clone(),
             touched: false,
+            reference,
             _events: events,
         });
-        table.set_selected_cell(row, column + 1, cx);
-        if !table.visible_range().rows().contains(&row) {
-            table.scroll_to_row(row, cx);
-        }
-        table.scroll_to_col(column + 1, cx);
+        Self::show_cell(table, row, column, cx);
         input.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
         });
         cx.notify();
+    }
+
+    /// Opens the value editor on a cell. Saving there stages the text like an
+    /// inline edit does. A cell that cannot be edited opens to read. Does
+    /// nothing on a row whose page has not loaded, or on a value such as a
+    /// number that never needs more than its cell.
+    pub(super) fn open_value_editor(
+        table: &mut TableState<Self>,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        if !table.delegate().has_value_editor(column) {
+            return;
+        }
+        // What an open inline editor holds is staged first, and shows here.
+        Self::commit(table, window, cx);
+        let grid = table.delegate();
+        let Some(start) = grid.start(row, column) else {
+            return;
+        };
+        let access = grid.access(row, &start);
+        let target = grid.target(row);
+        let info = &grid.columns()[column];
+        let (connection, production) = grid.owner.name_and_production(cx);
+        let placeholder = start.placeholder();
+        let value = OpenValue {
+            title: format!("{} · {}", info.column.name, grid.row_name(row)).into(),
+            subtitle: format!(
+                "{}.{} · {} · {connection}",
+                grid.table().schema,
+                grid.table().name,
+                info.column.db_type
+            )
+            .into(),
+            production,
+            text: match start {
+                Start::Text(text) => text,
+                Start::Null | Start::Default => String::new(),
+                Start::Bytes { preview, .. } => preview,
+            },
+            typed: None,
+            placeholder,
+            json: info.column.kind == ColumnKind::Json,
+            access,
+        };
+        Self::show_cell(table, row, column, cx);
+        // The dialog gives the keyboard back to what had it.
+        table.focus_handle(cx).focus(window, cx);
+        let editor = ValueEditor::open(value, window, cx);
+        let events = cx.subscribe_in(&editor, window, move |table, editor, event, window, cx| {
+            let ValueEditorEvent::Save(text) = event;
+            if let Some((target, cells)) = &target {
+                let value = Some(Value::Text(text.clone()));
+                table
+                    .delegate_mut()
+                    .stage(target, cells.as_deref(), vec![(column, value)]);
+            }
+            editor.update(cx, |editor, cx| editor.saved(window, cx));
+            cx.notify();
+        });
+        table.delegate_mut().value_editor = Some((editor, events));
+    }
+
+    /// Whether the values of a column can be longer than a cell shows.
+    pub(super) fn has_value_editor(&self, column: usize) -> bool {
+        self.columns().get(column).is_some_and(|info| {
+            matches!(
+                info.column.kind,
+                ColumnKind::Text
+                    | ColumnKind::Json
+                    | ColumnKind::Array
+                    | ColumnKind::Binary
+                    | ColumnKind::Other
+            )
+        })
+    }
+
+    fn access(&self, row: usize, start: &Start) -> Access {
+        if let Start::Bytes { len, .. } = start {
+            let size = byte_size(*len);
+            return Access::ReadOnly(if *len > BYTES_PREVIEW_LEN as u64 {
+                format!("Binary value, first {BYTES_PREVIEW_LEN} bytes of {size}").into()
+            } else {
+                format!("Binary value, {size}").into()
+            });
+        }
+        if self.edits().is_none() {
+            return Access::ReadOnly("This table has no primary key".into());
+        }
+        if !self.row_is_editable(row) {
+            return Access::ReadOnly("This row is marked for delete".into());
+        }
+        Access::Edit
+    }
+
+    /// Names a row by its primary key, such as `row id 10482`.
+    fn row_name(&self, row: usize) -> String {
+        let key = self
+            .edits()
+            .zip(self.row_cells(row))
+            .and_then(|(edits, cells)| edits.key(cells));
+        match (self.line(row), key) {
+            (Line::Draft(_), _) => "new row".into(),
+            (Line::Row(_), Some(key)) => {
+                let key: Vec<String> = key
+                    .columns()
+                    .iter()
+                    .map(|(name, value)| format!("{name} {value}"))
+                    .collect();
+                format!("row {}", key.join(", "))
+            }
+            (Line::Row(index), None) => format!("row {}", index + 1),
+        }
     }
 
     /// Stages what the open editor holds, if the user typed, and closes it.
@@ -388,15 +613,188 @@ impl Grid {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
+        Self::leave_editor(table, false, window, cx);
+    }
+
+    /// [`commit`](Self::commit), with whether Tab goes on to another cell.
+    fn leave_editor(
+        table: &mut TableState<Self>,
+        stepping: bool,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
         let Some(editor) = table.delegate().editing.as_ref() else {
             return;
         };
-        let value = editor
-            .touched
-            .then(|| Value::Text(editor.input.read(cx).value().to_string()));
-        match value {
-            Some(value) => Self::write_editor(table, Some(value), window, cx),
-            None => Self::close_editor(table, window, cx),
+        let keeps = editor
+            .reference
+            .as_ref()
+            .is_none_or(|(reference, _)| reference.read(cx).keeps_typed(stepping));
+        if editor.touched && keeps {
+            let text = editor.input.read(cx).value().to_string();
+            Self::write_editor(table, Some(Value::Text(text)), window, cx);
+        } else {
+            Self::close_editor(table, window, cx);
+        }
+    }
+
+    /// Enter in the inline editor: writes the key of the highlighted row, or
+    /// what the user typed.
+    fn confirm(
+        table: &mut TableState<Self>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let Some(editor) = table.delegate().editing.as_ref() else {
+            return;
+        };
+        let touched = editor.touched;
+        let reference = editor.reference.as_ref();
+        let choice = reference.map(|(reference, _)| reference.read(cx).choice());
+        match choice {
+            Some(Choice::Row(key)) => {
+                let key = key.into_iter().map(Value::Text).collect();
+                Self::write_key(table, key, window, cx);
+            }
+            Some(Choice::Nothing) if touched => {}
+            Some(Choice::Typed) if touched => {
+                Self::leave_editor(table, true, window, cx);
+            }
+            _ => Self::commit(table, window, cx),
+        }
+    }
+
+    /// Stages a value for each column of the foreign key that the open
+    /// editor picks for, as one step, and closes the editor.
+    fn write_key(
+        table: &mut TableState<Self>,
+        key: Vec<Value>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let grid = table.delegate_mut();
+        if let Some(editor) = grid.editing.take()
+            && let Some((foreign_key, _)) = grid.foreign_key(editor.column)
+        {
+            let values = foreign_key
+                .columns
+                .iter()
+                .zip(key)
+                .filter_map(|(pair, value)| {
+                    let mut columns = grid.columns().iter();
+                    let column = columns.position(|info| info.column.name == pair.column)?;
+                    Some((column, Some(value)))
+                })
+                .collect();
+            grid.stage(&editor.target, editor.row.as_deref(), values);
+        }
+        Self::close_editor(table, window, cx);
+    }
+
+    /// The popover that picks a row for a foreign key cell.
+    fn picker(
+        table: &mut TableState<Self>,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Option<(Entity<Reference>, Subscription)> {
+        let grid = table.delegate();
+        let cell = grid.reference_cell(row, column)?;
+        let columns = grid.picked_columns(&cell);
+        let driver = grid.driver();
+        let view = cx.new(|cx| Reference::pick(driver, cell, columns, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_reference);
+        Some((view, events))
+    }
+
+    /// Opens the popover that shows the row a foreign key cell points at.
+    pub(super) fn open_peek(
+        table: &mut TableState<Self>,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        Self::commit(table, window, cx);
+        let grid = table.delegate();
+        if !grid.points_at_a_row(row, column) {
+            return;
+        }
+        let Some(cell) = grid.reference_cell(row, column) else {
+            return;
+        };
+        let columns = grid.picked_columns(&cell);
+        let driver = grid.driver();
+        let view = cx.new(|cx| Reference::peek(driver, cell, columns, window, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_reference);
+        table.delegate_mut().peek = Some(Peek {
+            row,
+            column,
+            view,
+            _events: events,
+        });
+        Self::show_cell(table, row, column, cx);
+        cx.notify();
+    }
+
+    fn picked_columns(&self, cell: &ReferenceCell) -> Option<Vec<String>> {
+        self.reference_columns
+            .get(&cell.foreign_key.referenced_table)
+            .cloned()
+    }
+
+    fn move_reference(table: &mut TableState<Self>, by: isize, cx: &mut Context<TableState<Self>>) {
+        if let Some(editor) = &table.delegate().editing
+            && let Some((reference, _)) = &editor.reference
+        {
+            reference
+                .clone()
+                .update(cx, |reference, cx| reference.move_highlight(by, cx));
+        }
+    }
+
+    fn on_reference(
+        table: &mut TableState<Self>,
+        view: &Entity<Reference>,
+        event: &ReferenceEvent,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        match event {
+            ReferenceEvent::Picked(key) => {
+                let key = key.iter().cloned().map(Value::Text).collect();
+                Self::write_key(table, key, window, cx);
+            }
+            ReferenceEvent::SetNull => {
+                let columns = view.read(cx).key_len();
+                Self::write_key(table, vec![Value::Null; columns], window, cx);
+            }
+            ReferenceEvent::OpenTable(referenced) => {
+                table.delegate_mut().peek = None;
+                table.focus_handle(cx).focus(window, cx);
+                let parent = table.delegate().parent.clone();
+                parent
+                    .update(cx, |parent, cx| parent.open_table(referenced.clone(), cx))
+                    .ok();
+                cx.notify();
+            }
+            ReferenceEvent::ShowColumns(names) => {
+                let referenced = view.read(cx).table().clone();
+                table
+                    .delegate_mut()
+                    .reference_columns
+                    .insert(referenced, names.clone());
+            }
+            ReferenceEvent::Close => {
+                table.delegate_mut().peek = None;
+                table.focus_handle(cx).focus(window, cx);
+                cx.notify();
+            }
+            ReferenceEvent::Left => {
+                table.delegate_mut().peek = None;
+                cx.notify();
+            }
         }
     }
 
@@ -409,7 +807,11 @@ impl Grid {
     ) {
         let grid = table.delegate_mut();
         if let Some(editor) = grid.editing.take() {
-            grid.stage(&editor.target, editor.row.as_deref(), editor.column, value);
+            grid.stage(
+                &editor.target,
+                editor.row.as_deref(),
+                vec![(editor.column, value)],
+            );
         }
         Self::close_editor(table, window, cx);
     }
@@ -426,31 +828,39 @@ impl Grid {
         cx.notify();
     }
 
-    /// Writes `value` to `column` of a target. `None` gives a new row's
-    /// column back to its default; a row the table holds has no default to
-    /// go back to.
+    /// Writes a value to each of these columns of a target, as one step.
+    /// `None` gives a new row's column back to its default; a row the table
+    /// holds has no default to go back to.
     fn stage(
         &mut self,
         target: &Target,
         row: Option<&[Cell]>,
-        column: usize,
-        value: Option<Value>,
+        values: Vec<(usize, Option<Value>)>,
     ) {
-        let name = &self.columns()[column].column.name;
-        let label = match &value {
-            Some(Value::Text(_)) => format!("edit {name}"),
-            Some(Value::Null) => format!("set {name} to NULL"),
-            None => format!("use default for {name}"),
+        let names: Vec<&str> = values
+            .iter()
+            .map(|(column, _)| self.columns()[*column].column.name.as_str())
+            .collect();
+        let names = names.join(", ");
+        let label = match values.first() {
+            Some((_, Some(Value::Text(_)))) => format!("edit {names}"),
+            Some((_, Some(Value::Null))) => format!("set {names} to NULL"),
+            Some((_, None)) => format!("use default for {names}"),
+            None => return,
         };
         let Some(edits) = &mut self.edits else {
             return;
         };
-        edits.step(label, |edits| match (target, row, value) {
-            (Target::Draft(id), _, value) => edits.set_draft(*id, column, value),
-            (Target::Row(_), Some(cells), Some(value)) => {
-                edits.set(cells, column, value);
+        edits.step(label, |edits| {
+            for (column, value) in values {
+                match (target, row, value) {
+                    (Target::Draft(id), _, value) => edits.set_draft(*id, column, value),
+                    (Target::Row(_), Some(cells), Some(value)) => {
+                        edits.set(cells, column, value);
+                    }
+                    (Target::Row(_), ..) => {}
+                }
             }
-            (Target::Row(_), ..) => {}
         });
     }
 
@@ -477,7 +887,7 @@ impl Grid {
     ) {
         let grid = table.delegate_mut();
         if let Some((target, cells)) = grid.target(row) {
-            grid.stage(&target, cells.as_deref(), column, value);
+            grid.stage(&target, cells.as_deref(), vec![(column, value)]);
         }
         cx.notify();
     }
@@ -558,7 +968,7 @@ impl Grid {
             .iter()
             .position(|info| info.default.is_none())
             .unwrap_or(0);
-        Self::begin_edit(table, row, column, window, cx);
+        Self::continue_edit(table, row, column, window, cx);
     }
 
     /// Commits the open cell editor and moves editing to the next or previous
@@ -583,7 +993,7 @@ impl Grid {
         if row_count == 0 {
             return;
         }
-        Self::commit(table, window, cx);
+        Self::leave_editor(table, true, window, cx);
         let mut row = cur_row;
         let mut data_col = cur_col - 1;
         let max_steps = row_count.min(200) * col_count;
@@ -606,7 +1016,7 @@ impl Grid {
                 return;
             }
             if table.delegate().row_is_editable(row) {
-                Self::begin_edit(table, row, data_col, window, cx);
+                Self::continue_edit(table, row, data_col, window, cx);
                 return;
             }
         }
@@ -700,7 +1110,7 @@ impl Grid {
             .iter()
             .position(|info| info.default.is_none())
             .unwrap_or(0);
-        Self::begin_edit(table, draft_row, column, window, cx);
+        Self::continue_edit(table, draft_row, column, window, cx);
     }
 
     /// Takes back one change, as Undo in Review & apply does.
@@ -769,21 +1179,42 @@ pub(super) fn discard_label(pending: usize) -> String {
     }
 }
 
-/// What the editor starts from.
+/// The editors a cell can open in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorKind {
+    /// A single-line input over the cell.
+    Inline,
+    /// The value editor dialog.
+    Value,
+    /// The inline editor of a foreign key, with a popover that searches the
+    /// referenced table.
+    Pick,
+    /// The same popover to look only: the row cannot be edited.
+    Peek,
+}
+
+/// What an editor starts from.
 enum Start {
     Text(String),
     Null,
     /// A column of a new row left to its default.
     Default,
-    /// Bytes: the grid holds a preview only, so the editor starts empty.
-    Bytes,
+    /// Bytes: the grid holds only their start, so an input starts empty and
+    /// replaces the whole value.
+    Bytes {
+        len: u64,
+        /// The first bytes as hex.
+        preview: String,
+    },
 }
 
 impl Start {
-    fn from_value(value: &Value) -> Self {
-        match value {
-            Value::Null => Self::Null,
-            Value::Text(text) => Self::Text(text.clone()),
+    fn placeholder(&self) -> &'static str {
+        match self {
+            Self::Text(_) => "",
+            Self::Null => "NULL",
+            Self::Default => "DEFAULT",
+            Self::Bytes { .. } => r"\x… replaces the whole value",
         }
     }
 }
@@ -851,6 +1282,7 @@ fn append_cell_actions(
     cx: &App,
 ) -> PopupMenu {
     let grid = state.read(cx).delegate();
+    let read_only = grid.edits().is_none();
     let nullable = grid.columns()[column].nullable;
     let editor_touched = in_editor && grid.editing.as_ref().is_some_and(|editor| editor.touched);
     fn menu_item<F>(
@@ -869,7 +1301,7 @@ fn append_cell_actions(
             state.update(cx, |table, cx| run(table, row, column, window, cx));
         })
     }
-    if !in_editor {
+    if !in_editor && !read_only {
         menu = menu.item(menu_item(
             &state,
             row,
@@ -877,6 +1309,18 @@ fn append_cell_actions(
             "Edit cell",
             Grid::begin_edit,
         ));
+    }
+    if grid.has_value_editor(column) {
+        menu = menu.item(menu_item(
+            &state,
+            row,
+            column,
+            "Open in editor",
+            Grid::open_value_editor,
+        ));
+    }
+    if read_only {
+        return menu;
     }
     let set_null = menu_item(
         &state,

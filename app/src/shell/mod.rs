@@ -2,7 +2,7 @@
 //! of the active connection, a tab strip, and a status bar. See "Shell" in
 //! the UI spec. Splits and pop-out windows come in `P3c`.
 
-mod discard;
+pub(crate) mod discard;
 mod menus;
 mod rename;
 pub mod tabs;
@@ -1398,6 +1398,13 @@ impl Shell {
                                 if this.active_table_browser().as_ref() == Some(browser) {
                                     this.focus_shown_table(window, cx);
                                 }
+                            }
+                            TableTabEvent::OpenTable(table) => {
+                                let target = TabTarget::Table {
+                                    connection: connection.clone(),
+                                    table: table.clone(),
+                                };
+                                this.open_tab(target, window, cx);
                             }
                             TableTabEvent::OpenStructure(table) => {
                                 this.open_structure(&connection, table, window, cx)
