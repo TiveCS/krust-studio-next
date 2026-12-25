@@ -165,10 +165,7 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
             section_label(window, "section-foreign-keys"),
             "Foreign keys 1"
         );
-        assert_eq!(
-            section_label(window, "section-used-by"),
-            "Used by other tables 0"
-        );
+        assert_eq!(section_label(window, "section-used-by"), "Referenced by 0");
         assert_eq!(
             column_in(window, "structure-columns", 0),
             ["id", "parent_id", "code", "note"]
@@ -216,13 +213,13 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
     })
     .unwrap();
 
-    // Foreign keys: the rules in plain words, and Open shows the other table.
+    // Foreign keys: database SQL terms, and Open shows the other table.
     step(cx, window, |window, cx| {
         window.click("section-foreign-keys", cx)
     });
     let on_update = match store {
-        Store::Postgres => "Block the change",
-        Store::MariaDb => "Block the change at once",
+        Store::Postgres => "NO ACTION",
+        Store::MariaDb => "RESTRICT",
     };
     cx.update_window(window, |_, window, _| {
         assert_eq!(
@@ -235,7 +232,7 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
         );
         assert_eq!(
             cell_in(window, "structure-points-to", 0, 3).as_deref(),
-            Some("Delete these rows too")
+            Some("CASCADE")
         );
         assert_eq!(
             cell_in(window, "structure-points-to", 0, 4).as_deref(),
@@ -246,7 +243,7 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
     let open = format!("Open {}", parent.name);
     menu(cx, window, "structure-points-to", cell_id(0, 0), &open);
     common::settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "section-used-by") == "Used by other tables 1"
+        label(window, "section-used-by") == "Referenced by 1"
     });
     let shown = cx.read(|cx| fixture.shell.read(cx).breadcrumb(cx));
     assert_eq!(
@@ -265,7 +262,7 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
         );
         assert_eq!(
             cell_in(window, "structure-used-by", 0, 3).as_deref(),
-            Some("Delete theirs too")
+            Some("CASCADE")
         );
     })
     .unwrap();
@@ -1083,7 +1080,7 @@ fn foreign_keys(cx: &mut TestAppContext, store: Store) {
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "structure-key-check-result") == format!("Checked just now: {one_row}")
     });
-    pick(cx, window, "structure-key-on-delete", "Set this to empty");
+    pick(cx, window, "structure-key-on-delete", "SET NULL");
     step(cx, window, |window, cx| {
         window.click("structure-key-add", cx)
     });
@@ -1096,7 +1093,7 @@ fn foreign_keys(cx: &mut TestAppContext, store: Store) {
         assert_eq!(column_in(window, "structure-points-to", 0), ["zone_id"]);
         assert_eq!(
             cell_in(window, "structure-points-to", 0, 3).as_deref(),
-            Some("Set this to empty")
+            Some("SET NULL")
         );
     })
     .unwrap();
@@ -1587,10 +1584,19 @@ fn new_table(cx: &mut TestAppContext, store: Store) {
         "New table",
     );
     cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("structure-table-name").focused(),
+            Some(true),
+            "New table name box should be focused after opening from the tree menu"
+        );
         assert_eq!(column_in(window, "structure-columns", 0), ["id"]);
+        let auto_term = match store {
+            Store::Postgres => "IDENTITY",
+            Store::MariaDb => "AUTO_INCREMENT",
+        };
         assert_eq!(
             cell_in(window, "structure-columns", 0, DEFAULT).as_deref(),
-            Some("Next number")
+            Some(auto_term)
         );
         assert_eq!(
             cell_in(window, "structure-columns", 0, 4).as_deref(),
@@ -1776,4 +1782,589 @@ fn rename_and_delete(cx: &mut TestAppContext, store: Store) {
     assert!(tab_titles(cx, &fixture).is_empty());
     assert!(saved_tables(dir.path()).is_empty());
     assert!(describe(store, &renamed).columns.is_empty());
+}
+
+#[gpui_kit::test]
+fn inline_editor_matches_structure_cell_text_size_and_padding(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "f15_struct");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let window = fixture.window;
+
+    // Row 1 is `name` (col 0 = Name at 13 px), row 2 is `note` (col 1 = Type "text" at 12 px),
+    // row 3 is `qty` (col 3 = Default "0" at 12 px).
+    for (row, col, expected_text, expected_px, replacement) in [
+        (1usize, 0usize, "name", 13.0f32, "title"),
+        (2usize, 1usize, "text", 12.0f32, "varchar(80)"),
+        (3usize, 3usize, "0", 12.0f32, "10"),
+    ] {
+        step(cx, window, |window, cx| {
+            window
+                .within("structure-columns")
+                .double_click(cell_id(row, col), cx)
+        });
+        cx.update_window(window, |_, window, cx| {
+            let cell_bounds = window
+                .within("structure-columns")
+                .find(cell_id(row, col))
+                .bounds();
+            let editor_bounds = window.find("structure-editor").bounds();
+            let browser = fixture
+                .shell
+                .read(cx)
+                .active_table_browser()
+                .expect("table tab is active");
+            let input = browser
+                .read(cx)
+                .active_inline_input(cx)
+                .expect("structure inline editor is open");
+            let state = input.read(cx);
+            assert_eq!(state.value().as_ref(), expected_text);
+
+            let text_bounds = state
+                .range_to_bounds(&(0..expected_text.len()))
+                .expect("editor text is laid out");
+            let expected_width = px(0.6 * expected_px * expected_text.len() as f32);
+            assert!(
+                (text_bounds.size.width - expected_width).abs() < px(0.1),
+                "expected {expected_px} px glyph width {expected_width:?} for col {col} ({expected_text:?}), got {:?}",
+                text_bounds.size.width
+            );
+
+            let left_inset = state
+                .text_bounds()
+                .expect("editor text bounds")
+                .origin
+                .x
+                - cell_bounds.origin.x;
+            assert!(
+                (left_inset - px(8.)).abs() < px(0.5),
+                "expected 8 px cell left inset (1 px border + 7 px pad), got {left_inset:?}"
+            );
+
+            let inner_height = editor_bounds.size.height - px(2.);
+            let input_height = window.find("structure-input").bounds().size.height;
+            assert!(
+                (input_height - inner_height).abs() < px(0.5),
+                "expected input height {inner_height:?} to fill editor interior, got {input_height:?}"
+            );
+        })
+        .unwrap();
+
+        step(cx, window, |window, cx| {
+            window.press("ctrl-a", cx);
+            window.press("backspace", cx);
+            window.input(replacement, cx);
+            window.press("enter", cx);
+        });
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("structure-editor").is_none());
+            assert_eq!(
+                cell_in(window, "structure-columns", row, col).as_deref(),
+                Some(replacement)
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn structure_review_sizes_filters_and_highlights_sql(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = Scratch::create(
+        "f16_struct",
+        "id integer PRIMARY KEY, \
+         alpha_col text, \
+         beta_col text, \
+         gamma_col text, \
+         long_structure_column_name_for_wrapping_sql_preview text",
+        "INSERT INTO {table} (id, alpha_col) VALUES (1, 'a')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let window = fixture.window;
+
+    // Stage 4 changes: edit 3 existing columns (including a very long comment on the
+    // long-named column so the ALTER/COMMENT SQL wraps) and delete beta_col.
+    edit(cx, window, 1, TYPE, "varchar(64)");
+    edit(cx, window, 3, COMMENT, "gamma note");
+    edit(
+        cx,
+        window,
+        4,
+        COMMENT,
+        "A deliberately long column comment explaining the business purpose in full detail so the generated COMMENT ON COLUMN statement wraps cleanly inside the review SQL editor",
+    );
+    menu(
+        cx,
+        window,
+        "structure-columns",
+        cell_id(2, NAME),
+        "Delete column",
+    );
+
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        let dialog_bounds = window.find("structure-review").bounds();
+        assert!(
+            dialog_bounds.size.width > px(780.),
+            "structure review dialog should widen past fixed 780 px, got {:?}",
+            dialog_bounds.size.width
+        );
+        assert_eq!(
+            review_cards(window),
+            [
+                "Delete column beta_col",
+                "Change column alpha_col",
+                "Change column gamma_col",
+                "Change column long_structure_column_name_for_wrapping_sql_preview",
+            ]
+        );
+    })
+    .unwrap();
+
+    // Filter to gamma_col, check count suffix and original card index, then Undo.
+    step(cx, window, |window, cx| {
+        window.click("structure-review-search", cx);
+        window.input("gamma_col", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "structure-review-search-count"), "1 of 4");
+        assert!(
+            window
+                .try_find(ElementId::from(("structure-review-card", 2usize)))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(ElementId::from(("structure-review-card", 0usize)))
+                .is_none()
+        );
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| {
+        window.click(ElementId::from(("structure-review-undo", 2usize)), cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "structure-review-search-count"), "0 of 3");
+        assert_eq!(label(window, "structure-pending"), "3 changes");
+    })
+    .unwrap();
+
+    // Clear search and expand SQL preview.
+    step(cx, window, |window, cx| {
+        window.click("structure-review-search", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    });
+    step(cx, window, |window, cx| {
+        if window.try_find("structure-review-sql").is_none() {
+            window.click("structure-review-sql-toggle", cx);
+        }
+    });
+
+    let expected_sql = cx
+        .update_window(window, |_, window, cx| {
+            assert!(window.try_find("structure-review-search-count").is_none());
+            let expected = label(window, "structure-review-sql");
+            assert!(expected.contains("COMMENT ON COLUMN"));
+            let editor_el = window
+                .within("structure-review-sql")
+                .try_find("input-state")
+                .expect("Structure SQL preview must render an Editor, not plain divs");
+            assert_eq!(editor_el.role(), Some(gpui_kit::Role::MultilineTextInput));
+            assert_eq!(editor_el.value(), Some(expected.as_str()));
+
+            let browser = fixture
+                .shell
+                .read(cx)
+                .active_table_browser()
+                .expect("table tab is active");
+            let sql_editor = browser
+                .read(cx)
+                .active_review_sql_editor(cx)
+                .expect("structure review SQL editor is active");
+            let state = sql_editor.read(cx);
+            assert_eq!(state.language_name(), "sql");
+            assert!(
+                state.line_number_width() <= px(8.),
+                "expected no line-number gutter, got {:?}",
+                state.line_number_width()
+            );
+            assert!(
+                state.display_map().wrap_row_count() > expected.lines().count(),
+                "long DDL statement should soft-wrap inside the Structure SQL preview editor"
+            );
+            expected
+        })
+        .unwrap();
+
+    // Typing into the read-only SQL preview leaves its text unchanged.
+    step(cx, window, |window, cx| {
+        window
+            .within("structure-review-sql")
+            .click("input-state", cx);
+        window.input("ZZZ", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        let editor_el = window.within("structure-review-sql").find("input-state");
+        assert_eq!(editor_el.value(), Some(expected_sql.as_str()));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn add_key_respects_database_filter_and_disables_set_null_on_not_null(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    struct HiddenDb {
+        name: String,
+        driver: std::sync::Arc<dyn krust_core::sql::SqlDriver>,
+    }
+    impl Drop for HiddenDb {
+        fn drop(&mut self) {
+            let sql = format!(
+                "DROP DATABASE IF EXISTS {}",
+                self.driver.dialect().quote_ident(&self.name)
+            );
+            let driver = self.driver.clone();
+            let _ = common::block(async move { driver.execute(&sql).await });
+        }
+    }
+    let root_config = krust_core::model::SqlConfig {
+        port: 13306,
+        user: "root".into(),
+        database: Some("krust".into()),
+        ..common::dev_postgres()
+    };
+    let root_driver = common::block({
+        let cfg = root_config.clone();
+        async move {
+            let driver = krust_core::sql::mariadb::MariaDbDriver::connect(
+                &cfg,
+                Some(&krust_core::model::Secret::new("krust-dev-root")),
+            )
+            .await?;
+            Ok::<_, krust_core::sql::SqlError>(
+                std::sync::Arc::new(driver) as std::sync::Arc<dyn krust_core::sql::SqlDriver>
+            )
+        }
+    })
+    .expect("connect to dev MariaDB as root");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000;
+    let hidden_db = HiddenDb {
+        name: format!("fk_hidden_{}_{unique}", std::process::id()),
+        driver: root_driver.clone(),
+    };
+    let hidden_table = format!("secret_parent_{unique}");
+    {
+        let qdb = root_driver.dialect().quote_ident(&hidden_db.name);
+        let qtbl = root_driver.dialect().quote_ident(&hidden_table);
+        let create_db = format!("CREATE DATABASE {qdb}");
+        let create_tbl = format!("CREATE TABLE {qdb}.{qtbl} (id int PRIMARY KEY)");
+        common::block(async move {
+            root_driver.execute(&create_db).await?;
+            root_driver.execute(&create_tbl).await?;
+            Ok::<_, krust_core::sql::SqlError>(())
+        })
+        .expect("create hidden MariaDB database and table");
+    }
+
+    let scratch = Scratch::create_in(
+        Store::MariaDb,
+        "fk_filter",
+        "id int AUTO_INCREMENT PRIMARY KEY, owner_id int NOT NULL",
+        "",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    let config = krust_core::model::SqlConfig {
+        shown_schemas: Some(std::collections::BTreeSet::from(["krust".to_string()])),
+        ..root_config
+    };
+    let conn_id = krust_core::model::ConnectionId::new("c-fk-filter");
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections
+                .save(
+                    krust_core::model::Connection {
+                        id: conn_id.clone(),
+                        name: "Filtered MariaDB".into(),
+                        color: krust_core::model::ColorPreset::Teal,
+                        icon: "database".into(),
+                        production: false,
+                        config: krust_core::model::ConnectionConfig::MariaDb(config),
+                    },
+                    krust_core::connections::PasswordChange::Set(krust_core::model::Secret::new(
+                        "krust-dev-root",
+                    )),
+                    krust_core::connections::PasswordChange::Keep,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(format!("rail:{}", conn_id.as_str()), cx);
+    })
+    .unwrap();
+    let table_id = format!("table:krust.{}", scratch.name);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(table_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click(table_id.clone(), cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("view-structure").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("view-structure", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("section-foreign-keys").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("section-foreign-keys", cx);
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-add-key", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-key-table-search").is_some()
+            && window
+                .try_find(ElementId::from(("structure-key-table", 0usize)))
+                .is_some()
+    });
+
+    // Searching for the table in the hidden database must NOT return it.
+    step(cx, window, |window, cx| {
+        window.click("structure-key-table-search", cx);
+        window.input(&hidden_table, cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window
+                .try_find(ElementId::from(("structure-key-table", 0usize)))
+                .is_none(),
+            "table `{}` in hidden database `{}` must not appear in Add foreign key",
+            hidden_table,
+            hidden_db.name
+        );
+    })
+    .unwrap();
+
+    // Selecting the NOT NULL column `owner_id` disables `SET NULL` in the ON DELETE picker.
+    pick(
+        cx,
+        window,
+        ElementId::from(("structure-key-ours", 0usize)),
+        "owner_id",
+    );
+    step(cx, window, |window, cx| {
+        window.click("structure-key-on-delete", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        let set_null = window.within("popup-menu").find_by_label("SET NULL");
+        assert_eq!(
+            set_null.disabled(),
+            Some(true),
+            "SET NULL must be disabled when the FK column is NOT NULL"
+        );
+        let cascade = window.within("popup-menu").find_by_label("CASCADE");
+        assert_ne!(cascade.disabled(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn new_table_schema_picker_is_searchable_and_filtered(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    struct ScratchDbs {
+        names: Vec<String>,
+        driver: std::sync::Arc<dyn krust_core::sql::SqlDriver>,
+    }
+    impl Drop for ScratchDbs {
+        fn drop(&mut self) {
+            for name in &self.names {
+                let sql = format!(
+                    "DROP DATABASE IF EXISTS {}",
+                    self.driver.dialect().quote_ident(name)
+                );
+                let driver = self.driver.clone();
+                let _ = common::block(async move { driver.execute(&sql).await });
+            }
+        }
+    }
+    let root_config = krust_core::model::SqlConfig {
+        port: 13306,
+        user: "root".into(),
+        database: Some("krust".into()),
+        ..common::dev_postgres()
+    };
+    let root_driver = common::block({
+        let cfg = root_config.clone();
+        async move {
+            let driver = krust_core::sql::mariadb::MariaDbDriver::connect(
+                &cfg,
+                Some(&krust_core::model::Secret::new("krust-dev-root")),
+            )
+            .await?;
+            Ok::<_, krust_core::sql::SqlError>(
+                std::sync::Arc::new(driver) as std::sync::Arc<dyn krust_core::sql::SqlDriver>
+            )
+        }
+    })
+    .expect("connect to dev MariaDB as root");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000;
+    let shown_alt = format!("nt_alt_{}_{unique}", std::process::id());
+    let hidden_db = format!("nt_hid_{}_{unique}", std::process::id());
+    let _dbs = ScratchDbs {
+        names: vec![shown_alt.clone(), hidden_db.clone()],
+        driver: root_driver.clone(),
+    };
+    {
+        let q1 = root_driver.dialect().quote_ident(&shown_alt);
+        let q2 = root_driver.dialect().quote_ident(&hidden_db);
+        common::block(async move {
+            root_driver
+                .execute(&format!("CREATE DATABASE {q1}"))
+                .await?;
+            root_driver
+                .execute(&format!("CREATE DATABASE {q2}"))
+                .await?;
+            Ok::<_, krust_core::sql::SqlError>(())
+        })
+        .expect("create scratch MariaDB databases");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    let config = krust_core::model::SqlConfig {
+        shown_schemas: Some(std::collections::BTreeSet::from([
+            "krust".to_string(),
+            shown_alt.clone(),
+        ])),
+        ..root_config
+    };
+    let conn_id = krust_core::model::ConnectionId::new("c-nt-schema");
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections
+                .save(
+                    krust_core::model::Connection {
+                        id: conn_id.clone(),
+                        name: "Filtered MariaDB".into(),
+                        color: krust_core::model::ColorPreset::Teal,
+                        icon: "database".into(),
+                        production: false,
+                        config: krust_core::model::ConnectionConfig::MariaDb(config),
+                    },
+                    krust_core::connections::PasswordChange::Set(krust_core::model::Secret::new(
+                        "krust-dev-root",
+                    )),
+                    krust_core::connections::PasswordChange::Keep,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(format!("rail:{}", conn_id.as_str()), cx);
+    })
+    .unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("schema:krust").is_some()
+    });
+    let quick_open = if cfg!(target_os = "macos") {
+        "cmd-p"
+    } else {
+        "ctrl-p"
+    };
+    step(cx, window, |window, cx| {
+        window.press(quick_open, cx);
+    });
+    step(cx, window, |window, cx| {
+        window.input("New table", cx);
+    });
+    step(cx, window, |window, cx| {
+        window.press("enter", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-table-schema").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("structure-table-schema").value(),
+            Some("in krust")
+        );
+    })
+    .unwrap();
+
+    // Open searchable schema dropdown, confirm hidden DB is absent, type to narrow, press Enter.
+    step(cx, window, |window, cx| {
+        window.click("structure-table-schema", cx);
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("structure-table-schema-option:{hidden_db}"))
+                .is_none(),
+            "hidden database `{hidden_db}` must stay out of New table schema picker"
+        );
+        window.input(&shown_alt, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("structure-table-schema-option:{shown_alt}"))
+                .is_some(),
+            "matching schema `{shown_alt}` should remain visible"
+        );
+        assert!(
+            window
+                .try_find("structure-table-schema-option:krust")
+                .is_none(),
+            "non-matching schema `krust` should be filtered out"
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let expected = format!("in {shown_alt}");
+        assert_eq!(
+            window.find("structure-table-schema").value(),
+            Some(expected.as_str())
+        );
+    })
+    .unwrap();
 }

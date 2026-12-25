@@ -12,12 +12,14 @@ pub mod words;
 use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::component::{
-    Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
+    Disableable as _, FocusableExt as _, IndexPath, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    menu::{PopupMenu, PopupMenuItem},
+    searchable_list::SearchableListItem,
+    select::{SearchableVec, Select, SelectEvent, SelectState},
     table::{DataTable, TableEvent, TableState},
     v_flex,
 };
@@ -37,12 +39,11 @@ use self::add_key::{AddKey, AddKeyEvent, OurColumn};
 use self::list::{CellEditor, Line, List, ListKind, Mark, Style, Target, Text};
 use self::review::{ReviewSql, Source, open_review_sql};
 use self::words::{
-    Whose, default_text, key_columns, key_target, new_column_type, parse_default, rule_text,
-    table_name,
+    default_text, key_columns, key_target, new_column_type, parse_default, table_name,
 };
-use super::{Owner, TableBrowser, View, view_switch};
+use super::{Owner, TableBrowser, View, edit::OpenReview, view_switch};
 use crate::{
-    shell::tree::Load,
+    shell::tree::{Load, ObjectTree},
     theme::{Palette, lucide},
 };
 
@@ -87,7 +88,7 @@ impl Section {
             Self::Columns => "Columns",
             Self::Indexes => "Indexes",
             Self::ForeignKeys => "Foreign keys",
-            Self::UsedBy => "Used by other tables",
+            Self::UsedBy => "Referenced by",
         }
     }
 
@@ -124,12 +125,60 @@ enum Adding {
     },
 }
 
+/// One schema/database entry in the new-table schema dropdown.
+#[derive(Clone, PartialEq, Eq)]
+struct SchemaOption {
+    name: String,
+}
+
+impl SearchableListItem for SchemaOption {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.name.clone().into()
+    }
+
+    fn value(&self) -> &String {
+        &self.name
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!(
+                "structure-table-schema-option:{}",
+                self.name
+            )))
+            .test_support()
+            .aria_label(self.name.clone())
+            .child(self.name.clone())
+    }
+}
+
+/// Orders `schemas` with `current` first (inserting `current` if absent).
+fn schemas_current_first(schemas: &[String], current: &str) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(schemas.len() + 1);
+    if !current.is_empty() {
+        ordered.push(current.to_owned());
+    }
+    for schema in schemas {
+        if schema != current {
+            ordered.push(schema.clone());
+        }
+    }
+    ordered
+}
+
 /// The name and schema of a table that does not exist yet.
 struct Naming {
     name: Entity<InputState>,
     /// The schemas it can go in, once read.
     schemas: Vec<String>,
-    _typing: Subscription,
+    /// Searchable dropdown for picking the schema/database.
+    schema_select: Entity<SelectState<SearchableVec<SchemaOption>>>,
+    /// Snapshot of `(ordered_schemas, selected)` already pushed into `schema_select`.
+    synced_schemas: (Vec<String>, String),
+    needs_name_focus: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// A new table's draft: one column, `id`, a number the database counts
@@ -155,6 +204,7 @@ pub struct Structure {
     driver: Arc<dyn SqlDriver>,
     owner: Owner,
     parent: WeakEntity<TableBrowser>,
+    sql_tree: Option<Entity<ObjectTree>>,
     table: TableRef,
     details: TableDetails,
     used_by: Load<Vec<ReferencingKey>>,
@@ -181,12 +231,14 @@ pub struct Structure {
 }
 
 impl Structure {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         driver: Arc<dyn SqlDriver>,
         owner: Owner,
         parent: WeakEntity<TableBrowser>,
         table: TableRef,
         details: TableDetails,
+        sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -231,6 +283,7 @@ impl Structure {
             driver,
             owner,
             parent,
+            sql_tree,
             table,
             details,
             used_by: Load::Loading,
@@ -266,6 +319,7 @@ impl Structure {
         owner: Owner,
         parent: WeakEntity<TableBrowser>,
         schema: String,
+        sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -277,30 +331,80 @@ impl Structure {
             estimated_rows: None,
         };
         let table = TableRef::new(schema.clone(), "");
-        let mut structure = Self::new(driver.clone(), owner, parent, table, details, window, cx);
+        let mut structure = Self::new(
+            driver.clone(),
+            owner,
+            parent,
+            table,
+            details,
+            sql_tree,
+            window,
+            cx,
+        );
         structure.draft = first_draft();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Table name"));
         let typing = cx.subscribe(&name, |_, _, _: &InputEvent, cx| cx.notify());
+        let initial_schemas = structure
+            .sql_tree
+            .as_ref()
+            .map(|tree| tree.read(cx).visible_schemas())
+            .filter(|list| !list.is_empty())
+            .unwrap_or_else(|| vec![schema.clone()]);
+        let ordered = schemas_current_first(&initial_schemas, &schema);
+        let options: Vec<SchemaOption> = ordered
+            .iter()
+            .cloned()
+            .map(|name| SchemaOption { name })
+            .collect();
+        let selected_index = ordered
+            .iter()
+            .position(|item| item == &schema)
+            .map(|row| IndexPath::default().row(row));
+        let schema_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(options), selected_index, window, cx)
+                .searchable(true)
+        });
+        let pick_schema = cx.subscribe(&schema_select, |this, _, event, cx| {
+            if let SelectEvent::Confirm(Some(picked)) = event {
+                this.set_schema(picked.clone(), cx);
+            }
+        });
+        let mut subscriptions = vec![typing, pick_schema];
+        if let Some(tree) = structure.sql_tree.clone() {
+            subscriptions.push(cx.observe(&tree, |this, tree, cx| {
+                let visible = tree.read(cx).visible_schemas();
+                if let Some(naming) = &mut this.naming
+                    && !visible.is_empty()
+                {
+                    naming.schemas = visible;
+                    cx.notify();
+                }
+            }));
+        } else {
+            let reading = krust_core::spawn(async move { driver.schemas().await });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(schemas)) = reading.await {
+                    this.update(cx, |this, cx| {
+                        if let Some(naming) = &mut this.naming
+                            && !schemas.is_empty()
+                        {
+                            naming.schemas = schemas;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
         structure.naming = Some(Naming {
             name: name.clone(),
-            schemas: vec![schema],
-            _typing: typing,
+            schemas: initial_schemas,
+            schema_select,
+            synced_schemas: (ordered, schema),
+            needs_name_focus: true,
+            _subscriptions: subscriptions,
         });
-        let reading = krust_core::spawn(async move { driver.schemas().await });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(schemas)) = reading.await {
-                this.update(cx, |this, cx| {
-                    if let Some(naming) = &mut this.naming
-                        && !schemas.is_empty()
-                    {
-                        naming.schemas = schemas;
-                        cx.notify();
-                    }
-                })
-                .ok();
-            }
-        })
-        .detach();
         name.update(cx, |name, cx| name.focus(window, cx));
         structure.refresh(cx);
         structure
@@ -351,6 +455,21 @@ impl Structure {
         self.draft.len()
     }
 
+    /// The open inline cell editor's input state, while one is open.
+    pub fn active_inline_input(&self) -> Option<Entity<InputState>> {
+        self.editing.as_ref().map(|editing| editing.input.clone())
+    }
+
+    /// The open Structure Review dialog's SQL preview editor state, if any.
+    pub fn active_review_sql_editor(
+        &self,
+        cx: &App,
+    ) -> Option<Entity<gpui_kit::component::input::EditorState>> {
+        self.review
+            .as_ref()
+            .map(|review| review.read(cx).sql_editor())
+    }
+
     /// Opens the inline editor on list row `row`, column `col` of the
     /// Columns list. "Can be empty" flips at once; Key does not edit.
     fn begin_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,7 +507,9 @@ impl Structure {
                 column
                     .default
                     .as_ref()
-                    .map(|default| default_text(Some(default), column.nullable))
+                    .map(|default| {
+                        default_text(Some(default), column.nullable, self.driver.dialect())
+                    })
                     .unwrap_or_default(),
                 "'text', 0 or now()",
             ),
@@ -594,6 +715,7 @@ impl Structure {
                 key: column.key,
                 name: column.column.name,
                 data_type: column.column.data_type,
+                nullable: column.column.nullable,
             })
             .collect();
         let (_, production) = self.owner.name_and_production(cx);
@@ -602,7 +724,9 @@ impl Structure {
             table.name = name;
         }
         let driver = self.driver.clone();
-        let card = cx.new(|cx| AddKey::new(driver, table, production, columns, window, cx));
+        let sql_tree = self.sql_tree.clone();
+        let card =
+            cx.new(|cx| AddKey::new(driver, table, production, columns, sql_tree, window, cx));
         let events = cx.subscribe(&card, |this, _, event: &AddKeyEvent, cx| {
             match event {
                 AddKeyEvent::Add { key, check } => {
@@ -895,7 +1019,8 @@ impl Structure {
                 let read = column.read.as_ref().filter(|_| mark == Mark::Changed);
                 let was = |now: String, then: Option<String>| then.filter(|then| *then != now);
                 let nullable = |nullable: bool| if nullable { "Yes" } else { "No" }.to_owned();
-                let default = default_text(def.default.as_ref(), def.nullable);
+                let dialect = self.driver.dialect();
+                let default = default_text(def.default.as_ref(), def.nullable, dialect);
                 let default_style = if def.default.is_none() {
                     Style::Muted
                 } else {
@@ -915,7 +1040,7 @@ impl Structure {
                         )),
                         Text::new(default.clone(), default_style).was(was(
                             default,
-                            read.map(|r| default_text(r.default.as_ref(), r.nullable)),
+                            read.map(|r| default_text(r.default.as_ref(), r.nullable, dialect)),
                         )),
                         key,
                         Text::new(comment.clone(), Style::Plain).was(was(
@@ -994,8 +1119,8 @@ impl Structure {
                         Text::new(columns, Style::Plain),
                         Text::new("→", Style::Muted),
                         Text::new(target, Style::Plain),
-                        Text::new(rule_text(key.on_delete, true, Whose::Ours), Style::Plain),
-                        Text::new(rule_text(key.on_update, false, Whose::Ours), Style::Plain),
+                        Text::new(key.on_delete.sql(), Style::Code),
+                        Text::new(key.on_update.sql(), Style::Code),
                         Text::new("", Style::Open),
                     ],
                     mark,
@@ -1025,8 +1150,8 @@ impl Structure {
                         Text::new(theirs, Style::Plain),
                         Text::new("→", Style::Muted),
                         Text::new(ours, Style::Plain),
-                        Text::new(rule_text(key.on_delete, true, Whose::Theirs), Style::Plain),
-                        Text::new(rule_text(key.on_update, false, Whose::Theirs), Style::Plain),
+                        Text::new(key.on_delete.sql(), Style::Code),
+                        Text::new(key.on_update.sql(), Style::Code),
                         Text::new("", Style::Open),
                     ],
                     mark: Mark::None,
@@ -1132,7 +1257,7 @@ impl Structure {
             let key = key.clone();
             menu.item(
                 item(
-                    "Can be empty",
+                    "Nullable",
                     Box::new(move |this, _, cx| {
                         this.draft
                             .edit_column(&key, |column| column.nullable = !column.nullable);
@@ -1268,13 +1393,38 @@ impl Structure {
 }
 
 impl Render for Structure {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(naming) = &mut self.naming {
+            if naming.needs_name_focus {
+                naming.needs_name_focus = false;
+                naming.name.update(cx, |name, cx| name.focus(window, cx));
+            }
+            let ordered = schemas_current_first(&naming.schemas, &self.table.schema);
+            let current = self.table.schema.clone();
+            if naming.synced_schemas.0 != ordered || naming.synced_schemas.1 != current {
+                let options: Vec<SchemaOption> = ordered
+                    .iter()
+                    .cloned()
+                    .map(|name| SchemaOption { name })
+                    .collect();
+                let selected_index = ordered
+                    .iter()
+                    .position(|item| item == &current)
+                    .map(|row| IndexPath::default().row(row));
+                naming.schema_select.update(cx, |select, cx| {
+                    select.set_items(SearchableVec::new(options), window, cx);
+                    select.set_selected_index(selected_index, window, cx);
+                });
+                naming.synced_schemas = (ordered, current);
+            }
+        }
         let palette = Palette::of(cx);
         v_flex()
             .id("structure")
             .test_support()
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::focus_filter))
+            .on_action(cx.listener(|this, _: &OpenReview, window, cx| this.open_review(window, cx)))
             .size_full()
             .bg(palette.background)
             .text_size(px(13.))
@@ -1313,9 +1463,6 @@ impl Structure {
                 palette,
             ))
             .when_some(self.naming.as_ref(), |toolbar, naming| {
-                let this = cx.entity().downgrade();
-                let schemas = naming.schemas.clone();
-                let current = self.table.schema.clone();
                 toolbar
                     .child(
                         div()
@@ -1323,28 +1470,16 @@ impl Structure {
                             .child(Input::new(&naming.name).id("structure-table-name").small()),
                     )
                     .child(
-                        Button::new("structure-table-schema")
-                            .ghost()
-                            .small()
-                            .label(format!("in {current}"))
-                            .dropdown_menu(move |menu: PopupMenu, _, _| {
-                                schemas.iter().fold(
-                                    menu.scrollable(true).max_h(px(360.)),
-                                    |menu, schema| {
-                                        let (this, schema) = (this.clone(), schema.clone());
-                                        menu.item(
-                                            PopupMenuItem::new(schema.clone())
-                                                .checked(schema == current)
-                                                .on_click(move |_, _, cx| {
-                                                    this.update(cx, |this, cx| {
-                                                        this.set_schema(schema.clone(), cx)
-                                                    })
-                                                    .ok();
-                                                }),
-                                        )
-                                    },
-                                )
-                            }),
+                        div().w(px(170.)).child(
+                            Select::new(&naming.schema_select)
+                                .id("structure-table-schema")
+                                .small()
+                                .title_prefix("in ")
+                                .accessibility_label("Schema")
+                                .search_placeholder("Search schemas")
+                                .menu_width(px(240.))
+                                .menu_max_h(px(360.)),
+                        ),
                     )
             })
             .child(
@@ -1562,30 +1697,30 @@ impl Structure {
                     },
                     |pane, card| pane.child(card),
                 )
-                .child(section_title("Points to other tables", palette))
+                .child(section_title("Foreign keys", palette))
                 .child(
                     div()
                         .id("structure-points-to")
                         .test_support()
                         .flex_1()
                         .min_h_0()
-                        .child(table(&self.points_to, "Points to other tables")),
+                        .child(table(&self.points_to, "Foreign keys")),
                 )
-                .child(section_title("Used by other tables", palette))
+                .child(section_title("Referenced by", palette))
                 .child(
                     div()
                         .id("structure-used-by-keys")
                         .test_support()
                         .flex_1()
                         .min_h_0()
-                        .child(table(&self.used_by_list, "Used by other tables")),
+                        .child(table(&self.used_by_list, "Referenced by")),
                 )
                 .into_any_element(),
             Section::UsedBy => div()
                 .id("structure-used-by")
                 .test_support()
                 .size_full()
-                .child(table(&self.used_by_list, "Used by other tables"))
+                .child(table(&self.used_by_list, "Referenced by"))
                 .into_any_element(),
         };
         v_flex()

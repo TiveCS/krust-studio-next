@@ -723,6 +723,14 @@ impl Drop for PostgresScratch {
     }
 }
 
+fn select_value(window: &Window, id: impl Into<ElementId>) -> String {
+    window
+        .find(id.into())
+        .value()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 fn pick_context_item(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
@@ -730,25 +738,38 @@ fn pick_context_item(
     target: &str,
     excluded: Option<&str>,
 ) {
+    let option_prefix = match trigger_id {
+        "sql-db-select" => "sql-db-option",
+        "sql-schema-select" => "sql-schema-option",
+        other => panic!("unexpected context selector id: {other}"),
+    };
     cx.update_window(window, |_, window, cx| {
         window.click(trigger_id, cx);
-        let item_id: ElementId = {
-            let menu = window.within("popup-menu");
-            if let Some(excluded) = excluded {
-                assert!(
-                    menu.try_find_by_label(excluded).is_none(),
-                    "{excluded} should not appear in {trigger_id}"
-                );
-            }
-            menu.find_by_label(target)
-                .path()
-                .last()
-                .cloned()
-                .expect("menu item has ElementId")
-        };
-        window.within("popup-menu").click(item_id, cx);
+        window.render_frame(cx);
+        if let Some(excluded) = excluded {
+            assert!(
+                window
+                    .try_find(format!("{option_prefix}:{excluded}"))
+                    .is_none(),
+                "{excluded} should not appear in {trigger_id}"
+            );
+        }
+        window.input(target, cx);
     })
     .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(format!("{option_prefix}:{target}"))
+                .is_some(),
+            "typing {target:?} in {trigger_id} should keep {target:?} visible"
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 }
 
 fn completion_labels(
@@ -846,7 +867,7 @@ fn mariadb_editor_filters_catalog_and_switches_focused_database(cx: &mut TestApp
     let window = fixture.window;
 
     cx.update_window(window, |_, window, _| {
-        assert_eq!(label(window, "sql-db-select"), "No database");
+        assert_eq!(select_value(window, "sql-db-select"), "No database");
         assert!(window.try_find("sql-schema-select").is_none());
     })
     .unwrap();
@@ -862,7 +883,7 @@ fn mariadb_editor_filters_catalog_and_switches_focused_database(cx: &mut TestApp
     // Pick db_a from the database selector (asserting hidden DB is absent) and run unqualified SQL.
     pick_context_item(cx, window, "sql-db-select", &db_a, Some(&db_hidden));
     settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "sql-db-select") == db_a && label(window, "sql-status") == "Ready"
+        select_value(window, "sql-db-select") == db_a && label(window, "sql-status") == "Ready"
     });
 
     let a_labels = completion_labels(cx, window, &sql_editor, "SELECT * FROM orders_");
@@ -881,7 +902,7 @@ fn mariadb_editor_filters_catalog_and_switches_focused_database(cx: &mut TestApp
     // Switch focused database to db_b and run unqualified query against items_b.
     pick_context_item(cx, window, "sql-db-select", &db_b, Some(&db_hidden));
     settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "sql-db-select") == db_b && label(window, "sql-status") == "Ready"
+        select_value(window, "sql-db-select") == db_b && label(window, "sql-status") == "Ready"
     });
 
     set_editor_sql(cx, window, &sql_editor, "SELECT label FROM items_b");
@@ -932,7 +953,7 @@ fn mariadb_editor_auto_selects_single_shown_database(cx: &mut TestAppContext) {
     let window = fixture.window;
 
     cx.update_window(window, |_, window, _| {
-        assert_eq!(label(window, "sql-db-select"), db_only);
+        assert_eq!(select_value(window, "sql-db-select"), db_only);
     })
     .unwrap();
 
@@ -991,8 +1012,8 @@ fn postgres_editor_switches_database_and_schema_and_filters_schemas(cx: &mut Tes
     let window = fixture.window;
 
     cx.update_window(window, |_, window, _| {
-        assert_eq!(label(window, "sql-db-select"), "krust");
-        assert_eq!(label(window, "sql-schema-select"), "public");
+        assert_eq!(select_value(window, "sql-db-select"), "krust");
+        assert_eq!(select_value(window, "sql-schema-select"), "public");
     })
     .unwrap();
 
@@ -1015,7 +1036,8 @@ fn postgres_editor_switches_database_and_schema_and_filters_schemas(cx: &mut Tes
     // Switch focused schema to s_shown and run unqualified query.
     pick_context_item(cx, window, "sql-schema-select", &s_shown, Some(&s_hidden));
     settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "sql-schema-select") == s_shown && label(window, "sql-status") == "Ready"
+        select_value(window, "sql-schema-select") == s_shown
+            && label(window, "sql-status") == "Ready"
     });
 
     set_editor_sql(cx, window, &sql_editor, "SELECT f8_note FROM orders_pg");
@@ -1029,11 +1051,11 @@ fn postgres_editor_switches_database_and_schema_and_filters_schemas(cx: &mut Tes
     // Switch focused database to db_other, verify schema resets to public, catalog reloads, and query runs on db_other.
     pick_context_item(cx, window, "sql-db-select", &db_other, None);
     settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "sql-db-select") == db_other && label(window, "sql-status") == "Ready"
+        select_value(window, "sql-db-select") == db_other && label(window, "sql-status") == "Ready"
     });
 
     cx.update_window(window, |_, window, _| {
-        assert_eq!(label(window, "sql-schema-select"), "public");
+        assert_eq!(select_value(window, "sql-schema-select"), "public");
     })
     .unwrap();
     let other_labels = completion_labels(cx, window, &sql_editor, "SELECT * FROM other_");
@@ -1173,7 +1195,7 @@ fn mariadb_table_completion_inserts_bare_name_only_in_the_focused_database(
     // With db_a focused, its table goes in bare; db_b's stays qualified.
     pick_context_item(cx, window, "sql-db-select", &db_a, None);
     settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "sql-db-select") == db_a && label(window, "sql-status") == "Ready"
+        select_value(window, "sql-db-select") == db_a && label(window, "sql-status") == "Ready"
     });
     set_editor_sql(cx, window, &sql_editor, "");
     type_into_editor(cx, window, &sql_editor, "SELECT * FROM orders_");
@@ -1314,4 +1336,133 @@ fn postgres_editor_offers_statement_keywords_uppercases_keywords_and_toggles_com
         editor_value(cx, &sql_editor),
         "-- SELECT 1;\n--   SELECT 2;"
     );
+}
+
+#[gpui_kit::test]
+fn sql_editor_multi_cursor_line_and_goto_shortcuts(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, sql_editor) = open_connected_query_tab(cx, dir.path(), Store::Postgres);
+    let window = fixture.window;
+    let editor = cx.read(|cx| sql_editor.read(cx).editor().clone());
+
+    let primary = |k: &str| {
+        if cfg!(target_os = "macos") {
+            format!("cmd-{k}")
+        } else {
+            format!("ctrl-{k}")
+        }
+    };
+    let next_occ = primary("d");
+    let all_occ = primary("shift-l");
+    let sel_line = primary("l");
+    let del_line = primary("shift-k");
+    let copy_key = primary("c");
+    let cut_key = primary("x");
+    let goto_key = primary("g");
+
+    let set_cursor = |cx: &mut TestAppContext, offset: usize| {
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_selected_range(offset..offset, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    // 1. Ctrl+D three times on `id` selects all 3 whole-word occurrences (skipping `user_id`),
+    // and typing replaces all three simultaneously.
+    set_editor_sql(
+        cx,
+        window,
+        &sql_editor,
+        "select id, user_id from t where id = 1 and id > 0",
+    );
+    set_cursor(cx, 7);
+    press_keys(cx, window, &[&next_occ, &next_occ, &next_occ]);
+    let sel_count = cx.read(|cx| editor.read(cx).selections().len());
+    assert_eq!(sel_count, 3, "Ctrl+D three times should yield 3 selections");
+    cx.update_window(window, |_, window, cx| window.input("pk", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        editor_value(cx, &sql_editor),
+        "select pk, user_id from t where pk = 1 and pk > 0"
+    );
+
+    // 2. Ctrl+Shift+L selects all occurrences of word at cursor.
+    set_editor_sql(cx, window, &sql_editor, "a + a + ab + a");
+    set_cursor(cx, 0);
+    press_keys(cx, window, &[&all_occ]);
+    assert_eq!(cx.read(|cx| editor.read(cx).selections().len()), 3);
+    cx.update_window(window, |_, window, cx| window.input("x", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(editor_value(cx, &sql_editor), "x + x + ab + x");
+
+    // 3. Ctrl+L selects line and repeats to extend to the next line.
+    set_editor_sql(cx, window, &sql_editor, "one\ntwo\nthree");
+    set_cursor(cx, 1);
+    press_keys(cx, window, &[&sel_line]);
+    assert_eq!(cx.read(|cx| editor.read(cx).selected_range()), 0..4);
+    press_keys(cx, window, &[&sel_line]);
+    assert_eq!(cx.read(|cx| editor.read(cx).selected_range()), 0..8);
+
+    // 4. Ctrl+Shift+K deletes the current line.
+    set_cursor(cx, 5);
+    press_keys(cx, window, &[&del_line]);
+    assert_eq!(editor_value(cx, &sql_editor), "one\nthree");
+
+    // 5. Alt+Up / Alt+Down move lines.
+    set_editor_sql(cx, window, &sql_editor, "one\ntwo\nthree");
+    set_cursor(cx, 5);
+    press_keys(cx, window, &["alt-up"]);
+    assert_eq!(editor_value(cx, &sql_editor), "two\none\nthree");
+    press_keys(cx, window, &["alt-down"]);
+    assert_eq!(editor_value(cx, &sql_editor), "one\ntwo\nthree");
+
+    // 6. Shift+Alt+Down / Shift+Alt+Up copy lines.
+    set_cursor(cx, 5);
+    press_keys(cx, window, &["shift-alt-down"]);
+    assert_eq!(editor_value(cx, &sql_editor), "one\ntwo\ntwo\nthree");
+    press_keys(cx, window, &["shift-alt-up"]);
+    assert_eq!(editor_value(cx, &sql_editor), "one\ntwo\ntwo\ntwo\nthree");
+
+    // 7. Ctrl+C and Ctrl+X with empty selection copy/cut the whole current line.
+    set_editor_sql(cx, window, &sql_editor, "first\nsecond\nthird");
+    set_cursor(cx, 8);
+    press_keys(cx, window, &[&copy_key]);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("second\n".into())
+    );
+    assert_eq!(editor_value(cx, &sql_editor), "first\nsecond\nthird");
+    press_keys(cx, window, &[&cut_key]);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("second\n".into())
+    );
+    assert_eq!(editor_value(cx, &sql_editor), "first\nthird");
+
+    // 8. Ctrl+G opens Go to line, jumping to line 3 col 2.
+    set_editor_sql(cx, window, &sql_editor, "l1\nl2\nl3_target\nl4");
+    set_cursor(cx, 0);
+    press_keys(cx, window, &[&goto_key]);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("sql-goto-line-input").is_some()
+    });
+    cx.update_window(window, |_, window, cx| window.input("3:3", cx))
+        .unwrap();
+    cx.run_until_parked();
+    press_keys(cx, window, &["enter"]);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("sql-goto-line-bar").is_none()
+    });
+    let pos = cx.read(|cx| editor.read(cx).cursor_position());
+    assert_eq!(pos.line, 2);
+    assert_eq!(pos.character, 2);
 }

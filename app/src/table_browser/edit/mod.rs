@@ -9,28 +9,128 @@ mod review;
 
 use gpui_kit::base::input::{Copy, Cut, Paste, SelectAll};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     table::TableState,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use krust_core::model::{Cell, Value};
 pub use krust_core::sql::edit::Target;
+use krust_core::{
+    model::{Cell, ColumnKind, Value},
+    sql::{ColumnDefault, ColumnInfo},
+};
 
 pub use self::review::{Review, open_review};
-use super::grid::{Grid, Line};
+use super::grid::{CELL_FONT_SIZE, CELL_PAD_X, Grid, Line, mono_kind};
 use crate::theme::Palette;
 
-actions!(table_browser, [EditCell, CancelEdit, DeleteRow]);
+actions!(
+    table_browser,
+    [
+        EditCell,
+        CancelEdit,
+        DeleteRow,
+        OpenReview,
+        ApplyReview,
+        DuplicateRow,
+        NextCell,
+        PrevCell,
+        SetCellNull,
+        UseCellDefault,
+    ]
+);
 
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", EditCell, Some("TableBrowser > DataTable")),
         KeyBinding::new("f2", EditCell, Some("TableBrowser > DataTable")),
         KeyBinding::new("delete", DeleteRow, Some("TableBrowser > DataTable")),
-        // Bound after the input's own Escape, so it wins inside the editor.
+        // Bound after the input's own Escape/Tab, so they win inside the editor.
         KeyBinding::new("escape", CancelEdit, Some("CellEditor > Input")),
+        KeyBinding::new("tab", NextCell, Some("CellEditor > Input")),
+        KeyBinding::new("shift-tab", PrevCell, Some("CellEditor > Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-s", OpenReview, Some("TableBrowser")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-s", OpenReview, Some("TableBrowser")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-s", OpenReview, Some("CellEditor > Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-s", OpenReview, Some("CellEditor > Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-s", OpenReview, Some("Structure")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-s", OpenReview, Some("Structure")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-s", OpenReview, Some("StructureEditor > Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-s", OpenReview, Some("StructureEditor > Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-enter", ApplyReview, Some("ReviewDialog")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-enter", ApplyReview, Some("ReviewDialog")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new(
+            "cmd-shift-d",
+            DuplicateRow,
+            Some("TableBrowser > DataTable"),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new(
+            "ctrl-shift-d",
+            DuplicateRow,
+            Some("TableBrowser > DataTable"),
+        ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new(
+            "cmd-shift-backspace",
+            SetCellNull,
+            Some("TableBrowser > DataTable"),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new(
+            "ctrl-shift-backspace",
+            SetCellNull,
+            Some("TableBrowser > DataTable"),
+        ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new(
+            "cmd-shift-backspace",
+            SetCellNull,
+            Some("CellEditor > Input"),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new(
+            "ctrl-shift-backspace",
+            SetCellNull,
+            Some("CellEditor > Input"),
+        ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new(
+            "cmd-alt-backspace",
+            UseCellDefault,
+            Some("TableBrowser > DataTable"),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new(
+            "ctrl-alt-backspace",
+            UseCellDefault,
+            Some("TableBrowser > DataTable"),
+        ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new(
+            "cmd-alt-backspace",
+            UseCellDefault,
+            Some("CellEditor > Input"),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new(
+            "ctrl-alt-backspace",
+            UseCellDefault,
+            Some("CellEditor > Input"),
+        ),
     ]);
 }
 
@@ -41,17 +141,34 @@ pub struct CellEditor {
     pub(super) column: usize,
     /// The row's cells when the edit began; a new row has none.
     row: Option<Vec<Cell>>,
-    input: Entity<InputState>,
+    pub(super) input: Entity<InputState>,
     /// The user typed. Until then the editor writes nothing, so opening a
     /// `NULL` cell and pressing Enter does not turn it into empty text.
     touched: bool,
     _events: Subscription,
 }
 
+/// Builds the inline cell input matching the grid cell's font size, font
+/// family, height, and horizontal padding (accounting for the 1 px editor
+/// border).
+pub(crate) fn cell_input(
+    input: &Entity<InputState>,
+    kind: ColumnKind,
+    mono: SharedString,
+) -> Input {
+    Styled::h_full(Input::new(input).id("cell-input").appearance(false))
+        .py_0()
+        .pl(CELL_PAD_X - px(1.))
+        .pr_1()
+        .text_size(CELL_FONT_SIZE)
+        .when(mono_kind(kind), |el| el.font_family(mono))
+}
+
 impl CellEditor {
     pub(super) fn render(
         &self,
         row: usize,
+        kind: ColumnKind,
         palette: &Palette,
         cx: &mut Context<TableState<Grid>>,
     ) -> AnyElement {
@@ -75,17 +192,34 @@ impl CellEditor {
             .on_action(cx.listener(|table, _: &CancelEdit, window, cx| {
                 Grid::close_editor(table, window, cx)
             }))
+            .on_action(cx.listener(|table, _: &NextCell, window, cx| {
+                Grid::step_edit(table, true, window, cx)
+            }))
+            .on_action(cx.listener(|table, _: &PrevCell, window, cx| {
+                Grid::step_edit(table, false, window, cx)
+            }))
+            .on_action(cx.listener(move |table, _: &SetCellNull, window, cx| {
+                let nullable = table.delegate().columns()[column].nullable;
+                if nullable {
+                    Grid::write_editor(table, Some(Value::Null), window, cx);
+                }
+            }))
+            .on_action(cx.listener(|table, _: &UseCellDefault, window, cx| {
+                if matches!(
+                    table.delegate().editing.as_ref().map(|e| &e.target),
+                    Some(Target::Draft(_))
+                ) {
+                    Grid::write_editor(table, None, window, cx);
+                }
+            }))
             .context_menu(move |menu, window, cx| {
                 editor_menu(menu, table.clone(), input.clone(), row, column, window, cx)
             })
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.input)
-                        .id("cell-input")
-                        .xsmall()
-                        .bordered(false),
-                ),
-            )
+            .child(div().flex_1().min_w_0().h_full().child(cell_input(
+                &self.input,
+                kind,
+                mono.clone(),
+            )))
             .child(
                 // Acts on mouse down and keeps the focus where it is, so the
                 // input does not lose it and write its text first.
@@ -392,6 +526,146 @@ impl Grid {
         Self::begin_edit(table, row, column, window, cx);
     }
 
+    /// Commits the open cell editor and moves editing to the next or previous
+    /// editable cell, wrapping across rows and skipping deleted/unloaded rows.
+    pub(super) fn step_edit(
+        table: &mut TableState<Self>,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let Some((cur_row, cur_col)) = table.selected_cell() else {
+            return;
+        };
+        if cur_col == 0 {
+            return;
+        }
+        let col_count = table.delegate().columns().len();
+        if col_count == 0 {
+            return;
+        }
+        let row_count = gpui_kit::component::table::TableDelegate::rows_count(table.delegate(), cx);
+        if row_count == 0 {
+            return;
+        }
+        Self::commit(table, window, cx);
+        let mut row = cur_row;
+        let mut data_col = cur_col - 1;
+        let max_steps = row_count.min(200) * col_count;
+        for _ in 0..max_steps {
+            if forward {
+                if data_col + 1 < col_count {
+                    data_col += 1;
+                } else if row + 1 < row_count {
+                    row += 1;
+                    data_col = 0;
+                } else {
+                    return;
+                }
+            } else if data_col > 0 {
+                data_col -= 1;
+            } else if row > 0 {
+                row -= 1;
+                data_col = col_count - 1;
+            } else {
+                return;
+            }
+            if table.delegate().row_is_editable(row) {
+                Self::begin_edit(table, row, data_col, window, cx);
+                return;
+            }
+        }
+    }
+
+    fn row_is_editable(&self, row: usize) -> bool {
+        let Some(edits) = &self.edits else {
+            return false;
+        };
+        match self.line(row) {
+            Line::Draft(_) => true,
+            Line::Row(_) => {
+                let Some(cells) = self.row_cells(row) else {
+                    return false;
+                };
+                edits.key(cells).is_some() && !edits.row(cells).is_some_and(|edit| edit.deleted)
+            }
+        }
+    }
+
+    /// Creates a new draft row with the values of `row`, leaving auto-increment
+    /// or sequence-backed primary key columns to the database default.
+    pub(super) fn duplicate_row(
+        table: &mut TableState<Self>,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        Self::commit(table, window, cx);
+        let values: Option<Vec<Option<Value>>> = (|| {
+            let grid = table.delegate();
+            let edits = grid.edits.as_ref()?;
+            let primary_key = grid.primary_key();
+            match grid.line(row) {
+                Line::Draft(draft) => Some(
+                    grid.columns()
+                        .iter()
+                        .enumerate()
+                        .map(|(col, info)| {
+                            if is_generated_key(info, primary_key) {
+                                None
+                            } else {
+                                draft.values[col].clone()
+                            }
+                        })
+                        .collect(),
+                ),
+                Line::Row(_) => {
+                    let cells = grid.row_cells(row)?;
+                    let edit = edits.row(cells);
+                    Some(
+                        grid.columns()
+                            .iter()
+                            .enumerate()
+                            .map(|(col, info)| {
+                                if is_generated_key(info, primary_key) {
+                                    return None;
+                                }
+                                if let Some(value) = edit.and_then(|edit| edit.value(col)) {
+                                    return Some(value.clone());
+                                }
+                                match &cells[col] {
+                                    Cell::Null => Some(Value::Null),
+                                    Cell::Text(text) => Some(Value::Text(text.clone())),
+                                    Cell::Bytes { .. } => None,
+                                }
+                            })
+                            .collect(),
+                    )
+                }
+            }
+        })();
+        let Some(values) = values else {
+            return;
+        };
+        let grid = table.delegate_mut();
+        let Some(edits) = &mut grid.edits else {
+            return;
+        };
+        let id = edits.add_draft();
+        for (col, value) in values.into_iter().enumerate() {
+            if value.is_some() {
+                edits.set_draft(id, col, value);
+            }
+        }
+        let draft_row = grid.drafts() - 1;
+        let column = grid
+            .columns()
+            .iter()
+            .position(|info| info.default.is_none())
+            .unwrap_or(0);
+        Self::begin_edit(table, draft_row, column, window, cx);
+    }
+
     /// Takes back one change, as Undo in Review & apply does.
     pub(super) fn undo(
         table: &mut TableState<Self>,
@@ -548,6 +822,13 @@ fn append_cell_actions(
     let add_row = menu_item(&state, row, column, "Add row", |table, _, _, window, cx| {
         Grid::add_row(table, window, cx)
     });
+    let duplicate_row = menu_item(
+        &state,
+        row,
+        column,
+        "Duplicate row",
+        |table, row, _, window, cx| Grid::duplicate_row(table, row, window, cx),
+    );
     let delete_action = move |table: &mut TableState<Grid>,
                               row: usize,
                               _: usize,
@@ -579,6 +860,7 @@ fn append_cell_actions(
                     .disabled(defaulted),
                 )
                 .separator()
+                .item(duplicate_row)
                 .item(menu_item(
                     &state,
                     row,
@@ -617,7 +899,94 @@ fn append_cell_actions(
                 )
                 .separator()
                 .item(add_row)
+                .item(duplicate_row)
                 .item(menu_item(&state, row, column, "Delete row", delete_action))
         }
+    }
+}
+
+fn is_generated_key(info: &ColumnInfo, primary_key: &[String]) -> bool {
+    match &info.default {
+        Some(ColumnDefault::AutoIncrement) => true,
+        Some(ColumnDefault::Expression(expr))
+            if primary_key.iter().any(|key| key == &info.column.name)
+                && expr.to_ascii_lowercase().contains("nextval(") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        AbsoluteLength, AppContext as _, DefiniteLength, Length, SharedString, Styled as _,
+        TestAppContext, component::input::InputState, px, relative,
+    };
+    use krust_core::model::ColumnKind;
+
+    use super::{CELL_FONT_SIZE, CELL_PAD_X, cell_input};
+
+    #[gpui_kit::test]
+    fn cell_input_matches_cell_typography_and_padding(cx: &mut TestAppContext) {
+        let mono = SharedString::from("JetBrains Mono");
+        cx.add_window(|window, cx| {
+            let state = cx.new(|cx| InputState::new(window, cx));
+
+            let mut text = cell_input(&state, ColumnKind::Text, mono.clone());
+            let style = text.style();
+            assert_eq!(
+                style.text.font_size,
+                Some(AbsoluteLength::Pixels(CELL_FONT_SIZE))
+            );
+            assert_eq!(style.text.font_family, None);
+            assert_eq!(
+                style.padding.left,
+                Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(
+                    CELL_PAD_X - px(1.)
+                )))
+            );
+            assert_eq!(
+                style.padding.top,
+                Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(0.))))
+            );
+            assert_eq!(style.size.height, Some(Length::Definite(relative(1.))));
+
+            for kind in [
+                ColumnKind::Integer,
+                ColumnKind::Decimal,
+                ColumnKind::Float,
+                ColumnKind::Bool,
+                ColumnKind::Temporal,
+                ColumnKind::Uuid,
+                ColumnKind::Json,
+                ColumnKind::Binary,
+                ColumnKind::Array,
+                ColumnKind::Other,
+            ] {
+                let mut input = cell_input(&state, kind, mono.clone());
+                let style = input.style();
+                assert_eq!(
+                    style.text.font_size,
+                    Some(AbsoluteLength::Pixels(CELL_FONT_SIZE)),
+                    "font size for {kind:?}"
+                );
+                assert_eq!(
+                    style.text.font_family,
+                    Some(mono.clone()),
+                    "mono font family for {kind:?}"
+                );
+                assert_eq!(
+                    style.padding.left,
+                    Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(
+                        CELL_PAD_X - px(1.)
+                    ))),
+                    "left padding for {kind:?}"
+                );
+            }
+
+            gpui_kit::Empty
+        });
     }
 }

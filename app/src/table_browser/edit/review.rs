@@ -9,6 +9,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     label::Label,
     table::TableState,
     v_flex,
@@ -23,7 +24,11 @@ use krust_core::{
     },
 };
 
-use super::super::grid::Grid;
+use super::super::{
+    grid::Grid, new_sql_preview_editor, review_dialog_max_height, review_dialog_width,
+    review_sql_height,
+};
+use super::ApplyReview;
 use crate::{
     shell::production_tag,
     theme::{Palette, lucide},
@@ -58,8 +63,11 @@ pub struct Review {
     /// Production connection Apply needs it to match the deletes pending
     /// now, so a changed count asks again.
     confirmed: Option<usize>,
+    focus_handle: FocusHandle,
+    search: Entity<InputState>,
+    sql_editor: Entity<EditorState>,
     state: State,
-    _observe: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// Opens Review & apply for the pending edits of `grid`, on the connection
@@ -71,19 +79,44 @@ pub fn open_review(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<Review> {
-    let review = cx.new(|cx| Review {
-        _observe: cx.observe(&grid, |_, _, cx| cx.notify()),
-        grid,
-        connection,
-        production,
-        one_transaction: true,
-        confirmed: None,
-        state: State::Idle,
+    let review = cx.new(|cx| {
+        let focus_handle = cx.focus_handle();
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter changes")
+                .clean_on_escape()
+        });
+        let sql_editor = cx.new(|cx| new_sql_preview_editor(window, cx));
+        let subscriptions = vec![
+            cx.observe(&grid, |_, _, cx| cx.notify()),
+            cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
+        Review {
+            grid,
+            connection,
+            production,
+            one_transaction: true,
+            confirmed: None,
+            focus_handle,
+            search,
+            sql_editor,
+            state: State::Idle,
+            _subscriptions: subscriptions,
+        }
     });
     let content = review.clone();
-    window.open_dialog(cx, move |surface, _, _| {
+    let first_build = std::cell::Cell::new(true);
+    window.open_dialog(cx, move |surface, window, cx| {
+        if first_build.replace(false) {
+            let focus = content.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+        }
         surface
-            .w(px(740.))
+            .w(review_dialog_width(window.viewport_size()))
             .p_0()
             .close_button(false)
             .child(content.clone())
@@ -130,6 +163,10 @@ impl Stop {
 }
 
 impl Review {
+    pub(crate) fn sql_editor(&self) -> Entity<EditorState> {
+        self.sql_editor.clone()
+    }
+
     fn applying(&self) -> bool {
         matches!(self.state, State::Applying { .. })
     }
@@ -287,19 +324,35 @@ fn error_text(error: &SqlError) -> String {
 }
 
 impl Render for Review {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sql = {
+            let grid = self.grid.read(cx).delegate();
+            let Some(edits) = grid.edits() else {
+                return div().into_any_element();
+            };
+            let statements = edits.statements(grid.dialect(), grid.table());
+            sql_preview(
+                statements.iter().map(|(_, statement)| statement),
+                self.one_transaction,
+            )
+        };
+        if self.sql_editor.read(cx).value().as_ref() != sql.as_str() {
+            self.sql_editor
+                .update(cx, |state, cx| state.set_value(sql.clone(), window, cx));
+        }
+
+        let viewport = window.viewport_size();
+        let max_h = review_dialog_max_height(viewport);
+        let sql_height = review_sql_height(&sql, viewport);
         let palette = Palette::of(cx);
+        let query = self.search.read(cx).value();
+        let filtering = !query.trim().is_empty();
         let grid = self.grid.read(cx).delegate();
         let Some(edits) = grid.edits() else {
             return div().into_any_element();
         };
         let total = edits.len();
         let deletes = edits.deletes();
-        let statements = edits.statements(grid.dialect(), grid.table());
-        let sql = sql_preview(
-            statements.iter().map(|(_, statement)| statement),
-            self.one_transaction,
-        );
         let table_name = format!("{}.{}", grid.table().schema, grid.table().name);
         let columns = grid.columns();
         let primary_key = grid.primary_key();
@@ -320,8 +373,15 @@ impl Render for Review {
             .entries()
             .iter()
             .enumerate()
+            .filter(|(_, entry)| entry_matches(entry, columns, primary_key, query.as_ref()))
             .map(|(index, entry)| card.render(index, entry))
             .collect();
+        let shown = cards.len();
+        let title = if filtering {
+            format!("Review {shown} of {total} {}", changes(total))
+        } else {
+            format!("Review {total} {}", changes(total))
+        };
         let can_apply = self.can_apply(cx);
         let applying = self.applying();
         let sql_open = cx.try_global::<SqlPreviewOpen>().is_some_and(|open| open.0);
@@ -330,11 +390,20 @@ impl Render for Review {
         v_flex()
             .id("review-dialog")
             .test_support()
+            .key_context("ReviewDialog")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(move |this, _: &ApplyReview, window, cx| {
+                if can_apply {
+                    this.apply(window, cx);
+                }
+            }))
             .w_full()
+            .max_h(max_h)
             .text_color(palette.text)
             .text_size(px(13.))
             .child(
                 h_flex()
+                    .flex_none()
                     .px_5()
                     .h(px(56.))
                     .gap_3()
@@ -345,7 +414,7 @@ impl Render for Review {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                Label::new(format!("Review {total} {}", changes(total)))
+                                Label::new(title)
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::MEDIUM),
                             )
@@ -375,26 +444,55 @@ impl Render for Review {
             )
             .child(
                 v_flex()
+                    .flex_auto()
+                    .min_h_0()
                     .px_5()
                     .py_4()
                     .gap_3()
-                    // Only the changes scroll: the SQL, the transaction
-                    // switch and the Production tick stay in view.
+                    .child(
+                        div().flex_none().child(
+                            Input::new(&self.search)
+                                .id("review-search")
+                                .small()
+                                .cleanable(true)
+                                .prefix(lucide("search").size(px(13.)).text_color(palette.muted))
+                                .when(filtering, |input| {
+                                    let count = SharedString::from(format!("{shown} of {total}"));
+                                    input.suffix(
+                                        div()
+                                            .id("review-search-count")
+                                            .test_support()
+                                            .aria_label(count.clone())
+                                            .text_size(px(11.))
+                                            .text_color(palette.muted)
+                                            .child(count),
+                                    )
+                                }),
+                        ),
+                    )
+                    // Only the changes scroll: the search bar, the SQL, the
+                    // transaction switch and the Production tick stay in view.
                     .child(
                         v_flex()
                             .id("review-changes")
-                            .max_h(px(280.))
+                            .test_support()
+                            .flex_auto()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .gap_3()
                             .when(cards.is_empty(), |list| {
                                 list.child(
-                                    Label::new("Every change was undone.")
-                                        .text_color(palette.muted),
+                                    Label::new(if total == 0 {
+                                        "Every change was undone."
+                                    } else {
+                                        "No matching changes."
+                                    })
+                                    .text_color(palette.muted),
                                 )
                             })
                             .children(cards),
                     )
-                    .child(self.render_sql(&sql, lines, sql_open, &palette, cx))
+                    .child(self.render_sql(&sql, lines, sql_open, sql_height, &palette, cx))
                     .child(self.render_transaction(&palette, cx))
                     .when(self.production && deletes > 0, |body| {
                         body.child(self.render_confirm(deletes, &palette, cx))
@@ -404,6 +502,7 @@ impl Render for Review {
                             h_flex()
                                 .id("review-error")
                                 .test_support()
+                                .flex_none()
                                 .aria_label(error.clone())
                                 .items_start()
                                 .gap_2()
@@ -426,6 +525,7 @@ impl Render for Review {
             )
             .child(
                 h_flex()
+                    .flex_none()
                     .px_5()
                     .h(px(56.))
                     .gap_2()
@@ -467,12 +567,13 @@ impl Review {
         sql: &str,
         lines: usize,
         open: bool,
+        sql_height: Pixels,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mono = cx.theme().mono_font_family.clone();
         let copied = sql.to_string();
         v_flex()
+            .flex_none()
             .gap_1()
             .child(
                 h_flex()
@@ -527,17 +628,18 @@ impl Review {
                         .id("review-sql")
                         .test_support()
                         .aria_label(SharedString::from(sql.to_string()))
-                        .max_h(px(180.))
-                        .overflow_scroll()
-                        .p_3()
+                        .h(sql_height)
+                        .overflow_hidden()
                         .rounded(px(6.))
                         .bg(palette.background)
                         .border_1()
                         .border_color(palette.border)
-                        .font_family(mono)
-                        .text_size(px(12.))
-                        .whitespace_nowrap()
-                        .children(sql.lines().map(|line| div().child(line.to_string()))),
+                        .child(
+                            Editor::new(&self.sql_editor)
+                                .readonly(true)
+                                .bordered(false)
+                                .h_full(),
+                        ),
                 )
             })
     }
@@ -545,6 +647,7 @@ impl Review {
     fn render_transaction(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         h_flex()
+            .flex_none()
             .items_start()
             .gap_2()
             .child(
@@ -583,6 +686,7 @@ impl Review {
         v_flex()
             .id("review-confirm")
             .test_support()
+            .flex_none()
             .gap_1()
             .p_3()
             .rounded(px(6.))
@@ -731,6 +835,7 @@ impl Card<'_> {
         v_flex()
             .id(("review-change", index))
             .test_support()
+            .flex_none()
             .aria_label(label)
             .gap_1()
             .p_3()
@@ -792,6 +897,74 @@ impl Card<'_> {
             })
             .children(details)
             .into_any_element()
+    }
+}
+
+/// Whether `entry` matches the review filter `query`, case-insensitively across
+/// change kind, primary key text, row name, edited column names, and cell values.
+fn entry_matches(
+    entry: &Entry,
+    columns: &[ColumnInfo],
+    primary_key: &[String],
+    query: &str,
+) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let contains = |text: &str| text.to_lowercase().contains(&needle);
+    let cell_matches = |cell: &Cell| match cell {
+        Cell::Null => contains("null"),
+        Cell::Text(text) => contains(text),
+        Cell::Bytes { len, .. } => contains(&format!("{len} bytes")),
+    };
+    let value_matches = |value: &Value| match value {
+        Value::Null => contains("null"),
+        Value::Text(text) => contains(text),
+    };
+    match entry {
+        Entry::Row(edit) if edit.deleted => {
+            contains("delete")
+                || edit
+                    .key
+                    .columns()
+                    .iter()
+                    .any(|(col, val)| contains(col) || contains(val))
+                || contains(&key_text(edit.key.columns()))
+                || row_name(&edit.before, columns, primary_key).is_some_and(|name| contains(&name))
+                || edit.before.iter().any(cell_matches)
+        }
+        Entry::Row(edit) => {
+            contains("update")
+                || contains("edit")
+                || edit
+                    .key
+                    .columns()
+                    .iter()
+                    .any(|(col, val)| contains(col) || contains(val))
+                || contains(&key_text(edit.key.columns()))
+                || row_name(&edit.before, columns, primary_key).is_some_and(|name| contains(&name))
+                || edit.before.iter().any(cell_matches)
+                || edit.after.iter().any(|(col, value)| {
+                    columns
+                        .get(*col)
+                        .is_some_and(|info| contains(&info.column.name))
+                        || edit.before.get(*col).is_some_and(cell_matches)
+                        || value_matches(value)
+                })
+        }
+        Entry::Draft(draft) => {
+            contains("insert")
+                || contains("new row")
+                || draft.values.iter().enumerate().any(|(col, value)| {
+                    value.as_ref().is_some_and(|val| {
+                        columns
+                            .get(col)
+                            .is_some_and(|info| contains(&info.column.name))
+                            || value_matches(val)
+                    })
+                })
+        }
     }
 }
 
@@ -922,13 +1095,33 @@ fn changes(n: usize) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use krust_core::{
+        model::{Cell, Column, ColumnKind, Value},
+        sql::{ColumnInfo, edit::Edits},
+    };
+
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
-    use super::{Statement, literal, sql_preview};
+    use super::{Statement, entry_matches, literal, sql_preview};
 
     fn statement(sql: &str, params: &[&str]) -> Statement {
         Statement {
             sql: sql.into(),
             params: params.iter().map(|param| param.to_string()).collect(),
+        }
+    }
+
+    fn column_info(name: &str, kind: ColumnKind) -> ColumnInfo {
+        ColumnInfo {
+            column: Column {
+                name: name.into(),
+                db_type: "text".into(),
+                kind,
+            },
+            nullable: true,
+            default: None,
+            comment: None,
+            collation: None,
+            on_update: None,
         }
     }
 
@@ -955,5 +1148,71 @@ mod tests {
         assert_eq!(literal("a\r\nb"), "'a↵b'");
         let long = "x".repeat(100);
         assert_eq!(literal(&long), format!("'{}…'", "x".repeat(60)));
+    }
+
+    #[test]
+    fn entry_matches_checks_kind_key_columns_and_values() {
+        let columns = vec![
+            column_info("id", ColumnKind::Integer),
+            column_info("name", ColumnKind::Text),
+            column_info("note", ColumnKind::Text),
+        ];
+        let pk = vec!["id".to_string()];
+        let mut edits = Edits::new(
+            vec!["id".into(), "name".into(), "note".into()],
+            &["id".into()],
+        )
+        .unwrap();
+
+        let row1 = vec![
+            Cell::Text("17".into()),
+            Cell::Text("Alpha".into()),
+            Cell::Null,
+        ];
+        let row2 = vec![
+            Cell::Text("24".into()),
+            Cell::Text("Beta".into()),
+            Cell::Text("to remove".into()),
+        ];
+        edits.set(&row1, 2, Value::Text("updated note".into()));
+        edits.toggle_delete(&row2);
+        let draft = edits.add_draft();
+        edits.set_draft(draft, 1, Some(Value::Text("Gamma".into())));
+        edits.set_draft(draft, 2, Some(Value::Null));
+
+        let entries = edits.entries();
+        let (update, delete, insert) = (&entries[0], &entries[1], &entries[2]);
+
+        // Blank query matches everything.
+        assert!(entry_matches(update, &columns, &pk, "   "));
+        assert!(entry_matches(delete, &columns, &pk, ""));
+        assert!(entry_matches(insert, &columns, &pk, ""));
+
+        // Change kinds match case-insensitively.
+        assert!(entry_matches(update, &columns, &pk, "UPDATE"));
+        assert!(entry_matches(update, &columns, &pk, "edit"));
+        assert!(!entry_matches(update, &columns, &pk, "delete"));
+        assert!(entry_matches(delete, &columns, &pk, "DELETE"));
+        assert!(!entry_matches(delete, &columns, &pk, "insert"));
+        assert!(entry_matches(insert, &columns, &pk, "INSERT"));
+        assert!(entry_matches(insert, &columns, &pk, "new"));
+
+        // Keys, row names, column names, before/after text, and NULL.
+        assert!(entry_matches(update, &columns, &pk, "id = 17"));
+        assert!(entry_matches(update, &columns, &pk, "alpha"));
+        assert!(entry_matches(update, &columns, &pk, "NOTE"));
+        assert!(entry_matches(update, &columns, &pk, "updated"));
+        assert!(entry_matches(update, &columns, &pk, "NULL"));
+        assert!(!entry_matches(update, &columns, &pk, "24"));
+
+        assert!(entry_matches(delete, &columns, &pk, "24"));
+        assert!(entry_matches(delete, &columns, &pk, "to remove"));
+        assert!(!entry_matches(delete, &columns, &pk, "NULL"));
+        assert!(!entry_matches(delete, &columns, &pk, "note"));
+
+        assert!(entry_matches(insert, &columns, &pk, "gamma"));
+        assert!(entry_matches(insert, &columns, &pk, "NULL"));
+        assert!(entry_matches(insert, &columns, &pk, "name"));
+        assert!(!entry_matches(insert, &columns, &pk, "24"));
     }
 }

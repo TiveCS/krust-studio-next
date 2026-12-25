@@ -3,7 +3,7 @@
 //! computes from the draft, and hands clicks, edits and menus back to it.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _,
     input::{Input, InputState},
     menu::ContextMenuExt as _,
     table::{Column, TableDelegate, TableState},
@@ -16,6 +16,23 @@ use krust_core::sql::{TableRef, ddl::draft::ColumnKey};
 use super::{CancelStructureEdit, Structure};
 use crate::theme::{Palette, lucide};
 use gpui_kit::component::menu::PopupMenu;
+
+const CELL_PAD_X: Pixels = px(8.);
+const CELL_FONT_SIZE: Pixels = px(13.);
+const CODE_FONT_SIZE: Pixels = px(12.);
+
+/// Builds the inline Structure column input matching the cell's font family,
+/// text size, height, and horizontal padding (accounting for the 1 px editor
+/// border). Columns 1 (`Type`) and 3 (`Default`) render in mono code style.
+pub(crate) fn structure_input(input: &Entity<InputState>, col: usize, mono: SharedString) -> Input {
+    let code = matches!(col, 1 | 3);
+    Styled::h_full(Input::new(input).id("structure-input").appearance(false))
+        .py_0()
+        .pl(CELL_PAD_X - px(1.))
+        .pr(CELL_PAD_X - px(1.))
+        .text_size(if code { CODE_FONT_SIZE } else { CELL_FONT_SIZE })
+        .when(code, |el| el.font_family(mono))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListKind {
@@ -32,26 +49,26 @@ impl ListKind {
             Self::Columns => &[
                 ("Name", 220.),
                 ("Type", 170.),
-                ("Can be empty", 110.),
+                ("Nullable", 90.),
                 ("Default", 190.),
                 ("Key", 220.),
                 ("Comment", 280.),
             ],
             Self::Indexes => &[("Name", 280.), ("Columns", 280.), ("Kind", 180.)],
             Self::PointsTo => &[
-                ("This table's column", 180.),
+                ("Column", 180.),
                 ("", 28.),
-                ("Points to", 220.),
-                ("If that row is deleted", 170.),
-                ("If its key changes", 170.),
+                ("References", 220.),
+                ("ON DELETE", 150.),
+                ("ON UPDATE", 150.),
                 ("", 72.),
             ],
             Self::UsedBy => &[
-                ("Other table's column", 220.),
+                ("Referencing column", 220.),
                 ("", 28.),
-                ("Points to this table", 180.),
-                ("If our row is deleted", 170.),
-                ("If our key changes", 170.),
+                ("Referenced column", 180.),
+                ("ON DELETE", 150.),
+                ("ON UPDATE", 150.),
                 ("", 72.),
             ],
         }
@@ -163,7 +180,12 @@ impl List {
         self.lines = lines;
     }
 
-    fn render_editor(&self, editor: &CellEditor, palette: &Palette) -> AnyElement {
+    fn render_editor(
+        &self,
+        editor: &CellEditor,
+        palette: &Palette,
+        mono: SharedString,
+    ) -> AnyElement {
         let structure = self.structure.clone();
         div()
             .id("structure-editor")
@@ -181,14 +203,11 @@ impl List {
                     .update(cx, |structure, cx| structure.close_editor(window, cx))
                     .ok();
             })
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&editor.input)
-                        .id("structure-input")
-                        .xsmall()
-                        .bordered(false),
-                ),
-            )
+            .child(div().flex_1().min_w_0().h_full().child(structure_input(
+                &editor.input,
+                editor.col,
+                mono,
+            )))
             .into_any_element()
     }
 }
@@ -213,8 +232,8 @@ impl TableDelegate for List {
             .paddings(Edges {
                 top: px(0.),
                 bottom: px(0.),
-                left: px(8.),
-                right: px(8.),
+                left: CELL_PAD_X,
+                right: CELL_PAD_X,
             })
     }
 
@@ -260,11 +279,12 @@ impl TableDelegate for List {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let palette = Palette::of(cx);
+        let mono = cx.theme().mono_font_family.clone();
         if let Some(editor) = &self.editor
             && editor.row == row
             && editor.col == col
         {
-            return self.render_editor(editor, &palette);
+            return self.render_editor(editor, &palette, mono);
         }
         let Some(line) = self.lines.get(row) else {
             return div().into_any_element();
@@ -300,7 +320,6 @@ impl TableDelegate for List {
                 })
                 .into_any_element();
         }
-        let mono = cx.theme().mono_font_family.clone();
         let menu = {
             let (structure, target, mark) =
                 (self.structure.clone(), line.target.clone(), line.mark);
@@ -330,7 +349,7 @@ impl TableDelegate for List {
             .items_center()
             .gap_2()
             .overflow_hidden()
-            .text_size(px(13.))
+            .text_size(CELL_FONT_SIZE)
             .child(
                 div()
                     // The value keeps its room; "was …" gives way first.
@@ -342,7 +361,7 @@ impl TableDelegate for List {
                     .text_ellipsis_middle()
                     .text_color(if deleted { palette.danger } else { color })
                     .when(cell.style == Style::Code, |text| {
-                        text.font_family(mono.clone()).text_size(px(12.))
+                        text.font_family(mono.clone()).text_size(CODE_FONT_SIZE)
                     })
                     .when(deleted, |text| text.line_through())
                     .child(cell.text.clone()),
@@ -401,5 +420,62 @@ impl TableDelegate for List {
                 ListKind::PointsTo => "No foreign keys.",
                 ListKind::UsedBy => "No other table points here.",
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        AbsoluteLength, AppContext as _, DefiniteLength, Length, SharedString, Styled as _,
+        TestAppContext, component::input::InputState, px, relative,
+    };
+
+    use super::{CELL_FONT_SIZE, CELL_PAD_X, CODE_FONT_SIZE, structure_input};
+
+    #[gpui_kit::test]
+    fn structure_input_matches_column_typography_and_padding(cx: &mut TestAppContext) {
+        let mono = SharedString::from("JetBrains Mono");
+        let pad = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(
+            CELL_PAD_X - px(1.),
+        )));
+        cx.add_window(|window, cx| {
+            let state = cx.new(|cx| InputState::new(window, cx));
+
+            // Name (0) and Comment (5): 13 px default font.
+            for col in [0usize, 5] {
+                let mut input = structure_input(&state, col, mono.clone());
+                let style = input.style();
+                assert_eq!(
+                    style.text.font_size,
+                    Some(AbsoluteLength::Pixels(CELL_FONT_SIZE)),
+                    "font size for col {col}"
+                );
+                assert_eq!(style.text.font_family, None, "font family for col {col}");
+                assert_eq!(style.padding.left, pad, "left padding for col {col}");
+                assert_eq!(style.padding.right, pad, "right padding for col {col}");
+                assert_eq!(style.size.height, Some(Length::Definite(relative(1.))));
+            }
+
+            // Type (1) and Default (3): 12 px mono font.
+            for col in [1usize, 3] {
+                let mut input = structure_input(&state, col, mono.clone());
+                let style = input.style();
+                assert_eq!(
+                    style.text.font_size,
+                    Some(AbsoluteLength::Pixels(CODE_FONT_SIZE)),
+                    "font size for col {col}"
+                );
+                assert_eq!(
+                    style.text.font_family,
+                    Some(mono.clone()),
+                    "mono font family for col {col}"
+                );
+                assert_eq!(style.padding.left, pad, "left padding for col {col}");
+                assert_eq!(style.padding.right, pad, "right padding for col {col}");
+                assert_eq!(style.size.height, Some(Length::Definite(relative(1.))));
+            }
+
+            gpui_kit::Empty
+        });
     }
 }

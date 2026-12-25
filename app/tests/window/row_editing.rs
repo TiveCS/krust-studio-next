@@ -703,3 +703,413 @@ fn a_table_without_a_primary_key_is_read_only(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn inline_editor_matches_grid_cell_text_size_and_padding(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "f15_grid");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let window = fixture.window;
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "row-count") == "3 rows"
+    });
+
+    // Check a text cell (`alpha`, 5 chars -> 5 * 0.6 * 13 = 39.0 px in test metrics)
+    // and an integer cell (`1`, 1 char -> 1 * 0.6 * 13 = 7.8 px).
+    for (col, expected_text, replacement) in [(NAME, "alpha", "alpha edited"), (QTY, "1", "42")] {
+        step(cx, window, |window, cx| {
+            window.double_click(cell_id(0, col), cx)
+        });
+        cx.update_window(window, |_, window, cx| {
+            let cell_bounds = window.find(cell_id(0, col)).bounds();
+            let editor_bounds = window.find("cell-editor").bounds();
+            let browser = fixture
+                .shell
+                .read(cx)
+                .active_table_browser()
+                .expect("table tab is active");
+            let input = browser
+                .read(cx)
+                .active_inline_input(cx)
+                .expect("grid inline editor is open");
+            let state = input.read(cx);
+            assert_eq!(state.value().as_ref(), expected_text);
+
+            let text_bounds = state
+                .range_to_bounds(&(0..expected_text.len()))
+                .expect("editor text is laid out");
+            let expected_width = gpui_kit::px(0.6 * 13.0 * expected_text.len() as f32);
+            assert!(
+                (text_bounds.size.width - expected_width).abs() < gpui_kit::px(0.1),
+                "expected 13 px glyph width {expected_width:?} for {expected_text:?}, got {:?}",
+                text_bounds.size.width
+            );
+
+            let left_inset = state
+                .text_bounds()
+                .expect("editor text bounds")
+                .origin
+                .x
+                - cell_bounds.origin.x;
+            assert!(
+                (left_inset - gpui_kit::px(8.)).abs() < gpui_kit::px(0.5),
+                "expected 8 px cell left inset (1 px border + 7 px pad), got {left_inset:?}"
+            );
+
+            let inner_height = editor_bounds.size.height - gpui_kit::px(2.);
+            let input_height = window.find("cell-input").bounds().size.height;
+            assert!(
+                (input_height - inner_height).abs() < gpui_kit::px(0.5),
+                "expected input height {inner_height:?} to fill editor interior, got {input_height:?}"
+            );
+        })
+        .unwrap();
+
+        step(cx, window, |window, cx| {
+            window.press("ctrl-a", cx);
+            window.press("backspace", cx);
+            window.input(replacement, cx);
+            window.press("enter", cx);
+        });
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("cell-editor").is_none());
+            assert_eq!(cell(window, 0, col).as_deref(), Some(replacement));
+            assert!(changed(window, 0, col));
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn review_dialog_sizes_from_window_filters_changes_and_highlights_sql(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let values = (1..=26)
+        .map(|i| format!("('row_{i:02}', 'note_{i:02}', 'extra_{i:02}', 'detail_{i:02}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let scratch = Scratch::create(
+        "f16_review",
+        "id serial PRIMARY KEY, \
+         long_primary_description_column text NOT NULL, \
+         long_secondary_description_column text, \
+         long_tertiary_description_column text, \
+         long_quaternary_description_column text",
+        &format!(
+            "INSERT INTO {{table}} (\
+             long_primary_description_column, \
+             long_secondary_description_column, \
+             long_tertiary_description_column, \
+             long_quaternary_description_column\
+             ) VALUES {values}"
+        ),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let window = fixture.window;
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "row-count") == "26 rows"
+    });
+
+    // Edit row 0 across three long-named columns so its UPDATE line is long
+    // enough to soft-wrap inside the SQL preview editor.
+    type_into(cx, window, 0, 2, "edited_alpha_value_for_wrap_check");
+    type_into(cx, window, 0, 3, "edited_beta_value_for_wrap_check");
+    type_into(cx, window, 0, 4, "edited_gamma_value_for_wrap_check");
+
+    // Stage deletes on rows 1..24 (total = 24 pending changes).
+    // Scroll back to the left edge first (editing col 4 may scroll horizontally),
+    // then scroll down partway once we pass row 14 so bottom rows stay clear of
+    // the horizontal scrollbar.
+    step(cx, window, |window, cx| {
+        window.scroll(
+            "table",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(4000.), gpui_kit::px(0.))),
+            cx,
+        );
+    });
+    for row in 1..24usize {
+        if row == 15 {
+            step(cx, window, |window, cx| {
+                window.scroll(
+                    "table",
+                    gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                        gpui_kit::px(0.),
+                        gpui_kit::px(-400.),
+                    )),
+                    cx,
+                );
+            });
+        }
+        step(cx, window, |window, cx| window.click(cell_id(row, 1), cx));
+        step(cx, window, |window, cx| window.press("delete", cx));
+        cx.update_window(window, |_, window, _| {
+            assert!(
+                row_marked(window, row, "deleted"),
+                "row {row} should be marked deleted"
+            );
+        })
+        .unwrap();
+    }
+
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "pending-count"), "24 changes");
+    })
+    .unwrap();
+
+    step(cx, window, |window, cx| window.click("review-open", cx));
+    // Collapse SQL if a prior test left it open so we measure the full list height.
+    step(cx, window, |window, cx| {
+        if window.try_find("review-sql").is_some() {
+            window.click("review-sql-toggle", cx);
+        }
+    });
+
+    cx.update_window(window, |_, window, _| {
+        let dialog_bounds = window.find("review-dialog").bounds();
+        let list_bounds = window.find("review-changes").bounds();
+        let apply_bounds = window.find("review-apply").bounds();
+        assert!(
+            dialog_bounds.size.width > gpui_kit::px(740.),
+            "dialog should widen past fixed 740 px, got {:?}",
+            dialog_bounds.size.width
+        );
+        assert!(
+            list_bounds.size.height > gpui_kit::px(280.),
+            "change list should grow past fixed 280 px, got {:?}",
+            list_bounds.size.height
+        );
+        assert!(
+            apply_bounds.bottom() <= window.viewport_size().height,
+            "Apply button must remain inside viewport: {:?} vs {:?}",
+            apply_bounds.bottom(),
+            window.viewport_size().height
+        );
+        let fully_visible = (0..24usize)
+            .filter(|&i| {
+                window.try_find(("review-change", i)).is_some_and(|card| {
+                    let b = card.bounds();
+                    b.top() >= list_bounds.top() && b.bottom() <= list_bounds.bottom()
+                })
+            })
+            .count();
+        assert!(
+            fully_visible > 4,
+            "expected more than 4 cards visible without scrolling, got {fully_visible} \
+             (list height {:?})",
+            list_bounds.size.height
+        );
+    })
+    .unwrap();
+
+    // Search narrows the 24 changes to row 17, keeping its original index for Undo.
+    step(cx, window, |window, cx| {
+        window.click("review-search", cx);
+        window.input("id = 17", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "review-search-count"), "1 of 24");
+        assert!(window.try_find(("review-change", 16usize)).is_some());
+        assert_eq!(label(window, ("review-change", 16usize)), "Delete id = 17");
+        assert!(window.try_find(("review-change", 0usize)).is_none());
+        assert!(window.try_find(("review-change", 1usize)).is_none());
+    })
+    .unwrap();
+
+    // Undo on the filtered card removes that exact change.
+    step(cx, window, |window, cx| {
+        window.click(("review-undo", 16usize), cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "pending-count"), "23 changes");
+        assert_eq!(label(window, "review-search-count"), "0 of 23");
+        assert!(window.try_find(("review-change", 16usize)).is_none());
+    })
+    .unwrap();
+
+    // Clear search: the remaining 23 changes reappear.
+    step(cx, window, |window, cx| {
+        window.click("review-search", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("review-search-count").is_none());
+        assert!(window.try_find(("review-change", 0usize)).is_some());
+        assert!(window.try_find(("review-change", 22usize)).is_some());
+        assert!(window.try_find(("review-change", 23usize)).is_none());
+    })
+    .unwrap();
+
+    // Expand SQL preview: verify it uses a read-only SQL-highlighted Editor with soft wrap.
+    step(cx, window, |window, cx| {
+        window.click("review-sql-toggle", cx);
+    });
+    let expected_sql = cx
+        .update_window(window, |_, window, cx| {
+            let expected = label(window, "review-sql");
+            assert!(expected.contains("UPDATE "));
+            let editor_el = window
+                .within("review-sql")
+                .try_find("input-state")
+                .expect("SQL preview must render an Editor, not plain divs");
+            assert_eq!(editor_el.role(), Some(gpui_kit::Role::MultilineTextInput));
+            assert_eq!(editor_el.value(), Some(expected.as_str()));
+
+            let browser = fixture
+                .shell
+                .read(cx)
+                .active_table_browser()
+                .expect("table tab is active");
+            let sql_editor = browser
+                .read(cx)
+                .active_review_sql_editor(cx)
+                .expect("review SQL editor is active");
+            let state = sql_editor.read(cx);
+            assert_eq!(state.language_name(), "sql");
+            assert!(
+                state.line_number_width() <= gpui_kit::px(8.),
+                "expected no line-number gutter, got {:?}",
+                state.line_number_width()
+            );
+            assert!(
+                state.display_map().wrap_row_count() > expected.lines().count(),
+                "long UPDATE statement should soft-wrap inside the SQL preview editor"
+            );
+            expected
+        })
+        .unwrap();
+
+    // Typing into the read-only SQL preview leaves its text unchanged.
+    step(cx, window, |window, cx| {
+        window.within("review-sql").click("input-state", cx);
+        window.input("ZZZ", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        let editor_el = window.within("review-sql").find("input-state");
+        assert_eq!(editor_el.value(), Some(expected_sql.as_str()));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn grid_shortcuts_step_cells_set_null_duplicate_and_apply_review(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "grid_shortcuts");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch.name);
+    let set_null_key = if cfg!(target_os = "macos") {
+        "cmd-shift-backspace"
+    } else {
+        "ctrl-shift-backspace"
+    };
+    let use_default_key = if cfg!(target_os = "macos") {
+        "cmd-alt-backspace"
+    } else {
+        "ctrl-alt-backspace"
+    };
+    let duplicate_key = if cfg!(target_os = "macos") {
+        "cmd-shift-d"
+    } else {
+        "ctrl-shift-d"
+    };
+    let review_key = if cfg!(target_os = "macos") {
+        "cmd-s"
+    } else {
+        "ctrl-s"
+    };
+    let apply_key = if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    };
+
+    // Double-click row 0 NAME, type "stepped", press Tab to move to NOTE,
+    // type "tabbed", press Shift+Tab to step back to NAME and confirm commit.
+    step(cx, window, |window, cx| {
+        window.double_click(cell_id(0, NAME), cx);
+    });
+    step(cx, window, |window, cx| window.input("stepped", cx));
+    step(cx, window, |window, cx| window.press("tab", cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(cell(window, 0, NAME), text("stepped"));
+        assert!(
+            window.try_find("cell-editor").is_some(),
+            "Tab should keep inline editing open on the next cell"
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| window.input("tabbed", cx));
+    step(cx, window, |window, cx| window.press("shift-tab", cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(cell(window, 0, NOTE), text("tabbed"));
+        assert!(
+            window.try_find("cell-editor").is_some(),
+            "Shift+Tab should keep inline editing open on the previous cell"
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| window.press("escape", cx));
+
+    // Set NULL via shortcut on selected nullable cell (row 2, NOTE "third").
+    step(cx, window, |window, cx| {
+        window.click(cell_id(2, NOTE), cx);
+        window.press(set_null_key, cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(cell(window, 2, NOTE), text("NULL"));
+    })
+    .unwrap();
+
+    // Duplicate row 0 via shortcut: creates a draft row above with copied values and DEFAULT id.
+    step(cx, window, |window, cx| {
+        window.click(cell_id(0, NAME), cx);
+        window.press(duplicate_key, cx);
+    });
+    step(cx, window, |window, cx| window.press("escape", cx));
+    cx.update_window(window, |_, window, _| {
+        // Draft row sits at index 0: id stays DEFAULT, name/note/qty copied from row 0.
+        assert_eq!(cell(window, 0, ID), text("DEFAULT"));
+        assert_eq!(cell(window, 0, NAME), text("stepped"));
+        assert_eq!(cell(window, 0, NOTE), text("tabbed"));
+        assert_eq!(cell(window, 0, QTY), text("1"));
+    })
+    .unwrap();
+
+    // Use default via shortcut on the draft row's qty cell (defaults to 0).
+    step(cx, window, |window, cx| {
+        window.click(cell_id(0, QTY), cx);
+        window.press(use_default_key, cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(cell(window, 0, QTY), text("DEFAULT"));
+    })
+    .unwrap();
+
+    // Open Review with Ctrl/Cmd+S, then apply with Ctrl/Cmd+Enter.
+    step(cx, window, |window, cx| window.press(review_key, cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("review-dialog").is_some()
+    });
+    step(cx, window, |window, cx| window.press(apply_key, cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("review-dialog").is_none() && window.try_find("pending-count").is_none()
+    });
+
+    // Verify all 3 changes landed in Postgres.
+    assert_eq!(
+        scratch.rows("id, name, note, qty", "id"),
+        [
+            [text("1"), text("stepped"), text("tabbed"), text("1")],
+            [text("2"), text("beta"), None, text("2")],
+            [text("3"), text("gamma"), None, text("3")],
+            [text("4"), text("stepped"), text("tabbed"), text("0")],
+        ]
+    );
+}

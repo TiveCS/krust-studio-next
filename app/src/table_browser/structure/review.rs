@@ -12,7 +12,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Editor, EditorState, Input, InputEvent, InputState},
     label::Label,
     v_flex,
 };
@@ -25,10 +25,14 @@ use krust_core::sql::{
 
 use super::{
     Check, Structure,
-    words::{Whose, default_text, key_columns, key_target, rows, rule_text, table_name},
+    words::{default_text, key_columns, key_target, rows, table_name},
 };
 use crate::{
     shell::production_tag,
+    table_browser::{
+        edit::ApplyReview, new_sql_preview_editor, review_dialog_max_height, review_dialog_width,
+        review_sql_height,
+    },
     theme::{Palette, lucide},
 };
 
@@ -80,8 +84,11 @@ pub struct ReviewSql {
     connection: SharedString,
     production: bool,
     one_transaction: bool,
+    focus_handle: FocusHandle,
     /// The table's name, typed to apply a delete on Production.
     typed: Entity<InputState>,
+    search: Entity<InputState>,
+    sql_editor: Entity<EditorState>,
     state: State,
     /// `None` while the server is asked how the type changes convert.
     casts: Option<Casts>,
@@ -103,8 +110,22 @@ pub fn open_review_sql(
     cx: &mut App,
 ) -> Entity<ReviewSql> {
     let review = cx.new(|cx| {
+        let focus_handle = cx.focus_handle();
         let typed = cx.new(|cx| InputState::new(window, cx).placeholder(table.name.clone()));
-        let mut subscriptions = vec![cx.observe(&typed, |_, _, cx| cx.notify())];
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter changes")
+                .clean_on_escape()
+        });
+        let sql_editor = cx.new(|cx| new_sql_preview_editor(window, cx));
+        let mut subscriptions = vec![
+            cx.observe(&typed, |_, _, cx| cx.notify()),
+            cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        ];
         match &source {
             Source::Draft(structure) => {
                 subscriptions.push(cx.observe(structure, |_, _, cx| cx.notify()))
@@ -126,7 +147,10 @@ pub fn open_review_sql(
             connection,
             production,
             one_transaction: true,
+            focus_handle,
             typed,
+            search,
+            sql_editor,
             state: State::Idle,
             casts: None,
             _subscriptions: subscriptions,
@@ -139,20 +163,23 @@ pub fn open_review_sql(
     let content = review.clone();
     let first_build = std::cell::Cell::new(true);
     window.open_dialog(cx, move |surface, window, cx| {
-        let rename = match &content.read(cx).source {
-            Source::Rename(name) => Some(name.clone()),
-            Source::Draft(_) | Source::Drop => None,
-        };
-        if first_build.replace(false)
-            && let Some(name) = rename
-        {
-            name.update(cx, |name, cx| {
-                name.focus(window, cx);
-                name.select_all(window, cx);
-            });
+        if first_build.replace(false) {
+            let rename = match &content.read(cx).source {
+                Source::Rename(name) => Some(name.clone()),
+                Source::Draft(_) | Source::Drop => None,
+            };
+            if let Some(name) = rename {
+                name.update(cx, |name, cx| {
+                    name.focus(window, cx);
+                    name.select_all(window, cx);
+                });
+            } else {
+                let focus = content.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+            }
         }
         surface
-            .w(px(780.))
+            .w(review_dialog_width(window.viewport_size()))
             .p_0()
             .close_button(false)
             .child(content.clone())
@@ -174,6 +201,10 @@ struct Ran {
 }
 
 impl ReviewSql {
+    pub(crate) fn sql_editor(&self) -> Entity<EditorState> {
+        self.sql_editor.clone()
+    }
+
     fn dialect(&self) -> Dialect {
         self.driver.dialect()
     }
@@ -465,12 +496,20 @@ fn sql_text(cards: &[Card], together: bool) -> String {
 }
 
 impl Render for ReviewSql {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::of(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cards = self.cards(cx);
         let total = cards.len();
         let together = self.together();
         let sql = sql_text(&cards, together);
+        if self.sql_editor.read(cx).value().as_ref() != sql.as_str() {
+            self.sql_editor
+                .update(cx, |state, cx| state.set_value(sql.clone(), window, cx));
+        }
+
+        let viewport = window.viewport_size();
+        let max_h = review_dialog_max_height(viewport);
+        let sql_height = review_sql_height(&sql, viewport);
+        let palette = Palette::of(cx);
         let lines = sql.lines().count();
         let can_apply = self.can_apply(&cards, cx);
         let applying = self.applying();
@@ -479,28 +518,59 @@ impl Render for ReviewSql {
             State::Idle | State::Applying { .. } => (None, None),
         };
         let table_name = format!("{}.{}", self.table.schema, self.table.name);
-        let title = match &self.source {
-            Source::Rename(_) => "Rename table".to_string(),
-            Source::Drop => "Delete table".to_string(),
-            Source::Draft(_) => format!("Review {total} structure {}", changes_word(total)),
-        };
-        let undo = matches!(self.source, Source::Draft(_)) && !applying;
+        let is_draft = matches!(self.source, Source::Draft(_));
+        let query = self.search.read(cx).value();
+        let filtering = is_draft && !query.trim().is_empty();
+        let undo = is_draft && !applying;
         let rendered: Vec<AnyElement> = cards
             .iter()
             .enumerate()
-            .map(|(index, card)| self.render_card(index, card, undo, failed, &palette, cx))
+            .filter_map(|(index, card)| {
+                let words = Words::of(&card.change, &self.table, self.driver.dialect(), &palette);
+                if filtering
+                    && !card_matches(
+                        &words,
+                        card.sql.as_ref().map_err(String::as_str),
+                        query.as_ref(),
+                    )
+                {
+                    return None;
+                }
+                Some(self.render_card(index, card, words, undo, failed, &palette, cx))
+            })
             .collect();
+        let shown = rendered.len();
+        let title = match &self.source {
+            Source::Rename(_) => "Rename table".to_string(),
+            Source::Drop => "Delete table".to_string(),
+            Source::Draft(_) if filtering => {
+                format!(
+                    "Review {shown} of {total} structure {}",
+                    changes_word(total)
+                )
+            }
+            Source::Draft(_) => format!("Review {total} structure {}", changes_word(total)),
+        };
         let needs_name = self.needs_name(&cards);
         let sql_open = cx.try_global::<SqlOpen>().is_some_and(|open| open.0);
 
         v_flex()
             .id("structure-review")
             .test_support()
+            .key_context("ReviewDialog")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(move |this, _: &ApplyReview, window, cx| {
+                if can_apply {
+                    this.apply(window, cx);
+                }
+            }))
             .w_full()
+            .max_h(max_h)
             .text_color(palette.text)
             .text_size(px(13.))
             .child(
                 h_flex()
+                    .flex_none()
                     .px_5()
                     .h(px(56.))
                     .gap_3()
@@ -541,6 +611,8 @@ impl Render for ReviewSql {
             )
             .child(
                 v_flex()
+                    .flex_auto()
+                    .min_h_0()
                     .px_5()
                     .py_4()
                     .gap_3()
@@ -552,6 +624,7 @@ impl Render for ReviewSql {
                         |body, name| {
                             body.child(
                                 v_flex()
+                                    .flex_none()
                                     .gap_1()
                                     .child(
                                         Label::new("New name")
@@ -562,25 +635,53 @@ impl Render for ReviewSql {
                             )
                         },
                     )
+                    .when(is_draft, |body| {
+                        body.child(
+                            div().flex_none().child(
+                                Input::new(&self.search)
+                                    .id("structure-review-search")
+                                    .small()
+                                    .cleanable(true)
+                                    .prefix(
+                                        lucide("search").size(px(13.)).text_color(palette.muted),
+                                    )
+                                    .when(filtering, |input| {
+                                        let count =
+                                            SharedString::from(format!("{shown} of {total}"));
+                                        input.suffix(
+                                            div()
+                                                .id("structure-review-search-count")
+                                                .test_support()
+                                                .aria_label(count.clone())
+                                                .text_size(px(11.))
+                                                .text_color(palette.muted)
+                                                .child(count),
+                                        )
+                                    }),
+                            ),
+                        )
+                    })
                     .child(
                         v_flex()
                             .id("structure-review-changes")
                             .test_support()
-                            .max_h(px(300.))
+                            .flex_auto()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .gap_3()
                             .when(rendered.is_empty(), |list| {
                                 list.child(
                                     Label::new(match self.source {
                                         Source::Rename(_) => "Type the new name.",
-                                        _ => "Every change was undone.",
+                                        _ if total == 0 => "Every change was undone.",
+                                        _ => "No matching changes.",
                                     })
                                     .text_color(palette.muted),
                                 )
                             })
                             .children(rendered),
                     )
-                    .child(self.render_sql(&sql, lines, sql_open, &palette, cx))
+                    .child(self.render_sql(&sql, lines, sql_open, sql_height, &palette, cx))
                     .child(self.render_transaction(&palette, cx))
                     .when(needs_name, |body| body.child(self.render_typed(&palette)))
                     .when_some(error, |body, error| {
@@ -588,6 +689,7 @@ impl Render for ReviewSql {
                             h_flex()
                                 .id("structure-review-error")
                                 .test_support()
+                                .flex_none()
                                 .aria_label(error.clone())
                                 .items_start()
                                 .gap_2()
@@ -614,6 +716,7 @@ impl Render for ReviewSql {
             )
             .child(
                 h_flex()
+                    .flex_none()
                     .px_5()
                     .h(px(56.))
                     .gap_2()
@@ -650,17 +753,18 @@ impl Render for ReviewSql {
 }
 
 impl ReviewSql {
+    #[allow(clippy::too_many_arguments)]
     fn render_card(
         &self,
         index: usize,
         card: &Card,
+        words: Words,
         undo: bool,
         failed: Option<CardId>,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
-        let words = Words::of(&card.change, &self.table, palette);
         let failed = failed == Some(card.id);
         let warnings: Vec<&'static str> = card
             .sql
@@ -694,6 +798,7 @@ impl ReviewSql {
         v_flex()
             .id(("structure-review-card", index))
             .test_support()
+            .flex_none()
             .aria_label(label)
             .gap_1()
             .p_3()
@@ -856,13 +961,14 @@ impl ReviewSql {
         sql: &str,
         lines: usize,
         open: bool,
+        sql_height: Pixels,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mono = cx.theme().mono_font_family.clone();
         let copied = sql.to_string();
         let title = SharedString::from(format!("SQL that will run · {lines} lines"));
         v_flex()
+            .flex_none()
             .gap_1()
             .child(
                 h_flex()
@@ -912,17 +1018,18 @@ impl ReviewSql {
                         .id("structure-review-sql")
                         .test_support()
                         .aria_label(SharedString::from(sql.to_string()))
-                        .max_h(px(180.))
-                        .overflow_scroll()
-                        .p_3()
+                        .h(sql_height)
+                        .overflow_hidden()
                         .rounded(px(6.))
                         .bg(palette.background)
                         .border_1()
                         .border_color(palette.border)
-                        .font_family(mono)
-                        .text_size(px(12.))
-                        .whitespace_nowrap()
-                        .children(sql.lines().map(|line| div().child(line.to_string()))),
+                        .child(
+                            Editor::new(&self.sql_editor)
+                                .readonly(true)
+                                .bordered(false)
+                                .h_full(),
+                        ),
                 )
             })
     }
@@ -932,6 +1039,7 @@ impl ReviewSql {
             return div()
                 .id("structure-review-one-at-a-time")
                 .test_support()
+                .flex_none()
                 .text_size(px(12.))
                 .child(
                     Label::new("MariaDB runs these changes one at a time.")
@@ -940,18 +1048,22 @@ impl ReviewSql {
                 .into_any_element();
         }
         let this = cx.entity().downgrade();
-        Checkbox::new("structure-review-transaction")
-            .checked(self.one_transaction)
-            .disabled(self.applying())
-            .label("Run as one transaction")
-            .on_click(move |checked, _, cx| {
-                let checked = *checked;
-                this.update(cx, |this, cx| {
-                    this.one_transaction = checked;
-                    cx.notify();
-                })
-                .ok();
-            })
+        div()
+            .flex_none()
+            .child(
+                Checkbox::new("structure-review-transaction")
+                    .checked(self.one_transaction)
+                    .disabled(self.applying())
+                    .label("Run as one transaction")
+                    .on_click(move |checked, _, cx| {
+                        let checked = *checked;
+                        this.update(cx, |this, cx| {
+                            this.one_transaction = checked;
+                            cx.notify();
+                        })
+                        .ok();
+                    }),
+            )
             .into_any_element()
     }
 
@@ -959,6 +1071,7 @@ impl ReviewSql {
         v_flex()
             .id("structure-review-confirm")
             .test_support()
+            .flex_none()
             .gap_1()
             .p_3()
             .rounded(px(6.))
@@ -986,7 +1099,7 @@ struct Words {
 }
 
 impl Words {
-    fn of(change: &SchemaChange, table: &TableRef, palette: &Palette) -> Self {
+    fn of(change: &SchemaChange, table: &TableRef, dialect: Dialect, palette: &Palette) -> Self {
         let schema = &table.schema;
         let (added, changed, deleted) = (palette.success, palette.accent, palette.danger);
         let words = |tag, color, subject: String, details: Vec<String>| Self {
@@ -1002,7 +1115,9 @@ impl Words {
                 table.name.clone(),
                 columns
                     .iter()
-                    .map(|column| format!("{}  ·  {}", column.name, column_summary(column)))
+                    .map(|column| {
+                        format!("{}  ·  {}", column.name, column_summary(column, dialect))
+                    })
                     .collect(),
             ),
             SchemaChange::DropTable => words("Delete table", deleted, table.name.clone(), vec![]),
@@ -1016,13 +1131,13 @@ impl Words {
                 "Add column",
                 added,
                 column.name.clone(),
-                vec![column_summary(column)],
+                vec![column_summary(column, dialect)],
             ),
             SchemaChange::AlterColumn { from, to, .. } => words(
                 "Change column",
                 changed,
                 from.name.clone(),
-                alter_lines(from, to),
+                alter_lines(from, to, dialect),
             ),
             SchemaChange::DropColumn { name } => {
                 words("Delete column", deleted, name.clone(), vec![])
@@ -1061,9 +1176,9 @@ impl Words {
                 added,
                 format!("{}  →  {}", key_columns(key), key_target(key, schema)),
                 vec![format!(
-                    "If that row is deleted: {}  ·  If its key changes: {}",
-                    rule_text(key.on_delete, true, Whose::Ours),
-                    rule_text(key.on_update, false, Whose::Ours)
+                    "ON DELETE {}  ·  ON UPDATE {}",
+                    key.on_delete.sql(),
+                    key.on_update.sql()
                 )],
             ),
             SchemaChange::DropForeignKey(key) => words(
@@ -1080,19 +1195,26 @@ impl Words {
     }
 }
 
-/// `text  ·  can be empty  ·  no default  ·  “Shown to support”`.
-fn column_summary(column: &ColumnDef) -> String {
+/// `text  ·  NULL  ·  default 'active'  ·  “Shown to support”`.
+fn column_summary(column: &ColumnDef, dialect: Dialect) -> String {
     let mut parts = vec![
         column.data_type.clone(),
         if column.nullable {
-            "can be empty".to_string()
+            "NULL".to_string()
         } else {
-            "cannot be empty".to_string()
+            "NOT NULL".to_string()
         },
         match &column.default {
             None => "no default".to_string(),
-            Some(ColumnDefault::AutoIncrement) => "Next number".to_string(),
-            Some(default) => format!("default {}", default_text(Some(default), column.nullable)),
+            Some(ColumnDefault::AutoIncrement) => default_text(
+                Some(&ColumnDefault::AutoIncrement),
+                column.nullable,
+                dialect,
+            ),
+            Some(default) => format!(
+                "default {}",
+                default_text(Some(default), column.nullable, dialect)
+            ),
         },
     ];
     if let Some(comment) = &column.comment {
@@ -1101,27 +1223,84 @@ fn column_summary(column: &ColumnDef) -> String {
     parts.join("  ·  ")
 }
 
-/// A column's default as [`default_text`] writes it, or `none`.
-fn default_or_none(column: &ColumnDef) -> String {
+/// A column's default as [`default_text`] writes it, or `none` in diff lines.
+fn default_or_none(column: &ColumnDef, dialect: Dialect) -> String {
     match &column.default {
         None => "none".to_string(),
-        Some(default) => default_text(Some(default), column.nullable),
+        Some(default) => default_text(Some(default), column.nullable, dialect),
     }
 }
 
 /// One line per part of a column that changes: `Default  'standard'  →  'gold'`.
-fn alter_lines(from: &ColumnDef, to: &ColumnDef) -> Vec<String> {
+fn alter_lines(from: &ColumnDef, to: &ColumnDef, dialect: Dialect) -> Vec<String> {
     let yes_no = |nullable: bool| if nullable { "Yes" } else { "No" }.to_string();
     let comment = |column: &ColumnDef| column.comment.clone().unwrap_or_else(|| "none".into());
     [
         ("Name", from.name.clone(), to.name.clone()),
         ("Type", from.data_type.clone(), to.data_type.clone()),
-        ("Can be empty", yes_no(from.nullable), yes_no(to.nullable)),
-        ("Default", default_or_none(from), default_or_none(to)),
+        ("Nullable", yes_no(from.nullable), yes_no(to.nullable)),
+        (
+            "Default",
+            default_or_none(from, dialect),
+            default_or_none(to, dialect),
+        ),
         ("Comment", comment(from), comment(to)),
     ]
     .into_iter()
     .filter(|(_, before, after)| before != after)
     .map(|(part, before, after)| format!("{part}   {before}  →  {after}"))
     .collect()
+}
+
+/// Whether a structure review card matches `query`, case-insensitively across
+/// its tag, subject, detail lines, and compiled SQL (or compile error).
+fn card_matches(words: &Words, sql: Result<&ChangeSql, &str>, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let contains = |text: &str| text.to_lowercase().contains(&needle);
+    contains(words.tag)
+        || contains(&words.subject)
+        || words.details.iter().any(|line| contains(line))
+        || match sql {
+            Ok(sql) => sql.statements.iter().any(|line| contains(line)),
+            Err(error) => contains(error),
+        }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::Hsla;
+    use krust_core::sql::ddl::ChangeSql;
+
+    // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
+    use super::{Words, card_matches};
+
+    #[test]
+    fn card_matches_checks_tag_subject_details_and_sql() {
+        let words = Words {
+            tag: "Change column",
+            color: Hsla::default(),
+            subject: "status".into(),
+            details: vec!["Type   varchar(16)  →  text".into()],
+        };
+        let sql = ChangeSql {
+            statements: vec![
+                r#"ALTER TABLE "public"."orders" ALTER COLUMN "status" TYPE text"#.into(),
+            ],
+            warnings: vec![],
+        };
+
+        assert!(card_matches(&words, Ok(&sql), "  "));
+        assert!(card_matches(&words, Ok(&sql), "CHANGE"));
+        assert!(card_matches(&words, Ok(&sql), "STATUS"));
+        assert!(card_matches(&words, Ok(&sql), "varchar(16)"));
+        assert!(card_matches(&words, Ok(&sql), "ALTER TABLE"));
+        assert!(!card_matches(&words, Ok(&sql), "drop index"));
+
+        // Matches error text if SQL failed to compile.
+        assert!(card_matches(&words, Err("invalid default"), "INVALID"));
+        assert!(!card_matches(&words, Err("invalid default"), "ALTER TABLE"));
+    }
 }

@@ -13,9 +13,8 @@ use gpui_kit::component::{
     Disableable as _, FocusableExt as _, IndexPath, Selectable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{EditorState, Input, InputEvent, InputState},
     label::Label,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     searchable_list::SearchableListItem,
     select::{SearchableVec, Select, SelectEvent, SelectState},
     table::{DataTable, TableDelegate as _, TableEvent, TableSelection, TableState},
@@ -25,20 +24,22 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
-    model::{ColumnKind, ConnectionId},
+    model::{ColumnKind, ConnectionId, Value},
     sql::{
         SqlDriver, TableDetails, TableRef,
         browse::{OpKind, Query, RowCount, search_filter},
     },
 };
 
-use self::edit::{DeleteRow, EditCell, Review, open_review};
+use self::edit::{
+    DeleteRow, DuplicateRow, EditCell, OpenReview, Review, SetCellNull, UseCellDefault, open_review,
+};
 use self::filters::{Condition, Match, combine};
 pub use self::grid::Grid;
 use self::structure::Structure;
 use crate::{
     connections::Connections,
-    shell::tree::Load,
+    shell::tree::{Load, ObjectTree},
     theme::{Palette, lucide},
 };
 
@@ -100,7 +101,9 @@ pub struct TableBrowser {
     driver: Arc<dyn SqlDriver>,
     owner: Owner,
     table: TableRef,
+    sql_tree: Option<Entity<ObjectTree>>,
     view: View,
+    pending_column: Option<String>,
     state: Load<Views>,
 }
 
@@ -118,6 +121,7 @@ impl TableBrowser {
         driver: Arc<dyn SqlDriver>,
         owner: Owner,
         table: TableRef,
+        sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -125,7 +129,9 @@ impl TableBrowser {
             driver,
             owner,
             table,
+            sql_tree,
             view: View::Data,
+            pending_column: None,
             state: Load::Loading,
         };
         browser.load(window, cx);
@@ -138,20 +144,23 @@ impl TableBrowser {
         driver: Arc<dyn SqlDriver>,
         owner: Owner,
         schema: String,
+        sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let parent = cx.entity().downgrade();
         let structure = {
-            let (driver, owner) = (driver.clone(), owner.clone());
+            let (driver, owner, sql_tree) = (driver.clone(), owner.clone(), sql_tree.clone());
             let schema = schema.clone();
-            cx.new(|cx| Structure::new_table(driver, owner, parent, schema, window, cx))
+            cx.new(|cx| Structure::new_table(driver, owner, parent, schema, sql_tree, window, cx))
         };
         Self {
             driver,
             owner,
             table: TableRef::new(schema, ""),
+            sql_tree,
             view: View::Structure,
+            pending_column: None,
             state: Load::Ready(Views {
                 data: None,
                 structure,
@@ -166,6 +175,36 @@ impl TableBrowser {
 
     pub fn table(&self) -> &TableRef {
         &self.table
+    }
+
+    /// Switches to Data view and scrolls/selects `column`, deferring if the
+    /// table metadata is still loading.
+    pub fn focus_column(&mut self, column: String, cx: &mut Context<Self>) {
+        self.view = View::Data;
+        if let Load::Ready(views) = &self.state
+            && let Some(data) = &views.data
+        {
+            self.pending_column = None;
+            data.update(cx, |browser, cx| browser.focus_column(&column, cx));
+        } else {
+            self.pending_column = Some(column);
+        }
+        cx.notify();
+    }
+
+    /// Name of the currently selected data column in Data view, if any.
+    pub fn selected_column_name(&self, cx: &App) -> Option<String> {
+        let Load::Ready(views) = &self.state else {
+            return None;
+        };
+        let data = views.data.as_ref()?.read(cx);
+        let grid = data.grid.read(cx);
+        let (_, col) = grid.selected_cell()?;
+        let data_col = col.checked_sub(1)?;
+        grid.delegate()
+            .columns()
+            .get(data_col)
+            .map(|info| info.column.name.clone())
     }
 
     /// The table was renamed: the tab reads it again under `table`.
@@ -190,8 +229,12 @@ impl TableBrowser {
                         Load::Failed("The table has no columns, or it no longer exists.".into())
                     }
                     Ok(Ok(details)) => {
-                        let (driver, owner, table) =
-                            (this.driver.clone(), this.owner.clone(), this.table.clone());
+                        let (driver, owner, table, sql_tree) = (
+                            this.driver.clone(),
+                            this.owner.clone(),
+                            this.table.clone(),
+                            this.sql_tree.clone(),
+                        );
                         let parent = cx.entity().downgrade();
                         let data = Some(cx.new(|cx| {
                             Browser::new(
@@ -204,8 +247,15 @@ impl TableBrowser {
                                 cx,
                             )
                         }));
+                        if let Some(column) = this.pending_column.take()
+                            && let Some(data) = &data
+                        {
+                            data.update(cx, |browser, cx| browser.focus_column(&column, cx));
+                        }
                         let structure = cx.new(|cx| {
-                            Structure::new(driver, owner, parent, table, details, window, cx)
+                            Structure::new(
+                                driver, owner, parent, table, details, sql_tree, window, cx,
+                            )
                         });
                         Load::Ready(Views { data, structure })
                     }
@@ -230,6 +280,43 @@ impl TableBrowser {
                 rows + views.structure.read(cx).pending()
             }
             Load::Loading | Load::Failed(_) => 0,
+        }
+    }
+
+    /// The active inline editor's input state, in whichever view is open.
+    pub fn active_inline_input(&self, cx: &App) -> Option<Entity<InputState>> {
+        let Load::Ready(views) = &self.state else {
+            return None;
+        };
+        match self.view {
+            View::Data => views
+                .data
+                .as_ref()?
+                .read(cx)
+                .grid
+                .read(cx)
+                .delegate()
+                .editing
+                .as_ref()
+                .map(|editor| editor.input.clone()),
+            View::Structure => views.structure.read(cx).active_inline_input(),
+        }
+    }
+
+    /// The open Review dialog's SQL preview editor state, if any.
+    pub fn active_review_sql_editor(&self, cx: &App) -> Option<Entity<EditorState>> {
+        let Load::Ready(views) = &self.state else {
+            return None;
+        };
+        match self.view {
+            View::Data => views
+                .data
+                .as_ref()?
+                .read(cx)
+                .review
+                .as_ref()
+                .map(|review| review.read(cx).sql_editor()),
+            View::Structure => views.structure.read(cx).active_review_sql_editor(cx),
         }
     }
 
@@ -376,8 +463,10 @@ struct Draft {
     /// The column list, with a search box. Picking a column sets `column`.
     column_select: Entity<SelectState<SearchableVec<ColumnOption>>>,
     op: OpKind,
+    /// The operator list, searchable by label or SQL keyword (`LIKE`, `IS NULL`, `>=`, `!=`).
+    op_select: Entity<SelectState<SearchableVec<OpOption>>>,
     value: Entity<InputState>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// A column in a condition's column list; it picks its data column index.
@@ -404,6 +493,71 @@ impl SearchableListItem for ColumnOption {
             .test_support()
             .aria_label(self.name.clone())
             .child(self.name.clone())
+    }
+}
+
+/// An operator in a condition's operator list.
+#[derive(Clone)]
+struct OpOption {
+    op: OpKind,
+}
+
+fn op_search_terms(op: OpKind) -> &'static [&'static str] {
+    match op {
+        OpKind::Eq => &["=", "eq", "equals"],
+        OpKind::Ne => &["≠", "!=", "<>", "ne", "not equal"],
+        OpKind::Lt => &["<", "lt", "less"],
+        OpKind::Le => &["≤", "<=", "le", "less or equal"],
+        OpKind::Gt => &[">", "gt", "greater"],
+        OpKind::Ge => &["≥", ">=", "ge", "greater or equal"],
+        OpKind::Contains => &["contains", "like", "ilike"],
+        OpKind::StartsWith => &["starts with", "like", "prefix"],
+        OpKind::EndsWith => &["ends with", "like", "suffix"],
+        OpKind::In => &["is one of", "in"],
+        OpKind::IsNull => &["is null", "null"],
+        OpKind::IsNotNull => &["is not null", "not null"],
+    }
+}
+
+fn op_options_for_kind(kind: ColumnKind) -> Vec<OpOption> {
+    OpKind::for_kind(kind)
+        .iter()
+        .copied()
+        .map(|op| OpOption { op })
+        .collect()
+}
+
+impl SearchableListItem for OpOption {
+    type Value = OpKind;
+
+    fn title(&self) -> SharedString {
+        self.op.label().into()
+    }
+
+    fn value(&self) -> &OpKind {
+        &self.op
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        self.op.label().to_lowercase().contains(&q)
+            || op_search_terms(self.op)
+                .iter()
+                .any(|term| term.contains(&q))
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!(
+                "filter-op-option:{}",
+                self.op.label()
+            )))
+            .test_support()
+            .aria_label(self.op.label())
+            .child(self.op.label())
     }
 }
 
@@ -489,6 +643,23 @@ impl Browser {
         }
     }
 
+    fn focus_column(&mut self, column: &str, cx: &mut Context<Self>) {
+        let col_idx = self
+            .grid
+            .read(cx)
+            .delegate()
+            .columns()
+            .iter()
+            .position(|info| info.column.name == column);
+        if let Some(col_idx) = col_idx {
+            self.grid.update(cx, |table, cx| {
+                table.scroll_to_col(col_idx + 1, cx);
+                table.set_selected_cell(0, col_idx + 1, cx);
+            });
+            cx.notify();
+        }
+    }
+
     /// Shows the rows that pass the applied conditions and the search, in
     /// the current sort.
     fn requery(&mut self, cx: &mut Context<Self>) {
@@ -570,29 +741,57 @@ impl Browser {
             )
             .searchable(true)
         });
-        let pick = cx.subscribe(&column_select, |this, select, event, cx| {
-            let SelectEvent::Confirm(Some(column)) = event else {
+        let pick_column =
+            cx.subscribe_in(&column_select, window, |this, select, event, window, cx| {
+                let SelectEvent::Confirm(Some(column)) = event else {
+                    return;
+                };
+                if let Some(index) = this
+                    .drafts
+                    .iter()
+                    .position(|draft| draft.column_select == *select)
+                {
+                    this.set_draft_column(index, *column, window, cx);
+                }
+            });
+        let op_options = op_options_for_kind(self.kind(column, cx));
+        let op_index = op_options
+            .iter()
+            .position(|option| option.op == op)
+            .map(|row| IndexPath::default().row(row));
+        let op_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(op_options), op_index, window, cx).searchable(true)
+        });
+        let pick_op = cx.subscribe(&op_select, |this, select, event, cx| {
+            let SelectEvent::Confirm(Some(op)) = event else {
                 return;
             };
             if let Some(index) = this
                 .drafts
                 .iter()
-                .position(|draft| draft.column_select == select)
+                .position(|draft| draft.op_select == select)
             {
-                this.set_draft_column(index, *column, cx);
+                this.set_draft_op(index, *op, cx);
             }
         });
         self.drafts.push(Draft {
             column,
             column_select,
             op,
+            op_select,
             value: input,
-            _subscriptions: [enter, pick],
+            _subscriptions: [enter, pick_column, pick_op],
         });
         cx.notify();
     }
 
-    fn set_draft_column(&mut self, index: usize, column: usize, cx: &mut Context<Self>) {
+    fn set_draft_column(
+        &mut self,
+        index: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let to = self.kind(column, cx);
         let Some(from) = self
             .drafts
@@ -603,7 +802,17 @@ impl Browser {
         };
         if let Some(draft) = self.drafts.get_mut(index) {
             draft.column = column;
-            draft.op = filters::op_for_new_column(draft.op, from, to);
+            let next_op = filters::op_for_new_column(draft.op, from, to);
+            draft.op = next_op;
+            let op_options = op_options_for_kind(to);
+            let op_index = op_options
+                .iter()
+                .position(|option| option.op == next_op)
+                .map(|row| IndexPath::default().row(row));
+            draft.op_select.update(cx, |select, cx| {
+                select.set_items(SearchableVec::new(op_options), window, cx);
+                select.set_selected_index(op_index, window, cx);
+            });
         }
         cx.notify();
     }
@@ -706,6 +915,41 @@ impl Browser {
         });
     }
 
+    fn duplicate_row(&mut self, _: &DuplicateRow, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            let row = match grid.selection() {
+                TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
+                TableSelection::Column(_) | TableSelection::None => return,
+            };
+            Grid::duplicate_row(grid, row, window, cx);
+        });
+    }
+
+    fn set_cell_null(&mut self, _: &SetCellNull, _: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            if let Some((row, col)) = grid.selected_cell()
+                && col > 0
+                && grid.delegate().columns()[col - 1].nullable
+            {
+                Grid::set_cell(grid, row, col - 1, Some(Value::Null), cx);
+            }
+        });
+    }
+
+    fn use_cell_default(&mut self, _: &UseCellDefault, _: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |grid, cx| {
+            if let Some((row, col)) = grid.selected_cell()
+                && col > 0
+            {
+                Grid::set_cell(grid, row, col - 1, None, cx);
+            }
+        });
+    }
+
+    fn on_open_review(&mut self, _: &OpenReview, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_review(window, cx);
+    }
+
     fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.grid
             .update(cx, |grid, cx| Grid::commit(grid, window, cx));
@@ -738,6 +982,8 @@ impl Render for Browser {
 
         v_flex()
             .id("table-browser")
+            .key_context(CONTEXT)
+            .on_action(cx.listener(Self::on_open_review))
             .size_full()
             .bg(palette.background)
             .text_size(px(13.))
@@ -767,10 +1013,12 @@ impl Render for Browser {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .key_context(CONTEXT)
                     .on_action(cx.listener(Self::copy))
                     .on_action(cx.listener(Self::edit_cell))
                     .on_action(cx.listener(Self::delete_row))
+                    .on_action(cx.listener(Self::duplicate_row))
+                    .on_action(cx.listener(Self::set_cell_null))
+                    .on_action(cx.listener(Self::use_cell_default))
                     .child(
                         DataTable::new(&grid)
                             .focus_ring(false)
@@ -1014,7 +1262,6 @@ impl Browser {
     }
 
     fn render_filters(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity().downgrade();
         v_flex()
             .id("filter-panel")
             .flex_none()
@@ -1025,25 +1272,6 @@ impl Browser {
             .border_color(palette.border)
             .bg(palette.panel)
             .children(self.drafts.iter().enumerate().map(|(index, draft)| {
-                let kind = self.kind(draft.column, cx);
-                let op_menu = {
-                    let (this, current) = (this.clone(), draft.op);
-                    move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-                        OpKind::for_kind(kind).iter().fold(menu, |menu, op| {
-                            let (this, op) = (this.clone(), *op);
-                            menu.item(
-                                PopupMenuItem::new(op.label())
-                                    .checked(op == current)
-                                    .on_click(move |_, _, cx| {
-                                        this.update(cx, |this, cx| {
-                                            this.set_draft_op(index, op, cx)
-                                        })
-                                        .ok();
-                                    }),
-                            )
-                        })
-                    }
-                };
                 h_flex()
                     .gap_2()
                     .child(
@@ -1069,11 +1297,15 @@ impl Browser {
                         ),
                     )
                     .child(
-                        Button::new(("filter-op", index))
-                            .outline()
-                            .small()
-                            .label(draft.op.label())
-                            .dropdown_menu(op_menu),
+                        div().w(px(155.)).child(
+                            Select::new(&draft.op_select)
+                                .id(("filter-op", index))
+                                .small()
+                                .accessibility_label("Operator")
+                                .search_placeholder("Search operators")
+                                .menu_width(px(220.))
+                                .menu_max_h(px(360.)),
+                        ),
                     )
                     .when(draft.op.takes_value(), |row| {
                         row.child(
@@ -1212,12 +1444,65 @@ fn note(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
         .child(Label::new(text.into()).text_color(color))
 }
 
+/// Width of a Review dialog for `viewport`: up to 90% of the window, capped at
+/// 1200 px, staying inside the viewport with a margin and at least 480 px when
+/// the window allows.
+pub(crate) fn review_dialog_width(viewport: Size<Pixels>) -> Pixels {
+    (viewport.width * 0.9)
+        .min(px(1200.))
+        .min((viewport.width - px(32.)).max(px(0.)))
+        .max(px(480.).min((viewport.width - px(16.)).max(px(0.))))
+}
+
+/// Maximum height of a Review dialog for `viewport`: up to 85% of the window,
+/// staying inside the viewport with a margin and at least 360 px when the
+/// window allows.
+pub(crate) fn review_dialog_max_height(viewport: Size<Pixels>) -> Pixels {
+    (viewport.height * 0.85)
+        .min((viewport.height - px(32.)).max(px(0.)))
+        .max(px(360.).min((viewport.height - px(16.)).max(px(0.))))
+}
+
+/// Height of the expanded SQL preview editor inside a Review dialog: fits short
+/// SQL without starving the change list, and grows up to 28% of the window
+/// height (clamped to 160..340 px) for longer SQL.
+pub(crate) fn review_sql_height(sql: &str, viewport: Size<Pixels>) -> Pixels {
+    let max_h = (viewport.height * 0.28).clamp(px(160.), px(340.));
+    let visual_lines: usize = sql
+        .lines()
+        .map(|line| line.chars().count().div_ceil(100).max(1))
+        .sum::<usize>()
+        .max(1);
+    let content_h = px(visual_lines as f32 * 20. + 20.);
+    content_h.clamp(px(64.), max_h)
+}
+
+/// Builds a read-only SQL preview editor state with syntax highlighting and
+/// soft wrapping so long SQL lines do not clip at the dialog edge.
+pub(crate) fn new_sql_preview_editor(
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) -> EditorState {
+    EditorState::new(window, cx)
+        .language("sql")
+        .line_number(false)
+        .folding(false)
+        .indent_guides(false)
+        .active_line_only_when_focused(true)
+        .soft_wrap(true)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use gpui_kit::{px, size};
+
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
-    use super::{RowCount, row_count_text, status_line, thousands};
+    use super::{
+        OpKind, OpOption, RowCount, SearchableListItem as _, review_dialog_max_height,
+        review_dialog_width, review_sql_height, row_count_text, status_line, thousands,
+    };
 
     #[test]
     fn counts_read_with_thousands_separators() {
@@ -1248,5 +1533,72 @@ mod tests {
         );
         assert_eq!(status_line(0..0, RowCount::Exact(0), None), "No rows");
         assert_eq!(status_line(0..0, RowCount::Unknown, None), "");
+    }
+
+    #[test]
+    fn review_dialog_sizing_scales_with_viewport_and_clamps() {
+        let many_lines = (0..30)
+            .map(|i| format!("DELETE FROM \"t\" WHERE \"id\" = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let short_sql = "BEGIN;\nDELETE FROM \"t\" WHERE \"id\" = 1;\nCOMMIT;";
+
+        // Default 1280x800 window: 90% width (1152), 85% height (680), 28% SQL cap (224).
+        let standard = size(px(1280.), px(800.));
+        assert_eq!(review_dialog_width(standard), px(1152.));
+        assert_eq!(review_dialog_max_height(standard), px(680.));
+        assert_eq!(review_sql_height(&many_lines, standard), px(224.));
+        assert_eq!(review_sql_height(short_sql, standard), px(80.));
+
+        // Large 1920x1200 window: width caps at 1200, SQL height caps at 340.
+        let large = size(px(1920.), px(1200.));
+        assert_eq!(review_dialog_width(large), px(1200.));
+        assert_eq!(review_dialog_max_height(large), px(1020.));
+        assert_eq!(review_sql_height(&many_lines, large), px(336.));
+        assert_eq!(
+            review_sql_height(&many_lines, size(px(1920.), px(1400.))),
+            px(340.)
+        );
+
+        // Small 500x400 window: respects floor (480 / 360) and viewport margins.
+        let small = size(px(500.), px(400.));
+        assert_eq!(review_dialog_width(small), px(480.));
+        assert_eq!(review_dialog_max_height(small), px(360.));
+        assert_eq!(review_sql_height(&many_lines, small), px(160.));
+
+        // Tiny 400x300 window: stays inside viewport - 16 px.
+        let tiny = size(px(400.), px(300.));
+        assert_eq!(review_dialog_width(tiny), px(384.));
+        assert_eq!(review_dialog_max_height(tiny), px(284.));
+        assert_eq!(review_sql_height(&many_lines, tiny), px(160.));
+    }
+
+    #[test]
+    fn op_option_matches_labels_and_sql_tokens() {
+        assert!(
+            OpOption {
+                op: OpKind::Contains
+            }
+            .matches("LIKE")
+        );
+        assert!(
+            OpOption {
+                op: OpKind::Contains
+            }
+            .matches("contains")
+        );
+        assert!(OpOption { op: OpKind::IsNull }.matches("IS NULL"));
+        assert!(
+            OpOption {
+                op: OpKind::IsNotNull
+            }
+            .matches("not null")
+        );
+        assert!(OpOption { op: OpKind::Ge }.matches(">="));
+        assert!(OpOption { op: OpKind::Le }.matches("<="));
+        assert!(OpOption { op: OpKind::Ne }.matches("!="));
+        assert!(OpOption { op: OpKind::Ne }.matches("<>"));
+        assert!(OpOption { op: OpKind::In }.matches("IN"));
+        assert!(!OpOption { op: OpKind::Eq }.matches("LIKE"));
     }
 }

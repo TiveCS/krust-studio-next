@@ -40,10 +40,12 @@ const CACHE_PAGES: usize = 20;
 /// rest as an ellipsis.
 const SHOWN_CHARS: usize = 256;
 
-/// The padding of a body cell. Cells draw in a layer over the whole cell,
-/// so a marker fills it; the header keeps the same padding.
-const CELL_PAD_X: Pixels = px(8.);
+/// The padding and text size of a body cell. Cells draw in a layer over the
+/// whole cell, so a marker fills it; the header keeps the same padding, and
+/// the inline editor shares these so text stays put when editing starts.
+pub(super) const CELL_PAD_X: Pixels = px(8.);
 const CELL_PAD_Y: Pixels = px(4.);
+pub(super) const CELL_FONT_SIZE: Pixels = px(13.);
 
 pub struct Grid {
     driver: Arc<dyn SqlDriver>,
@@ -714,18 +716,19 @@ impl TableDelegate for Grid {
             return self.render_row_number(row, &palette, mono);
         }
         let column = col - 1;
+        let kind = self.columns[column].column.kind;
         if let Some(editor) = &self.editing
             && self.is_editing(editor, row, column)
         {
-            return editor.render(row, &palette, cx);
+            return editor.render(row, kind, &palette, cx);
         }
         let fk_color = cx.theme().info;
-        let kind = self.columns[column].column.kind;
         let key_kind = self.column_key(&self.columns[column].column.name);
         let (shown, changed) = self.shown(row, column);
         let content = render_value_element(shown, kind, key_kind, &palette, fk_color, mono);
         let layer = cell_layer()
             .id("cell")
+            .text_size(CELL_FONT_SIZE)
             .when(changed, |cell| {
                 cell.bg(palette.accent.opacity(0.12))
                     .child(marker("changed", palette.accent))
@@ -1003,7 +1006,7 @@ fn right_aligned(kind: ColumnKind) -> bool {
 }
 
 /// Numbers, ids, dates, UUIDs and code-like values use the mono font.
-fn mono_kind(kind: ColumnKind) -> bool {
+pub(super) fn mono_kind(kind: ColumnKind) -> bool {
     !matches!(kind, ColumnKind::Text)
 }
 

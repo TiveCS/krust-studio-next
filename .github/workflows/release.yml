@@ -63,9 +63,9 @@ jobs:
           - os: ubuntu-22.04
             formats: deb,appimage
     needs: tag
-    # Runs when the tag job passed or did not run (a tag push, a pull request,
-    # or a manual run without a tag).
-    if: ${{ !failure() && !cancelled() }}
+    # Runs when the tag job passed or did not run (a tag push, a non-Dependabot
+    # pull request, or a manual run without a tag).
+    if: ${{ !failure() && !cancelled() && !(github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
