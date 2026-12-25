@@ -41,9 +41,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Windows runners cannot run Linux containers, so the live suites skip
       # themselves there.
-      - name: Start Postgres, MariaDB, Redis, and SSH bastion
+      - name: Start Postgres, MariaDB, Redis, MinIO, and SSH bastion
         if: runner.os == 'Linux'
-        run: docker compose -f dev/compose.yaml up -d --build --wait postgres mariadb redis bastion pg_private
+        run: docker compose -f dev/compose.yaml up -d --build --wait postgres mariadb redis minio bastion pg_private
       # Window tests run on GPUI's headless test platform; no display needed.
       - run: cargo test --workspace --locked
         env:

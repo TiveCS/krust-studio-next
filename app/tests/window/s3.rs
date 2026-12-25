@@ -300,6 +300,18 @@ fn folders_open_filter_sort_and_show_details(cx: &mut TestAppContext) {
     // The order stays from folder to folder.
     step(cx, window, |window, cx| window.click("s3-by-name", cx));
 
+    // Quick open finds the folder by its path.
+    step(cx, window, |window, cx| window.press(&primary("p"), cx));
+    let found = ElementId::from(SharedString::from(format!(
+        "quick-open-row:s3:c-s3:{}/docs/",
+        bucket.name
+    )));
+    step(cx, window, |window, cx| window.input("docs/", cx));
+    step(cx, window, |window, _| {
+        assert!(window.try_find(found).is_some());
+    });
+    step(cx, window, |window, cx| window.press("escape", cx));
+
     // The folder tab comes back after a reconnect.
     step(cx, window, |window, cx| {
         window.click(place(&bucket, "docs/"), cx)

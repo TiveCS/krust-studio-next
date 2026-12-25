@@ -549,7 +549,8 @@ impl S3Browser {
                     .duration_since(UNIX_EPOCH)
                     .ok()
                     .map(|now| now.as_secs() as i64),
-                storage_class: None,
+                // The class of an upload that names none.
+                storage_class: Some("STANDARD".into()),
             });
             if self.shown.as_ref().is_some_and(|shown| &shown.key == key) {
                 self.show_picked(cx);
