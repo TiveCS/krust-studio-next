@@ -9,7 +9,7 @@ krust currently supports Postgres, MariaDB (directly or through an SSH tunnel), 
 - create, edit, test and delete connections; passwords go to the OS keychain, never the config file;
 - mark a connection as Production, which adds extra guards;
 - browse schemas, databases and tables (with per-connection database filtering and Quick Open via `Ctrl+P` / `Ctrl+K`);
-- scroll a million-row table, sort, filter per column type, search text columns, count rows, and refresh with `Ctrl+R`;
+- scroll a million-row table, sort, filter per column type with `AND`, `OR` and groups, search text columns, count rows, and refresh with `Ctrl+R`;
 - edit cells, add rows, and mark rows for delete, then review the SQL and apply it in one transaction;
 - run queries and scripts in the SQL editor with focused database/schema selectors and catalog completions;
 - browse, inspect, edit, and run commands against Redis keys (including binary values and non-UTF-8 key names);

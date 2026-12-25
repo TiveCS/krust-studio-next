@@ -200,7 +200,7 @@ MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Browse Redis: find keys by pattern in a `:` tree loaded by `SCAN`, view and edit string, hash, list, set, sorted set and stream values, set or remove a TTL, switch databases, and run commands in a console. A Production connection sends key deletes through Review & apply.
   - Open SQL editor tabs on Postgres and MariaDB with SQL syntax highlighting, schema-backed completions, statement/selection/script execution, multi-statement result tabs, error line diagnostics, query cancellation, and per-connection query history.
   - Browse S3 buckets and folders, preview, upload (also by drag and drop), download and delete objects, and copy presigned URLs, with an activity tray (`P9`).
-  - Read and edit long text and JSON in a large editor (`F3`), and see and pick the row behind a foreign key (`F11`).
+  - Read and edit long text and JSON in a large editor (`F3`), see and pick the row behind a foreign key (`F11`), and mix `AND` and `OR` in filter chips (`F12`).
 - Deferred:
   - `P3c` splits and pop-out windows.
   - `P7` dump and restore.
@@ -692,7 +692,7 @@ For the next agent picking up this work:
 - Update, 2026-12-25, evening (read this first): Tier 1 (PR #51), the `Ctrl+C` fix of `F7` with undo and redo (`F17` item 1, PR #52), and the S3 browser with the activity tray (`P9`, PR #53) are on `main`. `F3`, `F11` and the rest of `F12` are built on `claude/dreamy-darwin-8ux2k3`, with the bump to `0.5.0`. See the findings in each section.
   - Next, in the order the operator got (win for the effort): `F7` with `F17` items 2 to 4 (selection, copy, paste, bulk actions), `F14`, then `P7` and `P3c`. Each waits for the operator's go.
   - To confirm on Windows: `Ctrl+C` in the grid, and S3 file pickers and drag and drop (also right after typing, see below).
-  - `verify-krust` (`.claude/skills/verify-krust/`) drives the real app on Linux by accessible names, with five recipes that run as scripts (`krustctl recipe <name>`). Building it found two bugs, both fixed with a test that fails without the fix:
+  - `verify-krust` (`.claude/skills/verify-krust/`) drives the real app on Linux by accessible names, with recipes that run as scripts (`krustctl recipe <name>`). Building it found two bugs, both fixed with a test that fails without the fix:
     - Repeated labels shared an accessibility id. With assistive technology connected a debug build panicked, and a release build left the text out. S3, Structure, Settings, the Redis console and New key had it. 19 window tests failed once accessibility was on for all of them.
     - A file dropped from another app after a key press was lost. GPUI (`gpui-pre` 0.3.16, `Window::dispatch_event`) stops hovering after a key until the mouse moves, and does not count a file drag as a move. The shell works around it (`wake_mouse_for_file_drags`). Worth reporting to GPUI.
   - The Redis command console opened without the keyboard in its field: `Shell::show_tab` took it back. Fixed; coming back to the tab gives it again too. Negative check: without the fix `the_console_takes_the_keyboard_when_it_shows` fails.
@@ -1570,17 +1570,29 @@ The operator's feedback after `v0.3.0`, on a MariaDB table with foreign keys (`s
 
 ### F12: filter bar: column search, mixed AND/OR, layout
 
-- [ ] Depends on: nothing. The filter model already nests (`Filter::And` / `Filter::Or` in `core`, with dialect tests for an `Or` inside an `And`), so mixing needs no new SQL compiler, only the builder in `app/src/table_browser/` (`filters.rs`, `mod.rs`).
+- [x] Depends on: nothing. The filter model already nests (`Filter::And` / `Filter::Or` in `core`, with dialect tests for an `Or` inside an `And`), so mixing needs no new SQL compiler, only the builder in `app/src/table_browser/` (`filters.rs`, `mod.rs`).
 - [x] Bug: a text column should start on "contains" (`LIKE '%…%'`). `OpKind::for_kind` already lists `Contains` first for text, but a new condition starts on the first column (often an integer `ID`, so `=`), and `set_draft_column` keeps `=` when the column changes because `=` also suits text. Change: when the column changes and the operator was the old column's default, switch to the new column's default.
 - [x] Change: the column list in each condition gets a search box, for tables with hundreds of columns (the operator's MariaDB has a 636-table database and wide tables).
   - Built with gpui-kit's searchable `Select` instead of `Combobox`; see "F12b findings" for why.
   - Route (found 2026-12-16): gpui-kit 0.13 has a searchable `Combobox` (`gpui-component` `combobox.rs`: `ComboboxState::new(SearchableVec, …).searchable(true)`, `Combobox::new(&state).search_placeholder(…)`, `ComboboxEvent` on pick). Replace the `filter-column` `Button` + `PopupMenu` in `TableBrowser`'s filter panel with one `ComboboxState` per draft, call `set_draft_column` from its pick event, and move the `filter_from_menus` / `bad_filter_value` window tests from `popup-menu` clicks to typing in the search box.
-- [ ] Change: mix AND and OR, for example `ID = 1 AND Name = 'A' OR Name IS NOT NULL`. Today "Match all" / "Match any" applies one connector to every condition. Design choice to make: a per-row `and` / `or` switch with SQL precedence (AND before OR), or explicit groups. Either way the bar shows the grouping it will run, so nobody guesses the precedence.
-- [ ] Change: layout. Conditions take one row each and push the grid down. Lay them out horizontally first, as compact chips that wrap to a new line only when the row is full.
-- [ ] Design: the small part (text default and column search) needs no design and can ship first. The AND/OR model and the horizontal layout need a canvas frame and the operator's approval.
+- [x] Change: mix AND and OR, for example `ID = 1 AND Name = 'A' OR Name IS NOT NULL`. Today "Match all" / "Match any" applies one connector to every condition. Design choice to make: a per-row `and` / `or` switch with SQL precedence (AND before OR), or explicit groups. Either way the bar shows the grouping it will run, so nobody guesses the precedence.
+- [x] Change: layout. Conditions take one row each and push the grid down. Lay them out horizontally first, as compact chips that wrap to a new line only when the row is full.
+- [x] Design: the small part (text default and column search) needs no design and can ship first. The AND/OR model and the horizontal layout need a canvas frame and the operator's approval.
   - Design approved by the operator, 2026-12-22: option `A`. Canvas row "Filter bar: mixed AND / OR, chips on one line", y=19500.
   - `A1` to `A3` (chosen): chips on one line that wrap, `AND` / `OR` between them switch on click, and an outline shows what `AND` binds. A chip opens a small editor. For `(a OR b) AND c`, "Group with next" in the chip's right-click menu (`A3`, with the result drawn under it) puts the chip and the one after it in their own outline.
   - `B` (not chosen): one line per `OR` group. The grouping is plain, but each group costs a line of grid height and `(a OR b) AND c` cannot be written.
+
+#### F12 findings, AND / OR and chips, 2026-12-25
+
+- `app/src/table_browser/filters.rs` holds the model: a first term and a list of (joiner, term), where a term is a condition or one group of conditions. `Chain::runs` splits at `OR`; the bar draws its runs and the filter compiles them, so the outline is what runs. All edits are pure functions there. `app/src/table_browser/filter_bar.rs` is the view.
+- Every change queries at once. Filters are not saved in the workspace.
+- Additions to the design: "Ungroup" in a grouped chip's menu, since a group could not be undone otherwise. "Enter" in the value field is also a button. `IS NULL` and `IS NOT NULL` apply when picked. A new condition takes the joiner of the last two terms. A duplicate joins with `AND`, so the rows stay the same until it changes.
+- Limit: groups do not nest, so for `(a OR b OR c)` group from the right.
+- The operators are named `IN`, `IS NULL` and `IS NOT NULL` now.
+- Negative checks: compiling without `AND` first, or without groups, fails unit tests and window tests that compare the rows with a hand-written `WHERE` on both stores. Nine more rules of the bar each have a failing test.
+- `cx.notify()` during prepaint or paint asks for no new frame, which window tests do not show because they draw on demand. It hid the first version of the popover, and it was why the status line could read "Rows 0–0 of 12" after a table opened (2 of 6 openings; none of 30 with the fix, `Grid::visible_rows_changed`).
+- Open: the column search lists matches in table order, so `d` highlights `id` before a column named `d`. Not checked on Windows or macOS.
+- Screenshots: `docs/screens/filter-bar-*.png`. Recipe: `krustctl recipe filter-bar`.
 
 #### F12a findings, text default, 2026-12-16
 
