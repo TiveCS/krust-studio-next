@@ -370,16 +370,16 @@ fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
     settle_rows(cx, window, "3 rows");
     let c_text = c_text(store);
 
-    // Filter > column c_text > value "plain". The builder starts on `id`
+    // Filter > column c_text > value "plain". The editor starts on `id`
     // with `=`, and a text column then starts on "contains" by itself.
     // Typing in the column list's search box and pressing Enter picks the
     // first match.
     cx.update_window(window, |_, window, cx| {
         window.click("filter-toggle", cx);
         window.render_frame(cx);
-        assert_eq!(window.find(("filter-column", 0usize)).value(), Some("id"));
-        assert_eq!(window.find(("filter-op", 0usize)).value(), Some("="));
-        window.click(("filter-column", 0usize), cx);
+        assert_eq!(window.find("filter-column").value(), Some("id"));
+        assert_eq!(window.find("filter-op").value(), Some("="));
+        window.click("filter-column", cx);
         window.input("c_text", cx);
     })
     .unwrap();
@@ -389,17 +389,14 @@ fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(
-            window.find(("filter-column", 0usize)).value(),
-            Some("c_text")
-        );
-        assert_eq!(window.find(("filter-op", 0usize)).value(), Some("contains"));
+        assert_eq!(window.find("filter-column").value(), Some("c_text"));
+        assert_eq!(window.find("filter-op").value(), Some("contains"));
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.click(("filter-value", 0usize), cx);
+        window.click("filter-value", cx);
         window.input("plain", cx);
         window.press("enter", cx);
     })
@@ -413,8 +410,8 @@ fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
             Some("c_text contains plain")
         );
         assert!(
-            window.try_find(("filter-value", 0usize)).is_none(),
-            "Enter applies and closes the builder"
+            window.try_find("filter-value").is_none(),
+            "Enter applies and closes the editor"
         );
     })
     .unwrap();
@@ -426,6 +423,10 @@ fn filter_from_menus(cx: &mut TestAppContext, store: Store) {
     settle_rows(cx, window, "3 rows");
     cx.update_window(window, |_, window, _| {
         assert!(window.try_find(("filter-chip", 0usize)).is_none());
+        assert!(
+            window.try_find("filter-bar").is_none(),
+            "the row goes with its last chip"
+        );
     })
     .unwrap();
 }
@@ -469,7 +470,7 @@ fn column_search(cx: &mut TestAppContext, store: Store) {
     cx.update_window(window, |_, window, cx| {
         window.click("filter-toggle", cx);
         window.render_frame(cx);
-        window.click(("filter-column", 0usize), cx);
+        window.click("filter-column", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -501,13 +502,10 @@ fn column_search(cx: &mut TestAppContext, store: Store) {
             window.try_find(option("c_text")).is_none(),
             "a pick closes the list"
         );
-        assert_eq!(
-            window.find(("filter-column", 0usize)).value(),
-            Some("c_text")
-        );
-        assert_eq!(window.find(("filter-op", 0usize)).value(), Some("contains"));
+        assert_eq!(window.find("filter-column").value(), Some("c_text"));
+        assert_eq!(window.find("filter-op").value(), Some("contains"));
         // The next open shows every column again, not the last search.
-        window.click(("filter-column", 0usize), cx);
+        window.click("filter-column", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -520,7 +518,7 @@ fn column_search(cx: &mut TestAppContext, store: Store) {
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.click(("filter-op", 0usize), cx);
+        window.click("filter-op", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -533,8 +531,8 @@ fn column_search(cx: &mut TestAppContext, store: Store) {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            window.try_find("filter-op-option:is NULL").is_some(),
-            "typing IS NULL should keep `is NULL` visible"
+            window.try_find("filter-op-option:IS NULL").is_some(),
+            "typing IS NULL should keep `IS NULL` visible"
         );
         assert!(
             window.try_find("filter-op-option:=").is_none(),
@@ -544,12 +542,24 @@ fn column_search(cx: &mut TestAppContext, store: Store) {
     })
     .unwrap();
     cx.run_until_parked();
+    // There is no value to type, so the pick applies.
+    settle_rows(cx, window, "1 row");
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("filter-op").is_none());
+        assert_eq!(
+            window.find(("filter-chip", 0usize)).label(),
+            Some("c_text IS NULL")
+        );
+        window.click(("filter-chip", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(window.find(("filter-op", 0usize)).value(), Some("is NULL"));
+        assert_eq!(window.find("filter-op").value(), Some("IS NULL"));
         assert!(
-            window.try_find(("filter-value", 0usize)).is_none(),
-            "is NULL hides the value input"
+            window.try_find("filter-value").is_none(),
+            "IS NULL hides the value input"
         );
     })
     .unwrap();
@@ -633,7 +643,7 @@ fn bad_filter_value(cx: &mut TestAppContext, store: Store) {
     let window = open(cx, dir.path(), store, "type_matrix");
     settle_rows(cx, window, "3 rows");
 
-    // The builder starts on the first column, `id = …`. MariaDB reads
+    // The editor starts on the first column, `id = …`. MariaDB reads
     // `id = 'abc'` on a primary key as a key that no row has, with no
     // warning, so there the filter goes on `c_int`.
     let column = match store {
@@ -645,7 +655,7 @@ fn bad_filter_value(cx: &mut TestAppContext, store: Store) {
     if store == Store::MariaDb {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            window.click(("filter-column", 0usize), cx);
+            window.click("filter-column", cx);
             window.input(column, cx);
         })
         .unwrap();
@@ -656,7 +666,7 @@ fn bad_filter_value(cx: &mut TestAppContext, store: Store) {
     }
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        window.click(("filter-value", 0usize), cx);
+        window.click("filter-value", cx);
         window.input("abc", cx);
         window.click("filter-apply", cx);
     })

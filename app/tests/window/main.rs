@@ -4,6 +4,7 @@ mod common;
 mod connections_ui;
 mod context_menus;
 mod database_filter;
+mod filter_bar;
 mod foreign_keys;
 mod key_columns;
 mod main_window;
