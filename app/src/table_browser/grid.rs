@@ -959,8 +959,9 @@ impl TableDelegate for Grid {
         self.pump(cx);
         // The table learns its rows while it paints, after the status line
         // has rendered; without a new frame the status names the old rows
-        // until the next input.
-        cx.notify();
+        // until the next input. A notify during a paint asks for no frame.
+        let table = cx.entity_id();
+        cx.defer(move |cx| cx.notify(table));
     }
 }
 
