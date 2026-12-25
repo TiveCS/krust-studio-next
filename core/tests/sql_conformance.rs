@@ -23,7 +23,7 @@ use krust_core::{
     sql::{
         Browse, ColumnDefault, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome, ReferencingKey,
         ReferentialAction, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
-        browse::{Anchor, PAGE_ROWS, Query, search_filter},
+        browse::{Anchor, PAGE_ROWS, Query, REFERENCED_PAGE_ROWS, ReferencedRows, search_filter},
         mariadb::MariaDbDriver,
         postgres::PgDriver,
     },
@@ -1507,6 +1507,117 @@ async fn keyset_pages_match_offset_pages(store: Store) {
     }
 }
 
+/// The rows behind a foreign key: the referenced row first, then the rows
+/// after it in key order over several pages, without a gap or a repeat. The
+/// key is composite, not the primary key, and its text differs only in case
+/// or starts with the same letters.
+async fn referenced_rows_start_at_the_key(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let dialect = db.dialect();
+    let table = store.table(&format!("referenced_rows_{}", std::process::id()));
+    let quoted = dialect.quote_table(&table);
+    db.execute(&format!(
+        "CREATE TABLE {quoted} (id bigint PRIMARY KEY, tenant integer NOT NULL, \
+         code varchar(16), note varchar(32), UNIQUE (tenant, code))"
+    ))
+    .await
+    .unwrap();
+    // 3 tenants with 60 codes each, and rows without a code, which no
+    // foreign key can point at.
+    let rows: Vec<String> = (0..183u64)
+        .map(|i| {
+            let code = match i % 61 {
+                60 => "NULL".into(),
+                n => format!("'k{:02}'", (n * 37) % 60),
+            };
+            format!(
+                "({}, {}, {code}, 'note {i}')",
+                9_007_199_254_740_993 + i,
+                i / 61
+            )
+        })
+        .collect();
+    db.execute(&format!("INSERT INTO {quoted} VALUES {}", rows.join(", ")))
+        .await
+        .unwrap();
+    let details = db.describe(&table).await.unwrap();
+    let pair = |column: &str, referenced: &str| ForeignKeyColumn {
+        column: column.into(),
+        referenced_column: referenced.into(),
+    };
+    let key = |columns| ForeignKey {
+        name: "fk".into(),
+        columns,
+        referenced_table: table.clone(),
+        on_delete: ReferentialAction::NoAction,
+        on_update: ReferentialAction::NoAction,
+    };
+    let read_all = async |rows: &ReferencedRows, first: Browse| {
+        let mut read = first;
+        let mut all: Vec<Vec<Cell>> = Vec::new();
+        loop {
+            let page = db.browse(&read).await.unwrap();
+            all.extend(page.rows().map(<[Cell]>::to_vec));
+            if page.len() < REFERENCED_PAGE_ROWS as usize {
+                return all;
+            }
+            read = rows.after(&read, all.last().unwrap(), all.len());
+        }
+    };
+    let text = |cell: &Cell| match cell {
+        Cell::Text(text) => text.clone(),
+        other => panic!("{other:?} is not text"),
+    };
+
+    let composite = ReferencedRows::new(
+        &key(vec![pair("t", "tenant"), pair("c", "code")]),
+        &[],
+        &details,
+    );
+    let read = read_all(&composite, composite.from_key(&["1".into(), "k58".into()])).await;
+    let keys: Vec<(String, String)> = read
+        .iter()
+        .map(|row| (text(&row[1]), text(&row[2])))
+        .collect();
+    let mut expected = vec![
+        ("1".to_owned(), "k58".to_owned()),
+        ("1".into(), "k59".into()),
+    ];
+    expected.extend((0..60).map(|n| ("2".to_owned(), format!("k{n:02}"))));
+    assert_eq!(keys, expected, "{store:?}");
+
+    let exact = db
+        .browse(&composite.exact(&[(0, "2"), (1, "k07")]))
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), 1, "{store:?}");
+
+    // Past 2^53, where neighbors round to the same double.
+    let single = ReferencedRows::new(&key(vec![pair("ref", "id")]), &[], &details);
+    let start = 9_007_199_254_740_993u64 + 100;
+    let read = read_all(&single, single.from_key(&[start.to_string()])).await;
+    let ids: Vec<String> = read.iter().map(|row| text(&row[0])).collect();
+    let expected: Vec<String> = (0..83).map(|n| (start + n).to_string()).collect();
+    assert_eq!(ids, expected, "{store:?}");
+
+    // A search looks in the key and the text columns.
+    let read = read_all(&single, single.matching("NOTE 18")).await;
+    let ids: Vec<String> = read.iter().map(|row| text(&row[0])).collect();
+    let expected: Vec<String> = [18, 180, 181, 182]
+        .map(|n| (9_007_199_254_740_993u64 + n).to_string())
+        .to_vec();
+    assert_eq!(ids, expected, "{store:?}");
+    assert_eq!(
+        read_all(&single, single.matching("740993")).await.len(),
+        1,
+        "{store:?}"
+    );
+
+    db.execute(&format!("DROP TABLE {quoted}")).await.unwrap();
+}
+
 async fn describe_reads_single_and_composite_foreign_keys(store: Store) {
     let Some(db) = store.connect().await else {
         return;
@@ -1674,5 +1785,6 @@ for_each_store!(
     first_page_of_big_table,
     table_browser_reads_of_big_table,
     keyset_pages_match_offset_pages,
+    referenced_rows_start_at_the_key,
     describe_reads_single_and_composite_foreign_keys,
 );

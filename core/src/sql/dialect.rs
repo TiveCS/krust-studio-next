@@ -306,8 +306,9 @@ impl Builder {
 
     /// The rows past the seek's anchor row in the read's order: for each
     /// sort column, the rows equal on the columns before it and past it on
-    /// this one. The first column also gets a plain bound, so an index on it
-    /// can serve the read.
+    /// this one, and the anchor row itself for an inclusive seek. When that
+    /// makes several branches, the first column also gets a plain bound, so
+    /// an index on it can serve the read.
     fn seek(&mut self, browse: &Browse, seek: &Seek) {
         let steps: Vec<(&Sort, Option<&str>, Past)> = browse
             .sort
@@ -323,7 +324,9 @@ impl Builder {
                 (sort, value.as_deref(), past)
             })
             .collect();
-        if let [(first, Some(value), Past::Than { op, or_null }), _, ..] = steps.as_slice() {
+        if let Some((first, Some(value), Past::Than { op, or_null })) = steps.first()
+            && (steps.len() > 1 || seek.inclusive)
+        {
             let bound = if *op == ">" { ">=" } else { "<=" };
             self.push(if *or_null { "(" } else { "" });
             self.seek_compare(browse, &first.column, bound, value);
@@ -346,13 +349,7 @@ impl Builder {
             branches += 1;
             self.push("(");
             for (equal, value, _) in &steps[..index] {
-                match value {
-                    Some(value) => self.seek_compare(browse, &equal.column, "=", value),
-                    None => {
-                        self.ident(&equal.column);
-                        self.push(" IS NULL");
-                    }
-                }
+                self.seek_equal(browse, &equal.column, *value);
                 self.push(" AND ");
             }
             match (past, value) {
@@ -373,10 +370,27 @@ impl Builder {
             }
             self.push(")");
         }
-        if branches == 0 {
+        if seek.inclusive {
+            self.push(if branches > 0 { " OR (" } else { "(" });
+            for (index, (equal, value, _)) in steps.iter().enumerate() {
+                self.push(if index > 0 { " AND " } else { "" });
+                self.seek_equal(browse, &equal.column, *value);
+            }
+            self.push(")");
+        } else if branches == 0 {
             self.push("FALSE");
         }
         self.push(")");
+    }
+
+    fn seek_equal(&mut self, browse: &Browse, column: &str, value: Option<&str>) {
+        match value {
+            Some(value) => self.seek_compare(browse, column, "=", value),
+            None => {
+                self.ident(column);
+                self.push(" IS NULL");
+            }
+        }
     }
 
     /// `column op value`, with the value cast where MariaDB would otherwise
@@ -863,6 +877,7 @@ mod tests {
                 values: values.map(|value| value.map(str::to_owned)).to_vec(),
                 not_null: vec![false, true],
                 backward,
+                inclusive: false,
             }),
         }
     }
@@ -952,6 +967,7 @@ mod tests {
             values: vec![Some("1000".into())],
             not_null: vec![true],
             backward: false,
+            inclusive: false,
         });
         assert_eq!(
             MariaDb.browse(&browse),
@@ -964,6 +980,85 @@ mod tests {
                 ),
                 &["1000"],
             )
+        );
+    }
+
+    #[test]
+    fn an_inclusive_seek_reads_the_anchor_row_too() {
+        let mut browse = seek_browse(None, [None, None], false);
+        browse.sort.remove(0);
+        browse.seek = Some(Seek {
+            values: vec![Some("1000".into())],
+            not_null: vec![true],
+            backward: false,
+            inclusive: true,
+        });
+        let postgres = Postgres.browse(&browse);
+        assert!(
+            postgres.sql.contains(
+                r#"WHERE "id" >= $1 AND (("id" > $2) OR ("id" = $3)) ORDER BY "id" ASC LIMIT 500"#
+            ),
+            "{}",
+            postgres.sql
+        );
+        assert_eq!(postgres.params, ["1000", "1000", "1000"]);
+        let mariadb = MariaDb.browse(&browse);
+        assert!(
+            mariadb.sql.contains(concat!(
+                "WHERE `id` >= CAST(? AS DECIMAL(65, 0)) ",
+                "AND ((`id` > CAST(? AS DECIMAL(65, 0))) OR (`id` = CAST(? AS DECIMAL(65, 0)))) ",
+                "ORDER BY `id` ASC LIMIT 500",
+            )),
+            "{}",
+            mariadb.sql
+        );
+        assert_eq!(mariadb.params, ["1000", "1000", "1000"]);
+    }
+
+    #[test]
+    fn an_inclusive_seek_starts_at_a_composite_key() {
+        let mut browse = seek_browse(None, [None, None], false);
+        browse.sort = ["tenant", "code", "id"]
+            .map(|column| Sort {
+                column: column.into(),
+                direction: Direction::Asc,
+            })
+            .to_vec();
+        // The anchor names two of the three sort columns.
+        browse.seek = Some(Seek {
+            values: vec![Some("7".into()), Some("b".into())],
+            not_null: vec![true, true],
+            backward: false,
+            inclusive: true,
+        });
+        let statement = Postgres.browse(&browse);
+        assert!(
+            statement.sql.contains(concat!(
+                r#"WHERE "tenant" >= $1 AND (("tenant" > $2) "#,
+                r#"OR ("tenant" = $3 AND "code" > $4) "#,
+                r#"OR ("tenant" = $5 AND "code" = $6)) "#,
+                r#"ORDER BY "tenant" ASC, "code" ASC, "id" ASC LIMIT 500"#,
+            )),
+            "{}",
+            statement.sql
+        );
+        assert_eq!(statement.params, ["7", "7", "7", "b", "7", "b"]);
+
+        // From a NULL at the end of the order, only the anchor is left.
+        browse.sort.truncate(1);
+        browse.seek = Some(Seek {
+            values: vec![None],
+            not_null: vec![false],
+            backward: false,
+            inclusive: true,
+        });
+        let statement = Postgres.browse(&browse);
+        assert!(
+            statement
+                .sql
+                .contains(r#"WHERE (("tenant" IS NULL)) ORDER BY"#),
+            "{}",
+            statement.sql
         );
     }
 

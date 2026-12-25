@@ -351,12 +351,15 @@ pub struct Browse {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seek {
     /// The anchor row's text for each column of `sort`, in order; `None`
-    /// for `NULL`.
+    /// for `NULL`. It may stop before the last columns of `sort`: every row
+    /// with these values is then an anchor row.
     pub values: Vec<Option<String>>,
     /// For each column of `sort`, whether it cannot hold `NULL`, such as a
     /// primary key column.
     pub not_null: Vec<bool>,
     pub backward: bool,
+    /// Read the anchor row too, first.
+    pub inclusive: bool,
 }
 
 /// SQL with its bound parameters. Each parameter is text that the database
