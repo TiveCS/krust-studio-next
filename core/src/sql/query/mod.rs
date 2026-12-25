@@ -11,7 +11,10 @@ pub mod split;
 pub use complete::{
     CandidateKind, CatalogTable, CompletionCandidate, CompletionResult, SchemaCatalog, suggest,
 };
-pub use editing::{TextEdit, keyword_to_uppercase, toggle_line_comment};
+pub use editing::{
+    TextEdit, copy_lines, delete_lines, find_all_occurrences, keyword_to_uppercase, line_text_at,
+    move_lines, next_occurrence, parse_goto_line, select_line, toggle_line_comment, word_range_at,
+};
 pub use error::{QueryError, SourceLocation, byte_to_line_col, locate_error};
 pub use history::{HistoryEntry, HistoryStatus, QueryHistory};
 pub use split::{StatementSpan, split_statements, statement_at, statements_in_range};

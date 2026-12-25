@@ -18,14 +18,14 @@ use std::{
 };
 
 use gpui_kit::{
-    base::input::{Diagnostic, DiagnosticSeverity},
+    base::input::{Copy as InputCopy, Cut as InputCut, Diagnostic, DiagnosticSeverity},
     component::{
         ActiveTheme as _, Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
         button::{Button, ButtonCustomVariant, ButtonVariants as _},
         h_flex,
         input::{
-            Editor, EditorState, Enter as InputEnter, Escape as InputEscape, IndentInline,
-            InputEditsEvent, Position, ShowCompletions, highlight_contains,
+            Editor, EditorState, Enter as InputEnter, Escape as InputEscape, IndentInline, Input,
+            InputEditsEvent, InputEvent, InputState, Position, ShowCompletions, highlight_contains,
         },
         label::Label,
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -43,9 +43,10 @@ use krust_core::{
     sql::{
         Dialect, Outcome, SqlDriver, SqlError,
         query::{
-            HistoryStatus, QueryError, QueryHistory, SchemaCatalog, SourceLocation,
-            keyword_to_uppercase, locate_error, split_statements, statement_at,
-            statements_in_range, toggle_line_comment,
+            HistoryStatus, QueryError, QueryHistory, SchemaCatalog, SourceLocation, copy_lines,
+            delete_lines, find_all_occurrences, keyword_to_uppercase, line_text_at, locate_error,
+            move_lines, next_occurrence, parse_goto_line, select_line, split_statements,
+            statement_at, statements_in_range, toggle_line_comment, word_range_at,
         },
     },
 };
@@ -67,7 +68,16 @@ actions!(
         RunScript,
         CancelQuery,
         CopyCell,
-        ToggleLineComment
+        ToggleLineComment,
+        SelectNextOccurrence,
+        SelectAllOccurrences,
+        SelectLine,
+        DeleteLine,
+        MoveLineUp,
+        MoveLineDown,
+        CopyLineUp,
+        CopyLineDown,
+        GoToLine,
     ]
 );
 
@@ -102,6 +112,42 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-/", ToggleLineComment, Some("SqlEditor > Input")),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-/", ToggleLineComment, Some("SqlEditor > Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-d", SelectNextOccurrence, Some("SqlEditor > Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-d", SelectNextOccurrence, Some("SqlEditor > Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new(
+            "cmd-shift-l",
+            SelectAllOccurrences,
+            Some("SqlEditor > Input"),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new(
+            "ctrl-shift-l",
+            SelectAllOccurrences,
+            Some("SqlEditor > Input"),
+        ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-l", SelectLine, Some("SqlEditor > Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-l", SelectLine, Some("SqlEditor > Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-k", DeleteLine, Some("SqlEditor > Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-k", DeleteLine, Some("SqlEditor > Input")),
+        KeyBinding::new("alt-up", MoveLineUp, Some("SqlEditor > Input")),
+        KeyBinding::new("alt-down", MoveLineDown, Some("SqlEditor > Input")),
+        KeyBinding::new("shift-alt-up", CopyLineUp, Some("SqlEditor > Input")),
+        KeyBinding::new("shift-alt-down", CopyLineDown, Some("SqlEditor > Input")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-g", GoToLine, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-g", GoToLine, Some("SqlEditor > Input")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-g", GoToLine, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-g", GoToLine, Some("SqlEditor > Input")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-c", CopyCell, Some("SqlEditor > DataTable")),
         #[cfg(not(target_os = "macos"))]
@@ -290,11 +336,26 @@ pub enum SqlEditorEvent {
     SqlChanged,
 }
 
+struct OccurrenceSearch {
+    needle: String,
+    whole_word: bool,
+    last: std::ops::Range<usize>,
+}
+
+struct GoToLineBar {
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
 pub struct SqlEditor {
     owner: Owner,
     connected: Connected,
     dialect: Dialect,
     editor: Entity<EditorState>,
+    /// Active Ctrl+D occurrence search, keeping whether it started from a whole word.
+    occurrence: Option<OccurrenceSearch>,
+    /// Inline Go to line (`Ctrl+G`) bar when open.
+    goto_bar: Option<GoToLineBar>,
     /// Set while the editor rewrites its own text, so the rewrite does not
     /// open the completion menu.
     completion_muted: Rc<Cell<bool>>,
@@ -440,6 +501,8 @@ impl SqlEditor {
             connected,
             dialect,
             editor,
+            occurrence: None,
+            goto_bar: None,
             completion_muted,
             preferences,
             catalog,
@@ -929,6 +992,274 @@ impl SqlEditor {
         );
     }
 
+    fn select_next_occurrence(
+        &mut self,
+        _: &SelectNextOccurrence,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, primary, selections) = {
+            let state = self.editor.read(cx);
+            let sels: Vec<std::ops::Range<usize>> =
+                state.selections().into_iter().map(|(r, _)| r).collect();
+            (state.text().to_string(), state.selected_range(), sels)
+        };
+        if primary.is_empty() {
+            let Some(word) = word_range_at(&text, primary.start) else {
+                self.occurrence = None;
+                return;
+            };
+            let needle = text[word.clone()].to_string();
+            self.occurrence = Some(OccurrenceSearch {
+                needle,
+                whole_word: true,
+                last: word.clone(),
+            });
+            self.editor
+                .update(cx, |state, cx| state.set_selected_range(word, cx));
+            return;
+        }
+        let selected_text = text.get(primary.clone()).unwrap_or("");
+        if selected_text.is_empty() {
+            return;
+        }
+        let (needle, whole_word, after) = match &self.occurrence {
+            Some(prev)
+                if prev.needle == selected_text && selections.iter().any(|r| r == &prev.last) =>
+            {
+                (prev.needle.clone(), prev.whole_word, prev.last.end)
+            }
+            _ => (selected_text.to_string(), false, primary.end),
+        };
+        let Some(next) = next_occurrence(&text, &needle, whole_word, &selections, after) else {
+            return;
+        };
+        self.occurrence = Some(OccurrenceSearch {
+            needle,
+            whole_word,
+            last: next.clone(),
+        });
+        self.editor
+            .update(cx, |state, cx| state.add_selection(next, cx));
+    }
+
+    fn select_all_occurrences(
+        &mut self,
+        _: &SelectAllOccurrences,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, primary) = {
+            let state = self.editor.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        let (needle, whole_word) = if primary.is_empty() {
+            let Some(word) = word_range_at(&text, primary.start) else {
+                return;
+            };
+            (text[word].to_string(), true)
+        } else {
+            let selected = text.get(primary).unwrap_or("");
+            if selected.is_empty() {
+                return;
+            }
+            let whole = self
+                .occurrence
+                .as_ref()
+                .is_some_and(|prev| prev.needle == selected && prev.whole_word);
+            (selected.to_string(), whole)
+        };
+        let matches = find_all_occurrences(&text, &needle, whole_word);
+        if matches.is_empty() {
+            return;
+        }
+        let last = matches.last().cloned().unwrap();
+        self.occurrence = Some(OccurrenceSearch {
+            needle,
+            whole_word,
+            last,
+        });
+        let sels = matches.into_iter().map(|r| (r, false)).collect();
+        self.editor
+            .update(cx, |state, cx| state.set_selections(sels, cx));
+    }
+
+    fn select_line_action(&mut self, _: &SelectLine, _: &mut Window, cx: &mut Context<Self>) {
+        self.occurrence = None;
+        let (text, selection) = {
+            let state = self.editor.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        let next = select_line(&text, selection);
+        self.editor
+            .update(cx, |state, cx| state.set_selected_range(next, cx));
+    }
+
+    fn delete_line_action(&mut self, _: &DeleteLine, window: &mut Window, cx: &mut Context<Self>) {
+        self.occurrence = None;
+        let (text, selection) = {
+            let state = self.editor.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        let edit = delete_lines(&text, selection);
+        self.rewrite(
+            edit.range,
+            edit.replacement,
+            Some(edit.selection),
+            window,
+            cx,
+        );
+    }
+
+    fn move_line_up(&mut self, _: &MoveLineUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_lines_dir(true, window, cx);
+    }
+
+    fn move_line_down(&mut self, _: &MoveLineDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_lines_dir(false, window, cx);
+    }
+
+    fn move_lines_dir(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.occurrence = None;
+        let (text, selection) = {
+            let state = self.editor.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        if let Some(edit) = move_lines(&text, selection, up) {
+            self.rewrite(
+                edit.range,
+                edit.replacement,
+                Some(edit.selection),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn copy_line_up(&mut self, _: &CopyLineUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_lines_dir(true, window, cx);
+    }
+
+    fn copy_line_down(&mut self, _: &CopyLineDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_lines_dir(false, window, cx);
+    }
+
+    fn copy_lines_dir(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.occurrence = None;
+        let (text, selection) = {
+            let state = self.editor.read(cx);
+            (state.text().to_string(), state.selected_range())
+        };
+        let edit = copy_lines(&text, selection, up);
+        self.rewrite(
+            edit.range,
+            edit.replacement,
+            Some(edit.selection),
+            window,
+            cx,
+        );
+    }
+
+    fn copy_empty_line(&mut self, _: &InputCopy, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((text, cursor)) = self.empty_editor_cursor(window, cx) else {
+            return;
+        };
+        let line = line_text_at(&text, cursor);
+        cx.write_to_clipboard(ClipboardItem::new_string(line));
+        cx.stop_propagation();
+    }
+
+    fn cut_empty_line(&mut self, _: &InputCut, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((text, cursor)) = self.empty_editor_cursor(window, cx) else {
+            return;
+        };
+        let line = line_text_at(&text, cursor);
+        cx.write_to_clipboard(ClipboardItem::new_string(line));
+        let edit = delete_lines(&text, cursor..cursor);
+        self.rewrite(
+            edit.range,
+            edit.replacement,
+            Some(edit.selection),
+            window,
+            cx,
+        );
+        cx.stop_propagation();
+    }
+
+    fn empty_editor_cursor(&self, window: &Window, cx: &App) -> Option<(String, usize)> {
+        let state = self.editor.read(cx);
+        if !state.focus_handle(cx).is_focused(window) {
+            return None;
+        }
+        let selections = state.selections();
+        if selections.iter().all(|(r, _)| r.is_empty()) {
+            Some((state.text().to_string(), state.cursor()))
+        } else {
+            None
+        }
+    }
+
+    fn open_goto_line(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
+        let max_line = self
+            .editor
+            .read(cx)
+            .text()
+            .to_string()
+            .lines()
+            .count()
+            .max(1);
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("Go to line (1–{max_line}), or line:column"))
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.submit_goto_line(window, cx);
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.goto_bar = Some(GoToLineBar {
+            input,
+            _subscription: sub,
+        });
+        cx.notify();
+    }
+
+    fn submit_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = self.goto_bar.as_ref() else {
+            return;
+        };
+        let raw = bar.input.read(cx).value().to_string();
+        let max_line = self
+            .editor
+            .read(cx)
+            .text()
+            .to_string()
+            .lines()
+            .count()
+            .max(1);
+        let target = parse_goto_line(&raw, max_line);
+        self.goto_bar = None;
+        if let Some((line, col)) = target {
+            self.editor.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(line, col), window, cx);
+                state.focus(window, cx);
+            });
+        } else {
+            self.editor.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn close_goto_line(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.goto_bar.take().is_some() {
+            self.editor.update(cx, |state, cx| state.focus(window, cx));
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     /// Reports the change, then upper-cases a keyword once the space,
     /// newline or punctuation after it is typed, unless Settings turned
     /// that off.
@@ -1004,11 +1335,22 @@ impl SqlEditor {
         self.execute(RunMode::Script, window, cx);
     }
 
-    fn cancel_action(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
+    fn cancel_action(&mut self, _: &CancelQuery, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_goto_line(window, cx) {
+            return;
+        }
         self.cancel(cx);
     }
 
-    fn cancel_on_input_escape(&mut self, _: &InputEscape, _: &mut Window, cx: &mut Context<Self>) {
+    fn cancel_on_input_escape(
+        &mut self,
+        _: &InputEscape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.close_goto_line(window, cx) {
+            return;
+        }
         self.cancel(cx);
     }
 
@@ -1362,6 +1704,43 @@ impl Render for SqlEditor {
             .size_full()
             .bg(palette.background)
             .child(self.render_toolbar(&palette, cx))
+            .when_some(self.goto_bar.as_ref(), |pane, bar| {
+                pane.child(
+                    h_flex()
+                        .id("sql-goto-line-bar")
+                        .test_support()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .bg(palette.panel)
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .child(
+                            div()
+                                .w(px(260.))
+                                .child(Input::new(&bar.input).id("sql-goto-line-input").small()),
+                        )
+                        .child(
+                            Button::new("sql-goto-line-go")
+                                .label("Go")
+                                .small()
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_goto_line(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("sql-goto-line-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(lucide("x"))
+                                .accessibility_label("Close go to line")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_goto_line(window, cx);
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_1()
@@ -1389,6 +1768,17 @@ impl Render for SqlEditor {
             .on_action(cx.listener(Self::cancel_on_input_escape))
             .on_action(cx.listener(Self::copy_result_cell))
             .on_action(cx.listener(Self::toggle_line_comment))
+            .on_action(cx.listener(Self::select_next_occurrence))
+            .on_action(cx.listener(Self::select_all_occurrences))
+            .on_action(cx.listener(Self::select_line_action))
+            .on_action(cx.listener(Self::delete_line_action))
+            .on_action(cx.listener(Self::move_line_up))
+            .on_action(cx.listener(Self::move_line_down))
+            .on_action(cx.listener(Self::copy_line_up))
+            .on_action(cx.listener(Self::copy_line_down))
+            .on_action(cx.listener(Self::open_goto_line))
+            .capture_action(cx.listener(Self::copy_empty_line))
+            .capture_action(cx.listener(Self::cut_empty_line))
             .capture_action(cx.listener(Self::tab_accepts_completion))
             .capture_action(cx.listener(Self::enter_accepts_completion))
             .size_full()

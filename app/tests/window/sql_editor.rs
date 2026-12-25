@@ -1315,3 +1315,132 @@ fn postgres_editor_offers_statement_keywords_uppercases_keywords_and_toggles_com
         "-- SELECT 1;\n--   SELECT 2;"
     );
 }
+
+#[gpui_kit::test]
+fn sql_editor_multi_cursor_line_and_goto_shortcuts(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, sql_editor) = open_connected_query_tab(cx, dir.path(), Store::Postgres);
+    let window = fixture.window;
+    let editor = cx.read(|cx| sql_editor.read(cx).editor().clone());
+
+    let primary = |k: &str| {
+        if cfg!(target_os = "macos") {
+            format!("cmd-{k}")
+        } else {
+            format!("ctrl-{k}")
+        }
+    };
+    let next_occ = primary("d");
+    let all_occ = primary("shift-l");
+    let sel_line = primary("l");
+    let del_line = primary("shift-k");
+    let copy_key = primary("c");
+    let cut_key = primary("x");
+    let goto_key = primary("g");
+
+    let set_cursor = |cx: &mut TestAppContext, offset: usize| {
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_selected_range(offset..offset, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    // 1. Ctrl+D three times on `id` selects all 3 whole-word occurrences (skipping `user_id`),
+    // and typing replaces all three simultaneously.
+    set_editor_sql(
+        cx,
+        window,
+        &sql_editor,
+        "select id, user_id from t where id = 1 and id > 0",
+    );
+    set_cursor(cx, 7);
+    press_keys(cx, window, &[&next_occ, &next_occ, &next_occ]);
+    let sel_count = cx.read(|cx| editor.read(cx).selections().len());
+    assert_eq!(sel_count, 3, "Ctrl+D three times should yield 3 selections");
+    cx.update_window(window, |_, window, cx| window.input("pk", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        editor_value(cx, &sql_editor),
+        "select pk, user_id from t where pk = 1 and pk > 0"
+    );
+
+    // 2. Ctrl+Shift+L selects all occurrences of word at cursor.
+    set_editor_sql(cx, window, &sql_editor, "a + a + ab + a");
+    set_cursor(cx, 0);
+    press_keys(cx, window, &[&all_occ]);
+    assert_eq!(cx.read(|cx| editor.read(cx).selections().len()), 3);
+    cx.update_window(window, |_, window, cx| window.input("x", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(editor_value(cx, &sql_editor), "x + x + ab + x");
+
+    // 3. Ctrl+L selects line and repeats to extend to the next line.
+    set_editor_sql(cx, window, &sql_editor, "one\ntwo\nthree");
+    set_cursor(cx, 1);
+    press_keys(cx, window, &[&sel_line]);
+    assert_eq!(cx.read(|cx| editor.read(cx).selected_range()), 0..4);
+    press_keys(cx, window, &[&sel_line]);
+    assert_eq!(cx.read(|cx| editor.read(cx).selected_range()), 0..8);
+
+    // 4. Ctrl+Shift+K deletes the current line.
+    set_cursor(cx, 5);
+    press_keys(cx, window, &[&del_line]);
+    assert_eq!(editor_value(cx, &sql_editor), "one\nthree");
+
+    // 5. Alt+Up / Alt+Down move lines.
+    set_editor_sql(cx, window, &sql_editor, "one\ntwo\nthree");
+    set_cursor(cx, 5);
+    press_keys(cx, window, &["alt-up"]);
+    assert_eq!(editor_value(cx, &sql_editor), "two\none\nthree");
+    press_keys(cx, window, &["alt-down"]);
+    assert_eq!(editor_value(cx, &sql_editor), "one\ntwo\nthree");
+
+    // 6. Shift+Alt+Down / Shift+Alt+Up copy lines.
+    set_cursor(cx, 5);
+    press_keys(cx, window, &["shift-alt-down"]);
+    assert_eq!(editor_value(cx, &sql_editor), "one\ntwo\ntwo\nthree");
+    press_keys(cx, window, &["shift-alt-up"]);
+    assert_eq!(editor_value(cx, &sql_editor), "one\ntwo\ntwo\ntwo\nthree");
+
+    // 7. Ctrl+C and Ctrl+X with empty selection copy/cut the whole current line.
+    set_editor_sql(cx, window, &sql_editor, "first\nsecond\nthird");
+    set_cursor(cx, 8);
+    press_keys(cx, window, &[&copy_key]);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("second\n".into())
+    );
+    assert_eq!(editor_value(cx, &sql_editor), "first\nsecond\nthird");
+    press_keys(cx, window, &[&cut_key]);
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("second\n".into())
+    );
+    assert_eq!(editor_value(cx, &sql_editor), "first\nthird");
+
+    // 8. Ctrl+G opens Go to line, jumping to line 3 col 2.
+    set_editor_sql(cx, window, &sql_editor, "l1\nl2\nl3_target\nl4");
+    set_cursor(cx, 0);
+    press_keys(cx, window, &[&goto_key]);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("sql-goto-line-input").is_some()
+    });
+    cx.update_window(window, |_, window, cx| window.input("3:3", cx))
+        .unwrap();
+    cx.run_until_parked();
+    press_keys(cx, window, &["enter"]);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("sql-goto-line-bar").is_none()
+    });
+    let pos = cx.read(|cx| editor.read(cx).cursor_position());
+    assert_eq!(pos.line, 2);
+    assert_eq!(pos.character, 2);
+}
