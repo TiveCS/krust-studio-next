@@ -14,6 +14,8 @@ krust currently supports Postgres, MariaDB (directly or through an SSH tunnel), 
 - run queries and scripts in the SQL editor with focused database/schema selectors and catalog completions;
 - browse, inspect, edit, and run commands against Redis keys (including binary values and non-UTF-8 key names);
 - undo and redo pending row and structure changes;
+- read and edit long text and JSON in a large editor, from a table cell or a Redis value;
+- see the row behind a foreign key, and pick another one, from its cell;
 - browse S3 buckets and folders, preview, upload, download and delete objects, and copy presigned URLs.
 
 The "MVP status" and "Handover" sections of [docs/plan.md](docs/plan.md) list what is deferred and the open items.

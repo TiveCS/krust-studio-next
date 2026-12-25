@@ -199,7 +199,8 @@ MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Review the changes and their SQL, then apply them in one transaction. A Production delete needs its tick first. A failure rolls back and keeps the edits.
   - Browse Redis: find keys by pattern in a `:` tree loaded by `SCAN`, view and edit string, hash, list, set, sorted set and stream values, set or remove a TTL, switch databases, and run commands in a console. A Production connection sends key deletes through Review & apply.
   - Open SQL editor tabs on Postgres and MariaDB with SQL syntax highlighting, schema-backed completions, statement/selection/script execution, multi-statement result tabs, error line diagnostics, query cancellation, and per-connection query history.
-  - Browse S3 buckets and folders, preview, upload (also by drag and drop), download and delete objects, and copy presigned URLs, with an activity tray (`P9`, on a branch).
+  - Browse S3 buckets and folders, preview, upload (also by drag and drop), download and delete objects, and copy presigned URLs, with an activity tray (`P9`).
+  - Read and edit long text and JSON in a large editor (`F3`), and see and pick the row behind a foreign key (`F11`).
 - Deferred:
   - `P3c` splits and pop-out windows.
   - `P7` dump and restore.
@@ -220,7 +221,7 @@ MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Column widths last only as long as the tab (`P4`).
   - Windows UI Automation sometimes finds no accessibility tree on a fresh window. Once, the window shrank to its size before DPI scaling (`P4`).
   - Fixed in `mvp-fixes`: an `UPDATE` or `DELETE` that matched no row applied without a word, and closing a tab dropped its pending edits without asking (`P6`).
-  - Multi-line text is edited in a single-line input (`P6`).
+  - Fixed in `F3`: multi-line text was edited in a single-line input (`P6`).
   - Fixed in `mvp-fixes`: `Label` overrode a parent's text color, which left muted, amber and red text white outside the table browser (`P6`).
   - Saving an edited connection reconnects it and closes its tabs without asking about their pending edits. Deleting a connection asks its own question and then drops them (`mvp-fixes`).
   - Quitting from the macOS app menu may go around the window's close prompt. Not built or run (`mvp-fixes`).
@@ -688,8 +689,8 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 
 For the next agent picking up this work:
 
-- Update, 2026-12-25, evening (read this first): Tier 1 is on `main` (PR #51). On branch `claude/dreamy-darwin-8ux2k3`, not merged: the `Ctrl+C` fix of `F7`, undo and redo (`F17` item 1), and the S3 browser with the activity tray (`P9`). See the findings in each section.
-  - Next, in the order the operator got (win for the effort): `F7` with `F17` items 2 to 4 (selection, copy, paste, bulk actions), `F11`, `F14`, `F3`, `F12`, then `P7` and `P3c`. Each waits for the operator's go.
+- Update, 2026-12-25, evening (read this first): Tier 1 (PR #51), the `Ctrl+C` fix of `F7` with undo and redo (`F17` item 1, PR #52), and the S3 browser with the activity tray (`P9`, PR #53) are on `main`. `F3`, `F11` and the rest of `F12` are built on `claude/dreamy-darwin-8ux2k3`, with the bump to `0.5.0`. See the findings in each section.
+  - Next, in the order the operator got (win for the effort): `F7` with `F17` items 2 to 4 (selection, copy, paste, bulk actions), `F14`, then `P7` and `P3c`. Each waits for the operator's go.
   - To confirm on Windows: `Ctrl+C` in the grid, and S3 file pickers and drag and drop (also right after typing, see below).
   - `verify-krust` (`.claude/skills/verify-krust/`) drives the real app on Linux by accessible names, with five recipes that run as scripts (`krustctl recipe <name>`). Building it found two bugs, both fixed with a test that fails without the fix:
     - Repeated labels shared an accessibility id. With assistive technology connected a debug build panicked, and a release build left the text out. S3, Structure, Settings, the Redis console and New key had it. 19 window tests failed once accessibility was on for all of them.
@@ -808,18 +809,31 @@ Status: done. The field errors and footer wrap landed in `F1`; the Redis "connec
 
 ### F3: value editor dialog with JSON
 
-- [ ] Depends on: `F1` (raw bytes).
-- [ ] Files: a new `app/src/value_editor/`, used from `app/src/redis/key_view.rs` and `app/src/table_browser/`.
-- [ ] Change: every text value can open in a wide dialog (about 80% of the window) with a multi-line editor: Redis strings, hash values, list items, set and sorted set members, stream fields, and text and `json` cells in the table browser. Open it with an "Open editor" button or a double-click; it also opens read-only just to read a large value. Reuse the `P5` editor (`EditorState`, with the `F1` dark highlight theme) and highlight JSON.
-- [ ] Change: JSON. When the value parses as JSON, offer Format (2-space indent) and Minify. Invalid JSON shows the parse error with its line. Save writes the value in its original compact form unless the user chooses "Save formatted". Values like the .NET app's `{"$id":"1","$values":[...]}` must round-trip byte for byte when only formatted for reading.
-- [ ] Change: this replaces the single-line inline input for long or multi-line text, which closes the `P6` open item "Multi-line text is edited in a single-line input".
-- [ ] Live: a window test opens a hash field holding minified JSON, formats it, saves without "Save formatted", and checks with `HGET` that the stored bytes are unchanged. Another edits a value and checks the new bytes.
+- [x] Depends on: `F1` (raw bytes).
+- [x] Files: a new `app/src/value_editor/`, used from `app/src/redis/key_view.rs` and `app/src/table_browser/`.
+- [x] Change: every text value can open in a wide dialog (about 80% of the window) with a multi-line editor: Redis strings, hash values, list items, set and sorted set members, stream fields, and text and `json` cells in the table browser. Open it with an "Open editor" button or a double-click; it also opens read-only just to read a large value. Reuse the `P5` editor (`EditorState`, with the `F1` dark highlight theme) and highlight JSON.
+- [x] Change: JSON. When the value parses as JSON, offer Format (2-space indent) and Minify. Invalid JSON shows the parse error with its line. Save writes the value in its original compact form unless the user chooses "Save formatted". Values like the .NET app's `{"$id":"1","$values":[...]}` must round-trip byte for byte when only formatted for reading.
+- [x] Change: this replaces the single-line inline input for long or multi-line text, which closes the `P6` open item "Multi-line text is edited in a single-line input".
+- [x] Live: a window test opens a hash field holding minified JSON, formats it, saves without "Save formatted", and checks with `HGET` that the stored bytes are unchanged. Another edits a value and checks the new bytes.
 - [x] Design approved by the operator, 2026-12-16 (canvas row "Value editor: long text and JSON", frames `Value editor / 1 JSON formatted for reading`, `2 Edited, JSON broken`, `3 Long text, read only`).
   - Dialog about 80% of the window: header with the value's name (cell column and row id, or Redis item / field) and its table or key, store type and connection; Esc closes. Toolbar: JSON status ("Valid JSON" green, or the parse error in red with line and column, e.g. "Line 11, column 46: a comma is missing before "Price""), Format, Minify, Wrap lines, and "Ln, Col · lines · bytes" on the right. Editor: line numbers, JetBrains Mono 13/20, JSON colors (keys info blue, strings green, numbers and booleans amber); the error line gets a red tint and a red mark in the gutter.
   - A JSON value opens already formatted, while the stored value stays compact. Formatting for reading is not a change: the footer says "No changes", Save is disabled, and "Save formatted" is the only way to store the formatted text. After a real edit the footer shows "N lines changed" with Discard and Save (Ctrl S).
   - Saving a value that was valid JSON and no longer parses asks once: "This is no longer valid JSON. Save anyway?" A value that never was JSON saves without that question. Format and Minify are disabled while the JSON is broken.
   - Read only (connection set to read only, a table without a primary key, a query result, or a binary value): a "Read only" badge, the reason in the footer in plain words, Copy and Close; long text wraps and line numbers count real lines.
   - Opening: in the data grid a double-click keeps editing short single-line values in the cell and opens the dialog for long, multi-line or JSON values. The cell menu gets "Open in editor", and Shift+Enter opens it from the selected cell. In the Redis key view the existing expand button in the value inspector opens it.
+
+#### F3 findings, 2026-12-25
+
+- `core/src/json.rs` checks, formats and minifies JSON by moving only the whitespace between tokens. Numbers (`1.10`, `1e400`), escapes, key order and duplicate keys stay byte for byte. Nesting depth does not use the stack.
+- `app/src/value_editor/` knows nothing of tables or Redis: it gets the stored text and `Access`, and emits `Save(text)`. A one-line JSON object or array opens formatted and an edit is saved in the style it was stored in: compact, or spaced as Python and MariaDB write it. A value stored on several lines is shown and saved as it is. Uneven one-line spacing becomes even after an edit.
+- Grid: `Grid::editor_for` is the one place that decides which editor a cell opens (`EditorKind`). JSON, multi-line text and text over `LONG_TEXT_CHARS` (120) open the dialog. `Shift+Enter` and "Open in editor" open it for other cells. Tab only selects such a cell. A save is a pending edit.
+- Redis: strings, hash values and list items can be edited. Set and sorted set members, stream fields and values that are not UTF-8 are read only. A failed save keeps the dialog open with the text and the error. Query results open read only.
+- Line ends: text that uses `\r\n` throughout keeps it. Mixed line ends are labelled and stay where they are.
+- Negative checks: without the stored style, the CRLF restore, the kept text after a failed save, the question on close, the "no longer valid JSON" question, the read-only checks or the choice of the dialog, a named test fails for each.
+- A 1 MB one-line JSON value opened from a grid cell held the UI thread for 76 to 93 ms (5 runs, release build, longest gap of a 1 ms timer; 155,441 lines once formatted). A key took 29 to 47 ms. Minify took 0.77 s (one run). A Redis key with a 1 MB value stalled for 0.7 s because rows drew all of the text; they now draw one cut line, not timed again.
+- Deviations: Format puts every item on its own line, where the picture keeps small objects on one. The Redis view had no expand button, so each value got one. Clicking the JSON error moves the cursor there.
+- Open: multi-line text pasted into the inline input still loses its line breaks. The dialog cannot turn `NULL` into empty text; the inline editor can. Not checked on Windows or macOS.
+- Screenshots: `docs/screens/value-editor-*.png`. Recipe: `krustctl recipe value-editor`.
 
 ### F4: navigation
 
@@ -1531,15 +1545,28 @@ The operator's feedback after `v0.3.0`, on a MariaDB table with foreign keys (`s
 
 ### F11: foreign key peek and picker
 
-- [ ] Depends on: `F5` (foreign key metadata, `ForeignKey` in `core/src/sql/mod.rs`) and `P6` (row editing).
-- [ ] Change: peek. A foreign key cell (for example `WorkpaperID = 2`) gets a small magnifier button. It opens a small table view of the referenced table, with the referenced row first and a few more rows below it. It reads only a small first page (keyset, like the grid) and loads more on scroll or search. Like Prisma Studio or Drizzle Studio.
-- [ ] Change: picker. When editing a foreign key cell, the same small view opens as a picker: search, select a row, and its key becomes the cell's value as a pending edit (keyed by primary key, reviewed in Review & apply). This replaces "open the other table, copy the value, paste it".
-- [ ] Open for the design: composite foreign keys, a NULL choice for nullable keys, which columns the small view shows on wide tables, and read-only connections (peek only).
-- [ ] Related open item from `F5`: clicking an `FK` tag does not jump to the referenced table yet; the design may fold that in.
+- [x] Depends on: `F5` (foreign key metadata, `ForeignKey` in `core/src/sql/mod.rs`) and `P6` (row editing).
+- [x] Change: peek. A foreign key cell (for example `WorkpaperID = 2`) gets a small magnifier button. It opens a small table view of the referenced table, with the referenced row first and a few more rows below it. It reads only a small first page (keyset, like the grid) and loads more on scroll or search. Like Prisma Studio or Drizzle Studio.
+- [x] Change: picker. When editing a foreign key cell, the same small view opens as a picker: search, select a row, and its key becomes the cell's value as a pending edit (keyed by primary key, reviewed in Review & apply). This replaces "open the other table, copy the value, paste it".
+- [x] Open for the design: composite foreign keys, a NULL choice for nullable keys, which columns the small view shows on wide tables, and read-only connections (peek only).
+- [x] Related open item from `F5`: clicking an `FK` tag does not jump to the referenced table yet; the design may fold that in.
 - [x] Design: approved by the operator, 2026-12-22. Canvas row "Grid: foreign key peek and picker", y=18200, frames `Foreign key / 1` and `/ 2`.
   - Peek: a magnifier in the selected or hovered foreign key cell opens a popover under it with the referenced row first, the rows after it, a search box and "Open table".
   - Picker: editing the cell opens the same popover; typing in the cell searches, Enter takes the highlighted row, and "Set NULL" shows on nullable columns only.
   - The popover shows the key and the first columns that fit, with a column menu for the rest. A composite key fills all its cells from the picked row. A read-only connection gets the peek only.
+
+#### F11 findings, 2026-12-25
+
+- `core/src/sql/browse/referenced.rs` (`ReferencedRows`) plans the reads: from the referenced key on, one exact key, or a search over the key and the text columns, 50 rows at a time. `Seek` got `inclusive`, and may name only the first sort columns, which a composite key needs.
+- `app/src/table_browser/reference.rs` is the popover, in a mode `Peek` or `Pick`. A newer read takes the place of the one in flight, so an older answer never shows.
+- Peek opens from the magnifier or with `Alt+Enter`. On a read-only table, and on a row marked for delete, editing opens the peek.
+- A typed key is never swapped. In a number column `2073` highlights only the row with exactly that key, and words such as `rat` are never staged. In a text key column the exact key wins, else the first match.
+- A composite key fills all its cells in one undo step, and `Set NULL` shows only when every column of the key is nullable.
+- Negative checks: each rule above has a test that failed with its code removed (24 window tests on both stores, 13 unit tests, one conformance check per store).
+- Deviations: the magnifier is on the left in number columns, which krust aligns right. `Current value` stands after the last column, not in place of it. "Open table" opens the tab without a filter, as no way to do that exists.
+- Limits: a column in several foreign keys uses the first by constraint name. A key with a binary column keeps the plain editor. A search with few matches reads the whole table (0.3 to 0.4 s on `big_table`), and one that was replaced still finishes on the server.
+- Open: copying from the popover, and Page Up and Page Down in it. Clicking an `FK` tag in the header still does nothing. Not checked on Windows or macOS.
+- Screenshots: `docs/screens/foreign-key-*.png`. Recipe: `krustctl recipe foreign-keys`.
 
 ### F12: filter bar: column search, mixed AND/OR, layout
 
