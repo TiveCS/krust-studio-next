@@ -19,4 +19,5 @@ mod structure;
 mod table_browser;
 mod table_ux;
 mod update_check;
+mod value_editor;
 mod workspace;
