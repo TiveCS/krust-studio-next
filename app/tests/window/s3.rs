@@ -9,8 +9,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ElementId, SharedString, TestAppContext, Window,
-    test::TestWindowExt as _,
+    AnyWindowHandle, App, AppContext as _, ElementId, ExternalPaths, FileDropEvent, PlatformInput,
+    SharedString, TestAppContext, Window, test::TestWindowExt as _,
 };
 use krust_core::{
     connections::PasswordChange,
@@ -435,6 +435,40 @@ fn files_upload_download_and_delete(cx: &mut TestAppContext) {
     });
     wait_rows(cx, window, &["b.txt", "big.bin"]);
     assert_eq!(bucket.keys(), ["in/b.txt", "in/big.bin"]);
+}
+
+/// GPUI hovers nothing after a key press, and a file drag from another app
+/// does not end that: the drop was lost.
+#[gpui_kit::test]
+fn a_file_dropped_after_typing_uploads(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let bucket = Bucket::create("krust-drop", &[("a.txt", b"a")]);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), &bucket, false).window;
+    wait_rows(cx, window, &["a.txt"]);
+    let path = dir.path().join("dropped.txt");
+    std::fs::write(&path, "dropped").unwrap();
+
+    step(cx, window, |window, cx| window.press("down", cx));
+    let mut position = Default::default();
+    step(cx, window, |window, _| {
+        position = window.find("s3-list").bounds().center();
+    });
+    let paths = ExternalPaths([path].into_iter().collect());
+    // One step for each event, as the platform sends them.
+    for event in [
+        FileDropEvent::Entered { position, paths },
+        FileDropEvent::Pending { position },
+        FileDropEvent::Submit { position },
+    ] {
+        step(cx, window, |window, cx| {
+            window.dispatch_event(PlatformInput::FileDrop(event), cx);
+        });
+    }
+    wait_rows(cx, window, &["a.txt", "dropped.txt"]);
+    assert_eq!(bucket.read("dropped.txt"), b"dropped");
 }
 
 /// A failed transfer says why and can run again; disconnecting while one

@@ -1956,6 +1956,7 @@ impl Render for Shell {
                     ),
             )
             .child(self.render_status_bar(&palette, cx))
+            .child(wake_mouse_for_file_drags())
             .child(
                 div()
                     .absolute()
@@ -2744,6 +2745,29 @@ impl Shell {
             })
             .child(Label::new(format!("krust v{}", krust_core::VERSION)).text_color(palette.muted))
     }
+}
+
+/// Lets a file drag from another app land after the user typed.
+///
+/// GPUI hovers nothing once a key is pressed, until the mouse moves, and a
+/// drag from outside does not count as a move: the drop hits no element and
+/// the files are lost. The first step of such a drag sends the move.
+fn wake_mouse_for_file_drags() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |_, _, window, _| {
+            window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+                if phase.capture() && window.last_input_was_keyboard() && cx.has_active_drag() {
+                    let event = event.clone();
+                    window.defer(cx, move |window, cx| {
+                        window.dispatch_event(PlatformInput::MouseMove(event), cx);
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 pub(crate) fn production_tag(palette: &Palette) -> impl IntoElement {
