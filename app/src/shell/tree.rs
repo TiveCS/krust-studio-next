@@ -186,6 +186,20 @@ impl ObjectTree {
         loaded_tables_from(schemas, self.shown.as_ref(), self.show_all)
     }
 
+    /// Names of schemas currently visible under the connection's database filter.
+    pub fn visible_schemas(&self) -> Vec<String> {
+        let Load::Ready(schemas) = &self.schemas else {
+            return Vec::new();
+        };
+        schemas
+            .iter()
+            .filter(|schema| {
+                object_filter(schema, self.shown.as_ref(), self.show_all, "").is_some()
+            })
+            .map(|schema| schema.name.clone())
+            .collect()
+    }
+
     /// The schema a new table goes in when nothing else picks one: the
     /// schema the tree opened, or else the first it lists.
     pub fn default_schema(&self) -> Option<String> {

@@ -27,9 +27,9 @@ use krust_core::sql::{
     ddl::draft::{ColumnKey, NewForeignKey},
 };
 
-use super::words::{Whose, names_match, new_name, rows, rule_text, table_name};
+use super::words::{names_match, new_name, rows, table_name};
 use crate::{
-    shell::tree::Load,
+    shell::tree::{Load, ObjectTree},
     theme::{Palette, lucide},
 };
 
@@ -80,6 +80,7 @@ pub struct OurColumn {
     /// Its name now.
     pub name: String,
     pub data_type: String,
+    pub nullable: bool,
     /// The server has it under this name, so its rows can be counted.
     pub exists: bool,
 }
@@ -117,7 +118,7 @@ pub struct AddKey {
     on_update: ReferentialAction,
     check: Check,
     _tasks: Vec<Task<()>>,
-    _search: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<AddKeyEvent> for AddKey {}
@@ -128,54 +129,85 @@ impl AddKey {
         table: TableRef,
         production: bool,
         columns: Vec<OurColumn>,
+        sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search tables"));
-        let search_events = cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify());
-        let reading = {
-            let driver = driver.clone();
-            krust_core::spawn(async move {
-                let mut tables = Vec::new();
-                for schema in driver.schemas().await? {
-                    for info in driver.tables(&schema).await? {
-                        if info.kind == TableKind::Table {
-                            tables.push(TableRef::new(&schema, info.name));
+        let mut subscriptions = vec![cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())];
+        let mut tasks = Vec::new();
+        let initial_tables = if let Some(tree) = sql_tree {
+            tree.update(cx, |tree, cx| tree.load_visible_schemas(cx));
+            subscriptions.push(cx.observe(&tree, |this, tree, cx| {
+                this.sync_tables_from_tree(&tree, cx);
+            }));
+            tables_from_tree(tree.read(cx), &table.schema)
+        } else {
+            let reading = {
+                let driver = driver.clone();
+                let current_schema = table.schema.clone();
+                krust_core::spawn(async move {
+                    let mut tables = Vec::new();
+                    for schema in driver.schemas().await? {
+                        for info in driver.tables(&schema).await? {
+                            if info.kind == TableKind::Table {
+                                tables.push(TableRef::new(&schema, info.name));
+                            }
                         }
                     }
-                }
-                Ok::<_, krust_core::sql::SqlError>(tables)
-            })
+                    sort_tables_current_first(&mut tables, &current_schema);
+                    Ok::<_, krust_core::sql::SqlError>(tables)
+                })
+            };
+            tasks.push(cx.spawn(async move |this, cx| {
+                let result = reading.await;
+                this.update(cx, |this, cx| {
+                    this.tables = match result {
+                        Ok(Ok(tables)) => Load::Ready(tables),
+                        Ok(Err(error)) => Load::Failed(error.to_string().into()),
+                        Err(error) => Load::Failed(error.to_string().into()),
+                    };
+                    this.read_key_types(cx);
+                    cx.notify();
+                })
+                .ok();
+            }));
+            Load::Loading
         };
-        let task = cx.spawn(async move |this, cx| {
-            let result = reading.await;
-            this.update(cx, |this, cx| {
-                this.tables = match result {
-                    Ok(Ok(tables)) => Load::Ready(tables),
-                    Ok(Err(error)) => Load::Failed(error.to_string().into()),
-                    Err(error) => Load::Failed(error.to_string().into()),
-                };
-                this.read_key_types(cx);
-                cx.notify();
-            })
-            .ok();
-        });
-        Self {
+        let mut card = Self {
             driver,
             table,
             production,
             columns,
             pairs: vec![Pair::default()],
             search,
-            tables: Load::Loading,
+            tables: initial_tables,
             key_types: Vec::new(),
             theirs: None,
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
             check: Check::NothingToCheck,
-            _tasks: vec![task],
-            _search: search_events,
+            _tasks: tasks,
+            _subscriptions: subscriptions,
+        };
+        if matches!(card.tables, Load::Ready(_)) {
+            card.read_key_types(cx);
         }
+        card
+    }
+
+    fn sync_tables_from_tree(&mut self, tree: &Entity<ObjectTree>, cx: &mut Context<Self>) {
+        let next = tables_from_tree(tree.read(cx), &self.table.schema);
+        let became_ready = !matches!(self.tables, Load::Ready(_)) && matches!(next, Load::Ready(_));
+        let changed = match (&self.tables, &next) {
+            (Load::Ready(a), Load::Ready(b)) => a != b,
+            _ => true,
+        };
+        self.tables = next;
+        if became_ready || (changed && matches!(self.tables, Load::Ready(_))) {
+            self.read_key_types(cx);
+        }
+        cx.notify();
     }
 
     /// Our column of pair `pair`, once picked.
@@ -613,6 +645,11 @@ impl Render for AddKey {
                     .into_any_element()
             })
             .collect();
+        let any_not_null = self
+            .pairs
+            .iter()
+            .filter_map(|pair| pair.ours.and_then(|i| self.columns.get(i)))
+            .any(|col| !col.nullable);
         let rule_menu = |delete: bool| {
             let (this, current) = (
                 this.clone(),
@@ -626,9 +663,11 @@ impl Render for AddKey {
             move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
                 actions.iter().fold(menu, |menu, action| {
                     let (this, action) = (this.clone(), *action);
+                    let disabled = action == ReferentialAction::SetNull && any_not_null;
                     menu.item(
-                        PopupMenuItem::new(rule_text(action, delete, Whose::Ours))
+                        PopupMenuItem::new(action.sql())
                             .checked(action == current)
+                            .disabled(disabled)
                             .on_click(move |_, _, cx| {
                                 this.update(cx, |this, cx| {
                                     if delete {
@@ -780,21 +819,21 @@ impl Render for AddKey {
                     )
                     .child(column_box(
                         "structure-key-on-delete-box",
-                        "When theirs is deleted",
+                        "ON DELETE",
                         Button::new("structure-key-on-delete")
                             .outline()
                             .small()
-                            .label(rule_text(self.on_delete, true, Whose::Ours))
+                            .label(self.on_delete.sql())
                             .dropdown_menu(rule_menu(true))
                             .into_any_element(),
                     ))
                     .child(column_box(
                         "structure-key-on-update-box",
-                        "When their key changes",
+                        "ON UPDATE",
                         Button::new("structure-key-on-update")
                             .outline()
                             .small()
-                            .label(rule_text(self.on_update, false, Whose::Ours))
+                            .label(self.on_update.sql())
                             .dropdown_menu(rule_menu(false))
                             .into_any_element(),
                     )),
@@ -899,4 +938,28 @@ impl AddKey {
                 },
             )
     }
+}
+
+fn tables_from_tree(tree: &ObjectTree, current_schema: &str) -> Load<Vec<TableRef>> {
+    let mut tables: Vec<TableRef> = tree
+        .loaded_tables()
+        .into_iter()
+        .filter_map(|(table, kind)| (kind == TableKind::Table).then_some(table))
+        .collect();
+    if tables.is_empty() && (tree.is_loading_schemas() || tree.loading_visible_schemas() > 0) {
+        return Load::Loading;
+    }
+    sort_tables_current_first(&mut tables, current_schema);
+    Load::Ready(tables)
+}
+
+fn sort_tables_current_first(tables: &mut [TableRef], current_schema: &str) {
+    tables.sort_by(|a, b| {
+        let a_here = a.schema == current_schema;
+        let b_here = b.schema == current_schema;
+        b_here
+            .cmp(&a_here)
+            .then_with(|| a.schema.cmp(&b.schema))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }

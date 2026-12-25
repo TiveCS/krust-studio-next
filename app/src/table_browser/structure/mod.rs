@@ -37,12 +37,11 @@ use self::add_key::{AddKey, AddKeyEvent, OurColumn};
 use self::list::{CellEditor, Line, List, ListKind, Mark, Style, Target, Text};
 use self::review::{ReviewSql, Source, open_review_sql};
 use self::words::{
-    Whose, default_text, key_columns, key_target, new_column_type, parse_default, rule_text,
-    table_name,
+    default_text, key_columns, key_target, new_column_type, parse_default, table_name,
 };
 use super::{Owner, TableBrowser, View, edit::OpenReview, view_switch};
 use crate::{
-    shell::tree::Load,
+    shell::tree::{Load, ObjectTree},
     theme::{Palette, lucide},
 };
 
@@ -87,7 +86,7 @@ impl Section {
             Self::Columns => "Columns",
             Self::Indexes => "Indexes",
             Self::ForeignKeys => "Foreign keys",
-            Self::UsedBy => "Used by other tables",
+            Self::UsedBy => "Referenced by",
         }
     }
 
@@ -156,6 +155,7 @@ pub struct Structure {
     driver: Arc<dyn SqlDriver>,
     owner: Owner,
     parent: WeakEntity<TableBrowser>,
+    sql_tree: Option<Entity<ObjectTree>>,
     table: TableRef,
     details: TableDetails,
     used_by: Load<Vec<ReferencingKey>>,
@@ -182,12 +182,14 @@ pub struct Structure {
 }
 
 impl Structure {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         driver: Arc<dyn SqlDriver>,
         owner: Owner,
         parent: WeakEntity<TableBrowser>,
         table: TableRef,
         details: TableDetails,
+        sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -232,6 +234,7 @@ impl Structure {
             driver,
             owner,
             parent,
+            sql_tree,
             table,
             details,
             used_by: Load::Loading,
@@ -267,6 +270,7 @@ impl Structure {
         owner: Owner,
         parent: WeakEntity<TableBrowser>,
         schema: String,
+        sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -278,7 +282,16 @@ impl Structure {
             estimated_rows: None,
         };
         let table = TableRef::new(schema.clone(), "");
-        let mut structure = Self::new(driver.clone(), owner, parent, table, details, window, cx);
+        let mut structure = Self::new(
+            driver.clone(),
+            owner,
+            parent,
+            table,
+            details,
+            sql_tree,
+            window,
+            cx,
+        );
         structure.draft = first_draft();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Table name"));
         let typing = cx.subscribe(&name, |_, _, _: &InputEvent, cx| cx.notify());
@@ -405,7 +418,9 @@ impl Structure {
                 column
                     .default
                     .as_ref()
-                    .map(|default| default_text(Some(default), column.nullable))
+                    .map(|default| {
+                        default_text(Some(default), column.nullable, self.driver.dialect())
+                    })
                     .unwrap_or_default(),
                 "'text', 0 or now()",
             ),
@@ -611,6 +626,7 @@ impl Structure {
                 key: column.key,
                 name: column.column.name,
                 data_type: column.column.data_type,
+                nullable: column.column.nullable,
             })
             .collect();
         let (_, production) = self.owner.name_and_production(cx);
@@ -619,7 +635,9 @@ impl Structure {
             table.name = name;
         }
         let driver = self.driver.clone();
-        let card = cx.new(|cx| AddKey::new(driver, table, production, columns, window, cx));
+        let sql_tree = self.sql_tree.clone();
+        let card =
+            cx.new(|cx| AddKey::new(driver, table, production, columns, sql_tree, window, cx));
         let events = cx.subscribe(&card, |this, _, event: &AddKeyEvent, cx| {
             match event {
                 AddKeyEvent::Add { key, check } => {
@@ -912,7 +930,8 @@ impl Structure {
                 let read = column.read.as_ref().filter(|_| mark == Mark::Changed);
                 let was = |now: String, then: Option<String>| then.filter(|then| *then != now);
                 let nullable = |nullable: bool| if nullable { "Yes" } else { "No" }.to_owned();
-                let default = default_text(def.default.as_ref(), def.nullable);
+                let dialect = self.driver.dialect();
+                let default = default_text(def.default.as_ref(), def.nullable, dialect);
                 let default_style = if def.default.is_none() {
                     Style::Muted
                 } else {
@@ -932,7 +951,7 @@ impl Structure {
                         )),
                         Text::new(default.clone(), default_style).was(was(
                             default,
-                            read.map(|r| default_text(r.default.as_ref(), r.nullable)),
+                            read.map(|r| default_text(r.default.as_ref(), r.nullable, dialect)),
                         )),
                         key,
                         Text::new(comment.clone(), Style::Plain).was(was(
@@ -1011,8 +1030,8 @@ impl Structure {
                         Text::new(columns, Style::Plain),
                         Text::new("→", Style::Muted),
                         Text::new(target, Style::Plain),
-                        Text::new(rule_text(key.on_delete, true, Whose::Ours), Style::Plain),
-                        Text::new(rule_text(key.on_update, false, Whose::Ours), Style::Plain),
+                        Text::new(key.on_delete.sql(), Style::Code),
+                        Text::new(key.on_update.sql(), Style::Code),
                         Text::new("", Style::Open),
                     ],
                     mark,
@@ -1042,8 +1061,8 @@ impl Structure {
                         Text::new(theirs, Style::Plain),
                         Text::new("→", Style::Muted),
                         Text::new(ours, Style::Plain),
-                        Text::new(rule_text(key.on_delete, true, Whose::Theirs), Style::Plain),
-                        Text::new(rule_text(key.on_update, false, Whose::Theirs), Style::Plain),
+                        Text::new(key.on_delete.sql(), Style::Code),
+                        Text::new(key.on_update.sql(), Style::Code),
                         Text::new("", Style::Open),
                     ],
                     mark: Mark::None,
@@ -1149,7 +1168,7 @@ impl Structure {
             let key = key.clone();
             menu.item(
                 item(
-                    "Can be empty",
+                    "Nullable",
                     Box::new(move |this, _, cx| {
                         this.draft
                             .edit_column(&key, |column| column.nullable = !column.nullable);
@@ -1586,30 +1605,30 @@ impl Structure {
                     },
                     |pane, card| pane.child(card),
                 )
-                .child(section_title("Points to other tables", palette))
+                .child(section_title("Foreign keys", palette))
                 .child(
                     div()
                         .id("structure-points-to")
                         .test_support()
                         .flex_1()
                         .min_h_0()
-                        .child(table(&self.points_to, "Points to other tables")),
+                        .child(table(&self.points_to, "Foreign keys")),
                 )
-                .child(section_title("Used by other tables", palette))
+                .child(section_title("Referenced by", palette))
                 .child(
                     div()
                         .id("structure-used-by-keys")
                         .test_support()
                         .flex_1()
                         .min_h_0()
-                        .child(table(&self.used_by_list, "Used by other tables")),
+                        .child(table(&self.used_by_list, "Referenced by")),
                 )
                 .into_any_element(),
             Section::UsedBy => div()
                 .id("structure-used-by")
                 .test_support()
                 .size_full()
-                .child(table(&self.used_by_list, "Used by other tables"))
+                .child(table(&self.used_by_list, "Referenced by"))
                 .into_any_element(),
         };
         v_flex()

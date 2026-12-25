@@ -25,7 +25,7 @@ use krust_core::sql::{
 
 use super::{
     Check, Structure,
-    words::{Whose, default_text, key_columns, key_target, rows, rule_text, table_name},
+    words::{default_text, key_columns, key_target, rows, table_name},
 };
 use crate::{
     shell::production_tag,
@@ -526,7 +526,7 @@ impl Render for ReviewSql {
             .iter()
             .enumerate()
             .filter_map(|(index, card)| {
-                let words = Words::of(&card.change, &self.table, &palette);
+                let words = Words::of(&card.change, &self.table, self.driver.dialect(), &palette);
                 if filtering
                     && !card_matches(
                         &words,
@@ -1099,7 +1099,7 @@ struct Words {
 }
 
 impl Words {
-    fn of(change: &SchemaChange, table: &TableRef, palette: &Palette) -> Self {
+    fn of(change: &SchemaChange, table: &TableRef, dialect: Dialect, palette: &Palette) -> Self {
         let schema = &table.schema;
         let (added, changed, deleted) = (palette.success, palette.accent, palette.danger);
         let words = |tag, color, subject: String, details: Vec<String>| Self {
@@ -1115,7 +1115,9 @@ impl Words {
                 table.name.clone(),
                 columns
                     .iter()
-                    .map(|column| format!("{}  ·  {}", column.name, column_summary(column)))
+                    .map(|column| {
+                        format!("{}  ·  {}", column.name, column_summary(column, dialect))
+                    })
                     .collect(),
             ),
             SchemaChange::DropTable => words("Delete table", deleted, table.name.clone(), vec![]),
@@ -1129,13 +1131,13 @@ impl Words {
                 "Add column",
                 added,
                 column.name.clone(),
-                vec![column_summary(column)],
+                vec![column_summary(column, dialect)],
             ),
             SchemaChange::AlterColumn { from, to, .. } => words(
                 "Change column",
                 changed,
                 from.name.clone(),
-                alter_lines(from, to),
+                alter_lines(from, to, dialect),
             ),
             SchemaChange::DropColumn { name } => {
                 words("Delete column", deleted, name.clone(), vec![])
@@ -1174,9 +1176,9 @@ impl Words {
                 added,
                 format!("{}  →  {}", key_columns(key), key_target(key, schema)),
                 vec![format!(
-                    "If that row is deleted: {}  ·  If its key changes: {}",
-                    rule_text(key.on_delete, true, Whose::Ours),
-                    rule_text(key.on_update, false, Whose::Ours)
+                    "ON DELETE {}  ·  ON UPDATE {}",
+                    key.on_delete.sql(),
+                    key.on_update.sql()
                 )],
             ),
             SchemaChange::DropForeignKey(key) => words(
@@ -1193,19 +1195,26 @@ impl Words {
     }
 }
 
-/// `text  ·  can be empty  ·  no default  ·  “Shown to support”`.
-fn column_summary(column: &ColumnDef) -> String {
+/// `text  ·  NULL  ·  default 'active'  ·  “Shown to support”`.
+fn column_summary(column: &ColumnDef, dialect: Dialect) -> String {
     let mut parts = vec![
         column.data_type.clone(),
         if column.nullable {
-            "can be empty".to_string()
+            "NULL".to_string()
         } else {
-            "cannot be empty".to_string()
+            "NOT NULL".to_string()
         },
         match &column.default {
             None => "no default".to_string(),
-            Some(ColumnDefault::AutoIncrement) => "Next number".to_string(),
-            Some(default) => format!("default {}", default_text(Some(default), column.nullable)),
+            Some(ColumnDefault::AutoIncrement) => default_text(
+                Some(&ColumnDefault::AutoIncrement),
+                column.nullable,
+                dialect,
+            ),
+            Some(default) => format!(
+                "default {}",
+                default_text(Some(default), column.nullable, dialect)
+            ),
         },
     ];
     if let Some(comment) = &column.comment {
@@ -1214,23 +1223,27 @@ fn column_summary(column: &ColumnDef) -> String {
     parts.join("  ·  ")
 }
 
-/// A column's default as [`default_text`] writes it, or `none`.
-fn default_or_none(column: &ColumnDef) -> String {
+/// A column's default as [`default_text`] writes it, or `none` in diff lines.
+fn default_or_none(column: &ColumnDef, dialect: Dialect) -> String {
     match &column.default {
         None => "none".to_string(),
-        Some(default) => default_text(Some(default), column.nullable),
+        Some(default) => default_text(Some(default), column.nullable, dialect),
     }
 }
 
 /// One line per part of a column that changes: `Default  'standard'  →  'gold'`.
-fn alter_lines(from: &ColumnDef, to: &ColumnDef) -> Vec<String> {
+fn alter_lines(from: &ColumnDef, to: &ColumnDef, dialect: Dialect) -> Vec<String> {
     let yes_no = |nullable: bool| if nullable { "Yes" } else { "No" }.to_string();
     let comment = |column: &ColumnDef| column.comment.clone().unwrap_or_else(|| "none".into());
     [
         ("Name", from.name.clone(), to.name.clone()),
         ("Type", from.data_type.clone(), to.data_type.clone()),
-        ("Can be empty", yes_no(from.nullable), yes_no(to.nullable)),
-        ("Default", default_or_none(from), default_or_none(to)),
+        ("Nullable", yes_no(from.nullable), yes_no(to.nullable)),
+        (
+            "Default",
+            default_or_none(from, dialect),
+            default_or_none(to, dialect),
+        ),
         ("Comment", comment(from), comment(to)),
     ]
     .into_iter()

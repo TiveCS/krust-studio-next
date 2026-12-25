@@ -165,10 +165,7 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
             section_label(window, "section-foreign-keys"),
             "Foreign keys 1"
         );
-        assert_eq!(
-            section_label(window, "section-used-by"),
-            "Used by other tables 0"
-        );
+        assert_eq!(section_label(window, "section-used-by"), "Referenced by 0");
         assert_eq!(
             column_in(window, "structure-columns", 0),
             ["id", "parent_id", "code", "note"]
@@ -216,13 +213,13 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
     })
     .unwrap();
 
-    // Foreign keys: the rules in plain words, and Open shows the other table.
+    // Foreign keys: database SQL terms, and Open shows the other table.
     step(cx, window, |window, cx| {
         window.click("section-foreign-keys", cx)
     });
     let on_update = match store {
-        Store::Postgres => "Block the change",
-        Store::MariaDb => "Block the change at once",
+        Store::Postgres => "NO ACTION",
+        Store::MariaDb => "RESTRICT",
     };
     cx.update_window(window, |_, window, _| {
         assert_eq!(
@@ -235,7 +232,7 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
         );
         assert_eq!(
             cell_in(window, "structure-points-to", 0, 3).as_deref(),
-            Some("Delete these rows too")
+            Some("CASCADE")
         );
         assert_eq!(
             cell_in(window, "structure-points-to", 0, 4).as_deref(),
@@ -246,7 +243,7 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
     let open = format!("Open {}", parent.name);
     menu(cx, window, "structure-points-to", cell_id(0, 0), &open);
     common::settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "section-used-by") == "Used by other tables 1"
+        label(window, "section-used-by") == "Referenced by 1"
     });
     let shown = cx.read(|cx| fixture.shell.read(cx).breadcrumb(cx));
     assert_eq!(
@@ -265,7 +262,7 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
         );
         assert_eq!(
             cell_in(window, "structure-used-by", 0, 3).as_deref(),
-            Some("Delete theirs too")
+            Some("CASCADE")
         );
     })
     .unwrap();
@@ -1083,7 +1080,7 @@ fn foreign_keys(cx: &mut TestAppContext, store: Store) {
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         label(window, "structure-key-check-result") == format!("Checked just now: {one_row}")
     });
-    pick(cx, window, "structure-key-on-delete", "Set this to empty");
+    pick(cx, window, "structure-key-on-delete", "SET NULL");
     step(cx, window, |window, cx| {
         window.click("structure-key-add", cx)
     });
@@ -1096,7 +1093,7 @@ fn foreign_keys(cx: &mut TestAppContext, store: Store) {
         assert_eq!(column_in(window, "structure-points-to", 0), ["zone_id"]);
         assert_eq!(
             cell_in(window, "structure-points-to", 0, 3).as_deref(),
-            Some("Set this to empty")
+            Some("SET NULL")
         );
     })
     .unwrap();
@@ -1593,9 +1590,13 @@ fn new_table(cx: &mut TestAppContext, store: Store) {
             "New table name box should be focused after opening from the tree menu"
         );
         assert_eq!(column_in(window, "structure-columns", 0), ["id"]);
+        let auto_term = match store {
+            Store::Postgres => "IDENTITY",
+            Store::MariaDb => "AUTO_INCREMENT",
+        };
         assert_eq!(
             cell_in(window, "structure-columns", 0, DEFAULT).as_deref(),
-            Some("Next number")
+            Some(auto_term)
         );
         assert_eq!(
             cell_in(window, "structure-columns", 0, 4).as_deref(),
@@ -2016,6 +2017,177 @@ fn structure_review_sizes_filters_and_highlights_sql(cx: &mut TestAppContext) {
     cx.update_window(window, |_, window, _| {
         let editor_el = window.within("structure-review-sql").find("input-state");
         assert_eq!(editor_el.value(), Some(expected_sql.as_str()));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn add_key_respects_database_filter_and_disables_set_null_on_not_null(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    struct HiddenDb {
+        name: String,
+        driver: std::sync::Arc<dyn krust_core::sql::SqlDriver>,
+    }
+    impl Drop for HiddenDb {
+        fn drop(&mut self) {
+            let sql = format!(
+                "DROP DATABASE IF EXISTS {}",
+                self.driver.dialect().quote_ident(&self.name)
+            );
+            let driver = self.driver.clone();
+            let _ = common::block(async move { driver.execute(&sql).await });
+        }
+    }
+    let root_config = krust_core::model::SqlConfig {
+        port: 13306,
+        user: "root".into(),
+        database: Some("krust".into()),
+        ..common::dev_postgres()
+    };
+    let root_driver = common::block({
+        let cfg = root_config.clone();
+        async move {
+            let driver = krust_core::sql::mariadb::MariaDbDriver::connect(
+                &cfg,
+                Some(&krust_core::model::Secret::new("krust-dev-root")),
+            )
+            .await?;
+            Ok::<_, krust_core::sql::SqlError>(
+                std::sync::Arc::new(driver) as std::sync::Arc<dyn krust_core::sql::SqlDriver>
+            )
+        }
+    })
+    .expect("connect to dev MariaDB as root");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        % 1_000_000_000;
+    let hidden_db = HiddenDb {
+        name: format!("fk_hidden_{}_{unique}", std::process::id()),
+        driver: root_driver.clone(),
+    };
+    let hidden_table = format!("secret_parent_{unique}");
+    {
+        let qdb = root_driver.dialect().quote_ident(&hidden_db.name);
+        let qtbl = root_driver.dialect().quote_ident(&hidden_table);
+        let create_db = format!("CREATE DATABASE {qdb}");
+        let create_tbl = format!("CREATE TABLE {qdb}.{qtbl} (id int PRIMARY KEY)");
+        common::block(async move {
+            root_driver.execute(&create_db).await?;
+            root_driver.execute(&create_tbl).await?;
+            Ok::<_, krust_core::sql::SqlError>(())
+        })
+        .expect("create hidden MariaDB database and table");
+    }
+
+    let scratch = Scratch::create_in(
+        Store::MariaDb,
+        "fk_filter",
+        "id int AUTO_INCREMENT PRIMARY KEY, owner_id int NOT NULL",
+        "",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    let config = krust_core::model::SqlConfig {
+        shown_schemas: Some(std::collections::BTreeSet::from(["krust".to_string()])),
+        ..root_config
+    };
+    let conn_id = krust_core::model::ConnectionId::new("c-fk-filter");
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections
+                .save(
+                    krust_core::model::Connection {
+                        id: conn_id.clone(),
+                        name: "Filtered MariaDB".into(),
+                        color: krust_core::model::ColorPreset::Teal,
+                        icon: "database".into(),
+                        production: false,
+                        config: krust_core::model::ConnectionConfig::MariaDb(config),
+                    },
+                    krust_core::connections::PasswordChange::Set(krust_core::model::Secret::new(
+                        "krust-dev-root",
+                    )),
+                    krust_core::connections::PasswordChange::Keep,
+                    cx,
+                )
+                .unwrap();
+        });
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(format!("rail:{}", conn_id.as_str()), cx);
+    })
+    .unwrap();
+    let table_id = format!("table:krust.{}", scratch.name);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(table_id.clone()).is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click(table_id.clone(), cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("view-structure").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("view-structure", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("section-foreign-keys").is_some()
+    });
+    step(cx, window, |window, cx| {
+        window.click("section-foreign-keys", cx);
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-add-key", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-key-table-search").is_some()
+            && window
+                .try_find(ElementId::from(("structure-key-table", 0usize)))
+                .is_some()
+    });
+
+    // Searching for the table in the hidden database must NOT return it.
+    step(cx, window, |window, cx| {
+        window.click("structure-key-table-search", cx);
+        window.input(&hidden_table, cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window
+                .try_find(ElementId::from(("structure-key-table", 0usize)))
+                .is_none(),
+            "table `{}` in hidden database `{}` must not appear in Add foreign key",
+            hidden_table,
+            hidden_db.name
+        );
+    })
+    .unwrap();
+
+    // Selecting the NOT NULL column `owner_id` disables `SET NULL` in the ON DELETE picker.
+    pick(
+        cx,
+        window,
+        ElementId::from(("structure-key-ours", 0usize)),
+        "owner_id",
+    );
+    step(cx, window, |window, cx| {
+        window.click("structure-key-on-delete", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        let set_null = window.within("popup-menu").find_by_label("SET NULL");
+        assert_eq!(
+            set_null.disabled(),
+            Some(true),
+            "SET NULL must be disabled when the FK column is NOT NULL"
+        );
+        let cascade = window.within("popup-menu").find_by_label("CASCADE");
+        assert_ne!(cascade.disabled(), Some(true));
     })
     .unwrap();
 }

@@ -40,7 +40,7 @@ pub use self::grid::Grid;
 use self::structure::Structure;
 use crate::{
     connections::Connections,
-    shell::tree::Load,
+    shell::tree::{Load, ObjectTree},
     theme::{Palette, lucide},
 };
 
@@ -102,6 +102,7 @@ pub struct TableBrowser {
     driver: Arc<dyn SqlDriver>,
     owner: Owner,
     table: TableRef,
+    sql_tree: Option<Entity<ObjectTree>>,
     view: View,
     state: Load<Views>,
 }
@@ -120,6 +121,7 @@ impl TableBrowser {
         driver: Arc<dyn SqlDriver>,
         owner: Owner,
         table: TableRef,
+        sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -127,6 +129,7 @@ impl TableBrowser {
             driver,
             owner,
             table,
+            sql_tree,
             view: View::Data,
             state: Load::Loading,
         };
@@ -140,19 +143,21 @@ impl TableBrowser {
         driver: Arc<dyn SqlDriver>,
         owner: Owner,
         schema: String,
+        sql_tree: Option<Entity<ObjectTree>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let parent = cx.entity().downgrade();
         let structure = {
-            let (driver, owner) = (driver.clone(), owner.clone());
+            let (driver, owner, sql_tree) = (driver.clone(), owner.clone(), sql_tree.clone());
             let schema = schema.clone();
-            cx.new(|cx| Structure::new_table(driver, owner, parent, schema, window, cx))
+            cx.new(|cx| Structure::new_table(driver, owner, parent, schema, sql_tree, window, cx))
         };
         Self {
             driver,
             owner,
             table: TableRef::new(schema, ""),
+            sql_tree,
             view: View::Structure,
             state: Load::Ready(Views {
                 data: None,
@@ -192,8 +197,12 @@ impl TableBrowser {
                         Load::Failed("The table has no columns, or it no longer exists.".into())
                     }
                     Ok(Ok(details)) => {
-                        let (driver, owner, table) =
-                            (this.driver.clone(), this.owner.clone(), this.table.clone());
+                        let (driver, owner, table, sql_tree) = (
+                            this.driver.clone(),
+                            this.owner.clone(),
+                            this.table.clone(),
+                            this.sql_tree.clone(),
+                        );
                         let parent = cx.entity().downgrade();
                         let data = Some(cx.new(|cx| {
                             Browser::new(
@@ -207,7 +216,9 @@ impl TableBrowser {
                             )
                         }));
                         let structure = cx.new(|cx| {
-                            Structure::new(driver, owner, parent, table, details, window, cx)
+                            Structure::new(
+                                driver, owner, parent, table, details, sql_tree, window, cx,
+                            )
                         });
                         Load::Ready(Views { data, structure })
                     }

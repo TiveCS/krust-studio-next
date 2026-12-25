@@ -165,7 +165,9 @@ pub fn tab_body(
                 connections,
                 id: connection.clone(),
             };
-            TabBody::Table(cx.new(|cx| TableBrowser::new(driver, owner, table.clone(), window, cx)))
+            TabBody::Table(
+                cx.new(|cx| TableBrowser::new(driver, owner, table.clone(), sql_tree, window, cx)),
+            )
         }
         TabTarget::NewTable {
             connection, schema, ..
@@ -177,9 +179,9 @@ pub fn tab_body(
                 connections,
                 id: connection.clone(),
             };
-            TabBody::Table(
-                cx.new(|cx| TableBrowser::new_table(driver, owner, schema.clone(), window, cx)),
-            )
+            TabBody::Table(cx.new(|cx| {
+                TableBrowser::new_table(driver, owner, schema.clone(), sql_tree, window, cx)
+            }))
         }
         TabTarget::Query { connection, .. } => {
             let owner = Owner {
