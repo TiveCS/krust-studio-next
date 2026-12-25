@@ -724,6 +724,66 @@ fn ctrl_c_copies_the_selected_cell(cx: &mut TestAppContext) {
     assert_eq!(copied.text(), None);
 }
 
+/// F7: a click on the tab, or on the open table in the sidebar, left the
+/// cell drawn as selected but took the keyboard away, so Ctrl C did nothing.
+#[gpui_kit::test]
+fn ctrl_c_copies_after_clicks_outside_the_grid(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let window = common::open_table(cx, dir.path(), "type_matrix");
+    settle_rows(cx, window, "3 rows");
+
+    let copied_after = |cx: &mut TestAppContext, clicked: Option<&'static str>| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+        if let Some(id) = clicked {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(gpui_kit::ElementId::from(id), cx);
+            })
+            .unwrap();
+        }
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("ctrl-c", cx);
+        })
+        .unwrap();
+        cx.read_from_clipboard().and_then(|item| item.text())
+    };
+
+    cx.update_window(window, |_, window, cx| window.click(cell_id(0, 2), cx))
+        .unwrap();
+    assert_eq!(copied_after(cx, None).as_deref(), Some("t"));
+    for clicked in ["tab:public.type_matrix", "table:public.type_matrix"] {
+        assert_eq!(
+            copied_after(cx, Some(clicked)).as_deref(),
+            Some("t"),
+            "after a click on {clicked}"
+        );
+    }
+
+    // Another tab and back: the rows take the keyboard again.
+    cx.update_window(window, |_, window, cx| window.press("ctrl-n", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        copied_after(cx, Some("tab:public.type_matrix")).as_deref(),
+        Some("t"),
+        "after coming back from a query tab"
+    );
+
+    // The row number stands for the row; it used to empty the clipboard.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(cell_id(0, 0), cx);
+    })
+    .unwrap();
+    let row = copied_after(cx, None).expect("the row was copied");
+    assert!(row.starts_with("1\tt\t"), "{row}");
+}
+
 /// 0.1.0 feedback: picking a table in the sidebar whose tab was scrolled out
 /// of the tab strip made it active without bringing it into view.
 #[gpui_kit::test]

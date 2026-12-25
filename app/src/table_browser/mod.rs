@@ -87,6 +87,8 @@ pub enum View {
 /// What a table tab asks of the shell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TableTabEvent {
+    /// The table's columns are known and its rows can take the keyboard.
+    Loaded,
     /// Open this table's tab in Structure.
     OpenStructure(TableRef),
     /// The table's structure changed: the sidebar reads its schema again.
@@ -192,6 +194,19 @@ impl TableBrowser {
         cx.notify();
     }
 
+    /// Gives the keyboard to the rows in Data view, so the selected cell
+    /// answers its keys. Structure and a table still loading leave it.
+    pub fn focus_rows(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view == View::Data
+            && let Load::Ready(Views {
+                data: Some(data), ..
+            }) = &self.state
+        {
+            let rows = data.read(cx).grid.focus_handle(cx);
+            window.focus(&rows, cx);
+        }
+    }
+
     /// Name of the currently selected data column in Data view, if any.
     pub fn selected_column_name(&self, cx: &App) -> Option<String> {
         let Load::Ready(views) = &self.state else {
@@ -257,6 +272,7 @@ impl TableBrowser {
                                 driver, owner, parent, table, details, sql_tree, window, cx,
                             )
                         });
+                        cx.emit(TableTabEvent::Loaded);
                         Load::Ready(Views { data, structure })
                     }
                     Ok(Err(error)) => Load::Failed(error.to_string().into()),
@@ -878,13 +894,14 @@ impl Browser {
     }
 
     /// Copies the selected cell, or the selected row as tab-separated text.
-    /// A `NULL` copies as empty text.
+    /// A selected row number stands for its row. A `NULL` copies as empty
+    /// text.
     fn copy(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
         let state = self.grid.read(cx);
         let grid = state.delegate();
         let text = match state.selection() {
-            TableSelection::Cell(row, col) => grid.cell_text(row, col, cx),
-            TableSelection::Row(row) => (1..grid.columns_count(cx))
+            TableSelection::Cell(row, col) if col > 0 => grid.cell_text(row, col, cx),
+            TableSelection::Cell(row, _) | TableSelection::Row(row) => (1..grid.columns_count(cx))
                 .map(|col| grid.cell_text(row, col, cx))
                 .collect::<Vec<_>>()
                 .join("\t"),
