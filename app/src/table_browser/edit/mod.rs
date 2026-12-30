@@ -19,13 +19,16 @@ use gpui_kit::*;
 pub use krust_core::sql::edit::Target;
 use krust_core::{
     model::{BYTES_PREVIEW_LEN, Cell, ColumnKind, Value},
-    sql::{ColumnDefault, ColumnInfo},
+    sql::{ColumnDefault, ColumnInfo, edit::Place},
 };
 
 pub use self::review::{Review, open_review};
 use super::{
+    CopyCell,
+    bulk::many,
     grid::{CELL_FONT_SIZE, CELL_PAD_X, Grid, Line, Peek, Shown, byte_size, hex, mono_kind},
     reference::{Choice, Reference, ReferenceCell, ReferenceEvent},
+    selection::{Selection, Spot},
 };
 use crate::{
     theme::Palette,
@@ -39,6 +42,8 @@ actions!(
     [
         EditCell,
         CancelEdit,
+        CutCells,
+        PasteCells,
         DeleteRow,
         OpenReview,
         ApplyReview,
@@ -52,8 +57,20 @@ actions!(
         PeekReference,
         PrevReference,
         NextReference,
+        SelectAllRows,
+        ExtendUp,
+        ExtendDown,
+        ExtendLeft,
+        ExtendRight,
+        ExtendHome,
+        ExtendEnd,
+        ExtendPageUp,
+        ExtendPageDown,
     ]
 );
+
+/// Where the keys of the rows on screen apply.
+const ROWS: Option<&str> = Some("TableBrowser > DataTable");
 
 pub(super) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -69,6 +86,26 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", PrevReference, Some("ReferenceEditor > Input")),
         KeyBinding::new("down", NextReference, Some("ReferenceEditor > Input")),
         KeyBinding::new("delete", DeleteRow, Some("TableBrowser > DataTable")),
+        KeyBinding::new("shift-up", ExtendUp, ROWS),
+        KeyBinding::new("shift-down", ExtendDown, ROWS),
+        KeyBinding::new("shift-left", ExtendLeft, ROWS),
+        KeyBinding::new("shift-right", ExtendRight, ROWS),
+        KeyBinding::new("shift-home", ExtendHome, ROWS),
+        KeyBinding::new("shift-end", ExtendEnd, ROWS),
+        KeyBinding::new("shift-pageup", ExtendPageUp, ROWS),
+        KeyBinding::new("shift-pagedown", ExtendPageDown, ROWS),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-a", SelectAllRows, ROWS),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-a", SelectAllRows, ROWS),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-x", CutCells, ROWS),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-x", CutCells, ROWS),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", PasteCells, ROWS),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-v", PasteCells, ROWS),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-z", UndoEdit, Some("TableBrowser > DataTable")),
         #[cfg(not(target_os = "macos"))]
@@ -125,6 +162,10 @@ pub(super) fn bind_keys(cx: &mut App) {
             DuplicateRow,
             Some("TableBrowser > DataTable"),
         ),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-d", DuplicateRow, ROWS),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-d", DuplicateRow, ROWS),
         #[cfg(target_os = "macos")]
         KeyBinding::new(
             "cmd-shift-backspace",
@@ -338,7 +379,7 @@ impl Grid {
     /// Goes on editing in the cell at `row` and `column`, after Tab or in a
     /// new row. A cell for the value editor is only selected: a dialog that
     /// opens on Tab would be in the way.
-    fn continue_edit(
+    pub(super) fn continue_edit(
         table: &mut TableState<Self>,
         row: usize,
         column: usize,
@@ -399,7 +440,7 @@ impl Grid {
         column: usize,
         cx: &mut Context<TableState<Self>>,
     ) {
-        table.set_selected_cell(row, column + 1, cx);
+        Self::select_cell(table, row, column, cx);
         if !table.visible_range().rows().contains(&row) {
             table.scroll_to_row(row, cx);
         }
@@ -877,21 +918,6 @@ impl Grid {
         }
     }
 
-    /// Writes `value` to a cell, as "Set NULL" and "Use default" do.
-    pub(super) fn set_cell(
-        table: &mut TableState<Self>,
-        row: usize,
-        column: usize,
-        value: Option<Value>,
-        cx: &mut Context<TableState<Self>>,
-    ) {
-        let grid = table.delegate_mut();
-        if let Some((target, cells)) = grid.target(row) {
-            grid.stage(&target, cells.as_deref(), vec![(column, value)]);
-        }
-        cx.notify();
-    }
-
     /// Takes back the pending value of one cell.
     pub(super) fn revert_cell(
         table: &mut TableState<Self>,
@@ -909,46 +935,6 @@ impl Grid {
         cx.notify();
     }
 
-    /// Marks table row `row` for delete, or takes the mark back. A new row
-    /// is removed.
-    pub(super) fn toggle_delete(
-        table: &mut TableState<Self>,
-        row: usize,
-        cx: &mut Context<TableState<Self>>,
-    ) {
-        let grid = table.delegate_mut();
-        let Some((target, cells)) = grid.target(row) else {
-            return;
-        };
-        if grid
-            .editing
-            .as_ref()
-            .is_some_and(|editor| editor.target == target)
-        {
-            grid.editing = None;
-        }
-        let Some(edits) = &mut grid.edits else {
-            return;
-        };
-        match (&target, cells) {
-            (Target::Row(_), Some(cells)) => {
-                let restores = edits.row(&cells).is_some_and(|edit| edit.deleted);
-                let label = if restores {
-                    "restore row"
-                } else {
-                    "delete row"
-                };
-                edits.step(label, |edits| edits.toggle_delete(&cells));
-            }
-            (Target::Draft(_), _) => {
-                edits.step("remove new row", |edits| edits.undo(&target));
-                table.clear_selection(cx);
-            }
-            (Target::Row(_), None) => {}
-        }
-        cx.notify();
-    }
-
     /// Adds a new row above the table's rows, and opens the editor on its
     /// first column without a default.
     pub(super) fn add_row(
@@ -962,13 +948,18 @@ impl Grid {
             return;
         };
         edits.step("add row", |edits| edits.add_draft());
-        let row = grid.drafts() - 1;
-        let column = grid
-            .columns()
+        let row = grid.drafts_at(Place::Top) - 1;
+        let column = grid.first_to_fill();
+        Self::continue_edit(table, row, column, window, cx);
+    }
+
+    /// The column of a new row that the user fills in first: the first
+    /// without a default.
+    pub(super) fn first_to_fill(&self) -> usize {
+        self.columns()
             .iter()
             .position(|info| info.default.is_none())
-            .unwrap_or(0);
-        Self::continue_edit(table, row, column, window, cx);
+            .unwrap_or(0)
     }
 
     /// Commits the open cell editor and moves editing to the next or previous
@@ -1037,82 +1028,6 @@ impl Grid {
         }
     }
 
-    /// Creates a new draft row with the values of `row`, leaving auto-increment
-    /// or sequence-backed primary key columns to the database default.
-    pub(super) fn duplicate_row(
-        table: &mut TableState<Self>,
-        row: usize,
-        window: &mut Window,
-        cx: &mut Context<TableState<Self>>,
-    ) {
-        Self::commit(table, window, cx);
-        let values: Option<Vec<Option<Value>>> = (|| {
-            let grid = table.delegate();
-            let edits = grid.edits.as_ref()?;
-            let primary_key = grid.primary_key();
-            match grid.line(row) {
-                Line::Draft(draft) => Some(
-                    grid.columns()
-                        .iter()
-                        .enumerate()
-                        .map(|(col, info)| {
-                            if is_generated_key(info, primary_key) {
-                                None
-                            } else {
-                                draft.values[col].clone()
-                            }
-                        })
-                        .collect(),
-                ),
-                Line::Row(_) => {
-                    let cells = grid.row_cells(row)?;
-                    let edit = edits.row(cells);
-                    Some(
-                        grid.columns()
-                            .iter()
-                            .enumerate()
-                            .map(|(col, info)| {
-                                if is_generated_key(info, primary_key) {
-                                    return None;
-                                }
-                                if let Some(value) = edit.and_then(|edit| edit.value(col)) {
-                                    return Some(value.clone());
-                                }
-                                match &cells[col] {
-                                    Cell::Null => Some(Value::Null),
-                                    Cell::Text(text) => Some(Value::Text(text.clone())),
-                                    Cell::Bytes { .. } => None,
-                                }
-                            })
-                            .collect(),
-                    )
-                }
-            }
-        })();
-        let Some(values) = values else {
-            return;
-        };
-        let grid = table.delegate_mut();
-        let Some(edits) = &mut grid.edits else {
-            return;
-        };
-        edits.step("duplicate row", |edits| {
-            let id = edits.add_draft();
-            for (col, value) in values.into_iter().enumerate() {
-                if value.is_some() {
-                    edits.set_draft(id, col, value);
-                }
-            }
-        });
-        let draft_row = grid.drafts() - 1;
-        let column = grid
-            .columns()
-            .iter()
-            .position(|info| info.default.is_none())
-            .unwrap_or(0);
-        Self::continue_edit(table, draft_row, column, window, cx);
-    }
-
     /// Takes back one change, as Undo in Review & apply does.
     pub(super) fn undo(
         table: &mut TableState<Self>,
@@ -1123,7 +1038,7 @@ impl Grid {
             edits.step("revert change", |edits| edits.undo(target));
         }
         if matches!(target, Target::Draft(_)) {
-            table.clear_selection(cx);
+            Self::select(table, Selection::Nothing, cx);
         }
         cx.notify();
     }
@@ -1139,7 +1054,8 @@ impl Grid {
         if grid.editing.is_some() {
             return;
         }
-        let drafts = grid.drafts();
+        let drafts = |grid: &Self| [Place::Top, Place::End].map(|place| grid.drafts_at(place));
+        let before = drafts(grid);
         let Some(edits) = &mut grid.edits else {
             return;
         };
@@ -1148,9 +1064,10 @@ impl Grid {
         } else {
             edits.redo_step();
         }
-        // New rows sit above the others, so the selected row moved.
-        if table.delegate().drafts() != drafts {
-            table.clear_selection(cx);
+        table.delegate_mut().pasted = None;
+        // The rows below a new row that came or went have moved.
+        if drafts(table.delegate()) != before {
+            Self::select(table, Selection::Nothing, cx);
         }
         cx.notify();
     }
@@ -1159,13 +1076,16 @@ impl Grid {
     pub(super) fn discard(table: &mut TableState<Self>, cx: &mut Context<TableState<Self>>) {
         let grid = table.delegate_mut();
         grid.editing = None;
-        let had_drafts = grid.drafts() > 0;
+        grid.pasted = None;
+        let had_drafts = [Place::Top, Place::End]
+            .iter()
+            .any(|place| grid.drafts_at(*place) > 0);
         if let Some(edits) = &mut grid.edits {
             let label = discard_label(edits.len());
             edits.step(label, |edits| edits.clear());
         }
         if had_drafts {
-            table.clear_selection(cx);
+            Self::select(table, Selection::Nothing, cx);
         }
         cx.notify();
     }
@@ -1219,21 +1139,112 @@ impl Start {
     }
 }
 
-/// The right-click menu of a data cell. It acts on the clicked cell, which
-/// becomes the selected cell.
+/// The right-click menu of a cell or a row number. It acts on the selection
+/// when it opens inside it, else on the clicked spot, which becomes the
+/// selection.
 pub(super) fn cell_menu(
     menu: PopupMenu,
     table: WeakEntity<TableState<Grid>>,
-    row: usize,
-    column: usize,
-    _: &mut Window,
+    spot: Spot,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let Some(state) = table.upgrade() else {
         return menu;
     };
-    state.update(cx, |table, cx| table.set_selected_cell(row, column + 1, cx));
-    append_cell_actions(menu, state, row, column, false, cx)
+    let (single, rows) = state.update(cx, |table, cx| {
+        let selection = match table.delegate().selection.contains(spot) {
+            true => table.delegate().selection.clone(),
+            false => Selection::at(spot),
+        };
+        Grid::select(table, selection, cx);
+        let selection = &table.delegate().selection;
+        (selection.single_cell(), selection.is_rows())
+    });
+    let menu = menu.action_context(state.focus_handle(cx));
+    match single {
+        Some(at) => append_cell_actions(menu, state, at.row, at.column, false, cx),
+        None => bulk_menu(menu, state, rows, cx),
+    }
+}
+
+/// An item that acts on the selection of `state`.
+fn selection_item(
+    state: &Entity<TableState<Grid>>,
+    label: impl Into<SharedString>,
+    act: impl Fn(&mut TableState<Grid>, &mut Window, &mut Context<TableState<Grid>>) + 'static,
+) -> PopupMenuItem {
+    let state = state.clone();
+    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+        state.update(cx, |table, cx| act(table, window, cx));
+    })
+}
+
+/// Cut, Copy, Copy with column names and Paste.
+fn clipboard_items(state: &Entity<TableState<Grid>>, read_only: bool) -> Vec<PopupMenuItem> {
+    let mut items = vec![
+        selection_item(state, "Copy", |table, window, cx| {
+            Grid::copy(table, false, window, cx)
+        })
+        .action(Box::new(CopyCell)),
+        selection_item(state, "Copy with column names", |table, window, cx| {
+            Grid::copy(table, true, window, cx)
+        }),
+    ];
+    if !read_only {
+        items.insert(
+            0,
+            selection_item(state, "Cut", Grid::cut).action(Box::new(CutCells)),
+        );
+        items.push(selection_item(state, "Paste", Grid::paste).action(Box::new(PasteCells)));
+    }
+    items
+}
+
+/// The menu of a block of cells or of whole rows (`rows`).
+fn bulk_menu(
+    mut menu: PopupMenu,
+    state: Entity<TableState<Grid>>,
+    rows: bool,
+    cx: &App,
+) -> PopupMenu {
+    let grid = state.read(cx).delegate();
+    let read_only = grid.edits().is_none();
+    for item in clipboard_items(&state, read_only) {
+        menu = menu.item(item);
+    }
+    let count = grid.selected_rows();
+    let marked = grid.selected_marks();
+    let columns = grid.selection.columns(grid.columns().len());
+    let cells = (count - marked) * grid.nullable(columns).count();
+    if !read_only {
+        menu = menu.separator().item(
+            selection_item(
+                &state,
+                format!("Set {} to NULL", many(cells, "cell")),
+                Grid::set_null,
+            )
+            .disabled(cells == 0),
+        );
+    }
+    if !(rows && read_only) {
+        menu = menu.separator();
+    }
+    if !rows {
+        let label = format!("Copy {}", many(count, "whole row"));
+        menu = menu.item(selection_item(&state, label, Grid::copy_rows));
+    }
+    if read_only {
+        return menu;
+    }
+    if marked > 0 {
+        let label = format!("Restore {}", many(marked, "row"));
+        menu = menu.item(selection_item(&state, label, Grid::restore));
+    }
+    if marked < count {
+        let label = format!("Delete {}", many(count - marked, "row"));
+        menu = menu.item(selection_item(&state, label, Grid::delete).danger());
+    }
+    menu
 }
 
 /// The right-click menu while editing a cell inline. Keeps standard text
@@ -1285,6 +1296,24 @@ fn append_cell_actions(
     let read_only = grid.edits().is_none();
     let nullable = grid.columns()[column].nullable;
     let editor_touched = in_editor && grid.editing.as_ref().is_some_and(|editor| editor.touched);
+    // The editor holds text of its own, with its own clipboard items.
+    let clipboard = |mut menu: PopupMenu| {
+        if in_editor {
+            return menu;
+        }
+        for item in clipboard_items(&state, read_only) {
+            menu = menu.item(item);
+        }
+        if read_only {
+            menu.item(selection_item(&state, "Copy row", Grid::copy_rows))
+        } else {
+            menu.separator()
+        }
+    };
+    let copy_row = |menu: PopupMenu| match in_editor {
+        true => menu,
+        false => menu.item(selection_item(&state, "Copy row", Grid::copy_rows)),
+    };
     fn menu_item<F>(
         state: &Entity<TableState<Grid>>,
         row: usize,
@@ -1319,72 +1348,54 @@ fn append_cell_actions(
             Grid::open_value_editor,
         ));
     }
+    if !menu.is_empty() && !in_editor {
+        menu = menu.separator();
+    }
+    menu = clipboard(menu);
     if read_only {
         return menu;
     }
-    let set_null = menu_item(
-        &state,
-        row,
-        column,
-        "Set NULL",
-        move |table, row, column, window, cx| {
-            if in_editor {
-                Grid::write_editor(table, Some(Value::Null), window, cx);
-            } else {
-                Grid::set_cell(table, row, column, Some(Value::Null), cx);
-            }
-        },
-    )
+    let set_null = selection_item(&state, "Set NULL", move |table, window, cx| {
+        if in_editor {
+            Grid::write_editor(table, Some(Value::Null), window, cx);
+        } else {
+            Grid::set_null(table, window, cx);
+        }
+    })
     .disabled(!nullable);
     let add_row = menu_item(&state, row, column, "Add row", |table, _, _, window, cx| {
         Grid::add_row(table, window, cx)
     });
-    let duplicate_row = menu_item(
-        &state,
-        row,
-        column,
-        "Duplicate row",
-        |table, row, _, window, cx| Grid::duplicate_row(table, row, window, cx),
-    );
-    let delete_action = move |table: &mut TableState<Grid>,
-                              row: usize,
-                              _: usize,
-                              window: &mut Window,
-                              cx: &mut Context<TableState<Grid>>| {
-        Grid::toggle_delete(table, row, cx);
-        if in_editor {
-            table.focus_handle(cx).focus(window, cx);
-        }
-    };
+    let duplicate_row = selection_item(&state, "Duplicate row", Grid::duplicate);
+    // An editor open on a row that goes writes nothing.
+    let toggle_delete =
+        |table: &mut TableState<Grid>, window: &mut Window, cx: &mut Context<TableState<Grid>>| {
+            if table.delegate().editing.is_some() {
+                Grid::close_editor(table, window, cx);
+            }
+            Grid::delete(table, window, cx);
+        };
     match grid.line(row) {
         Line::Draft(draft) => {
             let defaulted = draft.values[column].is_none() && !editor_touched;
-            menu.item(set_null)
+            let menu = menu
+                .item(set_null)
                 .item(
-                    menu_item(
-                        &state,
-                        row,
-                        column,
-                        "Use default",
-                        move |table, row, column, window, cx| {
-                            if in_editor {
-                                Grid::write_editor(table, None, window, cx);
-                            } else {
-                                Grid::set_cell(table, row, column, None, cx);
-                            }
-                        },
-                    )
+                    selection_item(&state, "Use default", move |table, window, cx| {
+                        if in_editor {
+                            Grid::write_editor(table, None, window, cx);
+                        } else {
+                            Grid::use_default(table, cx);
+                        }
+                    })
                     .disabled(defaulted),
                 )
-                .separator()
-                .item(duplicate_row)
-                .item(menu_item(
-                    &state,
-                    row,
-                    column,
-                    "Remove new row",
-                    delete_action,
-                ))
+                .separator();
+            copy_row(menu).item(duplicate_row).item(selection_item(
+                &state,
+                "Remove new row",
+                toggle_delete,
+            ))
         }
         Line::Row(_) => {
             let Some(edit_state) = grid
@@ -1394,11 +1405,12 @@ fn append_cell_actions(
                 return menu;
             };
             if edit_state.is_some_and(|edit| edit.deleted) {
-                return menu.item(menu_item(&state, row, column, "Restore row", delete_action));
+                return copy_row(menu).item(selection_item(&state, "Restore row", toggle_delete));
             }
             let changed =
                 edit_state.is_some_and(|edit| edit.value(column).is_some()) || editor_touched;
-            menu.item(set_null)
+            let menu = menu
+                .item(set_null)
                 .item(
                     menu_item(
                         &state,
@@ -1414,15 +1426,16 @@ fn append_cell_actions(
                     )
                     .disabled(!changed),
                 )
-                .separator()
+                .separator();
+            copy_row(menu)
                 .item(add_row)
                 .item(duplicate_row)
-                .item(menu_item(&state, row, column, "Delete row", delete_action))
+                .item(selection_item(&state, "Delete row", toggle_delete))
         }
     }
 }
 
-fn is_generated_key(info: &ColumnInfo, primary_key: &[String]) -> bool {
+pub(super) fn is_generated_key(info: &ColumnInfo, primary_key: &[String]) -> bool {
     match &info.default {
         Some(ColumnDefault::AutoIncrement) => true,
         Some(ColumnDefault::Expression(expr))

@@ -17,7 +17,7 @@ use gpui_kit::component::{
     ActiveTheme as _, h_flex,
     label::Label,
     menu::ContextMenuExt as _,
-    table::{Column as GridColumn, TableDelegate, TableState},
+    table::{Column as GridColumn, TableDelegate, TableSelection, TableState},
     tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -28,14 +28,17 @@ use krust_core::{
         ColumnDefault, ColumnInfo, Dialect, ForeignKey, SqlDriver, SqlError, TableDetails,
         TableRef,
         browse::{PageCache, Query, RowCount, Ticket},
-        edit::{Draft, Edits},
+        edit::{Draft, Edits, Place},
     },
 };
 
 use super::{
     Owner, TableBrowser,
+    bulk::{Notice, Pasted},
+    drag::Drag,
     edit::{self, CellEditor},
     reference::{Reference, ReferenceCell},
+    selection::{At, Outline, Selection, Spot},
 };
 use crate::{
     theme::{Palette, lucide},
@@ -62,14 +65,14 @@ pub struct Grid {
     pub(super) parent: WeakEntity<TableBrowser>,
     driver: Arc<dyn SqlDriver>,
     table: TableRef,
-    columns: Vec<ColumnInfo>,
+    pub(super) columns: Vec<ColumnInfo>,
     /// `columns` as a page read asks for them.
-    read_columns: Vec<Column>,
-    primary_key: Vec<String>,
+    pub(super) read_columns: Vec<Column>,
+    pub(super) primary_key: Vec<String>,
     foreign_keys: Vec<ForeignKey>,
     query: Query,
-    pages: PageCache,
-    count: RowCount,
+    pub(super) pages: PageCache,
+    pub(super) count: RowCount,
     /// An exact count is running.
     counting: bool,
     /// The rows on screen, as the table last reported them.
@@ -92,9 +95,16 @@ pub struct Grid {
     pub(super) peek: Option<Peek>,
     /// The columns the user picked for each referenced table.
     pub(super) reference_columns: HashMap<TableRef, Vec<String>>,
-    /// The selected cell as the table last reported it, by row and data
-    /// column.
-    selected: Option<(usize, usize)>,
+    /// What is selected. The table's own selected cell follows its head:
+    /// see [`Grid::select`].
+    pub(super) selection: Selection,
+    /// What the paste that made the selection did.
+    pub(super) pasted: Option<Pasted>,
+    /// The selection follows the mouse.
+    pub(super) drag: Option<Drag>,
+    /// Reads or copies the rows that an action works on.
+    pub(super) reading: Option<Task<()>>,
+    pub(super) notice: Option<Notice>,
     /// The foreign key cell under the mouse, by row and data column.
     hovered: Option<(usize, usize)>,
 }
@@ -107,7 +117,8 @@ pub(super) struct Peek {
     pub _events: Subscription,
 }
 
-/// A table row: new rows sit above the rows of the table.
+/// A table row: the rows of the table, with new rows above them or after the
+/// last one.
 pub(super) enum Line<'a> {
     Draft(&'a Draft),
     /// A row of the table, by position in the query.
@@ -217,7 +228,11 @@ impl Grid {
             value_editor: None,
             peek: None,
             reference_columns: HashMap::new(),
-            selected: None,
+            selection: Selection::Nothing,
+            pasted: None,
+            drag: None,
+            reading: None,
+            notice: None,
             hovered: None,
         }
     }
@@ -243,27 +258,31 @@ impl Grid {
         self.edits.as_ref()
     }
 
-    /// How many new rows sit above the table's rows.
-    pub fn drafts(&self) -> usize {
+    /// How many new rows show at `place`.
+    pub fn drafts_at(&self, place: Place) -> usize {
         self.edits
             .as_ref()
-            .map_or(0, |edits| edits.drafts().count())
+            .map_or(0, |edits| edits.drafts_at(place))
     }
 
     /// The rows of the table among table rows `rows`, without new rows.
     pub fn data_rows(&self, rows: Range<usize>) -> Range<usize> {
-        let drafts = self.drafts();
-        rows.start.saturating_sub(drafts)..rows.end.saturating_sub(drafts)
+        let above = self.drafts_at(Place::Top);
+        rows.start.saturating_sub(above)..rows.end.saturating_sub(above)
     }
 
     pub(super) fn line(&self, row: usize) -> Line<'_> {
-        match self
-            .edits
-            .as_ref()
-            .and_then(|edits| edits.drafts().nth(row))
-        {
+        let Some(edits) = &self.edits else {
+            return Line::Row(row as u64);
+        };
+        let Some(index) = row.checked_sub(edits.drafts_at(Place::Top)) else {
+            let draft = edits.draft_at(Place::Top, row);
+            return Line::Draft(draft.expect("the row is among the new rows at the top"));
+        };
+        let after = index.checked_sub(self.count.rows() as usize);
+        match after.and_then(|nth| edits.draft_at(Place::End, nth)) {
             Some(draft) => Line::Draft(draft),
-            None => Line::Row((row - self.drafts()) as u64),
+            None => Line::Row(index as u64),
         }
     }
 
@@ -388,10 +407,55 @@ impl Grid {
             .is_some_and(|cell| cell.values.iter().all(Option::is_some))
     }
 
-    /// The table reports each selection here: its cells draw without a way
-    /// to ask for it.
-    pub fn set_selected(&mut self, cell: Option<(usize, usize)>) {
-        self.selected = cell.and_then(|(row, col)| Some((row, col.checked_sub(1)?)));
+    /// Selects `selection`. The table's own selected cell goes to its head,
+    /// so the arrow keys, the editor and the peek act from there.
+    pub(super) fn select(
+        table: &mut TableState<Self>,
+        selection: Selection,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let head = selection.head();
+        let grid = table.delegate_mut();
+        if grid.selection != selection {
+            grid.pasted = None;
+            grid.selection = selection;
+        }
+        match head {
+            Some(head) => {
+                let (row, col) = head.to_table();
+                table.set_selected_cell(row, col, cx);
+            }
+            None => {
+                table.delegate_mut().reading = None;
+                table.clear_selection(cx);
+            }
+        }
+    }
+
+    /// Takes over a selection that the table made itself: its arrow keys,
+    /// Escape, or a click that assistive technology made.
+    pub(super) fn sync_selection(table: &mut TableState<Self>, cx: &mut Context<TableState<Self>>) {
+        let head = match table.selection() {
+            TableSelection::Cell(row, col) => Some(Spot::from_table((row, col))),
+            // The table draws a selected row its own way; its number stands
+            // for it here.
+            TableSelection::Row(row) => {
+                return Self::select(table, Selection::at(Spot::Row(row)), cx);
+            }
+            TableSelection::Column(_) | TableSelection::None => None,
+        };
+        if head != table.delegate().selection.head() {
+            Self::select(table, head.map(Selection::at).unwrap_or_default(), cx);
+        }
+    }
+
+    pub(super) fn select_cell(
+        table: &mut TableState<Self>,
+        row: usize,
+        column: usize,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        Self::select(table, Selection::at(Spot::Cell(At { row, column })), cx);
     }
 
     /// The open popover of a foreign key, while its cell is on screen.
@@ -463,14 +527,16 @@ impl Grid {
             grid.count = RowCount::Unknown;
             grid.estimate(cx);
         }
-        table.clear_selection(cx);
+        Self::select(table, Selection::Nothing, cx);
         table.scroll_to_row(0, cx);
         Self::changed(table, before, cx);
     }
 
     /// Reads the visible rows again. Keeps the scroll position, and a count
-    /// the user asked for.
+    /// the user asked for. The selection goes: another row may take the
+    /// place of a selected one.
     pub fn reload(table: &mut TableState<Self>, cx: &mut Context<TableState<Self>>) {
+        Self::select(table, Selection::Nothing, cx);
         let grid = table.delegate_mut();
         let before = grid.count.rows();
         grid.restart();
@@ -633,10 +699,29 @@ impl Grid {
 
     /// After the rows or the row count changed: read on, and widen the row
     /// number column when the count gains a digit.
-    fn changed(table: &mut TableState<Self>, rows_before: u64, cx: &mut Context<TableState<Self>>) {
+    pub(super) fn changed(
+        table: &mut TableState<Self>,
+        rows_before: u64,
+        cx: &mut Context<TableState<Self>>,
+    ) {
         let grid = table.delegate_mut();
         grid.pump(cx);
-        if digits(rows_before) != digits(grid.count.rows()) {
+        let rows = grid.count.rows();
+        let digits_changed = digits(rows_before) != digits(rows);
+        // The new rows after the last row moved with it.
+        let moved_from = grid.drafts_at(Place::Top) + rows.min(rows_before) as usize;
+        let moved = rows != rows_before
+            && grid.drafts_at(Place::End) > 0
+            && !grid.selection.is_open()
+            && grid
+                .selection
+                .rows()
+                .last()
+                .is_some_and(|last| last.end > moved_from);
+        if moved {
+            Self::select(table, Selection::Nothing, cx);
+        }
+        if digits_changed {
             table.refresh(cx);
         }
         cx.notify();
@@ -687,7 +772,7 @@ impl TableDelegate for Grid {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.drafts() + self.count.rows() as usize
+        self.drafts_at(Place::Top) + self.count.rows() as usize + self.drafts_at(Place::End)
     }
 
     fn column(&self, col: usize, _: &App) -> GridColumn {
@@ -723,6 +808,12 @@ impl TableDelegate for Grid {
             return None;
         }
         let palette = Palette::of(cx);
+        if self.selection.single_cell().is_none()
+            && self.pasted.is_none()
+            && self.selection.in_block_column(col - 1)
+        {
+            return Some(palette.accent.opacity(0.14).into());
+        }
         let name = &self.columns[col - 1].column.name;
         self.column_key(name)
             .color(&palette, cx.theme().info)
@@ -841,7 +932,7 @@ impl TableDelegate for Grid {
         let palette = Palette::of(cx);
         let mono = cx.theme().mono_font_family.clone();
         if col == 0 {
-            return self.render_row_number(row, &palette, mono);
+            return self.render_row_number(row, &palette, mono, cx);
         }
         let column = col - 1;
         let kind = self.columns[column].column.kind;
@@ -865,17 +956,26 @@ impl TableDelegate for Grid {
         let key_kind = self.column_key(&self.columns[column].column.name);
         let (shown, changed) = self.shown(row, column);
         let content = render_value_element(shown, kind, key_kind, &palette, fk_color, mono);
+        let spot = Spot::Cell(At { row, column });
         let layer = cell_layer()
             .id("cell")
             .text_size(CELL_FONT_SIZE)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, event, window, cx| {
+                    Self::press(table, spot, event, window, cx)
+                }),
+            )
             .when(changed, |cell| {
                 cell.bg(palette.accent.opacity(0.12))
                     .child(marker("changed", palette.accent))
             })
+            .children(self.render_selected(spot, &palette))
             .child(content)
             .when(self.foreign_key(column).is_some(), |cell| {
                 let here = (row, column);
-                let offered = peeking || self.selected == Some(here) || self.hovered == Some(here);
+                let offered =
+                    peeking || self.selection.head() == Some(spot) || self.hovered == Some(here);
                 cell.on_prepaint(move |bounds, _, cx| anchor(bounds, cx))
                     .on_hover(cx.listener(move |table, over: &bool, _, cx| {
                         let grid = table.delegate_mut();
@@ -890,14 +990,9 @@ impl TableDelegate for Grid {
                         cell.child(peek_button(row, column, right_aligned(kind), peeking, cx))
                     })
             });
-        if self.edits.is_none() && !self.has_value_editor(column) {
-            return layer.into_any_element();
-        }
         let table = cx.entity().downgrade();
         layer
-            .context_menu(move |menu, window, cx| {
-                edit::cell_menu(menu, table.clone(), row, column, window, cx)
-            })
+            .context_menu(move |menu, _, cx| edit::cell_menu(menu, table.clone(), spot, cx))
             .into_any_element()
     }
 
@@ -966,35 +1061,91 @@ impl TableDelegate for Grid {
 }
 
 impl Grid {
-    /// `new` for a new row; the row's place in the query for the others.
+    /// `new` for a new row above the table's rows; the row's place in the
+    /// query for the others, on past the last row for new rows after it.
     fn row_number(&self, row: usize) -> SharedString {
         match self.line(row) {
-            Line::Draft(_) => "new".into(),
-            Line::Row(index) => (index + 1).to_string().into(),
+            Line::Draft(draft) if draft.place == Place::Top => "new".into(),
+            Line::Draft(_) | Line::Row(_) => {
+                let place = row - self.drafts_at(Place::Top) + 1;
+                place.to_string().into()
+            }
         }
     }
 
-    fn render_row_number(&self, row: usize, palette: &Palette, mono: SharedString) -> AnyElement {
+    /// The tint of a selected cell or row number, with the parts of the
+    /// outline that run along it. A pasted block has a dashed outline.
+    fn render_selected(&self, spot: Spot, palette: &Palette) -> Option<Div> {
+        let layer = || div().absolute().inset_0();
+        let grid_rows =
+            self.drafts_at(Place::Top) + self.count.rows() as usize + self.drafts_at(Place::End);
+        if self.selection.contains(spot) {
+            let Outline {
+                top,
+                right,
+                bottom,
+                left,
+            } = self.selection.outline(spot, grid_rows, self.columns.len());
+            let tint = match (spot, &self.pasted) {
+                (_, Some(_)) => 0.,
+                (Spot::Row(_), None) => 0.30,
+                (Spot::Cell(_), None) => 0.12,
+            };
+            return Some(
+                layer()
+                    .bg(palette.accent.opacity(tint))
+                    .border_color(palette.accent)
+                    .when(self.pasted.is_some(), |layer| layer.border_dashed())
+                    .when(top, |layer| layer.border_t_1())
+                    .when(right, |layer| layer.border_r_1())
+                    .when(bottom, |layer| layer.border_b_1())
+                    .when(left, |layer| layer.border_l_1()),
+            );
+        }
+        // The rows of a block have their numbers tinted, as its columns have
+        // their headers.
+        let beside_block = matches!(spot, Spot::Row(row) if self.selection.contains_row(row))
+            && self.selection.single_cell().is_none()
+            && self.pasted.is_none();
+        beside_block.then(|| layer().bg(palette.accent.opacity(0.14)))
+    }
+
+    fn render_row_number(
+        &self,
+        row: usize,
+        palette: &Palette,
+        mono: SharedString,
+        cx: &mut Context<TableState<Self>>,
+    ) -> AnyElement {
+        let spot = Spot::Row(row);
         let mark = self.row_mark(row);
         let number = div()
             .font_family(mono)
             .text_size(px(11.))
             .text_color(match mark {
                 RowMark::Draft => palette.success,
+                _ if self.selection.contains(spot) => palette.text,
                 RowMark::None | RowMark::Deleted => palette.muted,
             })
             .child(self.row_number(row));
-        match mark {
-            RowMark::None => number.into_any_element(),
-            RowMark::Deleted => cell_layer()
-                .child(marker("deleted", palette.danger))
-                .child(number)
-                .into_any_element(),
-            RowMark::Draft => cell_layer()
-                .child(marker("draft", palette.success))
-                .child(number)
-                .into_any_element(),
-        }
+        let table = cx.entity().downgrade();
+        cell_layer()
+            .id("row-number")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, event, window, cx| {
+                    Self::press(table, spot, event, window, cx)
+                }),
+            )
+            .children(self.render_selected(spot, palette))
+            .children(match mark {
+                RowMark::None => None,
+                RowMark::Deleted => Some(marker("deleted", palette.danger)),
+                RowMark::Draft => Some(marker("draft", palette.success)),
+            })
+            .child(number)
+            .context_menu(move |menu, _, cx| edit::cell_menu(menu, table.clone(), spot, cx))
+            .into_any_element()
     }
 
     /// Whether `editor` is open on table row `row`, data column `column`.

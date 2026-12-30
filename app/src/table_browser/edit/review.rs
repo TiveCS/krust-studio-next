@@ -227,7 +227,6 @@ impl Review {
                 edits.applied(&applied.targets);
             }
             if done > 0 {
-                table.clear_selection(cx);
                 Grid::reload(table, cx);
             }
         });
