@@ -1,0 +1,720 @@
+//! `P3c`: a tab moves to a window of its own, live. Both windows work on the
+//! same connections, and no way to close either one loses edits unasked.
+
+use std::{sync::Arc, time::Duration};
+
+use app::{shell::Shell, sql_editor::SqlEditor};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, ElementId, Entity, MouseButton, SharedString, TestAppContext,
+    VisualTestContext, point, px,
+    test::{TestEventExt as _, TestWindowExt as _},
+};
+use krust_core::{
+    model::{ConnectionConfig, ConnectionId, SqlConfig, SshAuth, SshTunnel},
+    redis::RedisValue,
+    workspace::{SavedTab, Workspace, window_dir},
+};
+
+use crate::{
+    common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell, cell_id, label, live, settle},
+    panes::{drag, menu, open_queries, release, step, strips, tab_id},
+    redis::{RedisKeyGuard, dev_redis_config, dev_redis_driver, unique_prefix},
+    sql_editor::{open_connected_query_tab, set_editor_sql, type_into_editor},
+};
+
+struct Popped {
+    window: AnyWindowHandle,
+    shell: Entity<Shell>,
+}
+
+/// The windows besides the main one, once `count` of them are open.
+fn popped(cx: &mut TestAppContext, fixture: &Fixture, count: usize) -> Vec<Popped> {
+    cx.run_until_parked();
+    let open: Vec<Popped> = cx.read(|cx| {
+        fixture.state.windows.read(cx).open()[1..]
+            .iter()
+            .map(|open| Popped {
+                window: open.handle,
+                shell: open.shell().expect("the window is open"),
+            })
+            .collect()
+    });
+    assert_eq!(open.len(), count, "windows besides the main one");
+    for popped in &open {
+        VisualTestContext::from_window(popped.window, cx).simulate_accessibility_activation();
+    }
+    open
+}
+
+fn popped_one(cx: &mut TestAppContext, fixture: &Fixture) -> Popped {
+    popped(cx, fixture, 1).remove(0)
+}
+
+/// Clicks the window's close button, and returns whether the window closed.
+fn close(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+    let closes = VisualTestContext::from_window(window, cx).simulate_close();
+    if closes {
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+    cx.run_until_parked();
+    closes
+}
+
+fn is_open(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+    cx.update_window(window, |_, _, _| ()).is_ok()
+}
+
+fn is_front(cx: &mut TestAppContext, window: AnyWindowHandle) -> bool {
+    cx.update_window(window, |_, window, _| window.is_window_active())
+        .unwrap()
+}
+
+fn editor_of(cx: &mut TestAppContext, shell: &Entity<Shell>) -> Entity<SqlEditor> {
+    cx.read(|cx| shell.read(cx).active_sql_editor())
+        .expect("a query tab is active")
+}
+
+fn sql_of(cx: &mut TestAppContext, shell: &Entity<Shell>) -> String {
+    let editor = editor_of(cx, shell);
+    cx.read(|cx| editor.read(cx).editor().read(cx).value().to_string())
+}
+
+/// Changes the `note` in the first row, and leaves the edit pending.
+fn edit_first_note(cx: &mut TestAppContext, window: AnyWindowHandle, value: &str) {
+    step(cx, window, |window, cx| {
+        window.double_click(cell_id(0, 2), cx)
+    });
+    step(cx, window, |window, cx| {
+        window.press("ctrl-a", cx);
+        window.input(value, cx);
+        window.press("enter", cx);
+    });
+}
+
+fn notes(prefix: &str) -> Scratch {
+    Scratch::create(
+        prefix,
+        "id int PRIMARY KEY, note text",
+        "INSERT INTO {table} VALUES (1, 'one'), (2, 'two')",
+    )
+}
+
+/// The live test of the plan: a MariaDB tab and a Redis tab in two panes,
+/// then the Redis tab in a window of its own, on one connection each.
+#[gpui_kit::test]
+fn a_redis_tab_moves_to_a_new_window_and_both_windows_keep_working(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let scratch = Scratch::create_in(
+        Store::MariaDb,
+        "p3c_maria",
+        "id int PRIMARY KEY, note varchar(40)",
+        "INSERT INTO {table} VALUES (1, 'one'), (2, 'two')",
+    );
+    let mut guard = RedisKeyGuard::new();
+    let key = guard.track(0, format!("{}greeting", unique_prefix("p3c")));
+    let redis = dev_redis_driver(0);
+    common::block({
+        let (redis, key) = (redis.clone(), key.clone());
+        async move { redis.set_string(&key, "hello", false).await.unwrap() }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::MariaDb, &scratch.name, false);
+    let main = fixture.window;
+    let cache = ConnectionId::new("c-cache");
+    common::save_connection(
+        cx,
+        &fixture,
+        "c-cache",
+        "cache",
+        ConnectionConfig::Redis(dev_redis_config(0)),
+    );
+    step(cx, main, |window, cx| window.click("rail:c-cache", cx));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find("redis-pattern").is_some()
+    });
+    step(cx, main, |window, cx| {
+        window.click("redis-pattern", cx);
+        window.input(key.as_text().unwrap(), cx);
+        window.press("enter", cx);
+    });
+    let prefix = key.as_text().unwrap().trim_end_matches(":greeting");
+    let folder = ElementId::from(SharedString::from(format!("redis-folder:{prefix}")));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find(folder.clone()).is_some()
+    });
+    step(cx, main, |window, cx| window.click(folder, cx));
+    let row = ElementId::from(SharedString::from(format!("redis-key:{key}")));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find(row.clone()).is_some()
+    });
+    step(cx, main, |window, cx| window.click(row, cx));
+    step(cx, main, |window, cx| window.press("ctrl-\\", cx));
+    assert_eq!(
+        strips(cx, main),
+        [format!("{}*", scratch.name), format!("{key}*!")]
+    );
+
+    let before = cx.read(|cx| fixture.state.sessions.read(cx).redis(&cache).unwrap());
+    let tab = tab_id(&format!("db0:{key}"));
+    menu(cx, main, tab.clone(), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    assert_eq!(strips(cx, main), [format!("{}*!", scratch.name)]);
+    assert_eq!(strips(cx, second.window), [format!("{key}*!")]);
+    cx.update_window(second.window, |_, window, _| {
+        assert_eq!(label(window, "window-label"), "Window 2");
+        assert!(label(window, "status-connection").contains("cache"));
+        assert_eq!(label(window, "redis-string-value"), "hello");
+    })
+    .unwrap();
+    assert!(is_front(cx, second.window));
+
+    // Each window saves through its own tab.
+    step(cx, second.window, |window, cx| {
+        window.click("redis-string-value", cx);
+        window.press("ctrl-a", cx);
+        window.input("from window 2", cx);
+        window.click("redis-string-save", cx);
+    });
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-status") == "Saved value"
+    });
+    let saved = common::block(async move { redis.inspect(&key).await.unwrap().unwrap() });
+    assert_eq!(saved.value, RedisValue::String("from window 2".into()));
+
+    edit_first_note(cx, main, "from main");
+    step(cx, main, |window, cx| window.press("ctrl-s", cx));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window
+            .try_find("review-apply")
+            .is_some_and(|apply| apply.disabled() != Some(true))
+    });
+    step(cx, main, |window, cx| window.click("review-apply", cx));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find("review-apply").is_none()
+    });
+    assert_eq!(scratch.rows("note", "id")[0], [Some("from main".into())]);
+
+    // One session each: the window opened no connection of its own.
+    let after = cx.read(|cx| fixture.state.sessions.read(cx).redis(&cache).unwrap());
+    assert!(Arc::ptr_eq(&before, &after));
+}
+
+#[gpui_kit::test]
+fn a_running_query_its_sql_and_undo_go_with_the_tab(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, editor) = open_connected_query_tab(cx, dir.path(), Store::Postgres);
+    let main = fixture.window;
+    step(cx, main, |window, cx| window.press("ctrl-n", cx));
+    step(cx, main, |window, cx| window.click(tab_id("Query 1"), cx));
+    set_editor_sql(cx, main, &editor, "SELECT 'moved' AS v FROM pg_sleep(1)");
+    step(cx, main, |window, cx| window.press("ctrl-enter", cx));
+    assert!(!cx.read(|cx| editor.read(cx).can_run()), "the query runs");
+
+    menu(cx, main, tab_id("Query 1"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    assert_eq!(strips(cx, main), ["Query 2*!"]);
+    assert_eq!(editor_of(cx, &second.shell), editor, "the same live view");
+    let value = app::sql_editor::results::result_cell_id(0, 0);
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        label(window, value.clone()) == "moved"
+    });
+
+    // Undo reaches back past the move, and the shortcuts act here.
+    type_into_editor(cx, second.window, &editor, " , 2");
+    step(cx, second.window, |window, cx| window.press("ctrl-z", cx));
+    assert_eq!(
+        sql_of(cx, &second.shell),
+        "SELECT 'moved' AS v FROM pg_sleep(1)"
+    );
+    // A new query here does not take a number that the main window uses.
+    step(cx, second.window, |window, cx| window.press("ctrl-n", cx));
+    assert_eq!(strips(cx, second.window), ["Query 1 Query 3*!"]);
+    assert_eq!(strips(cx, main), ["Query 2*!"]);
+}
+
+#[gpui_kit::test]
+fn a_query_that_ends_behind_another_tab_after_the_move_is_not_lost(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 2);
+    let main = fixture.window;
+    menu(cx, main, tab_id("Query 2"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    let editor = editor_of(cx, &second.shell);
+    set_editor_sql(
+        cx,
+        second.window,
+        &editor,
+        "SELECT 'late' AS v FROM pg_sleep(1)",
+    );
+    step(cx, second.window, |window, cx| {
+        window.press("ctrl-enter", cx)
+    });
+    step(cx, second.window, |window, cx| window.press("ctrl-n", cx));
+    assert_eq!(strips(cx, second.window), ["Query 2 Query 3*!"]);
+
+    cx.update_window(second.window, |_, window, cx| {
+        window.click("back-to-main", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!is_open(cx, second.window));
+    popped(cx, &fixture, 0);
+    assert_eq!(strips(cx, main), ["Query 1 Query 2 Query 3*!"]);
+    assert!(is_front(cx, main));
+    assert!(!cx.read(|cx| editor.read(cx).can_run()), "the query runs");
+
+    // The main window never drew this tab, and the window that did is gone.
+    settle(cx, main, LIVE_WAIT, |_, cx| editor.read(cx).can_run());
+    step(cx, main, |window, cx| window.click(tab_id("Query 2"), cx));
+    let value = app::sql_editor::results::result_cell_id(0, 0);
+    cx.update_window(main, |_, window, _| {
+        assert_eq!(label(window, value), "late")
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pending_edits_move_along_and_closing_the_window_asks(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let scratch = notes("p3c_move");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let main = fixture.window;
+    let table = format!("public.{}", scratch.name);
+    edit_first_note(cx, main, "pending");
+    // A drafted column in Structure counts as an edit too.
+    step(cx, main, |window, cx| window.click("view-structure", cx));
+    step(cx, main, |window, cx| {
+        window.click("structure-add-column", cx)
+    });
+    step(cx, main, |window, cx| window.press("escape", cx));
+    step(cx, main, |window, cx| window.click("view-data", cx));
+    step(cx, main, |window, cx| window.click("new-query", cx));
+
+    menu(cx, main, tab_id(&table), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    let edits = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let browser = second.shell.read(cx).active_table_browser().unwrap();
+            browser.read(cx).pending_edits(cx)
+        })
+    };
+    assert_eq!(edits(cx), 2);
+    cx.update_window(second.window, |_, window, _| {
+        assert_eq!(cell(window, 0, 2).as_deref(), Some("pending"));
+    })
+    .unwrap();
+
+    // The close button asks. Cancel keeps the window and the edits.
+    assert!(!close(cx, second.window));
+    step(cx, second.window, |window, cx| {
+        assert_eq!(label(window, "discard-dialog"), "Discard 2 changes?");
+        window.click("discard-cancel", cx);
+    });
+    assert!(is_open(cx, second.window));
+    assert_eq!(edits(cx), 2);
+
+    // Closing krust asks for the edits in every window.
+    assert!(!close(cx, main));
+    step(cx, main, |window, cx| {
+        assert_eq!(label(window, "discard-dialog"), "Discard 2 changes?");
+        window.click("discard-cancel", cx);
+    });
+
+    // Discard closes this window only.
+    assert!(!close(cx, second.window));
+    cx.update_window(second.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("discard-confirm", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!is_open(cx, second.window));
+    assert_eq!(strips(cx, main), ["Query 1*!"]);
+
+    // Its tab is a closed tab like any other.
+    step(cx, main, |window, cx| window.press("ctrl-shift-t", cx));
+    assert_eq!(strips(cx, main), [format!("Query 1 {}*!", scratch.name)]);
+    assert_eq!(scratch.rows("note", "id")[0], [Some("one".into())]);
+}
+
+#[gpui_kit::test]
+fn a_tab_dropped_outside_the_window_opens_its_own(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 2);
+    let main = fixture.window;
+    let at = drag(cx, main, "Query 1", |window| {
+        point(window.viewport_size().width + px(80.), px(300.))
+    });
+    release(cx, main, at);
+    let second = popped_one(cx, &fixture);
+    assert_eq!(strips(cx, main), ["Query 2*!"]);
+    assert_eq!(strips(cx, second.window), ["Query 1*!"]);
+
+    // Escape on the way out keeps it.
+    let at = drag(cx, main, "Query 2", |window| {
+        point(window.viewport_size().width + px(80.), px(300.))
+    });
+    step(cx, main, |window, cx| window.press("escape", cx));
+    release(cx, main, at);
+    popped(cx, &fixture, 1);
+    assert_eq!(strips(cx, main), ["Query 2*!"]);
+}
+
+#[gpui_kit::test]
+fn opening_what_another_window_has_goes_to_that_window(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let scratch = notes("p3c_goto");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let main = fixture.window;
+    step(cx, main, |window, cx| window.press("ctrl-n", cx));
+    menu(
+        cx,
+        main,
+        tab_id(&format!("public.{}", scratch.name)),
+        "Move to new window",
+    );
+    let second = popped_one(cx, &fixture);
+    step(cx, second.window, |window, cx| window.press("ctrl-n", cx));
+    cx.update_window(main, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(is_front(cx, main));
+
+    let row = ElementId::from(SharedString::from(format!("table:public.{}", scratch.name)));
+    step(cx, main, |window, cx| window.click(row, cx));
+    assert!(is_front(cx, second.window));
+    assert_eq!(strips(cx, main), ["Query 1*!"], "no second tab for it");
+    assert_eq!(
+        strips(cx, second.window),
+        [format!("{}*! Query 2", scratch.name)]
+    );
+}
+
+#[gpui_kit::test]
+fn a_disconnect_and_a_delete_reach_every_window(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let scratch = notes("p3c_disc");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let main = fixture.window;
+    let table = format!("public.{}", scratch.name);
+    edit_first_note(cx, main, "pending");
+    step(cx, main, |window, cx| window.press("ctrl-n", cx));
+    menu(cx, main, tab_id(&table), "Move to new window");
+    let second = popped_one(cx, &fixture);
+
+    // The edits are in window 2, and the main window disconnects.
+    step(cx, main, |window, cx| window.click("disconnect", cx));
+    step(cx, main, |window, cx| {
+        assert_eq!(
+            label(window, "discard-dialog"),
+            "Discard 1 change on local-dev?"
+        );
+        window.click("discard-cancel", cx);
+    });
+    assert_eq!(strips(cx, second.window), [format!("{}*!", scratch.name)]);
+    step(cx, main, |window, cx| window.click("disconnect", cx));
+    step(cx, main, |window, cx| window.click("discard-confirm", cx));
+    for window in [main, second.window] {
+        assert!(strips(cx, window).is_empty());
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("connect").is_some())
+        })
+        .unwrap();
+    }
+
+    // Connecting in one window opens the tabs of both, each where it was.
+    step(cx, second.window, |window, cx| window.click("connect", cx));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id("Query 1")).is_some()
+    });
+    assert_eq!(strips(cx, main), ["Query 1*!"]);
+    assert_eq!(strips(cx, second.window), [format!("{}*!", scratch.name)]);
+
+    menu(cx, main, "rail:c-local-dev", "Delete");
+    step(cx, main, |window, cx| window.click("discard-confirm", cx));
+    for window in [main, second.window] {
+        assert!(strips(cx, window).is_empty());
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("rail:c-local-dev").is_none())
+        })
+        .unwrap();
+    }
+    let left = |folder: &str| {
+        dir.path()
+            .join(folder)
+            .join("workspace")
+            .join("c-local-dev.json")
+            .exists()
+    };
+    assert!(!left("") && !left("windows/2"));
+}
+
+#[gpui_kit::test]
+fn saving_a_connections_settings_asks_before_it_reconnects(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let scratch = notes("p3c_save");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let main = fixture.window;
+    let table = format!("public.{}", scratch.name);
+    edit_first_note(cx, main, "pending");
+    menu(cx, main, tab_id(&table), "Move to new window");
+    let second = popped_one(cx, &fixture);
+
+    let save = |cx: &mut TestAppContext| {
+        step(cx, main, |window, cx| window.click("edit-connection", cx));
+        step(cx, main, |window, cx| {
+            window.within("dialog").click("save", cx)
+        });
+    };
+    save(cx);
+    step(cx, main, |window, cx| {
+        assert_eq!(
+            label(window, "discard-dialog"),
+            "Discard 1 change on local-dev?"
+        );
+        window.click("discard-cancel", cx);
+    });
+    cx.update_window(second.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(cell(window, 0, 2).as_deref(), Some("pending"));
+    })
+    .unwrap();
+
+    save(cx);
+    step(cx, main, |window, cx| window.click("discard-confirm", cx));
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        cell(window, 0, 2).as_deref() == Some("one")
+    });
+}
+
+#[gpui_kit::test]
+fn one_window_asks_about_an_unknown_host_key(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 2);
+    let main = fixture.window;
+    menu(cx, main, tab_id("Query 2"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    let tunnel = SshTunnel {
+        host: "127.0.0.1".into(),
+        port: 12222,
+        user: "krust".into(),
+        auth: SshAuth::Password,
+    };
+    let config = SqlConfig {
+        host: "pg_private".into(),
+        port: 5432,
+        ssh: Some(tunnel),
+        ..common::dev_postgres()
+    };
+    common::save_connection(
+        cx,
+        &fixture,
+        "c-tunnel",
+        "tunnel",
+        ConnectionConfig::Postgres(config),
+    );
+    step(cx, second.window, |window, cx| {
+        window.click("rail:c-tunnel", cx)
+    });
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        window.try_find("host-key-dialog").is_some()
+    });
+    cx.update_window(main, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("host-key-dialog").is_none());
+    })
+    .unwrap();
+}
+
+/// Starts krust again on the config folder `dir`, with every window that was
+/// open.
+fn start_again(cx: &mut TestAppContext, before: Fixture, dir: &std::path::Path) -> Fixture {
+    drop(before);
+    cx.run_until_parked();
+    let fixture = common::open(cx, dir);
+    common::keep_password(cx, &fixture, &ConnectionId::new("c-local-dev"));
+    cx.update(|cx| app::open_saved_windows(&fixture.state, cx));
+    cx.run_until_parked();
+    fixture
+}
+
+#[gpui_kit::test]
+fn every_window_comes_back_with_its_own_tabs(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 3);
+    let main = fixture.window;
+    menu(cx, main, tab_id("Query 3"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    let editor = editor_of(cx, &second.shell);
+    type_into_editor(cx, second.window, &editor, "SELECT 'draft'");
+    step(cx, second.window, |window, cx| window.press("ctrl-n", cx));
+    step(cx, second.window, |window, cx| window.press("ctrl-\\", cx));
+    assert_eq!(strips(cx, second.window), ["Query 3*", "Query 4*!"]);
+
+    // Closing the main window closes krust, without a word: nothing waits
+    // for Review.
+    assert!(close(cx, main));
+    assert!(!is_open(cx, second.window));
+
+    let fixture = start_again(cx, fixture, dir.path());
+    let main = fixture.window;
+    let second = popped_one(cx, &fixture);
+    assert!(is_front(cx, main));
+    assert!(strips(cx, second.window).is_empty(), "not connected yet");
+    step(cx, main, |window, cx| window.click("rail:c-local-dev", cx));
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id("Query 4")).is_some()
+    });
+    assert_eq!(strips(cx, main), ["Query 1 Query 2*!"]);
+    assert_eq!(strips(cx, second.window), ["Query 3*", "Query 4*!"]);
+    step(cx, second.window, |window, cx| {
+        window.click(tab_id("Query 3"), cx)
+    });
+    assert_eq!(sql_of(cx, &second.shell), "SELECT 'draft'");
+    step(cx, main, |window, cx| window.press("ctrl-n", cx));
+    assert_eq!(strips(cx, main), ["Query 1 Query 2 Query 5*!"]);
+
+    // Once the user closes it, window 2 stays closed.
+    assert!(close(cx, second.window));
+    assert!(is_open(cx, main), "closing window 2 leaves krust open");
+    assert_eq!(strips(cx, main), ["Query 1 Query 2 Query 5*!"]);
+    assert!(close(cx, main));
+    let fixture = start_again(cx, fixture, dir.path());
+    popped(cx, &fixture, 0);
+}
+
+#[gpui_kit::test]
+fn sql_that_waits_for_its_connection_outlives_its_window(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 2);
+    menu(cx, fixture.window, tab_id("Query 2"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    let editor = editor_of(cx, &second.shell);
+    type_into_editor(cx, second.window, &editor, "SELECT 'unseen'");
+    // krust dies once the typing is saved.
+    cx.executor().advance_clock(Duration::from_millis(1100));
+    cx.run_until_parked();
+    for window in [second.window, fixture.window] {
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+    drop(second);
+
+    // Window 2 closes before its connection opened. Nothing on screen said
+    // that it held a query.
+    let fixture = start_again(cx, fixture, dir.path());
+    let second = popped_one(cx, &fixture);
+    assert!(close(cx, second.window));
+    let main = fixture.window;
+    step(cx, main, |window, cx| window.click("rail:c-local-dev", cx));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id("Query 2")).is_some()
+    });
+    step(cx, main, |window, cx| window.click(tab_id("Query 2"), cx));
+    assert_eq!(sql_of(cx, &fixture.shell), "SELECT 'unseen'");
+}
+
+/// krust can end while a tab moves, after the new window saved it and before
+/// the old one did. An older krust can also have run in between.
+#[gpui_kit::test]
+fn two_windows_that_saved_the_same_tabs_lose_no_sql(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 1);
+    cx.update_window(fixture.window, |_, window, _| window.remove_window())
+        .unwrap();
+    let id = ConnectionId::new("c-local-dev");
+    let query = |number: u32, sql: &str| SavedTab::Query {
+        number,
+        sql: sql.into(),
+    };
+    let table = SavedTab::Table {
+        schema: "public".into(),
+        name: "type_matrix".into(),
+    };
+    for (window, tabs) in [
+        (1, vec![table.clone(), query(1, "SELECT 'main'")]),
+        (
+            2,
+            vec![query(1, "SELECT 'other'"), table, query(2, "SELECT 2")],
+        ),
+    ] {
+        let saved = Workspace {
+            tabs,
+            active: Some(0),
+        };
+        saved.save(&window_dir(dir.path(), window), &id).unwrap();
+    }
+
+    let fixture = start_again(cx, fixture, dir.path());
+    let main = fixture.window;
+    let second = popped_one(cx, &fixture);
+    step(cx, main, |window, cx| window.click("rail:c-local-dev", cx));
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id("Query 2")).is_some()
+    });
+    // The layout of the main window knew Query 1 and not the table.
+    assert_eq!(strips(cx, main), ["Query 1 type_matrix*!"]);
+    assert_eq!(strips(cx, second.window), ["Query 3*! Query 2"]);
+    assert_eq!(sql_of(cx, &second.shell), "SELECT 'other'");
+    step(cx, main, |window, cx| window.click(tab_id("Query 1"), cx));
+    assert_eq!(sql_of(cx, &fixture.shell), "SELECT 'main'");
+}
+
+#[gpui_kit::test]
+fn a_modal_question_keeps_the_tab_where_it_is(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 2);
+    let main = fixture.window;
+    // The dialog opens in the middle of a drag, as when a connection fails.
+    let at = drag(cx, main, "Query 1", |window| {
+        point(window.viewport_size().width + px(80.), px(300.))
+    });
+    cx.update_window(main, |_, window, cx| {
+        fixture
+            .shell
+            .update(cx, |shell, cx| shell.open_settings(window, cx));
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    popped(cx, &fixture, 0);
+}

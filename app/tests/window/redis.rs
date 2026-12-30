@@ -22,7 +22,7 @@ use krust_core::{
 
 use crate::common::{Fixture, LIVE_WAIT, block, label, live, open, settle};
 
-fn dev_redis_config(database: u32) -> RedisConfig {
+pub(crate) fn dev_redis_config(database: u32) -> RedisConfig {
     RedisConfig {
         host: "127.0.0.1".into(),
         port: 16379,

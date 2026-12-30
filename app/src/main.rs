@@ -17,6 +17,12 @@ fn main() {
             .detach();
             let state = app::AppState::new(ConnectionStore::open_default(), cx);
             app::check_for_update(&state, krust_core::update::RELEASES_URL, cx);
-            app::open_main_window(state, cx).detach_and_log_err(cx);
+            let main = app::open_main_window(state.clone(), cx);
+            cx.spawn(async move |cx| {
+                main.await?;
+                cx.update(|cx| app::open_saved_windows(&state, cx));
+                gpui_kit::Result::<()>::Ok(())
+            })
+            .detach_and_log_err(cx);
         });
 }

@@ -40,6 +40,15 @@ impl Sessions {
         self.states.get(id)
     }
 
+    /// The connections whose session is open.
+    pub fn open(&self) -> Vec<ConnectionId> {
+        self.states
+            .iter()
+            .filter(|(_, state)| matches!(state, SessionState::Open(_)))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// The open connection handle, used by SQL editor tabs to open an
     /// isolated query driver over the same SSH tunnel.
     pub fn connected(&self, id: &ConnectionId) -> Option<Connected> {

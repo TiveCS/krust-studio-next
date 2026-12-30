@@ -292,6 +292,27 @@ impl TableBrowser {
         .detach();
     }
 
+    /// The tab moved to the window whose object tree is `tree`.
+    pub fn set_tree(&mut self, tree: Option<Entity<ObjectTree>>, cx: &mut Context<Self>) {
+        self.sql_tree = tree.clone();
+        if let Load::Ready(views) = &self.state {
+            views
+                .structure
+                .update(cx, |structure, _| structure.set_tree(tree));
+        }
+    }
+
+    /// Reads the views that report to a window, for
+    /// [`TabBody::claim`](crate::shell::tabs::TabBody::claim).
+    pub fn claim(&self, cx: &App) {
+        if let Load::Ready(views) = &self.state {
+            views.structure.read(cx);
+            if let Some(data) = &views.data {
+                data.read(cx);
+            }
+        }
+    }
+
     /// How many edits wait for Review & apply or Review SQL.
     pub fn pending_edits(&self, cx: &App) -> usize {
         match &self.state {

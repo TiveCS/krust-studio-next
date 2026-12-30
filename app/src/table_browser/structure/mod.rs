@@ -458,6 +458,11 @@ impl Structure {
         &self.draft
     }
 
+    /// The tab moved to the window whose object tree is `tree`.
+    pub fn set_tree(&mut self, tree: Option<Entity<ObjectTree>>) {
+        self.sql_tree = tree;
+    }
+
     /// How many changes wait for Review SQL.
     pub fn pending(&self) -> usize {
         self.draft.len()
