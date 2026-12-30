@@ -130,6 +130,7 @@ pub struct ConnectionDialog {
     /// The names "Only these" offers: the saved picks, and every schema the
     /// server listed. A pick stays in the list after it is unticked.
     schema_names: BTreeSet<String>,
+    schema_search: Entity<InputState>,
     schema_load: SchemaLoad,
     name: Entity<InputState>,
     fields: HashMap<Field, Entity<InputState>>,
@@ -280,6 +281,19 @@ impl ConnectionDialog {
             }));
         }
 
+        let schema_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Search")
+                .clean_on_escape()
+        });
+        subscriptions.push(
+            cx.subscribe(&schema_search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        );
+
         Self {
             editing,
             has_saved_password,
@@ -300,6 +314,7 @@ impl ConnectionDialog {
             ssh_auth: draft.ssh.auth,
             schema_names: shown_schemas.clone().unwrap_or_default(),
             shown_schemas,
+            schema_search,
             schema_load: SchemaLoad::NotLoaded,
             state,
             name,
@@ -407,6 +422,24 @@ impl ConnectionDialog {
         }
         self.invalid = None;
         cx.notify();
+    }
+
+    /// The names that the search box finds.
+    fn listed_schemas(&self, cx: &App) -> Vec<String> {
+        let wanted = self.schema_search.read(cx).value().trim().to_lowercase();
+        self.schema_names
+            .iter()
+            .filter(|name| name.to_lowercase().contains(&wanted))
+            .cloned()
+            .collect()
+    }
+
+    /// Ticks the listed names, or unticks them. The ones that the search
+    /// hides stay as they are.
+    fn set_listed_schemas(&mut self, shown: bool, cx: &mut Context<Self>) {
+        for name in self.listed_schemas(cx) {
+            self.set_shown_schema(&name, shown, cx);
+        }
     }
 
     /// Reads the server's schemas with the settings Test connection uses.
@@ -1321,14 +1354,37 @@ impl ConnectionDialog {
                         ),
                 )
                 .when(!self.schema_names.is_empty(), |body| {
+                    let listed = self.listed_schemas(cx);
+                    let count = SharedString::from(format!(
+                        "{} of {} shown",
+                        picked.len(),
+                        self.schema_names.len()
+                    ));
                     body.child(
+                        Input::new(&self.schema_search)
+                            .id("shown-schemas-search")
+                            .small()
+                            .suffix(
+                                div()
+                                    .id("shown-schemas-count")
+                                    .test_support()
+                                    .aria_label(count.clone())
+                                    .text_size(px(11.))
+                                    .text_color(palette.muted)
+                                    .child(count),
+                            ),
+                    )
+                    .child(
                         v_flex()
                             .id("shown-schemas-list")
                             .test_support()
                             .max_h(px(196.))
                             .overflow_y_scroll()
                             .gap_1()
-                            .children(self.schema_names.iter().map(|name| {
+                            .when(listed.is_empty(), |list| {
+                                list.child(Label::new("No matches").text_color(palette.muted))
+                            })
+                            .children(listed.iter().map(|name| {
                                 let owned = name.clone();
                                 Checkbox::new(SharedString::from(format!("shown-schema:{name}")))
                                     .checked(picked.contains(name))
@@ -1337,6 +1393,30 @@ impl ConnectionDialog {
                                         this.set_shown_schema(&owned, *checked, cx)
                                     }))
                             })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("shown-schemas-select-all")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(format!("Select all {}", listed.len()))
+                                    .disabled(listed.iter().all(|name| picked.contains(name)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_listed_schemas(true, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("shown-schemas-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Clear")
+                                    .disabled(!listed.iter().any(|name| picked.contains(name)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_listed_schemas(false, cx)
+                                    })),
+                            ),
                     )
                 })
                 .when_some(self.error_for(Slot::ShownSchemas), |body, error| {

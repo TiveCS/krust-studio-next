@@ -129,8 +129,9 @@ struct Rank {
     not_named: bool,
     not_primary: bool,
     other_schema: bool,
-    /// `shop_zones` for `zone_id`, where `zones` would be the closer name.
-    longer_name: bool,
+    /// A shorter name is the closer one: `zones` before `shipping_zones`.
+    /// Zero for a table that the column does not name.
+    name_length: usize,
 }
 
 fn rank(asking: &Asking, candidate: &Candidate) -> Rank {
@@ -141,7 +142,7 @@ fn rank(asking: &Asking, candidate: &Candidate) -> Rank {
         // Among tables the column does not name, the schema says more.
         not_primary: named && !candidate.primary,
         other_schema: candidate.table.schema != asking.table.schema,
-        longer_name: named && candidate.table.name.len() > asking.column.len(),
+        name_length: if named { candidate.table.name.len() } else { 0 },
     }
 }
 

@@ -199,13 +199,21 @@ impl Structure {
         cx.notify();
     }
 
-    pub(super) fn set_anchor(&mut self, at: &At, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+    /// Notes where `at` is drawn. The frame that finds out is drawn already,
+    /// so another one follows it.
+    pub(super) fn set_anchor(
+        &mut self,
+        at: &At,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(open) = &mut self.popover
             && open.at == *at
             && open.anchor != Some(bounds)
         {
             open.anchor = Some(bounds);
-            cx.notify();
+            cx.defer_in(window, |_, _, cx| cx.notify());
         }
     }
 

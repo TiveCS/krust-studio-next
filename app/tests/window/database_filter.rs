@@ -422,3 +422,113 @@ async fn saved_picks_show_ticked_and_an_empty_pick_is_refused_under_the_card(
     };
     assert_eq!(sql.shown_schemas, None);
 }
+
+/// The search box narrows a long list, and "Select all" and "Clear" change
+/// only what it lists. No server answers on port 1.
+#[gpui_kit::test]
+async fn the_databases_to_show_are_searched_and_picked_together(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    let id = ConnectionId::new("c-many");
+    let names = ["app_audit", "app_dev", "Audit_archive", "billing", "shop"];
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections.save(
+                Connection {
+                    id: id.clone(),
+                    name: "many".into(),
+                    color: ColorPreset::Teal,
+                    icon: "database".into(),
+                    production: false,
+                    config: ConnectionConfig::MariaDb(SqlConfig {
+                        port: 1,
+                        shown_schemas: Some(names.map(String::from).into()),
+                        ..common::dev_postgres()
+                    }),
+                },
+                PasswordChange::Set(Secret::new("krust-dev")),
+                PasswordChange::Keep,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        fixture.shell.update(cx, |shell, cx| {
+            shell.open_dialog(Some(id.clone()), window, cx)
+        });
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        window.try_find("dialog").is_some()
+    });
+    cx.update_window(window, |_, window, cx| {
+        scroll_form_down(window, cx);
+        assert_eq!(dialog_label(window, "shown-schemas-count"), "5 of 5 shown");
+        assert_eq!(
+            window
+                .within("dialog")
+                .find("shown-schemas-select-all")
+                .disabled(),
+            Some(true),
+            "all of them show already"
+        );
+        window.within("dialog").click("shown-schemas-search", cx);
+        window.input("audit", cx);
+    })
+    .unwrap();
+    let listed = |window: &mut Window| -> Vec<&str> {
+        let dialog = window.within("dialog");
+        names
+            .into_iter()
+            .filter(|name| dialog.try_find(format!("shown-schema:{name}")).is_some())
+            .collect()
+    };
+    common::settle(cx, window, WAIT, |window, _| {
+        listed(window) == ["app_audit", "Audit_archive"]
+    });
+
+    // Clear leaves the ones the search hides.
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("shown-schemas-clear", cx)
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        dialog_label(window, "shown-schemas-count") == "3 of 5 shown"
+    });
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(
+            dialog_label(window, "shown-schemas-select-all"),
+            "Select all 2"
+        );
+        window
+            .within("dialog")
+            .click("shown-schema:Audit_archive", cx);
+        window.render_frame(cx);
+        assert_eq!(dialog_label(window, "shown-schemas-count"), "4 of 5 shown");
+        window
+            .within("dialog")
+            .click("shown-schemas-select-all", cx);
+        window.render_frame(cx);
+        assert_eq!(dialog_label(window, "shown-schemas-count"), "5 of 5 shown");
+        window.within("dialog").click("shown-schema:app_audit", cx);
+        window.within("dialog").click("shown-schemas-search", cx);
+        window.input("nothing", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| listed(window).is_empty());
+    cx.update_window(window, |_, window, cx| {
+        window.within("dialog").click("save", cx)
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        window.try_find("dialog").is_none()
+    });
+    let saved = cx.update(|cx| fixture.state.connections.read(cx).get(&id).cloned());
+    let ConnectionConfig::MariaDb(sql) = saved.unwrap().config else {
+        panic!("a MariaDB connection");
+    };
+    let kept = ["Audit_archive", "app_dev", "billing", "shop"].map(String::from);
+    assert_eq!(sql.shown_schemas, Some(kept.into()));
+}

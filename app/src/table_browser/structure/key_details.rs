@@ -806,19 +806,24 @@ impl Structure {
                 ),
             )
             .when(open, |control| {
-                control.on_prepaint(move |bounds, _, cx| {
-                    this.update(cx, |this, cx| this.set_menu_anchor(bounds, cx))
+                control.on_prepaint(move |bounds, window, cx| {
+                    this.update(cx, |this, cx| this.set_menu_anchor(bounds, window, cx))
                         .ok();
                 })
             })
     }
 
-    fn set_menu_anchor(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+    fn set_menu_anchor(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(menu) = self.details_mut().and_then(|details| details.menu.as_mut())
             && menu.anchor != Some(bounds)
         {
             menu.anchor = Some(bounds);
-            cx.notify();
+            cx.defer_in(window, |_, _, cx| cx.notify());
         }
     }
 

@@ -1620,9 +1620,9 @@ impl Structure {
                                         this.toggle_add_index(window, cx)
                                     })),
                             )
-                            .on_prepaint(move |bounds, _, cx| {
+                            .on_prepaint(move |bounds, window, cx| {
                                 this.update(cx, |this, cx| {
-                                    this.set_anchor(&At::AddIndex, bounds, cx)
+                                    this.set_anchor(&At::AddIndex, bounds, window, cx)
                                 })
                                 .ok();
                             }),

@@ -48,10 +48,10 @@ impl ListKind {
             Self::Columns => &[
                 // Up to Foreign key they fit the smallest pane that the
                 // window starts with.
-                ("Name", 176.),
-                ("Type", 124.),
+                ("Name", 170.),
+                ("Type", 140.),
                 ("Nullable", 72.),
-                ("Default", 108.),
+                ("Default", 98.),
                 ("Key", 104.),
                 ("Foreign key", 184.),
                 ("Comment", 280.),
@@ -391,26 +391,28 @@ impl TableDelegate for List {
             .gap_2()
             .overflow_hidden()
             .text_size(CELL_FONT_SIZE)
-            .child(
-                div()
-                    // The value keeps its room; "was …" gives way first.
-                    .flex_none()
-                    .max_w(relative(if was.is_some() || !cell.note.is_empty() {
-                        0.7
-                    } else {
-                        1.
-                    }))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    // Long names keep their start and end.
-                    .text_ellipsis_middle()
-                    .text_color(if deleted { palette.danger } else { color })
-                    .when(cell.style == Style::Code, |text| {
-                        text.font_family(mono.clone()).text_size(CODE_FONT_SIZE)
-                    })
-                    .when(deleted, |text| text.line_through())
-                    .child(cell.text.clone()),
-            )
+            .when(!cell.text.is_empty(), |content| {
+                content.child(
+                    div()
+                        // The value keeps its room and "was …" gives way first,
+                        // but a note after the value shows whole.
+                        .min_w_0()
+                        .when(cell.note.is_empty() || was.is_some(), |text| {
+                            text.flex_none()
+                        })
+                        .max_w(relative(if was.is_some() { 0.7 } else { 1. }))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        // Long names keep their start and end.
+                        .text_ellipsis_middle()
+                        .text_color(if deleted { palette.danger } else { color })
+                        .when(cell.style == Style::Code, |text| {
+                            text.font_family(mono.clone()).text_size(CODE_FONT_SIZE)
+                        })
+                        .when(deleted, |text| text.line_through())
+                        .child(cell.text.clone()),
+                )
+            })
             .when(!cell.note.is_empty(), |content| {
                 content.child(
                     div()
@@ -444,14 +446,21 @@ impl TableDelegate for List {
                         .child(SharedString::from(format!("was {was}"))),
                 )
             })
-            .when(!hint.is_empty(), |content| {
+            // It would cover the popover's search box.
+            .when(!hint.is_empty() && !hung, |content| {
                 content.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
             })
             .when_some(opens, |content, column| {
                 let (clicked, measured) = (structure.clone(), structure);
                 let at = At::Cell(column.clone(), col);
+                let title = self.kind.headers()[col].0;
+                // An empty cell has no other name to be found by.
+                let name = format!("{title} of {}", line.cells[0].text);
                 content
                     .relative()
+                    .role(Role::Button)
+                    .aria_label(name)
+                    .aria_expanded(hung)
                     .cursor_pointer()
                     .hover(|cell| cell.bg(palette.hover))
                     .child(
@@ -474,9 +483,11 @@ impl TableDelegate for List {
                             .ok();
                     })
                     .when(hung, |cell| {
-                        cell.on_prepaint(move |bounds, _, cx| {
+                        cell.on_prepaint(move |bounds, window, cx| {
                             measured
-                                .update(cx, |structure, cx| structure.set_anchor(&at, bounds, cx))
+                                .update(cx, |structure, cx| {
+                                    structure.set_anchor(&at, bounds, window, cx)
+                                })
                                 .ok();
                         })
                     })
