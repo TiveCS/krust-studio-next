@@ -1674,9 +1674,9 @@ Status: feedback collection only, nothing is built yet (operator, 2026-12-17). A
 | Item | Needs design | Why |
 |---|---|---|
 | 1. Terms | No | Same layout, only the words change. The two-line `ON DELETE` / `ON UPDATE` items wait with item 2. |
-| 2. Add foreign key card | Approved 2026-12-22 in F14 | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
-| 3. Type and Default | Approved 2026-12-22 in F14 | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
-| 4. Sweep | Partly | SQL editor database and schema pickers, new table schema picker and filter operator picker reuse the filter bar's searchable `Select`: no design. Add index columns (chips) and the Databases to show search: need design. |
+| 2. Add foreign key card | Built 2026-12-30 in F14 | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
+| 3. Type and Default | Built 2026-12-30 in F14 | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
+| 4. Sweep | Partly | SQL editor database and schema pickers, new table schema picker and filter operator picker reuse the filter bar's searchable `Select`: no design. Add index columns (chips) and the Databases to show search: built 2026-12-30 in F14. |
 
 Build order once go is given: the no-design parts first (terms, the FK table list filter, the searchable `Select` swaps), then each designed part as its screens land. One branch, one commit per item, pushed only when the operator says so and once all pass, so CI runs as few times as possible (the operator's CI minutes are limited).
 
@@ -1733,6 +1733,43 @@ Feedback (operator, 2026-12-17, on `v0.4.0`): "I cannot quickly change or add a 
   - The popover then shows the column pairs, `ON DELETE` / `ON UPDATE`, the constraint name, the check for rows without a match, "Open table" and "Remove foreign key". Clicking an existing key opens the same popover.
   - `/ 3` draws the pickers: Type and Default with free text, Key, the `ON DELETE` menu, Add index columns as ordered chips, and the search in Databases to show.
   - The Key cell adds `INDEX` or `UNIQUE` only: `SchemaChange` in `core` cannot change a primary key.
+
+- [x] One click on a Foreign key cell opens the search; Enter drafts the key, and the popover shows its pairs, rules, name, rows without a match, "Open table" and "Remove foreign key".
+- [x] An existing key opens the same popover, and a change of it is a delete and an add in the right order.
+- [x] "Add column pair" makes composite keys, and a composite key shows on each of its columns.
+- [x] Type and Default list what the store has and take typed text. The Key cell adds `INDEX`, `UNIQUE`, or an index with more columns.
+- [x] Add index with ordered chips and a search. Databases to show with a search, "Select all N" and "Clear".
+- [x] The Add foreign key card is gone. The Foreign keys section is a list.
+
+#### F14 findings, 2026-12-30
+
+Built on `wip/structure` from `101f3dc`, on headless Linux with Postgres 17.12 and MariaDB 11.8.10 in Docker. It holds `F13` items 2 and 3, the Add index chips and the Databases to show search.
+
+- **Shape** (`app/src/table_browser/structure/`): one `Popover` with a typed `Content` (type, default, key, key search, key details, index) beside a cell or under Add index. `pick_list.rs` is the one list behind all of them. `candidates.rs` ranks what a column can point at, and `options.rs` holds the types and defaults; both are pure. Every pending change lives in the `Draft`. The popover holds only pairs that still lack a column, which no key can have.
+- **Core**: `Draft::edit_foreign_key` turns a change of a key the table has into a delete card and an add card. Undo on either takes both, and editing the key back drops both. `CatalogTable.keys` lists the `PRIMARY KEY` and `UNIQUE` keys that a foreign key can point at, without partial, expression, deferrable or prefix indexes. `TableDetails.kind` tells a view from a table. `SqlDriver::named_types` reads Postgres enums and domains.
+- **Catalog cost**: the search reuses the bulk read of quick open, so it costs no query per table. The keys are one more query per read, warm on 636 scratch tables 5 ms on MariaDB and 2 ms on Postgres, measured in the servers' own clients, not in the app.
+- **Tests**: `structure_cells.rs` (18 window tests), the old card's tests in `structure.rs` moved to the popover, `database_filter.rs` (1 more), `ddl_conformance.rs` (5 more), and unit tests beside the pure modules. Both stores apply the SQL and read the catalog back.
+- **Negative checks**: 23 fixes were removed one at a time and each made its test fail. Three tests passed without the fix at first and were made stricter: a press on the popover's own cell, a list taller than the room beside its cell, and the database filter, which holds in two places, so both had to go.
+- **Found in the real app, not by the tests**, all fixed: the popover waited for the next key press before it showed, as a notify during a draw did not start another frame; the cell's tooltip covered the search box; `shipping_zones` was suggested before `zones`; an empty cell had no accessible name; the Foreign key column was outside the window at its first size of 1280 px.
+- **Choices where the design is silent**:
+  - Type, Default, Key and Foreign key open on one click, or Enter and F2. Name, Comment and Nullable keep the double click.
+  - Tab puts the highlighted type or default into the search box, to change a part of it.
+  - The Key cell reads `INDEX` for a column of a unique index over several columns, as only the set is unique.
+  - Picking `IDENTITY` or `AUTO_INCREMENT` makes the column `NOT NULL`. On MariaDB `AUTO_INCREMENT` is off with "Column is not a key" or "Table has an AUTO_INCREMENT column".
+  - A key of several columns fills our other columns by name. It is drafted once no column is missing, and closing the popover before drops it.
+  - Their column belongs to one pair, so picking a taken one swaps the two pairs.
+  - "Clear" in Databases to show unticks only the names that the search lists, as "Select all N" ticks only those.
+  - A column in several keys first asks which one to open.
+  - A view offers none of these cells. Its Postgres columns can still be renamed and commented.
+- **Gotchas**: in Type and Default the typed text is the first option, so Enter on `st_tier` writes `st_tier`, not the enum `verify_st_tier`. A changed key counts as two changes.
+- **Open**:
+  - MariaDB runs the delete and the add of a changed key one at a time, so a refused add leaves the table without the old key. The add stays in Review SQL, and the count of rows without a match warns before it.
+  - Another key on a column that is in a key already cannot be added from its row. A composite key can, from its other column.
+  - `integer` to `bigint` is flagged as another type, though Postgres takes that key.
+  - Not offered, though other clients do: `MATCH FULL`, `DEFERRABLE`, index methods, sort order, partial and expression indexes.
+  - The three open decisions of `P11b` are as they were.
+- **Real app**: `krustctl recipe structure` passed (89 commands, Postgres). The MariaDB flows were driven by hand and read back with `SHOW CREATE TABLE`. Screenshots: `docs/screens/f14-*.png`.
+- **Not checked**: Windows and macOS, MySQL 8, a real database of hundreds of tables in the app, and the whole workspace suite. `connections_ui::verify_checks_the_certificate_and_takes_a_ca_file` fails in this container with the dialog of `101f3dc` too, as in `P11b`.
 
 ### F15: inline editors use smaller text than the cell they replace
 
