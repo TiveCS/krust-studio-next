@@ -1,16 +1,22 @@
 //! The Structure view of a table tab: a left menu of sections (Columns,
 //! Indexes, Foreign keys, Used by other tables) with counts, one filter box
-//! for the open section, and virtual lists. See "P11: table management" in
-//! `docs/plan.md`.
+//! for the open section, and virtual lists. A column's type, default, key
+//! and foreign key change in a popover beside its cell. See "P11: table
+//! management" and "F14: Structure tab redesign" in `docs/plan.md`.
 
 mod add_index;
-mod add_key;
+mod candidates;
+mod key_details;
 mod list;
+mod options;
+mod pick_list;
+mod popover;
 pub mod review;
 pub mod words;
 
 use std::{collections::HashMap, sync::Arc};
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{
     Disableable as _, FocusableExt as _, IndexPath, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -30,21 +36,19 @@ use krust_core::sql::{
     ColumnDefault, ReferencingKey, SqlDriver, TableDetails, TableKind, TableRef,
     ddl::{
         ColumnDef,
-        draft::{CardId, ColumnKey, ColumnState, Draft},
+        draft::{CardId, ColumnKey, ColumnState, Draft, DraftColumn, KeyRef, NewForeignKey},
     },
 };
 
-use self::add_index::{AddIndex, AddIndexEvent};
-pub use self::add_key::Check;
-use self::add_key::{AddKey, AddKeyEvent, OurColumn};
+pub use self::key_details::Check;
 use self::list::{CellEditor, Line, List, ListKind, Mark, Style, Target, Text};
+use self::options::KeyKind;
+use self::popover::{At, NamedTypes, Popover};
 use self::review::{ReviewSql, Source, open_review_sql};
-use self::words::{
-    default_text, key_columns, key_target, new_column_type, parse_default, table_name,
-};
+use self::words::{default_text, key_columns, key_target, new_column_type, new_name, table_name};
 use super::{
     Owner, TableBrowser, View,
-    edit::{OpenReview, RedoEdit, UndoEdit, discard_label},
+    edit::{EditCell, OpenReview, RedoEdit, UndoEdit, discard_label},
     step_buttons, view_switch,
 };
 use crate::{
@@ -68,7 +72,14 @@ pub fn init(cx: &mut App) {
             CancelStructureEdit,
             Some("StructureEditor > Input"),
         ),
+        KeyBinding::new("enter", EditCell, Some("Structure > DataTable")),
+        KeyBinding::new("f2", EditCell, Some("Structure > DataTable")),
     ]);
+    popover::init(cx);
+    key_details::init(cx);
+    // Bound after the popover's Escape, so a list closes before it.
+    pick_list::init(cx);
+    add_index::init(cx);
 }
 
 /// A section of the left menu.
@@ -110,24 +121,12 @@ impl Section {
 /// The cell the inline editor is open on.
 struct Editing {
     key: ColumnKey,
-    /// The list column: Name, Type, Default or Comment.
+    /// The list column: Name or Comment.
     col: usize,
     input: Entity<InputState>,
     /// The user typed. Until then the editor writes nothing.
     touched: bool,
     _events: Subscription,
-}
-
-/// The inline card open above a list.
-enum Adding {
-    Index {
-        card: Entity<AddIndex>,
-        _events: Subscription,
-    },
-    Key {
-        card: Entity<AddKey>,
-        _events: Subscription,
-    },
 }
 
 /// One schema/database entry in the new-table schema dropdown.
@@ -203,7 +202,14 @@ const NAME: usize = 0;
 const TYPE: usize = 1;
 const NULLABLE: usize = 2;
 const DEFAULT: usize = 3;
-const COMMENT: usize = 5;
+const KEY: usize = 4;
+const FOREIGN_KEY: usize = 5;
+const COMMENT: usize = 6;
+
+/// Whether the cells of list column `col` open a popover.
+fn picks(col: usize) -> bool {
+    [TYPE, DEFAULT, KEY, FOREIGN_KEY].contains(&col)
+}
 
 pub struct Structure {
     driver: Arc<dyn SqlDriver>,
@@ -225,7 +231,8 @@ pub struct Structure {
     points_to: Entity<TableState<List>>,
     used_by_list: Entity<TableState<List>>,
     editing: Option<Editing>,
-    adding: Option<Adding>,
+    popover: Option<Popover>,
+    named_types: NamedTypes,
     /// What is known about the rows each new foreign key would refuse.
     checks: HashMap<CardId, Check>,
     /// The last Review SQL; held so its apply outlives the close.
@@ -258,6 +265,8 @@ impl Structure {
                     .col_selectable(false)
                     .col_movable(false)
                     .sortable(false)
+                    // A second click on a cell opens it again.
+                    .row_selectable(false)
             })
         };
         let columns = list(ListKind::Columns);
@@ -269,7 +278,7 @@ impl Structure {
                 .placeholder("Filter columns")
                 .clean_on_escape()
         });
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.refresh(cx);
@@ -285,6 +294,12 @@ impl Structure {
                 },
             ),
         ];
+        if let Some(tree) = &sql_tree {
+            subscriptions.push(cx.observe(tree, |this, _, cx| {
+                this.sync_candidates(cx);
+                this.sync_their_columns(cx);
+            }));
+        }
         let mut structure = Self {
             draft: Draft::of(&details),
             history: History::default(),
@@ -304,7 +319,8 @@ impl Structure {
             points_to,
             used_by_list,
             editing: None,
-            adding: None,
+            popover: None,
+            named_types: None,
             checks: HashMap::new(),
             review: None,
             notice: None,
@@ -425,6 +441,11 @@ impl Structure {
         Some(naming.name.read(cx).value().trim().to_owned())
     }
 
+    /// The table's name, as typed for a new one.
+    fn name_now(&self, cx: &App) -> String {
+        self.new_name(cx).unwrap_or_else(|| self.table.name.clone())
+    }
+
     fn set_schema(&mut self, schema: String, cx: &mut Context<Self>) {
         self.table.schema = schema;
         cx.notify();
@@ -478,12 +499,12 @@ impl Structure {
 
     /// Takes back the last step (`back`), or does the last one taken back
     /// again. An open editor keeps its own undo, so nothing happens then.
-    fn cross_step(&mut self, back: bool, cx: &mut Context<Self>) {
+    fn cross_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.is_some() {
             return;
         }
-        // An open card offers the columns of the draft it opened on.
-        self.adding = None;
+        // An open popover shows the draft it opened on.
+        self.close_popover(window, cx);
         let history = &mut self.history;
         self.draft.become_step(|draft| {
             if back {
@@ -523,8 +544,8 @@ impl Structure {
             .map(|review| review.read(cx).sql_editor())
     }
 
-    /// Opens the inline editor on list row `row`, column `col` of the
-    /// Columns list. "Can be empty" flips at once; Key does not edit.
+    /// Edits row `row`, column `col` of the Columns list: Name and Comment
+    /// in place, Nullable at once, and the others in a popover.
     fn begin_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(line) = self.columns.read(cx).delegate().lines().get(row) else {
             return;
@@ -532,6 +553,14 @@ impl Structure {
         let (Target::Column(key), false) = (line.target.clone(), line.mark == Mark::Deleted) else {
             return;
         };
+        if !self.offers(col) {
+            return;
+        }
+        if picks(col) {
+            self.open_popover(&key, col, window, cx);
+            return;
+        }
+        self.close_popover(window, cx);
         if col == NULLABLE {
             self.commit_edit(window, cx);
             let label = format!("change Nullable of {}", self.column_name(&key));
@@ -539,9 +568,6 @@ impl Structure {
                 draft.edit_column(&key, |column| column.nullable = !column.nullable)
             });
             self.refresh(cx);
-            return;
-        }
-        if ![NAME, TYPE, DEFAULT, COMMENT].contains(&col) {
             return;
         }
         if self
@@ -557,17 +583,6 @@ impl Structure {
         };
         let (text, placeholder) = match col {
             NAME => (column.name, ""),
-            TYPE => (column.data_type, ""),
-            DEFAULT => (
-                column
-                    .default
-                    .as_ref()
-                    .map(|default| {
-                        default_text(Some(default), column.nullable, self.driver.dialect())
-                    })
-                    .unwrap_or_default(),
-                "'text', 0 or now()",
-            ),
             _ => (column.comment.unwrap_or_default(), "No comment"),
         };
         let input = cx.new(|cx| {
@@ -628,15 +643,11 @@ impl Structure {
             let name = self.column_name(&editing.key);
             let label = match editing.col {
                 NAME => format!("rename {name}"),
-                TYPE => format!("edit type of {name}"),
-                DEFAULT => format!("edit default of {name}"),
                 _ => format!("edit comment of {name}"),
             };
             self.step(label, |draft| {
                 draft.edit_column(&editing.key, |column| match editing.col {
                     NAME if !trimmed.is_empty() => column.name = trimmed,
-                    TYPE if !trimmed.is_empty() => column.data_type = trimmed,
-                    DEFAULT => column.default = parse_default(&text),
                     COMMENT => column.comment = (!text.is_empty()).then_some(text),
                     _ => {}
                 })
@@ -710,6 +721,7 @@ impl Structure {
     }
 
     fn delete_column(&mut self, key: &ColumnKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popover(window, cx);
         self.close_editor(window, cx);
         let label = format!("delete column {}", self.column_name(key));
         self.step(label, |draft| draft.delete_column(key));
@@ -729,127 +741,43 @@ impl Structure {
         self.refresh(cx);
     }
 
-    /// The columns a new index can name: every column but the deleted ones,
-    /// in list order, with their names now.
-    fn live_columns(&self) -> Vec<(ColumnKey, String)> {
-        self.draft
-            .columns()
-            .into_iter()
-            .filter(|column| column.state != ColumnState::Deleted)
-            .map(|column| (column.key, column.column.name))
-            .collect()
-    }
-
-    /// Opens the Add index card above the Indexes list.
-    fn open_add_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_edit(window, cx);
-        self.set_section(Section::Indexes, window, cx);
-        let table = self.new_name(cx).unwrap_or_else(|| self.table.name.clone());
-        let offered = self.live_columns();
-        let card = cx.new(|cx| AddIndex::new(table, offered, window, cx));
-        let events = cx.subscribe(&card, |this, _, event: &AddIndexEvent, cx| {
-            if let AddIndexEvent::Add {
-                name,
-                columns,
-                unique,
-            } = event
-            {
-                this.step(format!("add index {name}"), |draft| {
-                    draft.add_index(name.clone(), columns.clone(), *unique)
-                });
-            }
-            this.adding = None;
-            this.refresh(cx);
-        });
-        self.adding = Some(Adding::Index {
-            card,
-            _events: events,
-        });
-        cx.notify();
-    }
-
-    /// Opens the Add foreign key card above "Points to other tables".
-    fn open_add_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.commit_edit(window, cx);
-        self.set_section(Section::ForeignKeys, window, cx);
-        let new_table = self.draft.is_new_table();
-        let columns: Vec<OurColumn> = self
-            .draft
-            .columns()
-            .into_iter()
-            .filter(|column| column.state != ColumnState::Deleted)
-            .map(|column| OurColumn {
-                exists: !new_table
-                    && matches!(&column.key, ColumnKey::Read(read) if *read == column.column.name),
-                key: column.key,
-                name: column.column.name,
-                data_type: column.column.data_type,
-                nullable: column.column.nullable,
-            })
-            .collect();
-        let (_, production) = self.owner.name_and_production(cx);
-        let mut table = self.table.clone();
-        if let Some(name) = self.new_name(cx) {
-            table.name = name;
+    /// Enter or F2 on the selected cell of the Columns list.
+    fn edit_selected(&mut self, _: &EditCell, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.columns.read(cx).selected_cell();
+        if let (Section::Columns, Some((row, col))) = (self.section, selected) {
+            self.begin_edit(row, col, window, cx);
         }
-        let driver = self.driver.clone();
-        let sql_tree = self.sql_tree.clone();
-        let card =
-            cx.new(|cx| AddKey::new(driver, table, production, columns, sql_tree, window, cx));
-        let events = cx.subscribe(&card, |this, _, event: &AddKeyEvent, cx| {
-            match event {
-                AddKeyEvent::Add { key, check } => {
-                    let id = this.step(format!("add foreign key {}", key.name), |draft| {
-                        draft.add_foreign_key(key.clone())
-                    });
-                    this.checks.insert(id, check.clone());
-                }
-                AddKeyEvent::ShowRows(sql) => {
-                    let sql = sql.clone();
-                    this.parent
-                        .update(cx, |parent, cx| parent.show_sql(sql, cx))
-                        .ok();
-                    return;
-                }
-                AddKeyEvent::Cancel => {}
-            }
-            this.adding = None;
-            this.refresh(cx);
-        });
-        self.adding = Some(Adding::Key {
-            card,
-            _events: events,
-        });
-        cx.notify();
     }
 
-    /// What is known about the rows card `id`'s new key would refuse.
-    pub fn check(&self, id: CardId) -> Option<&Check> {
-        self.checks.get(&id)
-    }
-
-    /// Counts the rows card `id`'s new key would refuse.
-    pub(super) fn check_key(&mut self, id: CardId, cx: &mut Context<Self>) {
-        let Some((_, key)) = self
-            .draft
-            .added_keys()
-            .into_iter()
-            .find(|(card, _)| *card == id)
-        else {
-            return;
+    /// Gives the indexes and keys that were drafted before the table had a
+    /// name the names they have with it: a store keeps these names once per
+    /// schema.
+    fn name_after_table(&mut self) {
+        let table = self.table.name.clone();
+        let named = |ours: Vec<&str>, end: &str, table: &str| {
+            let parts: Vec<&str> = [table].into_iter().chain(ours).chain([end]).collect();
+            new_name(&parts)
         };
-        self.checks.insert(id, Check::Checking);
-        let counting = add_key::count(self.driver.clone(), self.table.clone(), key);
-        cx.spawn(async move |this, cx| {
-            let check = counting.await;
-            this.update(cx, |this, cx| {
-                this.checks.insert(id, check);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-        cx.notify();
+        for (id, index) in self.draft.added_indexes() {
+            let ours = || index.columns.iter().map(String::as_str).collect();
+            let end = if index.unique { "key" } else { "idx" };
+            if index.name == named(ours(), end, "") {
+                self.draft.rename_index(id, named(ours(), end, &table));
+            }
+        }
+        for (id, key) in self.draft.added_keys() {
+            let ours = || {
+                key.columns
+                    .iter()
+                    .map(|pair| pair.column.as_str())
+                    .collect()
+            };
+            if key.name == named(ours(), "fkey", "") {
+                let name = named(ours(), "fkey", &table);
+                self.draft
+                    .edit_foreign_key(&KeyRef::New(id), |key| key.name = name);
+            }
+        }
     }
 
     fn drop_key(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -876,8 +804,8 @@ impl Structure {
 
     /// Drops every pending change. Undo brings them back.
     fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popover(window, cx);
         self.close_editor(window, cx);
-        self.adding = None;
         let empty = if self.draft.is_new_table() {
             first_draft()
         } else {
@@ -899,12 +827,16 @@ impl Structure {
 
     fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_edit(window, cx);
+        self.close_popover(window, cx);
         if self.draft.is_empty() {
             return;
         }
         if self.draft.is_new_table() {
             match self.new_name(cx) {
-                Some(name) if !name.is_empty() => self.table.name = name,
+                Some(name) if !name.is_empty() => {
+                    self.table.name = name;
+                    self.name_after_table();
+                }
                 _ => {
                     if let Some(naming) = &self.naming {
                         naming.name.update(cx, |name, cx| name.focus(window, cx));
@@ -981,6 +913,8 @@ impl Structure {
         if self.section == section {
             return;
         }
+        self.commit_edit(window, cx);
+        self.close_popover(window, cx);
         self.section = section;
         let placeholder = match section {
             Section::Columns => "Filter columns",
@@ -1026,7 +960,9 @@ impl Structure {
             (&self.points_to, points_to),
             (&self.used_by_list, used_by),
         ] {
+            let popovers = (0..=COMMENT).filter(|col| picks(*col) && self.offers(*col));
             list.update(cx, |list, cx| {
+                list.delegate_mut().popovers = popovers.collect();
                 list.delegate_mut().set_lines(lines);
                 cx.notify();
             });
@@ -1043,38 +979,54 @@ impl Structure {
                     .any(|text| text.to_lowercase().contains(needle)))
     }
 
-    /// What the Key cell of column `name` says.
-    fn key_text(&self, key: &ColumnKey, name: &str) -> Text {
-        let details = &self.details;
-        if self.draft.in_primary_key(key)
-            || matches!(key, ColumnKey::Read(_)) && details.primary_key.iter().any(|c| c == name)
-        {
-            return Text::new("Primary key", Style::PrimaryKey);
-        }
-        if let ColumnKey::Read(read) = key {
-            if let Some(fk) = details
-                .foreign_keys
-                .iter()
-                .find(|fk| fk.columns.iter().any(|pair| &pair.column == read))
-            {
-                let pair = fk.columns.iter().find(|pair| &pair.column == read);
-                let target = format!(
-                    "FK → {}({})",
-                    table_name(&fk.referenced_table, &self.table.schema),
-                    pair.map_or("", |pair| pair.referenced_column.as_str())
-                );
-                return Text::new(target, Style::ForeignKey);
+    /// What the Key cell of `column` says.
+    fn key_text(&self, column: &DraftColumn) -> Text {
+        let (now, read) = self.key_kinds(&column.key);
+        let text = |kind: Option<KeyKind>| kind.map_or("", KeyKind::text);
+        let style = match now {
+            Some(KeyKind::Primary) => Style::PrimaryKey,
+            _ => Style::Plain,
+        };
+        Text::new(text(now), style)
+            .was((now != read && column.read.is_some()).then(|| text(read).to_owned()))
+    }
+
+    /// What the Foreign key cell of `column` says: what this column points
+    /// at, and the `ON DELETE` rule, or each target when it is in several
+    /// keys.
+    fn foreign_key_text(&self, column: &DraftColumn) -> Text {
+        let schema = &self.table.schema;
+        let shown = |keys: &[NewForeignKey]| {
+            let target = |key: &NewForeignKey| {
+                let table = table_name(&key.referenced_table, schema);
+                let own = key.columns.iter().find(|(ours, _)| *ours == column.key);
+                format!("{table}.{}", own.map_or("", |(_, theirs)| theirs))
+            };
+            match keys {
+                [] => (String::new(), String::new()),
+                [key] => (target(key), key.on_delete.sql().to_owned()),
+                keys => (
+                    keys.iter().map(target).collect::<Vec<_>>().join(", "),
+                    String::new(),
+                ),
             }
-            if details
-                .indexes
-                .iter()
-                .any(|index| index.columns.iter().any(|column| column == read))
-            {
-                return Text::new("Indexed", Style::Plain);
-            }
-            return Text::default();
-        }
-        Text::new("New column", Style::Muted)
+        };
+        let keys = self.draft.keys_on(&column.key);
+        let changed = keys.iter().any(|(at, _)| matches!(at, KeyRef::New(_)));
+        let keys: Vec<NewForeignKey> = keys.into_iter().map(|(_, key)| key).collect();
+        let read: Vec<NewForeignKey> = self
+            .draft
+            .foreign_keys()
+            .iter()
+            .map(NewForeignKey::from)
+            .filter(|key| key.columns.iter().any(|(ours, _)| *ours == column.key))
+            .collect();
+        let (target, rule) = shown(&keys);
+        let was = (column.read.is_some() && (changed || keys.len() != read.len())).then(|| {
+            let (target, rule) = shown(&read);
+            format!("{target} {rule}").trim().to_owned()
+        });
+        Text::new(target, Style::ForeignKey).note(rule).was(was)
     }
 
     fn column_lines(&self, needle: &str) -> Vec<Line> {
@@ -1082,19 +1034,24 @@ impl Structure {
             .columns()
             .into_iter()
             .filter_map(|column| {
+                let key = self.key_text(&column);
+                let foreign_key = self.foreign_key_text(&column);
                 let mark = match column.state {
+                    ColumnState::Unchanged if key.was.is_some() || foreign_key.was.is_some() => {
+                        Mark::Changed
+                    }
                     ColumnState::Unchanged => Mark::None,
                     ColumnState::Changed => Mark::Changed,
                     ColumnState::New => Mark::New,
                     ColumnState::Deleted => Mark::Deleted,
                 };
                 let def = &column.column;
-                let key = self.key_text(&column.key, &def.name);
-                if self.keys_only && key.text.is_empty() {
+                if self.keys_only && key.text.is_empty() && foreign_key.text.is_empty() {
                     return None;
                 }
                 let comment = def.comment.clone().unwrap_or_default();
-                if !self.shown(mark, needle, &[&def.name, &def.data_type, &comment]) {
+                let texts = [&def.name, &def.data_type, &comment].map(String::as_str);
+                if !self.shown(mark, needle, &texts) {
                     return None;
                 }
                 // What an edited column was, cell by cell.
@@ -1125,6 +1082,7 @@ impl Structure {
                             read.map(|r| default_text(r.default.as_ref(), r.nullable, dialect)),
                         )),
                         key,
+                        foreign_key,
                         Text::new(comment.clone(), Style::Plain).was(was(
                             comment,
                             read.map(|r| r.comment.clone().unwrap_or_default()),
@@ -1287,7 +1245,7 @@ impl Structure {
         })
     }
 
-    /// Rename, Can be empty, Primary key (a new table), Move (where the
+    /// Rename, Nullable, Primary key (a new table), Move (where the
     /// store moves columns), and Delete column, or Undo delete.
     fn column_menu(
         this: &Entity<Self>,
@@ -1328,13 +1286,18 @@ impl Structure {
         let Some(column) = column else {
             return menu;
         };
-        let menu = {
+        let menu = if structure.offers(NAME) {
             let key = key.clone();
             menu.item(item(
                 "Rename",
                 Box::new(move |this, window, cx| this.edit_cell(&key, NAME, window, cx)),
             ))
+        } else {
+            menu
         };
+        if !structure.offers(NULLABLE) {
+            return menu;
+        }
         let menu = {
             let key = key.clone();
             menu.item(
@@ -1509,8 +1472,13 @@ impl Render for Structure {
             .key_context(CONTEXT)
             .on_action(cx.listener(Self::focus_filter))
             .on_action(cx.listener(|this, _: &OpenReview, window, cx| this.open_review(window, cx)))
-            .on_action(cx.listener(|this, _: &UndoEdit, _, cx| this.cross_step(true, cx)))
-            .on_action(cx.listener(|this, _: &RedoEdit, _, cx| this.cross_step(false, cx)))
+            .on_action(cx.listener(Self::edit_selected))
+            .on_action(
+                cx.listener(|this, _: &UndoEdit, window, cx| this.cross_step(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &RedoEdit, window, cx| this.cross_step(false, window, cx)),
+            )
             .size_full()
             .bg(palette.background)
             .text_size(px(13.))
@@ -1523,6 +1491,7 @@ impl Render for Structure {
                     .child(self.render_menu(&palette, cx))
                     .child(self.render_pane(&palette, cx)),
             )
+            .children(self.render_popover(window, cx))
     }
 }
 
@@ -1619,40 +1588,47 @@ impl Structure {
                         this.refresh(cx);
                     })),
             )
-            .when(self.section == Section::Columns, |toolbar| {
-                toolbar.child(
-                    Button::new("structure-add-column")
-                        .ghost()
-                        .small()
-                        .icon(lucide("plus"))
-                        .label("Add column")
-                        .on_click(cx.listener(|this, _, window, cx| this.add_column(window, cx))),
-                )
-            })
-            .when(self.section == Section::Indexes, |toolbar| {
-                toolbar.child(
-                    Button::new("structure-add-index")
-                        .ghost()
-                        .small()
-                        .icon(lucide("plus"))
-                        .label("Add index")
-                        .disabled(self.adding.is_some())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open_add_index(window, cx)),
-                        ),
-                )
-            })
-            .when(self.section == Section::ForeignKeys, |toolbar| {
-                toolbar.child(
-                    Button::new("structure-add-key")
-                        .ghost()
-                        .small()
-                        .icon(lucide("plus"))
-                        .label("Add foreign key")
-                        .disabled(self.adding.is_some())
-                        .on_click(cx.listener(|this, _, window, cx| this.open_add_key(window, cx))),
-                )
-            })
+            .when(
+                self.section == Section::Columns && self.offers(TYPE),
+                |toolbar| {
+                    toolbar.child(
+                        Button::new("structure-add-column")
+                            .ghost()
+                            .small()
+                            .icon(lucide("plus"))
+                            .label("Add column")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.add_column(window, cx)),
+                            ),
+                    )
+                },
+            )
+            .when(
+                self.section == Section::Indexes && self.offers(KEY),
+                |toolbar| {
+                    let this = cx.entity().downgrade();
+                    toolbar.child(
+                        div()
+                            .child(
+                                Button::new("structure-add-index")
+                                    .ghost()
+                                    .small()
+                                    .icon(lucide("plus"))
+                                    .label("Add index")
+                                    .selected(self.popover_at(&At::AddIndex))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_add_index(window, cx)
+                                    })),
+                            )
+                            .on_prepaint(move |bounds, _, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.set_anchor(&At::AddIndex, bounds, cx)
+                                })
+                                .ok();
+                            }),
+                    )
+                },
+            )
             .child(div().flex_1())
             .children((!self.history.is_empty()).then(|| {
                 step_buttons(
@@ -1660,7 +1636,7 @@ impl Structure {
                     self.history.redo_label(),
                     cx.listener(|this, back: &bool, window, cx| {
                         this.commit_edit(window, cx);
-                        this.cross_step(*back, cx);
+                        this.cross_step(*back, window, cx);
                     }),
                 )
             }))
@@ -1768,13 +1744,6 @@ impl Structure {
                 .into_any_element(),
             Section::Indexes => v_flex()
                 .size_full()
-                .when_some(
-                    match &self.adding {
-                        Some(Adding::Index { card, .. }) => Some(card.clone()),
-                        _ => None,
-                    },
-                    |pane, card| pane.child(card),
-                )
                 .child(
                     div()
                         .id("structure-indexes")
@@ -1786,13 +1755,6 @@ impl Structure {
                 .into_any_element(),
             Section::ForeignKeys => v_flex()
                 .size_full()
-                .when_some(
-                    match &self.adding {
-                        Some(Adding::Key { card, .. }) => Some(card.clone()),
-                        _ => None,
-                    },
-                    |pane, card| pane.child(card),
-                )
                 .child(section_title("Foreign keys", palette))
                 .child(
                     div()

@@ -171,16 +171,24 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
             ["id", "parent_id", "code", "note"]
         );
         assert_eq!(
-            column_in(window, "structure-columns", 4),
+            column_in(window, "structure-columns", KEY),
             [
-                "Primary key".to_string(),
-                format!("FK → {}(id)", parent.name),
-                "Indexed".to_string(),
-                String::new()
+                "PRIMARY KEY",
+                // InnoDB keeps an index for a foreign key.
+                match store {
+                    Store::Postgres => "",
+                    Store::MariaDb => "INDEX",
+                },
+                "INDEX",
+                ""
             ]
         );
         assert_eq!(
-            cell_in(window, "structure-columns", 2, 5).as_deref(),
+            column_in(window, "structure-columns", FOREIGN_KEY),
+            ["", &format!("{}.id CASCADE", parent.name), "", ""]
+        );
+        assert_eq!(
+            cell_in(window, "structure-columns", 2, COMMENT).as_deref(),
             Some("Shown to support")
         );
         assert_eq!(
@@ -304,10 +312,34 @@ fn type_and_enter(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) 
     });
 }
 
-/// Double-clicks a cell of the Columns list and types `text` into it. The
-/// Comment column sits past the test window's right edge, so the list
-/// scrolls there and back.
+/// Clicks a cell of the Columns list, which opens its popover.
+fn open_cell(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize) {
+    step(cx, window, |window, cx| {
+        window
+            .within("structure-columns")
+            .click(cell_id(row, col), cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-popover").is_some()
+    });
+}
+
+/// Edits a cell of the Columns list: Type and Default in their popover, and
+/// Name and Comment in place after a double click. The Comment column sits
+/// past the test window's right edge, so the list scrolls there and back.
 fn edit(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize, text: &str) {
+    if col == TYPE || col == DEFAULT {
+        open_cell(cx, window, row, col);
+        step(cx, window, |window, cx| {
+            window.input(text, cx);
+            window.press("enter", cx);
+        });
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("structure-popover").is_none());
+        })
+        .unwrap();
+        return;
+    }
     let far = col == COMMENT;
     if far {
         step(cx, window, |window, cx| {
@@ -365,7 +397,9 @@ const NAME: usize = 0;
 const TYPE: usize = 1;
 const NULLABLE: usize = 2;
 const DEFAULT: usize = 3;
-const COMMENT: usize = 5;
+const KEY: usize = 4;
+const FOREIGN_KEY: usize = 5;
+const COMMENT: usize = 6;
 
 #[gpui_kit::test]
 fn column_drafts_review_undo_and_apply(cx: &mut TestAppContext) {
@@ -906,16 +940,11 @@ fn indexes(cx: &mut TestAppContext, store: Store) {
         "Delete index",
     );
 
-    // The card names the index after its table and the columns in the
-    // order they were picked; Unique makes it a key.
-    step(cx, window, |window, cx| {
-        window.click("structure-add-index", cx)
-    });
-    step(cx, window, |window, cx| {
-        let pick = |i: usize| ElementId::from(("structure-index-column", i));
-        window.click(pick(3), cx);
-        window.click(pick(1), cx);
-    });
+    // The index is named after its table and the columns in the order they
+    // were picked; UNIQUE makes it a key.
+    open_add_index(cx, window);
+    add_index_column(cx, window, "qty");
+    add_index_column(cx, window, "name");
     step(cx, window, |window, cx| {
         window.click("structure-index-unique", cx)
     });
@@ -984,20 +1013,38 @@ fn indexes(cx: &mut TestAppContext, store: Store) {
     .unwrap();
 }
 
-/// Clicks dropdown button `button`, then the menu item labelled `item`.
+/// Opens Add index from its button in the Indexes section.
+fn open_add_index(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    step(cx, window, |window, cx| {
+        window.click("structure-add-index", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-index-card").is_some()
+    });
+}
+
+/// Types a column's name in the open Add index and takes it with Enter.
+fn add_index_column(cx: &mut TestAppContext, window: AnyWindowHandle, column: &str) {
+    step(cx, window, |window, cx| window.input(column, cx));
+    step(cx, window, |window, cx| window.press("enter", cx));
+}
+
+/// Clicks dropdown `button` of the foreign key popover, then the option
+/// `item` of its list, which starts with `list`.
 fn pick(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     button: impl Into<ElementId>,
+    list: &str,
     item: &str,
 ) {
     let button = button.into();
     step(cx, window, |window, cx| window.click(button, cx));
-    step(cx, window, |window, cx| {
-        let found = window.within("popup-menu").find_by_label(item);
-        let id = found.path().last().cloned().expect("the item has an id");
-        window.within("popup-menu").click(id, cx);
+    let option = format!("{list}:{item}");
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(option.clone()).is_some()
     });
+    step(cx, window, |window, cx| window.click(option, cx));
 }
 
 /// A table `zone` with ids 1 and 2, and `items` whose `zone_id` holds 1, 9
@@ -1018,40 +1065,34 @@ fn zones_and_items(store: Store) -> (Scratch, Scratch) {
     (zones, items)
 }
 
-/// Opens Add foreign key and picks `zone_id` → `zones` . `id`.
-fn draft_zone_key(cx: &mut TestAppContext, window: AnyWindowHandle, zones: &str) {
-    draft_key(cx, window, "zone_id", zones);
+/// Points `zone_id` at `zones` . `id` from its own row.
+fn draft_zone_key(cx: &mut TestAppContext, window: AnyWindowHandle, store: Store, zones: &str) {
+    draft_key(cx, window, store, "zone_id", zones, "id");
 }
 
-/// Opens Add foreign key, picks our column `ours`, then their table
-/// `theirs`, and waits for their key column.
-fn draft_key(cx: &mut TestAppContext, window: AnyWindowHandle, ours: &str, theirs: &str) {
-    step(cx, window, |window, cx| {
-        window.click("section-foreign-keys", cx)
-    });
-    step(cx, window, |window, cx| {
-        window.click("structure-add-key", cx)
-    });
-    pick(cx, window, ("structure-key-ours", 0usize), ours);
-    let zones = theirs;
-    step(cx, window, |window, cx| {
-        window.click("structure-key-table-search", cx);
-        window.input(zones, cx);
-    });
-    let first = ElementId::from(("structure-key-table", 0usize));
+/// Points column `ours` at `theirs` . `columns` from its own row: a click on
+/// its Foreign key cell, the table's name, and Enter.
+fn draft_key(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    store: Store,
+    ours: &str,
+    theirs: &str,
+    columns: &str,
+) {
+    step(cx, window, |window, cx| window.click("section-columns", cx));
+    let row = row_of(cx, window, ours);
+    open_cell(cx, window, row, FOREIGN_KEY);
+    step(cx, window, |window, cx| window.input(theirs, cx));
+    let target = format!("structure-fk:{}.{theirs}.{columns}", store.schema());
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         window
-            .try_find(first.clone())
-            .and_then(|found| found.label().map(str::to_owned))
-            .as_deref()
-            == Some(zones)
+            .try_find(target.clone())
+            .is_some_and(|found| found.selected() == Some(true))
     });
-    step(cx, window, |window, cx| window.click(first.clone(), cx));
+    step(cx, window, |window, cx| window.press("enter", cx));
     common::settle(cx, window, LIVE_WAIT, |window, _| {
-        window
-            .try_find(("structure-key-their-column", 0usize))
-            .and_then(|found| found.label().map(str::to_owned))
-            .is_some_and(|shown| shown.starts_with("id"))
+        window.try_find("structure-key-details").is_some()
     });
 }
 
@@ -1074,18 +1115,51 @@ fn foreign_keys(cx: &mut TestAppContext, store: Store) {
     let fixture = open_structure(cx, dir.path(), store, &items.name, false);
     let window = fixture.window;
 
-    // The count runs as soon as both ends are picked.
-    draft_zone_key(cx, window, &zones.name);
+    // One click, the table, Enter: the key is drafted, and the rows without
+    // a match are counted.
+    draft_zone_key(cx, window, store, &zones.name);
     let one_row = format!("1 row has no match in {}", zones.name);
+    let name = format!("{}_zone_id_fkey", items.name);
     common::settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "structure-key-check-result") == format!("Checked just now: {one_row}")
-    });
-    pick(cx, window, "structure-key-on-delete", "SET NULL");
-    step(cx, window, |window, cx| {
-        window.click("structure-key-add", cx)
+        label(window, "structure-key-check-result") == one_row
     });
     cx.update_window(window, |_, window, _| {
-        assert!(window.try_find("structure-key-card").is_none());
+        assert_eq!(label(window, "structure-pending"), "1 change");
+        assert_eq!(
+            window.find("structure-key-name").value(),
+            Some(name.as_str())
+        );
+        assert_eq!(
+            label(window, "structure-key-target"),
+            format!("{}.{}.id", store.schema(), zones.name)
+        );
+    })
+    .unwrap();
+    pick(
+        cx,
+        window,
+        "structure-key-on-delete",
+        "structure-key-rule",
+        "SET NULL",
+    );
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            label(window, "structure-key-on-delete"),
+            "ON DELETE SET NULL"
+        );
+        assert_eq!(label(window, "structure-key-check-result"), one_row);
+        assert_eq!(
+            column_in(window, "structure-columns", FOREIGN_KEY),
+            ["", &format!("{}.id SET NULL", zones.name)]
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| window.press("escape", cx));
+    step(cx, window, |window, cx| {
+        assert!(window.try_find("structure-popover").is_none());
+        window.click("section-foreign-keys", cx)
+    });
+    cx.update_window(window, |_, window, _| {
         assert_eq!(
             section_label(window, "section-foreign-keys"),
             "Foreign keys 1"
@@ -1138,7 +1212,7 @@ fn foreign_keys(cx: &mut TestAppContext, store: Store) {
     });
     let keys = describe(store, &items.name).foreign_keys;
     assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].name, format!("{}_zone_id_fkey", items.name));
+    assert_eq!(keys[0].name, name);
     assert_eq!(keys[0].referenced_table.name, zones.name);
     assert_eq!(
         keys[0].on_delete,
@@ -1175,11 +1249,11 @@ fn foreign_keys(cx: &mut TestAppContext, store: Store) {
     });
     assert!(describe(store, &items.name).foreign_keys.is_empty());
 
-    // "Show the 1 row" opens a query tab that lists it.
+    // "Show 1 row" opens a query tab that lists it.
     items.run("INSERT INTO {table} (id, zone_id) VALUES (4, 7)");
-    draft_zone_key(cx, window, &zones.name);
+    draft_zone_key(cx, window, store, &zones.name);
     common::settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "structure-key-check-result") == format!("Checked just now: {one_row}")
+        label(window, "structure-key-check-result") == one_row
     });
     step(cx, window, |window, cx| {
         window.click("structure-key-show-rows", cx)
@@ -1242,61 +1316,98 @@ fn composite_key(cx: &mut TestAppContext, store: Store) {
     let fixture = open_structure(cx, dir.path(), store, &items.name, false);
     let window = fixture.window;
 
-    draft_key(cx, window, "zone_id", &zones.name);
+    draft_key(cx, window, store, "zone_id", &zones.name, "(id, region)");
     let ours = |pair: usize| ElementId::from(("structure-key-ours", pair));
-    let theirs = |pair: usize| ElementId::from(("structure-key-their-column", pair));
+    let theirs = |pair: usize| ElementId::from(("structure-key-theirs", pair));
     let one_row = format!("1 row has no match in {}", zones.name);
-    common::settle(cx, window, LIVE_WAIT, |window, _| {
-        shown(window, theirs(1)).is_some_and(|text| text.starts_with("region"))
-            && shown(window, "structure-key-check-result")
-                == Some(format!("Checked just now: {one_row}"))
-    });
+    let counted = |window: &mut Window| {
+        shown(window, "structure-key-check-result").as_deref() == Some(one_row.as_str())
+    };
+    common::settle(cx, window, LIVE_WAIT, |window, _| counted(window));
     cx.update_window(window, |_, window, _| {
-        assert!(
-            shown(window, ours(1)).is_some_and(|text| text.starts_with("region")),
+        assert_eq!(
+            shown(window, ours(1)).as_deref(),
+            Some("region"),
             "our column of the same name fills the second pair"
         );
+        assert_eq!(shown(window, theirs(1)).as_deref(), Some("region"));
         assert!(
             window
                 .try_find(("structure-key-mismatch", 0usize))
                 .is_none()
         );
+        // The key shows on both of its columns.
+        assert_eq!(
+            column_in(window, "structure-columns", FOREIGN_KEY),
+            [
+                "",
+                &format!("{}.id NO ACTION", zones.name),
+                &format!("{}.region NO ACTION", zones.name),
+                ""
+            ]
+        );
     })
     .unwrap();
 
-    // A type difference shows on its pair.
-    pick(cx, window, ours(1), "note");
+    // A type difference shows on its pair, and the made-up name follows.
+    pick(cx, window, ours(1), "structure-key-column", "note");
     cx.update_window(window, |_, window, _| {
         let mismatch = label(window, ("structure-key-mismatch", 0usize));
         assert!(
             mismatch.starts_with("Types differ: note ") && mismatch.contains(" and region "),
             "{mismatch}"
         );
+        assert_eq!(
+            window.find("structure-key-name").value(),
+            Some(format!("{}_zone_id_note_fkey", items.name).as_str())
+        );
     })
     .unwrap();
-    pick(cx, window, ours(1), "region");
+    pick(cx, window, ours(1), "structure-key-column", "region");
 
-    // A third pair comes and goes.
+    // A third pair asks for our column at once, then for theirs. It is not
+    // in the key until it has both.
     step(cx, window, |window, cx| {
         window.click("structure-key-add-pair", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-key-column:note").is_some()
     });
     cx.update_window(window, |_, window, _| {
         assert_eq!(shown(window, ours(2)).as_deref(), Some("Pick a column"));
         assert_eq!(shown(window, theirs(2)).as_deref(), Some("Pick a column"));
-        assert_eq!(label(window, "structure-key-check-result"), "");
+        assert!(
+            window.try_find("structure-key-column:zone_id").is_none(),
+            "a column goes into a key once"
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.input("note", cx);
+        window.press("enter", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-key-column:label").is_some()
+    });
+    step(cx, window, |window, cx| window.press("escape", cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(shown(window, ours(2)).as_deref(), Some("note"));
+        assert_eq!(
+            label(window, "structure-pending"),
+            "1 change",
+            "Escape closed the list alone"
+        );
     })
     .unwrap();
     step(cx, window, |window, cx| {
         window.click(ElementId::from(("structure-key-remove-pair", 2usize)), cx)
     });
     common::settle(cx, window, LIVE_WAIT, |window, _| {
-        window.try_find(ours(2)).is_none()
-            && shown(window, "structure-key-check-result")
-                == Some(format!("Checked just now: {one_row}"))
+        window.try_find(ours(2)).is_none() && counted(window)
     });
 
     step(cx, window, |window, cx| {
-        window.click("structure-key-add", cx)
+        window.click("section-foreign-keys", cx)
     });
     cx.update_window(window, |_, window, _| {
         assert_eq!(
@@ -1380,21 +1491,14 @@ fn rename_carries(cx: &mut TestAppContext, store: Store) {
     edit(cx, window, tag, TYPE, "integer");
     // An index on the new `tag` and on `name`, in that order.
     step(cx, window, |window, cx| window.click("section-indexes", cx));
-    step(cx, window, |window, cx| {
-        window.click("structure-add-index", cx)
-    });
-    step(cx, window, |window, cx| {
-        let pick = |i: usize| ElementId::from(("structure-index-column", i));
-        window.click(pick(4), cx);
-        window.click(pick(1), cx);
-    });
+    open_add_index(cx, window);
+    add_index_column(cx, window, "tag");
+    add_index_column(cx, window, "name");
     step(cx, window, |window, cx| {
         window.click("structure-index-add", cx)
     });
-    draft_key(cx, window, "tag", &zones.name);
-    step(cx, window, |window, cx| {
-        window.click("structure-key-add", cx)
-    });
+    draft_key(cx, window, store, "tag", &zones.name, "id");
+    step(cx, window, |window, cx| window.press("escape", cx));
 
     // Both columns get new names after the index and the key name them.
     step(cx, window, |window, cx| window.click("section-columns", cx));
@@ -1467,7 +1571,7 @@ fn a_production_key_is_checked_only_when_asked(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let fixture = open_structure(cx, dir.path(), store, &items.name, true);
     let window = fixture.window;
-    draft_zone_key(cx, window, &zones.name);
+    draft_zone_key(cx, window, store, &zones.name);
     cx.update_window(window, |_, window, _| {
         assert_eq!(
             label(window, "structure-key-check-result"),
@@ -1476,9 +1580,6 @@ fn a_production_key_is_checked_only_when_asked(cx: &mut TestAppContext) {
         assert!(window.try_find("structure-key-check").is_some());
     })
     .unwrap();
-    step(cx, window, |window, cx| {
-        window.click("structure-key-add", cx)
-    });
     step(cx, window, |window, cx| {
         window.click("structure-review-open", cx)
     });
@@ -1599,8 +1700,8 @@ fn new_table(cx: &mut TestAppContext, store: Store) {
             Some(auto_term)
         );
         assert_eq!(
-            cell_in(window, "structure-columns", 0, 4).as_deref(),
-            Some("Primary key")
+            cell_in(window, "structure-columns", 0, KEY).as_deref(),
+            Some("PRIMARY KEY")
         );
         assert_eq!(window.find("view-data").disabled(), Some(true));
         assert_eq!(
@@ -1628,12 +1729,8 @@ fn new_table(cx: &mut TestAppContext, store: Store) {
         window.input(&name, cx);
     });
     step(cx, window, |window, cx| window.click("section-indexes", cx));
-    step(cx, window, |window, cx| {
-        window.click("structure-add-index", cx)
-    });
-    step(cx, window, |window, cx| {
-        window.click(ElementId::from(("structure-index-column", 1usize)), cx)
-    });
+    open_add_index(cx, window);
+    add_index_column(cx, window, "title");
     step(cx, window, |window, cx| {
         window.click("structure-index-add", cx)
     });
@@ -1794,12 +1891,10 @@ fn inline_editor_matches_structure_cell_text_size_and_padding(cx: &mut TestAppCo
     let fixture = open_structure(cx, dir.path(), Store::Postgres, &scratch.name, false);
     let window = fixture.window;
 
-    // Row 1 is `name` (col 0 = Name at 13 px), row 2 is `note` (col 1 = Type "text" at 12 px),
-    // row 3 is `qty` (col 3 = Default "0" at 12 px).
+    // Type, Default, Key and Foreign key open a popover instead.
     for (row, col, expected_text, expected_px, replacement) in [
-        (1usize, 0usize, "name", 13.0f32, "title"),
-        (2usize, 1usize, "text", 12.0f32, "varchar(80)"),
-        (3usize, 3usize, "0", 12.0f32, "10"),
+        (1usize, NAME, "name", 13.0f32, "title"),
+        (2usize, NAME, "note", 13.0f32, "remark"),
     ] {
         step(cx, window, |window, cx| {
             window
@@ -2022,7 +2117,9 @@ fn structure_review_sizes_filters_and_highlights_sql(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn add_key_respects_database_filter_and_disables_set_null_on_not_null(cx: &mut TestAppContext) {
+fn the_key_search_respects_the_database_filter_and_set_null_needs_a_nullable_column(
+    cx: &mut TestAppContext,
+) {
     if !common::live() {
         return;
     }
@@ -2137,57 +2234,53 @@ fn add_key_respects_database_filter_and_disables_set_null_on_not_null(cx: &mut T
         window.click("view-structure", cx);
     });
     common::settle(cx, window, LIVE_WAIT, |window, _| {
-        window.try_find("section-foreign-keys").is_some()
-    });
-    step(cx, window, |window, cx| {
-        window.click("section-foreign-keys", cx);
-    });
-    step(cx, window, |window, cx| {
-        window.click("structure-add-key", cx);
-    });
-    common::settle(cx, window, LIVE_WAIT, |window, _| {
-        window.try_find("structure-key-table-search").is_some()
-            && window
-                .try_find(ElementId::from(("structure-key-table", 0usize)))
-                .is_some()
+        cell_in(window, "structure-columns", 1, 0).is_some()
     });
 
-    // Searching for the table in the hidden database must NOT return it.
-    step(cx, window, |window, cx| {
-        window.click("structure-key-table-search", cx);
-        window.input(&hidden_table, cx);
+    // The search lists keys once the catalog is read, and none of the table
+    // in the hidden database.
+    open_cell(cx, window, 1, FOREIGN_KEY);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-fk:status").is_none()
+            && label(window, "structure-fk:count").ends_with("PRIMARY KEY or UNIQUE columns")
     });
+    step(cx, window, |window, cx| window.input(&hidden_table, cx));
     cx.update_window(window, |_, window, _| {
-        assert!(
-            window
-                .try_find(ElementId::from(("structure-key-table", 0usize)))
-                .is_none(),
-            "table `{}` in hidden database `{}` must not appear in Add foreign key",
+        assert_eq!(
+            label(window, "structure-fk:status"),
+            "No matches",
+            "table `{}` in hidden database `{}` must not appear",
             hidden_table,
             hidden_db.name
         );
     })
     .unwrap();
 
-    // Selecting the NOT NULL column `owner_id` disables `SET NULL` in the ON DELETE picker.
-    pick(
-        cx,
-        window,
-        ElementId::from(("structure-key-ours", 0usize)),
-        "owner_id",
-    );
+    // `owner_id` is NOT NULL, so `SET NULL` is off and says why.
+    step(cx, window, |window, cx| {
+        window.press("ctrl-a", cx);
+        window.input(&scratch.name, cx);
+        window.press("enter", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-key-on-delete").is_some()
+    });
     step(cx, window, |window, cx| {
         window.click("structure-key-on-delete", cx);
     });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-key-rule:CASCADE").is_some()
+    });
     cx.update_window(window, |_, window, _| {
-        let set_null = window.within("popup-menu").find_by_label("SET NULL");
-        assert_eq!(
-            set_null.disabled(),
-            Some(true),
-            "SET NULL must be disabled when the FK column is NOT NULL"
-        );
-        let cascade = window.within("popup-menu").find_by_label("CASCADE");
+        let set_null = window.find("structure-key-rule:SET NULL");
+        assert_eq!(set_null.disabled(), Some(true));
+        assert_eq!(set_null.description(), Some("FK column is NOT NULL"));
+        let cascade = window.find("structure-key-rule:CASCADE");
         assert_ne!(cascade.disabled(), Some(true));
+        assert!(
+            window.try_find("structure-key-rule:SET DEFAULT").is_none(),
+            "MariaDB does not keep SET DEFAULT"
+        );
     })
     .unwrap();
 }

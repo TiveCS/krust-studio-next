@@ -441,6 +441,17 @@ impl Draft {
         })
     }
 
+    /// Names the index that card `id` adds.
+    pub fn rename_index(&mut self, id: CardId, to: String) {
+        if let Some(Card {
+            pending: Pending::AddIndex { name, .. },
+            ..
+        }) = self.card_mut(id)
+        {
+            *name = to;
+        }
+    }
+
     /// Deletes index `name`: one the table has gets a card, a new one goes.
     pub fn drop_index(&mut self, name: &str) {
         let added = self.cards.iter().position(
