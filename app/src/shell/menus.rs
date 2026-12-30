@@ -47,7 +47,12 @@ pub(super) fn tab_menu(
         return menu;
     };
     let can_split = state.layout.can_split(at.pane);
-    let has_closed = state.state.windows.read(cx).has_closed();
+    let sessions = state.state.sessions.read(cx);
+    let has_closed = state
+        .state
+        .windows
+        .read(cx)
+        .has_closed(|id| sessions.connected(id).is_some());
     let pinned = pane.is_pinned(at.index);
     // Each open tab of the pane, with its index.
     let open: Vec<(usize, TabTarget)> = pane

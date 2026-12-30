@@ -19,7 +19,7 @@ use crate::{
     connections::Connections,
     redis::{RedisConsole, RedisKeyView},
     s3::{Place, S3Browser},
-    shell::tree::ObjectTree,
+    shell::{tree::ObjectTree, windows::ClosedTab},
     sql_editor::SqlEditor,
     table_browser::{Owner, TableBrowser},
 };
@@ -148,6 +148,14 @@ impl Tab {
             Content::Open { .. } => String::new(),
             Content::Waiting { sql } => sql.clone(),
         }
+    }
+
+    /// What Reopen closed tab needs to bring the tab back.
+    pub(super) fn closed(&self, cx: &App) -> Option<ClosedTab> {
+        (!matches!(self.target, TabTarget::NewTable { .. })).then(|| ClosedTab {
+            target: self.target.clone(),
+            sql: self.sql(cx),
+        })
     }
 
     /// How many edits closing the tab would drop.

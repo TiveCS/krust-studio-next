@@ -14,7 +14,7 @@ use krust_core::{
     layout::TabAt,
     model::ConnectionId,
     workspace::{
-        MAIN_WINDOW, SavedBounds, WindowState, forget_window, is_empty_window, saved_windows,
+        MAIN_WINDOW, SavedBounds, SavedTab, WindowState, forget_window, has_tabs, saved_windows,
         window_dir,
     },
 };
@@ -22,10 +22,12 @@ use krust_core::{
 use super::{
     Shell,
     tabs::{Content, Tab, TabTarget},
+    workspace::saved_tab,
 };
-use crate::{AppState, settings::config_folder};
+use crate::{AppState, connections::Connections, settings::config_folder};
 
-const MAX_CLOSED_TABS: usize = 20;
+/// How many closes Reopen closed tab goes back. A closed window is one.
+const MAX_CLOSED: usize = 20;
 /// How far a new window opens from the one its tab left.
 const CASCADE: Pixels = px(40.);
 
@@ -33,8 +35,10 @@ const CASCADE: Pixels = px(40.);
 #[derive(Default)]
 pub struct Windows {
     open: Vec<OpenWindow>,
-    /// Recently closed tabs, most recent last, for Reopen closed tab.
-    closed_tabs: Vec<ClosedTab>,
+    /// The tabs of each recent close, most recent last, for Reopen closed
+    /// tab. A window closes all its tabs at once.
+    closed: Vec<Vec<ClosedTab>>,
+    moved: Vec<Moved>,
     /// The highest `Query N` of each connection, in every window.
     query_numbers: HashMap<ConnectionId, u32>,
     /// The window that asked last to connect each connection. That one asks
@@ -52,6 +56,16 @@ pub struct OpenWindow {
 pub(super) struct ClosedTab {
     pub target: TabTarget,
     pub sql: String,
+}
+
+/// A tab that window `to` got and did not save yet. Until it does, the file
+/// of window `from`, which the tab left, keeps the tab. So a crash or a
+/// failed write finds it twice and not never.
+struct Moved {
+    from: u32,
+    to: u32,
+    connection: ConnectionId,
+    tab: SavedTab,
 }
 
 impl OpenWindow {
@@ -121,27 +135,110 @@ impl Windows {
         self.connecting.get(id).copied()
     }
 
-    pub(super) fn push_closed(&mut self, tab: ClosedTab) {
-        self.closed_tabs
-            .retain(|closed| closed.target != tab.target);
-        self.closed_tabs.push(tab);
-        if self.closed_tabs.len() > MAX_CLOSED_TABS {
-            self.closed_tabs.remove(0);
+    /// The user closed `tabs` in one go.
+    pub(super) fn push_closed(&mut self, tabs: Vec<ClosedTab>) {
+        self.retain_closed(|closed| tabs.iter().all(|tab| tab.target != closed.target));
+        if !tabs.is_empty() {
+            self.closed.push(tabs);
+        }
+        if self.closed.len() > MAX_CLOSED {
+            self.closed.remove(0);
         }
     }
 
-    pub(super) fn pop_closed(&mut self) -> Option<ClosedTab> {
-        self.closed_tabs.pop()
+    /// Takes the tab that was closed last, among those whose connection is
+    /// `open`.
+    pub(super) fn pop_closed(&mut self, open: impl Fn(&ConnectionId) -> bool) -> Option<ClosedTab> {
+        let (close, tab) = self
+            .closed
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(close, tabs)| {
+                let tab = tabs.iter().rposition(|tab| open(tab.target.connection()))?;
+                Some((close, tab))
+            })?;
+        let tab = self.closed[close].remove(tab);
+        self.closed.retain(|tabs| !tabs.is_empty());
+        Some(tab)
     }
 
-    pub(super) fn has_closed(&self) -> bool {
-        !self.closed_tabs.is_empty()
+    pub(super) fn has_closed(&self, open: impl Fn(&ConnectionId) -> bool) -> bool {
+        let mut tabs = self.closed.iter().flatten();
+        tabs.any(|tab| open(tab.target.connection()))
     }
 
     pub(super) fn forget_closed(&mut self, id: &ConnectionId) {
-        self.closed_tabs
-            .retain(|closed| closed.target.connection() != id);
+        self.retain_closed(|closed| closed.target.connection() != id);
     }
+
+    fn retain_closed(&mut self, keep: impl Fn(&ClosedTab) -> bool) {
+        for tabs in &mut self.closed {
+            tabs.retain(&keep);
+        }
+        self.closed.retain(|tabs| !tabs.is_empty());
+    }
+
+    fn note_move(&mut self, moved: Moved) {
+        // A tab that moves on is still in the file of the window it left
+        // first.
+        let from = self
+            .moved
+            .iter()
+            .position(|earlier| {
+                earlier.to == moved.from
+                    && earlier.connection == moved.connection
+                    && earlier.tab.identity() == moved.tab.identity()
+            })
+            .map_or(moved.from, |earlier| self.moved.remove(earlier).from);
+        if from != moved.to {
+            self.moved.push(Moved { from, ..moved });
+        }
+    }
+
+    /// Window `number` saved its tabs of connection `id`. Returns the windows
+    /// whose files need not keep those tabs any more.
+    pub(super) fn note_saved(&mut self, number: u32, id: &ConnectionId) -> Vec<u32> {
+        let mut left: Vec<u32> = self
+            .moved
+            .extract_if(.., |moved| moved.to == number && &moved.connection == id)
+            .map(|moved| moved.from)
+            .collect();
+        left.sort_unstable();
+        left.dedup();
+        left
+    }
+
+    /// The tabs of connection `id` that only the file of window `number`
+    /// holds.
+    pub(super) fn kept_by<'a>(
+        &'a self,
+        number: u32,
+        id: &'a ConnectionId,
+    ) -> impl Iterator<Item = &'a SavedTab> {
+        self.moved
+            .iter()
+            .filter(move |moved| moved.from == number && &moved.connection == id)
+            .map(|moved| &moved.tab)
+    }
+}
+
+/// Drops what window `number` saved, once it closed and its tabs are safe
+/// somewhere else.
+pub(super) fn forget_files(state: &AppState, number: u32, cx: &App) {
+    let keeps = |moved: &Moved| moved.from == number;
+    if state.windows.read(cx).moved.iter().any(keeps) {
+        return;
+    }
+    let connections = state.connections.read(cx);
+    if let Some(dir) = config_folder(connections) {
+        forget_window(&dir, number, &ids(connections)).ok();
+    }
+}
+
+/// The saved connections. None while `connections.json` does not read.
+fn ids(connections: &Connections) -> Vec<ConnectionId> {
+    connections.list().iter().map(|c| c.id.clone()).collect()
 }
 
 /// The lowest number that neither an open window has nor a saved one.
@@ -192,16 +289,18 @@ pub fn open(
 }
 
 /// Opens the windows besides the main one that were open last time, behind
-/// it. One without tabs is not worth opening, and one that fails to open
-/// keeps its files for the next start.
+/// it. One without a tab to show is not worth opening. That one keeps the
+/// files that it cannot show, and one that fails to open keeps them all.
 pub fn open_saved(state: &AppState, cx: &mut App) {
-    let Some(dir) = config_folder(state.connections.read(cx)) else {
+    let connections = state.connections.read(cx);
+    let Some(dir) = config_folder(connections) else {
         return;
     };
+    let ids = ids(connections);
     let mut opening = Vec::new();
     for number in saved_windows(&dir) {
-        if is_empty_window(&dir, number) {
-            forget_window(&dir, number).ok();
+        if !has_tabs(&dir, number, &ids) {
+            forget_window(&dir, number, &ids).ok();
             continue;
         }
         let bounds = WindowState::load(&window_dir(&dir, number))
@@ -336,7 +435,9 @@ impl Shell {
             cx,
             // The tab leaves its window only once the new one exists.
             move |shell, window, cx| {
-                let Some(tab) = from.update(cx, |from, cx| from.take_tab(&target, cx)) else {
+                let Some(tab) =
+                    from.update(cx, |from, cx| from.take_tab(&target, shell.number, cx))
+                else {
                     return;
                 };
                 shell.adopt(vec![tab], window, cx);
@@ -353,9 +454,16 @@ impl Shell {
         .detach_and_log_err(cx);
     }
 
-    /// Takes a tab out of this window with its view, for [`Shell::adopt`].
-    fn take_tab(&mut self, target: &TabTarget, cx: &mut Context<Self>) -> Option<(Tab, bool)> {
+    /// Takes a tab out of this window with its view, for [`Shell::adopt`] in
+    /// window `to`.
+    fn take_tab(
+        &mut self,
+        target: &TabTarget,
+        to: u32,
+        cx: &mut Context<Self>,
+    ) -> Option<(Tab, bool)> {
         let taken = self.layout.remove(self.position(target)?)?;
+        self.note_move(&taken.0, to, cx);
         self.follow_active();
         cx.notify();
         Some(taken)
@@ -373,7 +481,13 @@ impl Shell {
         let shown = self.active_tab().map(|tab| tab.target.clone());
         let (from, from_window) = (cx.entity(), window.window_handle());
         main.update_later(cx, move |main, window, cx| {
-            let tabs = from.update(cx, |from, _| from.take_all());
+            let tabs = from.update(cx, |from, cx| {
+                let tabs = from.take_all();
+                for (tab, _) in &tabs {
+                    from.note_move(tab, MAIN_WINDOW, cx);
+                }
+                tabs
+            });
             main.adopt(tabs, window, cx);
             if let Some(at) = shown.and_then(|target| main.open_position(&target)) {
                 main.show_at(at, window, cx);
@@ -394,6 +508,21 @@ impl Shell {
                     .ok();
             });
         });
+    }
+
+    fn note_move(&self, tab: &Tab, to: u32, cx: &mut App) {
+        let Some(saved) = saved_tab(&tab.target, tab.sql(cx)) else {
+            return;
+        };
+        let moved = Moved {
+            from: self.number,
+            to,
+            connection: tab.target.connection().clone(),
+            tab: saved,
+        };
+        self.state
+            .windows
+            .update(cx, |windows, _| windows.note_move(moved));
     }
 
     fn take_all(&mut self) -> Vec<(Tab, bool)> {
@@ -426,19 +555,7 @@ impl Shell {
         if let Some(at) = shown {
             self.show_at(at, window, cx);
         }
-        for id in &ids {
-            self.save_workspace(id, cx);
-        }
-        // The window they left saves after this one, so a crash in between
-        // finds a tab twice and not never.
-        for other in self.others(cx) {
-            let ids = ids.clone();
-            other.update_later(cx, move |shell, _, cx| {
-                for id in &ids {
-                    shell.save_workspace(id, cx);
-                }
-            });
-        }
+        self.save_workspaces(&ids, cx);
         cx.notify();
     }
 
@@ -450,16 +567,22 @@ impl Shell {
             .others(cx)
             .into_iter()
             .find(|other| other.number == MAIN_WINDOW);
-        let mut waiting = Vec::new();
+        let (mut closed, mut waiting) = (Vec::new(), Vec::new());
         for (tab, pinned) in self.take_all() {
             match tab.body() {
                 Some(body) => {
                     body.cancel_running(cx);
-                    self.remember_closed(&tab, cx);
+                    closed.extend(tab.closed(cx));
                 }
-                None => waiting.push((tab, pinned)),
+                None => {
+                    self.note_move(&tab, MAIN_WINDOW, cx);
+                    waiting.push((tab, pinned));
+                }
             }
         }
+        self.state
+            .windows
+            .update(cx, |windows, _| windows.push_closed(closed));
         if let Some(main) = main.filter(|_| !waiting.is_empty()) {
             main.update_later(cx, |main, window, cx| main.adopt(waiting, window, cx));
         }
@@ -470,13 +593,12 @@ impl Shell {
     fn forget(&mut self, cx: &mut Context<Self>) {
         self.pending_saves.clear();
         self.pending_layout_save = None;
-        if let Some(dir) = config_folder(self.state.connections.read(cx)) {
-            forget_window(&dir, self.number).ok();
-        }
-        let shell = cx.entity_id();
-        self.state
-            .windows
-            .update(cx, |windows, _| windows.remove(shell));
+        let (shell, number) = (cx.entity_id(), self.number);
+        self.state.windows.update(cx, |windows, _| {
+            windows.remove(shell);
+            windows.moved.retain(|moved| moved.to != number);
+        });
+        forget_files(&self.state, number, cx);
     }
 
     /// Closes every other window with this one, the main window, which has

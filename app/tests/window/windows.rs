@@ -1,7 +1,13 @@
 //! `P3c`: a tab moves to a window of its own, live. Both windows work on the
 //! same connections, and no way to close either one loses edits unasked.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use app::{shell::Shell, sql_editor::SqlEditor};
 use gpui_kit::{
@@ -556,12 +562,12 @@ fn one_window_asks_about_an_unknown_host_key(cx: &mut TestAppContext) {
 
 /// Starts krust again on the config folder `dir`, with every window that was
 /// open.
-fn start_again(cx: &mut TestAppContext, before: Fixture, dir: &std::path::Path) -> Fixture {
+fn start_again(cx: &mut TestAppContext, before: Fixture, dir: &Path) -> Fixture {
     drop(before);
     cx.run_until_parked();
     let fixture = common::open(cx, dir);
     common::keep_password(cx, &fixture, &ConnectionId::new("c-local-dev"));
-    cx.update(|cx| app::open_saved_windows(&fixture.state, cx));
+    cx.update(|cx| app::shell::windows::open_saved(&fixture.state, cx));
     cx.run_until_parked();
     fixture
 }
@@ -717,4 +723,192 @@ fn a_modal_question_keeps_the_tab_where_it_is(cx: &mut TestAppContext) {
     })
     .unwrap();
     popped(cx, &fixture, 0);
+}
+
+/// Every file below `dir` with its content.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            found.insert(path.clone(), fs::read(&path).unwrap());
+        }
+    }
+    found
+}
+
+#[gpui_kit::test]
+fn an_unreadable_connections_file_costs_no_tabs(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 2);
+    menu(cx, fixture.window, tab_id("Query 2"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    let editor = editor_of(cx, &second.shell);
+    type_into_editor(cx, second.window, &editor, "SELECT 'kept'");
+    assert!(close(cx, fixture.window));
+
+    let connections = dir.path().join("connections.json");
+    let good = fs::read(&connections).unwrap();
+    fs::write(&connections, "{ not json").unwrap();
+    let before = files(dir.path());
+    drop(fixture);
+    cx.run_until_parked();
+    let fixture = common::open(cx, dir.path());
+    cx.update(|cx| app::shell::windows::open_saved(&fixture.state, cx));
+    // Window 2 has nothing to show, so there is no blank one to close.
+    popped(cx, &fixture, 0);
+    assert!(close(cx, fixture.window));
+    assert_eq!(files(dir.path()), before);
+
+    fs::write(&connections, good).unwrap();
+    let fixture = start_again(cx, fixture, dir.path());
+    let second = popped_one(cx, &fixture);
+    step(cx, fixture.window, |window, cx| {
+        window.click("rail:c-local-dev", cx)
+    });
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id("Query 2")).is_some()
+    });
+    assert_eq!(sql_of(cx, &second.shell), "SELECT 'kept'");
+    assert_eq!(strips(cx, fixture.window), ["Query 1*!"]);
+}
+
+/// Makes every save below `folder` fail, for root too: a file is in its way.
+fn block(folder: &Path) {
+    if folder.exists() {
+        fs::rename(folder, folder.with_extension("before")).unwrap();
+    }
+    fs::write(folder, "").unwrap();
+}
+
+fn unblock(folder: &Path) {
+    fs::remove_file(folder).unwrap();
+    let before = folder.with_extension("before");
+    if before.exists() {
+        fs::rename(before, folder).unwrap();
+    }
+}
+
+fn saved_sql(config: &Path, window: u32) -> Vec<String> {
+    let id = ConnectionId::new("c-local-dev");
+    let tabs = Workspace::load(&window_dir(config, window), &id).tabs;
+    tabs.into_iter()
+        .filter_map(|tab| match tab {
+            SavedTab::Query { sql, .. } => Some(sql),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn a_moved_tab_stays_in_the_old_file_until_the_new_one_is_written(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path();
+    let fixture = open_queries(cx, config, 2);
+    let main = fixture.window;
+    let editor = editor_of(cx, &fixture.shell);
+    type_into_editor(cx, main, &editor, "SELECT 'moved'");
+
+    // Window 2 cannot save. The main window's file keeps the tab, also when
+    // it saves for another reason.
+    block(&config.join("windows"));
+    menu(cx, main, tab_id("Query 2"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    assert_eq!(strips(cx, main), ["Query 1*!"]);
+    step(cx, main, |window, cx| window.press("ctrl-n", cx));
+    assert_eq!(saved_sql(config, 1), ["", "", "SELECT 'moved'"]);
+
+    // Once window 2 saves, the tab is in its file only.
+    unblock(&config.join("windows"));
+    type_into_editor(cx, second.window, &editor, " AS v");
+    cx.executor().advance_clock(Duration::from_millis(1100));
+    cx.run_until_parked();
+    assert_eq!(saved_sql(config, 2), ["SELECT 'moved' AS v"]);
+    assert_eq!(saved_sql(config, 1), ["", ""]);
+
+    // The same on the way back: window 2 is gone, and its file is not.
+    block(&config.join("workspace"));
+    cx.update_window(second.window, |_, window, cx| {
+        window.click("back-to-main", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    popped(cx, &fixture, 0);
+    assert_eq!(strips(cx, main), ["Query 1 Query 3 Query 2*!"]);
+    assert_eq!(saved_sql(config, 2), ["SELECT 'moved' AS v"]);
+
+    unblock(&config.join("workspace"));
+    step(cx, main, |window, cx| window.press("ctrl-n", cx));
+    assert_eq!(saved_sql(config, 1), ["", "", "SELECT 'moved' AS v", ""]);
+    assert!(!window_dir(config, 2).exists());
+}
+
+#[gpui_kit::test]
+fn waiting_sql_outlives_its_window_when_the_main_one_cannot_save(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path();
+    let fixture = open_queries(cx, config, 2);
+    menu(cx, fixture.window, tab_id("Query 2"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    let editor = editor_of(cx, &second.shell);
+    type_into_editor(cx, second.window, &editor, "SELECT 'waits'");
+    assert!(close(cx, fixture.window));
+
+    let fixture = start_again(cx, fixture, config);
+    let second = popped_one(cx, &fixture);
+    block(&config.join("workspace"));
+    assert!(close(cx, second.window));
+    assert_eq!(saved_sql(config, 2), ["SELECT 'waits'"]);
+
+    // Closing krust tries again, although the tab never opened.
+    unblock(&config.join("workspace"));
+    assert!(close(cx, fixture.window));
+    assert_eq!(saved_sql(config, 1), ["", "SELECT 'waits'"]);
+    assert!(!window_dir(config, 2).exists());
+}
+
+#[gpui_kit::test]
+fn every_tab_of_a_closed_window_reopens(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 3);
+    let main = fixture.window;
+    step(cx, main, |window, cx| window.click("tab-close:Query 1", cx));
+    menu(cx, main, tab_id("Query 3"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    for number in 3..=27 {
+        if number > 3 {
+            step(cx, second.window, |window, cx| window.press("ctrl-n", cx));
+        }
+        let editor = editor_of(cx, &second.shell);
+        set_editor_sql(cx, second.window, &editor, &format!("SELECT {number}"));
+    }
+    assert!(close(cx, second.window));
+
+    // A reconnect in between takes none of them away.
+    step(cx, main, |window, cx| window.click("disconnect", cx));
+    step(cx, main, |window, cx| window.click("connect", cx));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id("Query 2")).is_some()
+    });
+    for number in (3..=27).rev() {
+        step(cx, main, |window, cx| window.press("ctrl-shift-t", cx));
+        assert_eq!(sql_of(cx, &fixture.shell), format!("SELECT {number}"));
+    }
+    // Then what was closed before the window.
+    step(cx, main, |window, cx| window.press("ctrl-shift-t", cx));
+    assert!(strips(cx, main)[0].ends_with("Query 1*!"));
 }

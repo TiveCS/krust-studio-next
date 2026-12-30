@@ -44,26 +44,41 @@ pub fn saved_windows(config_dir: &Path) -> Vec<u32> {
     numbers
 }
 
-/// Whether window `number` saved no tabs. A file that this krust cannot read
-/// may hold some.
-pub fn is_empty_window(config_dir: &Path, number: u32) -> bool {
-    let workspaces = window_dir(config_dir, number).join("workspace");
-    fs::read_dir(workspaces)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .all(|entry| {
-            read_workspace(&entry.path()).is_some_and(|workspace| workspace.tabs.is_empty())
-        })
+/// Whether window `number` saved a tab of one of `connections`.
+pub fn has_tabs(config_dir: &Path, number: u32, connections: &[ConnectionId]) -> bool {
+    let dir = window_dir(config_dir, number);
+    connections
+        .iter()
+        .any(|id| !Workspace::load(&dir, id).tabs.is_empty())
 }
 
-/// Forgets what window `number` saved, once the user closed it. The main
-/// window always comes back, so its files stay.
-pub fn forget_window(config_dir: &Path, number: u32) -> io::Result<()> {
+/// Forgets what window `number` saved of `connections`, once the user closed
+/// it. The main window always comes back, so its files stay. A file with
+/// tabs that the window could not show stays too, and the window's folder
+/// with it: one of an unknown connection, or one that does not read.
+pub fn forget_window(
+    config_dir: &Path,
+    number: u32,
+    connections: &[ConnectionId],
+) -> io::Result<()> {
     if number == MAIN_WINDOW {
         return Ok(());
     }
-    match fs::remove_dir_all(window_dir(config_dir, number)) {
+    let dir = window_dir(config_dir, number);
+    let mut keeps = false;
+    for entry in fs::read_dir(dir.join("workspace")).into_iter().flatten() {
+        let file = entry?.path();
+        let known = connections.iter().any(|id| path(&dir, id) == file);
+        if read_workspace(&file).is_some_and(|saved| known || saved.tabs.is_empty()) {
+            fs::remove_file(file)?;
+        } else {
+            keeps = true;
+        }
+    }
+    if keeps {
+        return Ok(());
+    }
+    match fs::remove_dir_all(dir) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -230,9 +245,18 @@ impl Workspace {
     }
 
     /// Writes the workspace of connection `id` atomically, creating the
-    /// folder when missing.
+    /// folder when missing. A file there that does not read, such as one of a
+    /// newer krust, may hold SQL: it moves aside to `<id>.unreadable-<n>.json`.
     pub fn save(&self, config_dir: &Path, id: &ConnectionId) -> io::Result<()> {
-        write_versioned(&path(config_dir, id), self)
+        let file = path(config_dir, id);
+        if file.is_file() && read_workspace(&file).is_none() {
+            let aside = (1..)
+                .map(|n| file.with_extension(format!("unreadable-{n}.json")))
+                .find(|aside| !aside.exists())
+                .expect("there are fewer files than numbers");
+            fs::rename(&file, aside)?;
+        }
+        write_versioned(&file, self)
     }
 
     /// Removes the workspace of connection `id`. Nothing to remove is fine.
@@ -574,21 +598,61 @@ mod tests {
             [query(10, "")]
         );
 
-        // A window without tabs is not worth opening again. One whose file
-        // does not read may be.
-        let file = path(&window_dir(config, 10), &id());
-        assert!(!is_empty_window(config, 10));
+        // A window is worth opening again for a tab that it can show.
+        let known = [id()];
+        assert!(has_tabs(config, 10, &known));
+        assert!(!has_tabs(config, 10, &[]));
         Workspace::default()
             .save(&window_dir(config, 10), &id())
             .unwrap();
-        assert!(is_empty_window(config, 10));
-        fs::write(&file, r#"{"version": 2, "tabs": []}"#).unwrap();
-        assert!(!is_empty_window(config, 10));
+        assert!(!has_tabs(config, 10, &known));
 
-        forget_window(config, 2).unwrap();
-        forget_window(config, 2).expect("forgetting twice is fine");
-        forget_window(config, MAIN_WINDOW).unwrap();
-        assert_eq!(saved_windows(config), [10]);
+        for number in [10, 2] {
+            forget_window(config, number, &known).unwrap();
+        }
+        forget_window(config, 2, &known).expect("forgetting twice is fine");
+        forget_window(config, MAIN_WINDOW, &known).unwrap();
+        assert_eq!(saved_windows(config), Vec::<u32>::new());
         assert_eq!(Workspace::load(config, &id()), every_kind());
+    }
+
+    #[test]
+    fn a_file_with_tabs_that_a_window_could_not_show_outlives_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        let window = window_dir(config, 2);
+        let newer = r#"{"version": 2, "tabs": [{"kind": "chart"}]}"#;
+        let (shop, gone, chart) = (
+            id(),
+            ConnectionId::new("c-gone"),
+            ConnectionId::new("c-chart"),
+        );
+        every_kind().save(&window, &shop).unwrap();
+        every_kind().save(&window, &gone).unwrap();
+        fs::write(path(&window, &chart), newer).unwrap();
+
+        // `connections.json` did not read, so no connection is known.
+        forget_window(config, 2, &[]).unwrap();
+        assert_eq!(Workspace::load(&window, &shop), every_kind());
+
+        let known = [shop.clone(), chart.clone()];
+        forget_window(config, 2, &known).unwrap();
+        assert_eq!(Workspace::load(&window, &shop), Workspace::default());
+        assert_eq!(Workspace::load(&window, &gone), every_kind());
+        assert_eq!(fs::read_to_string(path(&window, &chart)).unwrap(), newer);
+        assert!(!has_tabs(config, 2, &known), "nothing to open it for");
+
+        // A tab that opens later does not take the file's place either.
+        for sql in ["SELECT 1", "SELECT 2"] {
+            let saved = Workspace {
+                tabs: vec![query(1, sql)],
+                active: None,
+            };
+            saved.save(&window, &chart).unwrap();
+            assert_eq!(Workspace::load(&window, &chart), saved);
+        }
+        let aside = window.join("workspace").join("c-chart.unreadable-1.json");
+        assert_eq!(fs::read_to_string(aside).unwrap(), newer);
+        assert_eq!(fs::read_dir(window.join("workspace")).unwrap().count(), 3);
     }
 }

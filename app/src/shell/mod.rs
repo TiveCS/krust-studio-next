@@ -38,7 +38,7 @@ use self::{
     rename::RenameDialog,
     tabs::{Content, Tab, TabBody, TabTarget, tab_body},
     tree::{ObjectTree, TreeEvent},
-    windows::{ClosedTab, OpenWindow},
+    windows::OpenWindow,
 };
 use crate::{
     AppState,
@@ -1536,7 +1536,7 @@ impl Shell {
             ),
             TabBody::Query(editor) => cx.subscribe(editor, move |this, _, event, cx| {
                 let SqlEditorEvent::SqlChanged = event;
-                this.save_workspace_soon(&connection, cx);
+                this.save_tabs_soon(&connection, cx);
             }),
             TabBody::Table(browser) => cx.subscribe_in(
                 browser,
@@ -1834,11 +1834,11 @@ impl Shell {
         if !self.is_main() {
             return self.dissolve(cx);
         }
-        self.save_all_workspaces(cx);
+        self.save_all(cx);
         self.cancel_all_tabs(cx);
         for shell in self.others(cx).iter().filter_map(OpenWindow::shell) {
             shell.update(cx, |shell, cx| {
-                shell.save_all_workspaces(cx);
+                shell.save_all(cx);
                 shell.cancel_all_tabs(cx);
             });
         }
@@ -1851,20 +1851,6 @@ impl Shell {
         }
     }
 
-    /// Lets Reopen closed tab bring `tab` back.
-    fn remember_closed(&self, tab: &Tab, cx: &mut App) {
-        if matches!(tab.target, TabTarget::NewTable { .. }) {
-            return;
-        }
-        let closed = ClosedTab {
-            target: tab.target.clone(),
-            sql: tab.sql(cx),
-        };
-        self.state
-            .windows
-            .update(cx, |windows, _| windows.push_closed(closed));
-    }
-
     fn remove_tab(&mut self, target: &TabTarget, cx: &mut Context<Self>) {
         let Some((tab, _)) = self
             .open_position(target)
@@ -1872,7 +1858,10 @@ impl Shell {
         else {
             return;
         };
-        self.remember_closed(&tab, cx);
+        let closed = tab.closed(cx).into_iter().collect();
+        self.state
+            .windows
+            .update(cx, |windows, _| windows.push_closed(closed));
         if let Some(body) = tab.body() {
             body.cancel_running(cx);
         }
@@ -1922,40 +1911,32 @@ impl Shell {
         if window.has_active_dialog(cx) {
             return;
         }
-        while let Some(closed) = self
-            .state
-            .windows
-            .update(cx, |windows, _| windows.pop_closed())
-        {
-            let connection = closed.target.connection().clone();
-            if self
-                .state
-                .sessions
-                .read(cx)
-                .connected(&connection)
-                .is_none()
-            {
-                continue;
-            }
-            self.open_tab_then(closed.target, window, cx, move |body, window, cx| {
-                if let TabBody::Query(editor) = body {
-                    let input = editor.read(cx).editor().clone();
-                    input.update(cx, |input, cx| input.set_value(closed.sql, window, cx));
-                }
-            });
-            self.save_workspace(&connection, cx);
+        let sessions = self.state.sessions.clone();
+        let Some(closed) = self.state.windows.update(cx, |windows, cx| {
+            windows.pop_closed(|id| sessions.read(cx).connected(id).is_some())
+        }) else {
             return;
-        }
+        };
+        let connection = closed.target.connection().clone();
+        self.open_tab_then(closed.target, window, cx, move |body, window, cx| {
+            if let TabBody::Query(editor) = body {
+                let input = editor.read(cx).editor().clone();
+                input.update(cx, |input, cx| input.set_value(closed.sql, window, cx));
+            }
+        });
+        self.save_workspace(&connection, cx);
     }
 
     /// Closes the tabs of connection `id` as it disconnects or is deleted.
     /// Each keeps its place and waits there for the next connect. A deleted
     /// connection's tabs go, and what was saved of them.
-    fn close_tabs_of(&mut self, id: &ConnectionId, cx: &mut App) {
-        self.state
-            .windows
-            .update(cx, |windows, _| windows.forget_closed(id));
+    fn close_tabs_of(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
         let deleted = self.state.connections.read(cx).get(id).is_none();
+        if deleted {
+            self.state
+                .windows
+                .update(cx, |windows, _| windows.forget_closed(id));
+        }
         let goes = |tab: &Tab| {
             tab.target.connection() == id
                 && (deleted || matches!(tab.target, TabTarget::NewTable { .. }))
