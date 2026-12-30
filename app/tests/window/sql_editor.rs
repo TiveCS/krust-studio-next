@@ -82,6 +82,7 @@ fn non_live_sql_editor_completion_and_result_grid_render(cx: &mut TestAppContext
                 collation: None,
                 on_update: None,
             }],
+            keys: Vec::new(),
         }],
         focused_schema: Some("public".into()),
     }));

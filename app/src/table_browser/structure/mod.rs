@@ -27,7 +27,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::history::History;
 use krust_core::sql::{
-    ColumnDefault, ReferencingKey, SqlDriver, TableDetails, TableRef,
+    ColumnDefault, ReferencingKey, SqlDriver, TableDetails, TableKind, TableRef,
     ddl::{
         ColumnDef,
         draft::{CardId, ColumnKey, ColumnState, Draft},
@@ -332,6 +332,7 @@ impl Structure {
         cx: &mut Context<Self>,
     ) -> Self {
         let details = TableDetails {
+            kind: TableKind::Table,
             columns: Vec::new(),
             primary_key: Vec::new(),
             foreign_keys: Vec::new(),

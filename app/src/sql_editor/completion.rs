@@ -163,6 +163,7 @@ mod tests {
                         on_update: None,
                     },
                 ],
+                keys: Vec::new(),
             }],
             focused_schema: Some("public".into()),
         }

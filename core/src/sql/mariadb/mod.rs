@@ -21,7 +21,7 @@ use super::{
     Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome,
     ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
     TableDetails, TableInfo, TableKind, TableRef,
-    query::CatalogTable,
+    query::{CatalogKey, CatalogTable},
     tls::{connection_error, trusted_roots},
 };
 use crate::model::{Column, Filter, ResultSet, Secret, SqlConfig, TlsMode};
@@ -343,6 +343,7 @@ impl SqlDriver for MariaDbDriver {
                             TableKind::Table
                         },
                         columns: Vec::new(),
+                        keys: Vec::new(),
                     },
                     get::<Option<String>>(row, 3)?,
                 ));
@@ -386,6 +387,40 @@ impl SqlDriver for MariaDbDriver {
                     table.columns.push(info);
                 }
             }
+            let key_sql = format!(
+                "SELECT table_schema, table_name, index_name, column_name, sub_part IS NULL
+                 FROM information_schema.statistics
+                 WHERE table_schema IN ({placeholders}) AND non_unique = 0
+                 ORDER BY table_schema, table_name, index_name <> 'PRIMARY', index_name,
+                          seq_in_index"
+            );
+            let mut keys: Vec<(usize, String, bool, Vec<String>)> = Vec::new();
+            for row in &self.catalog(&key_sql, &params).await? {
+                let Some(&at) = index.get(&(get(row, 0)?, get(row, 1)?)) else {
+                    continue;
+                };
+                let name: String = get(row, 2)?;
+                // MySQL leaves the column empty for a functional key part.
+                let column: Option<String> = get(row, 3)?;
+                // A foreign key cannot point at an index over a prefix.
+                let whole = column.is_some() && get(row, 4)?;
+                let column = column.unwrap_or_default();
+                match keys.last_mut() {
+                    Some((table, last, all, columns)) if *table == at && *last == name => {
+                        *all &= whole;
+                        columns.push(column);
+                    }
+                    _ => keys.push((at, name, whole, vec![column])),
+                }
+            }
+            for (at, name, whole, columns) in keys {
+                if whole {
+                    tables[at].0.keys.push(CatalogKey {
+                        columns,
+                        primary: name == "PRIMARY",
+                    });
+                }
+            }
         }
         Ok(tables.into_iter().map(|(table, _)| table).collect())
     }
@@ -394,7 +429,8 @@ impl SqlDriver for MariaDbDriver {
         let at = [table.schema.as_str(), table.name.as_str()];
         let relation = self
             .catalog(
-                "SELECT IF(table_type = 'VIEW', NULL, table_rows), table_collation
+                "SELECT IF(table_type = 'VIEW', NULL, table_rows), table_collation,
+                        table_type = 'VIEW'
                  FROM information_schema.tables
                  WHERE table_schema = ? AND table_name = ?",
                 &at,
@@ -407,6 +443,7 @@ impl SqlDriver for MariaDbDriver {
                 foreign_keys: Vec::new(),
                 indexes: Vec::new(),
                 estimated_rows: None,
+                kind: TableKind::Table,
             });
         };
         let estimated_rows = get(relation, 0)?;
@@ -478,6 +515,11 @@ impl SqlDriver for MariaDbDriver {
             foreign_keys,
             indexes,
             estimated_rows,
+            kind: if get(relation, 2)? {
+                TableKind::View
+            } else {
+                TableKind::Table
+            },
         })
     }
 

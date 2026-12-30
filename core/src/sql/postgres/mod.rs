@@ -17,9 +17,10 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use self::text::TextParam;
 use super::{
-    Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome,
-    ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
-    TableDetails, TableInfo, TableKind, TableRef, query::CatalogTable,
+    Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, NamedType,
+    Outcome, ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError,
+    Statement, TableDetails, TableInfo, TableKind, TableRef,
+    query::{CatalogKey, CatalogTable},
 };
 use crate::model::{Column, ColumnKind, Filter, ResultSet, Secret, SqlConfig};
 
@@ -197,6 +198,7 @@ impl SqlDriver for PgDriver {
                     name: get(row, 1)?,
                     kind: pg_table_kind(get(row, 2)?),
                     columns: Vec::new(),
+                    keys: Vec::new(),
                 })
             })
             .collect::<Result<_>>()?;
@@ -248,7 +250,59 @@ impl SqlDriver for PgDriver {
                 tables[table_index].columns.push(pg_column_info(row, 2)?);
             }
         }
+
+        // A foreign key needs a unique index over whole columns and every
+        // row, checked at once.
+        let key_rows = self
+            .query(
+                "SELECT n.nspname::text, c.relname::text, i.indisprimary,
+                        ARRAY(SELECT a.attname::text
+                              FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                              JOIN pg_attribute a
+                                ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                              WHERE k.ord <= i.indnkeyatts
+                              ORDER BY k.ord)
+                 FROM pg_index i
+                 JOIN pg_class c ON c.oid = i.indrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname::text = ANY($1)
+                   AND i.indisunique AND i.indimmediate AND i.indisvalid
+                   AND i.indpred IS NULL AND i.indexprs IS NULL
+                 ORDER BY n.nspname, c.relname, i.indisprimary DESC, i.indexrelid",
+                &[&schemas],
+            )
+            .await?;
+        for row in &key_rows {
+            if let Some(&table_index) = index.get(&(get(row, 0)?, get(row, 1)?)) {
+                tables[table_index].keys.push(CatalogKey {
+                    primary: get(row, 2)?,
+                    columns: get(row, 3)?,
+                });
+            }
+        }
         Ok(tables)
+    }
+
+    async fn named_types(&self) -> Result<Vec<NamedType>> {
+        let rows = self
+            .query(
+                r"SELECT n.nspname::text, format_type(t.oid, NULL)
+                  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+                  WHERE t.typtype IN ('e', 'd')
+                    AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%'
+                    AND has_type_privilege(t.oid, 'USAGE')
+                  ORDER BY n.nspname, t.typname",
+                &[],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(NamedType {
+                    schema: get(row, 0)?,
+                    sql: get(row, 1)?,
+                })
+            })
+            .collect()
     }
 
     async fn describe(&self, table: &TableRef) -> Result<TableDetails> {
@@ -256,7 +310,8 @@ impl SqlDriver for PgDriver {
             .query(
                 "SELECT c.oid,
                         CASE WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0
-                             THEN c.reltuples::float8 END
+                             THEN c.reltuples::float8 END,
+                        c.relkind
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                  WHERE n.nspname = $1 AND c.relname = $2",
                 &[&table.schema, &table.name],
@@ -269,6 +324,7 @@ impl SqlDriver for PgDriver {
                 foreign_keys: Vec::new(),
                 indexes: Vec::new(),
                 estimated_rows: None,
+                kind: TableKind::Table,
             });
         };
         let oid: u32 = get(relation, 0)?;
@@ -353,6 +409,7 @@ impl SqlDriver for PgDriver {
             foreign_keys,
             indexes,
             estimated_rows,
+            kind: pg_table_kind(get(relation, 2)?),
         })
     }
 

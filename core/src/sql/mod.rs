@@ -128,20 +128,31 @@ pub trait SqlDriver: Send + Sync {
         Ok(())
     }
 
-    /// Loads tables, views, and their columns across `schemas` in `schemas` slice order.
+    /// The enums and domains that the database defines, which a column's
+    /// type can name. MariaDB has none.
+    async fn named_types(&self) -> Result<Vec<NamedType>> {
+        Ok(Vec::new())
+    }
+
+    /// Loads tables, views, their columns and their keys across `schemas` in
+    /// `schemas` slice order.
     async fn catalog_tables(&self, schemas: &[String]) -> Result<Vec<query::CatalogTable>> {
         let mut tables = Vec::new();
         for schema in schemas {
             for info in self.tables(schema).await? {
-                let columns = self
-                    .describe(&TableRef::new(schema, &info.name))
-                    .await?
-                    .columns;
+                let details = self.describe(&TableRef::new(schema, &info.name)).await?;
+                let keys = details.indexes.into_iter().filter(|index| index.unique);
                 tables.push(query::CatalogTable {
                     schema: schema.clone(),
                     name: info.name,
                     kind: info.kind,
-                    columns,
+                    columns: details.columns,
+                    keys: keys
+                        .map(|index| query::CatalogKey {
+                            columns: index.columns,
+                            primary: index.primary,
+                        })
+                        .collect(),
                 });
             }
         }
@@ -209,8 +220,17 @@ pub enum TableKind {
     ForeignTable,
 }
 
+/// A type that a database defines: a Postgres enum or domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedType {
+    pub schema: String,
+    /// The type as SQL names it, with its schema when the session needs it.
+    pub sql: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableDetails {
+    pub kind: TableKind,
     pub columns: Vec<ColumnInfo>,
     /// Primary key columns in key order. Empty when the table has no primary
     /// key, and then the table is read-only.

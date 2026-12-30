@@ -9,7 +9,8 @@ pub mod history;
 pub mod split;
 
 pub use complete::{
-    CandidateKind, CatalogTable, CompletionCandidate, CompletionResult, SchemaCatalog, suggest,
+    CandidateKind, CatalogKey, CatalogTable, CompletionCandidate, CompletionResult, SchemaCatalog,
+    suggest,
 };
 pub use editing::{
     TextEdit, copy_lines, delete_lines, find_all_occurrences, keyword_to_uppercase, line_text_at,

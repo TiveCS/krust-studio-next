@@ -221,7 +221,7 @@ impl Typed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::{ForeignKeyColumn, ReferentialAction};
+    use crate::sql::{ForeignKeyColumn, ReferentialAction, TableKind};
 
     fn info(name: &str, db_type: &str, kind: ColumnKind, nullable: bool) -> ColumnInfo {
         ColumnInfo {
@@ -245,6 +245,7 @@ mod tests {
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             estimated_rows: None,
+            kind: TableKind::Table,
         }
     }
 

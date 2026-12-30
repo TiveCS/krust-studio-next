@@ -21,6 +21,16 @@ pub struct CatalogTable {
     pub name: String,
     pub kind: TableKind,
     pub columns: Vec<ColumnInfo>,
+    /// What a foreign key can point at.
+    pub keys: Vec<CatalogKey>,
+}
+
+/// A `PRIMARY KEY` or `UNIQUE` key of a [`CatalogTable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogKey {
+    /// In key order.
+    pub columns: Vec<String>,
+    pub primary: bool,
 }
 
 /// Cached schemas, tables, and columns used to drive SQL completions without
@@ -1607,12 +1617,14 @@ mod tests {
                         column_info("email", "text", false, None),
                         column_info("bio", "text", true, Some("   ")),
                     ],
+                    keys: Vec::new(),
                 },
                 CatalogTable {
                     schema: "public".into(),
                     name: "active_users".into(),
                     kind: TableKind::View,
                     columns: vec![column_info("email", "text", true, None)],
+                    keys: Vec::new(),
                 },
                 CatalogTable {
                     schema: "analytics".into(),
@@ -1623,6 +1635,7 @@ mod tests {
                         column_info("user_id", "integer", false, Some("Owner")),
                         column_info("total_cents", "bigint", true, None),
                     ],
+                    keys: Vec::new(),
                 },
             ],
             focused_schema: Some("public".into()),
@@ -1827,6 +1840,7 @@ mod tests {
                 columns: (0..150)
                     .map(|i| column_info(&format!("col_{i:03}"), "text", true, None))
                     .collect(),
+                keys: Vec::new(),
             }],
             focused_schema: None,
         };
@@ -1845,12 +1859,14 @@ mod tests {
                     columns: (0..150)
                         .map(|i| column_info(&format!("col_{i:03}"), "text", true, None))
                         .collect(),
+                    keys: Vec::new(),
                 },
                 CatalogTable {
                     schema: "analytics".into(),
                     name: "orders".into(),
                     kind: TableKind::Table,
                     columns: vec![column_info("order_id", "bigint", false, None)],
+                    keys: Vec::new(),
                 },
             ],
             focused_schema: focused.map(str::to_owned),
@@ -1932,6 +1948,7 @@ mod tests {
                 name: "Order Items".into(),
                 kind: TableKind::Table,
                 columns: vec![column_info("Total", "int", true, None)],
+                keys: Vec::new(),
             }],
             focused_schema: None,
         };
@@ -2118,6 +2135,7 @@ mod tests {
                 foreign_keys: Vec::new(),
                 indexes: Vec::new(),
                 estimated_rows: None,
+                kind: TableKind::Table,
             })
         }
         async fn referenced_by(&self, _: &TableRef) -> Result<Vec<ReferencingKey>, SqlError> {

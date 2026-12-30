@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 
 use super::{
-    Browse, Dialect, Outcome, ReferencingKey, Result, SqlDriver, SqlError, Statement, TableDetails,
-    TableInfo, TableRef, query::CatalogTable,
+    Browse, Dialect, NamedType, Outcome, ReferencingKey, Result, SqlDriver, SqlError, Statement,
+    TableDetails, TableInfo, TableRef, query::CatalogTable,
 };
 use crate::model::{Filter, ResultSet};
 
@@ -268,6 +268,10 @@ impl SqlDriver for ReconnectingDriver {
         read_with_retry!(self, |session| session.use_schema(schema))?;
         *self.focus.lock().unwrap_or_else(PoisonError::into_inner) = Some(schema.to_owned());
         Ok(())
+    }
+
+    async fn named_types(&self) -> Result<Vec<NamedType>> {
+        read_with_retry!(self, |session| session.named_types())
     }
 
     async fn catalog_tables(&self, schemas: &[String]) -> Result<Vec<CatalogTable>> {

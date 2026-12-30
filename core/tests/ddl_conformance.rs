@@ -18,7 +18,7 @@ use krust_core::{
     model::{Cell, RowChange, Secret, SqlConfig, TlsMode},
     sql::{
         ColumnDefault, ColumnInfo, DDL_LOCK_TIMEOUT, ForeignKey, ForeignKeyColumn, Outcome,
-        ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableRef,
+        ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableKind, TableRef,
         ddl::{ColumnDef, SchemaChange},
         mariadb::MariaDbDriver,
         postgres::PgDriver,
@@ -517,6 +517,120 @@ async fn foreign_keys_and_indexes_come_and_go(store: Store) {
     .await;
 }
 
+/// The catalog lists the keys that the store takes a foreign key to, and no
+/// others, so the foreign key search offers only what can work.
+async fn the_catalog_lists_the_keys_a_foreign_key_can_point_at(store: Store) {
+    let suffix = unique("f14_keys");
+    let table = store.table(&format!("{suffix}_parent"));
+    let scratch = vec![table.clone()];
+    with_scratch(store, scratch, move |db| async move {
+        let dialect = db.dialect();
+        let t = dialect.quote_table(&table);
+        db.execute(&format!(
+            "CREATE TABLE {t} (id integer, region integer, code varchar(80) NOT NULL, \
+             note varchar(80), qty integer, PRIMARY KEY (id, region))"
+        ))
+        .await
+        .unwrap();
+        db.execute(&format!("CREATE UNIQUE INDEX {suffix}_code ON {t} (code)"))
+            .await
+            .unwrap();
+        db.execute(&format!("CREATE INDEX {suffix}_qty ON {t} (qty)"))
+            .await
+            .unwrap();
+        // Unique, but not over whole columns of every row.
+        let partly = match store {
+            Store::Postgres => {
+                format!("(lower(note)); CREATE UNIQUE INDEX {suffix}_p ON {t} (note) WHERE qty > 1")
+            }
+            Store::MariaDb => "(note(10))".to_owned(),
+        };
+        db.execute(&format!(
+            "CREATE UNIQUE INDEX {suffix}_note ON {t} {partly}"
+        ))
+        .await
+        .unwrap();
+        let tables = db
+            .catalog_tables(std::slice::from_ref(&table.schema))
+            .await
+            .unwrap();
+        let found = tables
+            .iter()
+            .find(|found| found.name == table.name)
+            .expect("the new table");
+        let keys: Vec<(Vec<&str>, bool)> = found
+            .keys
+            .iter()
+            .map(|key| {
+                let columns = key.columns.iter().map(String::as_str).collect();
+                (columns, key.primary)
+            })
+            .collect();
+        assert_eq!(keys, [(vec!["id", "region"], true), (vec!["code"], false)]);
+    })
+    .await;
+}
+
+/// A view says so, which keeps its Structure tab from offering edits.
+async fn describe_tells_a_view_from_a_table(store: Store) {
+    let suffix = unique("f14_view");
+    let table = store.table(&format!("{suffix}_t"));
+    let view = store.table(&format!("{suffix}_v"));
+    let scratch = vec![table.clone()];
+    with_scratch(store, scratch, move |db| async move {
+        let dialect = db.dialect();
+        let (t, v) = (dialect.quote_table(&table), dialect.quote_table(&view));
+        for sql in [
+            format!("CREATE TABLE {t} (id integer PRIMARY KEY)"),
+            format!("CREATE VIEW {v} AS SELECT id FROM {t}"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let described = db.describe(&view).await;
+        db.execute(&format!("DROP VIEW {v}")).await.unwrap();
+        assert_eq!(described.unwrap().kind, TableKind::View);
+        assert_eq!(db.describe(&table).await.unwrap().kind, TableKind::Table);
+    })
+    .await;
+}
+
+/// The enums and domains of the database, by the name a column's type reads.
+#[tokio::test]
+async fn postgres_lists_its_enums_and_domains() {
+    let suffix = unique("f14_type");
+    let table = Store::Postgres.table(&suffix);
+    with_scratch(Store::Postgres, vec![table.clone()], move |db| async move {
+        let t = db.dialect().quote_table(&table);
+        db.execute(&format!(
+            "CREATE TYPE {suffix}_tier AS ENUM ('gold', 'standard'); \
+             CREATE DOMAIN {suffix}_code AS varchar(8); \
+             CREATE TYPE {suffix}_pair AS (a integer, b integer)"
+        ))
+        .await
+        .unwrap();
+        db.execute(&format!("CREATE TABLE {t} (tier {suffix}_tier)"))
+            .await
+            .unwrap();
+        let types = db.named_types().await;
+        let column = db.describe(&table).await.unwrap().columns[0].column.clone();
+        db.execute(&format!(
+            "DROP TABLE {t}; DROP TYPE {suffix}_tier, {suffix}_pair; DROP DOMAIN {suffix}_code"
+        ))
+        .await
+        .unwrap();
+        let ours: Vec<(String, String)> = types
+            .unwrap()
+            .into_iter()
+            .filter(|found| found.sql.contains(&suffix))
+            .map(|found| (found.schema, found.sql))
+            .collect();
+        let public = |name: &str| ("public".to_owned(), format!("{suffix}_{name}"));
+        assert_eq!(ours, [public("code"), public("tier")]);
+        assert_eq!(column.db_type, format!("{suffix}_tier"));
+    })
+    .await;
+}
+
 /// Each foreign key rule the dialect offers is the rule the store keeps.
 async fn every_offered_rule_reads_back(store: Store) {
     let suffix = unique("p11a_rules");
@@ -988,6 +1102,8 @@ for_each_store!(
     create_alter_and_drop_a_table,
     defaults_identity_and_type_change_together,
     foreign_keys_and_indexes_come_and_go,
+    the_catalog_lists_the_keys_a_foreign_key_can_point_at,
+    describe_tells_a_view_from_a_table,
     every_offered_rule_reads_back,
     a_failed_change_set_undoes_what_it_can,
     one_statement_cannot_carry_another,

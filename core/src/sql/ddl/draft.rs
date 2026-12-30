@@ -32,6 +32,15 @@ pub enum ColumnKey {
     New(CardId),
 }
 
+/// A foreign key of the draft.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KeyRef {
+    /// A key the table has, by its constraint name.
+    Read(String),
+    /// A key the draft adds, by its card.
+    New(CardId),
+}
+
 /// A foreign key the draft adds. Our columns are draft columns, by key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewForeignKey {
@@ -42,6 +51,26 @@ pub struct NewForeignKey {
     pub referenced_table: TableRef,
     pub on_delete: ReferentialAction,
     pub on_update: ReferentialAction,
+}
+
+impl From<&ForeignKey> for NewForeignKey {
+    /// A key the table has, over the columns it was read with.
+    fn from(read: &ForeignKey) -> Self {
+        Self {
+            name: read.name.clone(),
+            columns: read
+                .columns
+                .iter()
+                .map(|pair| {
+                    let ours = ColumnKey::Read(pair.column.clone());
+                    (ours, pair.referenced_column.clone())
+                })
+                .collect(),
+            referenced_table: read.referenced_table.clone(),
+            on_delete: read.on_delete,
+            on_update: read.on_update,
+        }
+    }
 }
 
 /// A pending change.
@@ -65,7 +94,13 @@ pub enum Pending {
         unique: bool,
     },
     DropIndex(IndexInfo),
-    AddForeignKey(NewForeignKey),
+    AddForeignKey {
+        key: NewForeignKey,
+        /// The key of the table that this one stands in for. No store alters
+        /// a foreign key, so a changed key is a delete and an add, and each
+        /// goes with the other.
+        replaces: Option<String>,
+    },
     DropForeignKey(ForeignKey),
 }
 
@@ -81,7 +116,7 @@ impl Pending {
             Self::AddColumn(_) => 4,
             Self::MoveColumn { .. } => 5,
             Self::AddIndex { .. } => 6,
-            Self::AddForeignKey(_) => 7,
+            Self::AddForeignKey { .. } => 7,
         }
     }
 
@@ -90,7 +125,7 @@ impl Pending {
         match self {
             Self::MoveColumn { column, after } => std::iter::once(column).chain(after).collect(),
             Self::AddIndex { columns, .. } => columns.iter().collect(),
-            Self::AddForeignKey(key) => key.columns.iter().map(|(ours, _)| ours).collect(),
+            Self::AddForeignKey { key, .. } => key.columns.iter().map(|(ours, _)| ours).collect(),
             _ => Vec::new(),
         }
     }
@@ -101,7 +136,9 @@ impl Pending {
                 std::iter::once(column).chain(after.as_mut()).collect()
             }
             Self::AddIndex { columns, .. } => columns.iter_mut().collect(),
-            Self::AddForeignKey(key) => key.columns.iter_mut().map(|(ours, _)| ours).collect(),
+            Self::AddForeignKey { key, .. } => {
+                key.columns.iter_mut().map(|(ours, _)| ours).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -423,7 +460,114 @@ impl Draft {
     }
 
     pub fn add_foreign_key(&mut self, key: NewForeignKey) -> CardId {
-        self.push(Pending::AddForeignKey(key))
+        self.push(Pending::AddForeignKey {
+            key,
+            replaces: None,
+        })
+    }
+
+    /// Key `key` as it will be; `None` once it is deleted or replaced.
+    pub fn foreign_key(&self, key: &KeyRef) -> Option<NewForeignKey> {
+        match key {
+            KeyRef::Read(name) if self.dropped_key(name).is_some() => None,
+            KeyRef::Read(name) => Some(self.read_key(name)?.into()),
+            KeyRef::New(id) => match &self.card(*id)?.pending {
+                Pending::AddForeignKey { key, .. } => Some(key.clone()),
+                _ => None,
+            },
+        }
+    }
+
+    /// The keys that column `column` is in, as they will be: the table's,
+    /// then the ones the draft adds.
+    pub fn keys_on(&self, column: &ColumnKey) -> Vec<(KeyRef, NewForeignKey)> {
+        let read = self
+            .foreign_keys
+            .iter()
+            .map(|key| KeyRef::Read(key.name.clone()));
+        let added = self.cards.iter().map(|card| KeyRef::New(card.id));
+        read.chain(added)
+            .filter_map(|at| {
+                let key = self.foreign_key(&at)?;
+                let named = key.columns.iter().any(|(ours, _)| ours == column);
+                named.then_some((at, key))
+            })
+            .collect()
+    }
+
+    /// Changes key `key` with `edit`, and returns what names it from now
+    /// on. A key the table has gets a Delete card and an Add card; an edit
+    /// that brings it back to how it was read drops both.
+    pub fn edit_foreign_key(
+        &mut self,
+        key: &KeyRef,
+        edit: impl FnOnce(&mut NewForeignKey),
+    ) -> KeyRef {
+        let Some(was) = self.foreign_key(key) else {
+            return key.clone();
+        };
+        let mut now = was.clone();
+        edit(&mut now);
+        if now == was {
+            return key.clone();
+        }
+        match key {
+            KeyRef::Read(name) => {
+                let Some(read) = self.read_key(name).cloned() else {
+                    return key.clone();
+                };
+                self.push(Pending::DropForeignKey(read));
+                KeyRef::New(self.push(Pending::AddForeignKey {
+                    key: now,
+                    replaces: Some(name.clone()),
+                }))
+            }
+            KeyRef::New(id) => {
+                if let Some(name) = self.replaced_by(*id)
+                    && self
+                        .read_key(&name)
+                        .is_some_and(|read| NewForeignKey::from(read) == now)
+                {
+                    self.undo(*id);
+                    return KeyRef::Read(name);
+                }
+                if let Some(Card {
+                    pending: Pending::AddForeignKey { key, .. },
+                    ..
+                }) = self.card_mut(*id)
+                {
+                    *key = now;
+                }
+                key.clone()
+            }
+        }
+    }
+
+    /// Deletes key `key`: one the table has gets a card, and an added one
+    /// goes. The key that a changed one replaced stays deleted.
+    pub fn remove_foreign_key(&mut self, key: &KeyRef) {
+        match key {
+            KeyRef::Read(name) => {
+                if self.dropped_key(name).is_none()
+                    && let Some(read) = self.read_key(name).cloned()
+                {
+                    self.push(Pending::DropForeignKey(read));
+                }
+            }
+            KeyRef::New(id) => self.cards.retain(|card| card.id != *id),
+        }
+    }
+
+    fn read_key(&self, name: &str) -> Option<&ForeignKey> {
+        self.foreign_keys.iter().find(|key| key.name == name)
+    }
+
+    /// The key of the table that card `id`'s key stands in for.
+    fn replaced_by(&self, id: CardId) -> Option<String> {
+        match &self.card(id)?.pending {
+            Pending::AddForeignKey { replaces, .. } => replaces.clone(),
+            _ => None,
+        }
     }
 
     /// The indexes the draft adds, each with its columns' names as they
@@ -457,7 +601,7 @@ impl Draft {
         self.cards
             .iter()
             .filter_map(|card| match &card.pending {
-                Pending::AddForeignKey(key) => Some((card.id, self.foreign_key(key)?)),
+                Pending::AddForeignKey { key, .. } => Some((card.id, self.named_key(key)?)),
                 _ => None,
             })
             .collect()
@@ -466,20 +610,14 @@ impl Draft {
     /// Deletes foreign key `name`: one the table has gets a card, a new one
     /// goes.
     pub fn drop_foreign_key(&mut self, name: &str) {
-        let added = self.cards.iter().position(
-            |card| matches!(&card.pending, Pending::AddForeignKey(key) if key.name == name),
+        let added = self.cards.iter().find(
+            |card| matches!(&card.pending, Pending::AddForeignKey { key, .. } if key.name == name),
         );
-        if let Some(index) = added {
-            self.cards.remove(index);
-        } else if self.dropped_key(name).is_none()
-            && let Some(read) = self
-                .foreign_keys
-                .iter()
-                .find(|key| key.name == name)
-                .cloned()
-        {
-            self.push(Pending::DropForeignKey(read));
-        }
+        let key = match added {
+            Some(card) => KeyRef::New(card.id),
+            None => KeyRef::Read(name.to_owned()),
+        };
+        self.remove_foreign_key(&key);
     }
 
     /// The card that deletes index `name`.
@@ -499,8 +637,24 @@ impl Draft {
     }
 
     /// Drops card `id`. On a new table, [`CardId::CREATE_TABLE`] stays. A
-    /// new column takes the moves, indexes and keys that name it.
+    /// new column takes the moves, indexes and keys that name it. The two
+    /// cards of a changed foreign key go together.
     pub fn undo(&mut self, id: CardId) {
+        let partner = match self.card(id).map(|card| &card.pending) {
+            Some(Pending::AddForeignKey {
+                replaces: Some(name),
+                ..
+            }) => self.dropped_key(name),
+            Some(Pending::DropForeignKey(key)) => self.cards.iter().find_map(|card| {
+                matches!(
+                    &card.pending,
+                    Pending::AddForeignKey { replaces: Some(name), .. } if *name == key.name
+                )
+                .then_some(card.id)
+            }),
+            _ => None,
+        };
+        self.cards.retain(|card| Some(card.id) != partner);
         let key = ColumnKey::New(id);
         if self.column(&key).is_some() {
             self.delete_column(&key);
@@ -565,7 +719,9 @@ impl Draft {
                     unique: *unique,
                 },
                 Pending::DropIndex(index) => SchemaChange::DropIndex(index.clone()),
-                Pending::AddForeignKey(key) => SchemaChange::AddForeignKey(self.foreign_key(key)?),
+                Pending::AddForeignKey { key, .. } => {
+                    SchemaChange::AddForeignKey(self.named_key(key)?)
+                }
                 Pending::DropForeignKey(key) => SchemaChange::DropForeignKey(key.clone()),
             };
             Some((card.id, change))
@@ -641,9 +797,9 @@ impl Draft {
                 Pending::DropIndex(index) => self.indexes.contains(index),
                 Pending::DropForeignKey(key) => self.foreign_keys.contains(key),
                 Pending::MoveColumn { .. } => true,
-                Pending::AddColumn(_) | Pending::AddIndex { .. } | Pending::AddForeignKey(_) => {
-                    true
-                }
+                Pending::AddColumn(_)
+                | Pending::AddIndex { .. }
+                | Pending::AddForeignKey { .. } => true,
             })
             .collect();
         let keys: Vec<ColumnKey> = self
@@ -688,7 +844,7 @@ impl Draft {
     }
 
     /// `key` with our columns' names as they will be.
-    fn foreign_key(&self, key: &NewForeignKey) -> Option<ForeignKey> {
+    fn named_key(&self, key: &NewForeignKey) -> Option<ForeignKey> {
         Some(ForeignKey {
             name: key.name.clone(),
             columns: key
@@ -743,7 +899,9 @@ mod tests {
     use super::*;
     use crate::{
         model::{Column, ColumnKind},
-        sql::{ColumnDefault, ColumnInfo, ForeignKeyColumn, ReferentialAction, TableRef},
+        sql::{
+            ColumnDefault, ColumnInfo, ForeignKeyColumn, ReferentialAction, TableKind, TableRef,
+        },
     };
 
     fn info(name: &str, db_type: &str, nullable: bool) -> ColumnInfo {
@@ -808,6 +966,7 @@ mod tests {
             foreign_keys: vec![key("orders_customer_fk", "customer_id")],
             indexes: vec![index("orders_customer_idx", "customer_id")],
             estimated_rows: None,
+            kind: TableKind::Table,
         }
     }
 
@@ -961,6 +1120,76 @@ mod tests {
         draft.drop_index("no_such_index");
         draft.drop_foreign_key("no_such_key");
         assert!(draft.is_empty());
+    }
+
+    #[test]
+    fn a_changed_key_is_a_delete_and_an_add_that_go_together() {
+        let mut draft = Draft::of(&orders());
+        let read_key = KeyRef::Read("orders_customer_fk".into());
+        let [(at, key)] = draft.keys_on(&read("customer_id")).try_into().unwrap();
+        assert_eq!(at, read_key);
+        assert_eq!(key.columns, [(read("customer_id"), "id".to_string())]);
+
+        // An edit that changes nothing is no change.
+        assert_eq!(draft.edit_foreign_key(&read_key, |_| {}), read_key);
+        assert!(draft.is_empty());
+
+        let cascade = |key: &mut NewForeignKey| key.on_delete = ReferentialAction::Cascade;
+        let changed = draft.edit_foreign_key(&read_key, cascade);
+        assert_eq!(kinds(&draft), ["drop key", "add key"]);
+        // The column has the new key only, and more edits stay in its card.
+        assert_eq!(draft.foreign_key(&read_key), None);
+        let again = draft.edit_foreign_key(&changed, |key| key.name = "customer_fk".into());
+        assert_eq!(again, changed);
+        let [(at, key)] = draft.keys_on(&read("customer_id")).try_into().unwrap();
+        assert_eq!(at, changed);
+        assert_eq!(
+            (key.name.as_str(), key.on_delete),
+            ("customer_fk", ReferentialAction::Cascade)
+        );
+        // The delete runs before a type change of the column, the add after.
+        draft.edit_column(&read("customer_id"), |c| c.data_type = "uuid".into());
+        assert_eq!(kinds(&draft), ["drop key", "alter", "add key"]);
+        draft.edit_column(&read("customer_id"), |c| c.data_type = "bigint".into());
+
+        // Undo on either card takes both back.
+        for (card, _) in draft.changes() {
+            let mut undone = draft.clone();
+            undone.undo(card);
+            assert!(undone.is_empty(), "{card:?}");
+        }
+        // So does editing the key back to how it was read.
+        let mut back = draft.clone();
+        let at = back.edit_foreign_key(&changed, |key| {
+            key.name = "orders_customer_fk".into();
+            key.on_delete = ReferentialAction::NoAction;
+        });
+        assert_eq!(at, read_key);
+        assert!(back.is_empty());
+
+        // Removing the changed key leaves the delete.
+        draft.remove_foreign_key(&changed);
+        assert_eq!(kinds(&draft), ["drop key"]);
+        assert!(draft.keys_on(&read("customer_id")).is_empty());
+    }
+
+    #[test]
+    fn a_composite_key_is_on_each_of_its_columns() {
+        let mut details = orders();
+        details.foreign_keys[0].columns.push(ForeignKeyColumn {
+            column: "note".into(),
+            referenced_column: "region".into(),
+        });
+        let mut draft = Draft::of(&details);
+        assert_eq!(draft.keys_on(&read("customer_id")).len(), 1);
+        assert_eq!(
+            draft.keys_on(&read("customer_id")),
+            draft.keys_on(&read("note"))
+        );
+        assert!(draft.keys_on(&read("id")).is_empty());
+        // The key follows a rename, and its Delete card names it as read.
+        draft.edit_column(&read("note"), |c| c.name = "region".into());
+        assert_eq!(draft.keys_on(&read("note")).len(), 1);
     }
 
     #[test]
@@ -1152,6 +1381,7 @@ mod tests {
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             estimated_rows: None,
+            kind: TableKind::Table,
         });
         assert_eq!(added(&table), [("t_idx".to_string(), vec!["id".into()])]);
     }
