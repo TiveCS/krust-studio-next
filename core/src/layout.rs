@@ -240,17 +240,6 @@ impl<T> Node<T> {
         }
     }
 
-    fn last_id(&self) -> u64 {
-        match self {
-            Self::Pane(pane) => pane.id.0,
-            Self::Split(split) => split
-                .children
-                .iter()
-                .map(|child| child.node.last_id())
-                .fold(split.id.0, u64::max),
-        }
-    }
-
     fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane<T>> {
         match self {
             Self::Pane(pane) => (pane.id == id).then_some(pane),
@@ -342,9 +331,16 @@ impl<T> Node<T> {
         }
     }
 
-    fn filter_map<U>(&self, keep: &mut impl FnMut(&T) -> Option<U>) -> Node<U> {
+    /// `ids` collects the id that each pane had, at the index of its new one.
+    fn filter_map<U>(
+        &self,
+        keep: &mut impl FnMut(&T) -> Option<U>,
+        ids: &mut Vec<Option<PaneId>>,
+    ) -> Node<U> {
+        let id = ids.len() as u64;
         match self {
             Self::Pane(pane) => {
+                ids.push(Some(pane.id));
                 let mut tabs = Vec::with_capacity(pane.tabs.len());
                 let (mut pinned, mut active) = (0, 0);
                 for (index, tab) in pane.tabs.iter().enumerate() {
@@ -357,29 +353,32 @@ impl<T> Node<T> {
                     }
                 }
                 Node::Pane(Pane {
-                    id: pane.id,
+                    id: PaneId(id),
                     active: active.min(tabs.len().saturating_sub(1)),
                     pinned,
                     tabs,
                 })
             }
-            Self::Split(split) => Node::Split(Split {
-                id: split.id,
-                direction: split.direction,
-                children: split
-                    .children
-                    .iter()
-                    .map(|child| Child {
-                        // A share from a file that somebody edited.
-                        share: if child.share.is_finite() && child.share > 0. {
-                            child.share
-                        } else {
-                            1.
-                        },
-                        node: child.node.filter_map(keep),
-                    })
-                    .collect(),
-            }),
+            Self::Split(split) => {
+                ids.push(None);
+                Node::Split(Split {
+                    id: SplitId(id),
+                    direction: split.direction,
+                    children: split
+                        .children
+                        .iter()
+                        .map(|child| Child {
+                            // A share from a file that somebody edited.
+                            share: if child.share.is_finite() && child.share > 0. {
+                                child.share
+                            } else {
+                                1.
+                            },
+                            node: child.node.filter_map(keep, ids),
+                        })
+                        .collect(),
+                })
+            }
         }
     }
 }
@@ -427,14 +426,18 @@ impl<T> Layout<T> {
 
     /// The same panes with only the tabs that `keep` returns, as it returns
     /// them. This also makes a layout read from a file sound: panes left
-    /// empty go, and the focus and active tabs point at something.
+    /// empty go, the focus and active tabs point at something, and every
+    /// pane and split gets a new id, so no two share one.
     pub fn filter_map<U>(&self, mut keep: impl FnMut(&T) -> Option<U>) -> Layout<U> {
+        let mut ids = Vec::new();
+        let root = self.root.filter_map(&mut keep, &mut ids);
+        let focused = ids.iter().position(|id| *id == Some(self.focused));
         let mut layout = Layout {
-            root: self.root.filter_map(&mut keep),
-            focused: self.focused,
-            next_id: self.next_id.max(self.root.last_id() + 1),
+            root,
+            focused: PaneId(focused.unwrap_or(0) as u64),
+            next_id: ids.len() as u64,
         };
-        layout.tidy(self.focused);
+        layout.tidy();
         layout
     }
 
@@ -445,23 +448,22 @@ impl<T> Layout<T> {
     }
 
     /// Drops empty panes. When the focused pane goes, the focus moves to the
-    /// pane before it, or to the first one. `before` was focused before the
-    /// edit.
-    fn tidy(&mut self, before: PaneId) {
+    /// pane before it, or to the first one.
+    fn tidy(&mut self) {
         let order: Vec<PaneId> = self.panes().iter().map(|pane| pane.id).collect();
-        let empty = Self::default();
-        let root = std::mem::replace(&mut self.root, empty.root);
+        let empty = PaneId(self.new_id());
+        let root = std::mem::replace(&mut self.root, Node::Pane(Pane::new(empty, Vec::new(), 0)));
         match root.tidied() {
             Some(root) => self.root = root,
             None => {
-                self.focused = empty.focused;
+                self.focused = empty;
                 return;
             }
         }
         if self.pane(self.focused).is_some() {
             return;
         }
-        let lost = order.iter().position(|id| *id == before).unwrap_or(0);
+        let lost = order.iter().position(|id| *id == self.focused).unwrap_or(0);
         let left = self.panes();
         self.focused = order[..lost]
             .iter()
@@ -505,7 +507,7 @@ impl<T> Layout<T> {
             return None;
         }
         let taken = pane.take(at.index);
-        self.tidy(self.focused);
+        self.tidy();
         Some(taken)
     }
 
@@ -627,7 +629,7 @@ impl<T: Slot> Layout<T> {
             }
         };
         self.focused = into;
-        self.tidy(into);
+        self.tidy();
         let index = self.pane(into)?.active;
         Some(TabAt { pane: into, index })
     }
@@ -1013,7 +1015,9 @@ mod tests {
         let json = serde_json::to_string(&layout).unwrap();
         let back: Layout<Letter> = serde_json::from_str(&json).unwrap();
         assert_eq!(back, layout);
-        assert_eq!(back.filter_map(|tab| Some(tab.clone())), layout);
+        let kept = back.filter_map(|tab| Some(tab.clone()));
+        assert_eq!(draw(&kept), draw(&layout));
+        assert_eq!(shares(&kept), shares(&layout));
     }
 
     #[test]
@@ -1049,5 +1053,35 @@ mod tests {
         split(&mut layout, 'b', Side::Right);
         assert_eq!(draw(&layout), "[a^*] | [b^*]!");
         assert_ne!(at(&layout, 'a').pane, at(&layout, 'b').pane);
+    }
+
+    #[test]
+    fn panes_with_the_same_id_in_a_file_come_apart() {
+        let last = u64::MAX;
+        let layout: Layout<Letter> = serde_json::from_str(&format!(
+            r#"{{"root": {{"split": {{"id": {last}, "direction": "row", "children": [
+                {{"share": 1.0, "node": {{"pane":
+                    {{"id": 2, "tabs": ["a"], "pinned": 0, "active": 0}}}}}},
+                {{"share": 1.0, "node": {{"pane":
+                    {{"id": 2, "tabs": ["b", "c"], "pinned": 0, "active": 1}}}}}}
+            ]}}}}, "focused": 2, "next_id": {last}}}"#
+        ))
+        .unwrap();
+        let mut layout = layout.filter_map(|tab| Some(tab.clone()));
+        assert_eq!(draw(&layout), "[a*]! | [bc*]");
+        let second = at(&layout, 'b');
+        assert_eq!(layout.get(second), Some(&Letter('b')));
+        layout.activate(second);
+        assert_eq!(draw(&layout), "[a*] | [b*c]!");
+        split(&mut layout, 'c', Side::Down);
+        assert_eq!(draw(&layout), "[a*] | ([b*] / [c*]!)");
+
+        // Nor does a tab that comes after the last one went.
+        let mut layout = layout.filter_map(|_| None);
+        for tab in ['d', 'e'] {
+            layout.insert(Letter(tab), false, layout.focused, None);
+        }
+        split(&mut layout, 'e', Side::Right);
+        assert_eq!(draw(&layout), "[d*] | [e*]!");
     }
 }
