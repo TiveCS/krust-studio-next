@@ -6,7 +6,7 @@
 //! clicks and drops into its operations.
 
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     label::Label,
@@ -62,6 +62,8 @@ impl Render for Ghost {
             .border_color(palette.border)
             .bg(palette.elevated)
             .opacity(0.95)
+            // Drawn past the window's root, which sets the font.
+            .font_family(cx.theme().font_family.clone())
             .text_size(px(12.))
             .child(lucide(self.icon).size(px(13.)).text_color(palette.muted))
             .child(Label::new(self.title.clone()).text_color(palette.text))

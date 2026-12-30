@@ -195,6 +195,8 @@ enum Closing {
     Tabs(Vec<TabTarget>),
     /// A disconnect closes the connection's tabs.
     Connection(ConnectionId),
+    /// So does a connect with changed settings.
+    Reconnect(ConnectionId),
     Window,
 }
 
@@ -202,7 +204,7 @@ impl Closing {
     fn closes(&self, tab: &TabTarget) -> bool {
         match self {
             Self::Tabs(targets) => targets.contains(tab),
-            Self::Connection(id) => tab.connection() == id,
+            Self::Connection(id) | Self::Reconnect(id) => tab.connection() == id,
             Self::Window => true,
         }
     }
@@ -546,13 +548,10 @@ impl Shell {
             return;
         }
         let dialog = open_connection_dialog(self.state.clone(), editing, window, cx);
-        let events = cx.subscribe(&dialog, |this, _, event, cx| match event {
-            DialogEvent::Saved(id) => {
-                let id = id.clone();
-                // A saved change takes effect on the next connect.
-                this.disconnect(&id, cx);
-                this.activate(id, cx);
-            }
+        let events = cx.subscribe_in(&dialog, window, |this, _, event, window, cx| match event {
+            // A saved change takes effect on the next connect, which waits
+            // when it would drop pending edits.
+            DialogEvent::Saved(id) => this.close(Closing::Reconnect(id.clone()), window, cx),
             DialogEvent::Deleted(id) => {
                 this.trees.remove(id);
                 this.close_tabs_of(id, cx);
@@ -1670,13 +1669,17 @@ impl Shell {
         };
         // A disconnect and closing the main window reach every window.
         let pending = match closing {
-            Closing::Connection(_) => self.in_all_windows(cx, edits).concat(),
+            Closing::Connection(_) | Closing::Reconnect(_) => {
+                self.in_all_windows(cx, edits).concat()
+            }
             Closing::Window if self.is_main() => self.in_all_windows(cx, edits).concat(),
             Closing::Tabs(_) | Closing::Window => edits(self),
         };
         // Transfers belong to the connection, not to a tab or a window.
         let moving = match closing {
-            Closing::Connection(id) => self.state.activity.read(cx).active(Some(id)),
+            Closing::Connection(id) | Closing::Reconnect(id) => {
+                self.state.activity.read(cx).active(Some(id))
+            }
             Closing::Window if self.is_main() => self.state.activity.read(cx).active(None),
             Closing::Tabs(_) | Closing::Window => 0,
         };
@@ -1692,8 +1695,9 @@ impl Shell {
                 title: format!("Stop {transfers}?").into(),
                 detail: "Files that are not done yet are not kept.".into(),
                 action: match closing {
-                    Closing::Window => "Stop and close",
-                    _ => "Stop and disconnect",
+                    Closing::Tabs(_) | Closing::Window => "Stop and close",
+                    Closing::Connection(_) => "Stop and disconnect",
+                    Closing::Reconnect(_) => "Stop and reconnect",
                 },
             };
             self.ask_to_close(text, closing, window, cx);
@@ -1721,7 +1725,11 @@ impl Shell {
                 .into(),
                 action: "Discard and close",
             },
-            Closing::Connection(id) => {
+            Closing::Connection(id) | Closing::Reconnect(id) => {
+                let (doing, action) = match closing {
+                    Closing::Reconnect(_) => ("Reconnecting", "Discard and reconnect"),
+                    _ => ("Disconnecting", "Discard and disconnect"),
+                };
                 let name = self
                     .state
                     .connections
@@ -1732,10 +1740,10 @@ impl Shell {
                     title: format!("Discard {changes} on {name}?").into(),
                     detail: format!(
                         "Changes in {tabs} wait for Review & apply. \
-                         Disconnecting closes the tabs and drops them.{stops}"
+                         {doing} closes the tabs and drops them.{stops}"
                     )
                     .into(),
-                    action: "Discard and disconnect",
+                    action,
                 }
             }
             Closing::Window => Discard {
@@ -1786,6 +1794,10 @@ impl Shell {
                 }
             }
             Closing::Connection(id) => self.disconnect(&id, cx),
+            Closing::Reconnect(id) => {
+                self.disconnect(&id, cx);
+                self.activate(id, cx);
+            }
             Closing::Window => {
                 self.leave(cx);
                 let activity = self.state.activity.clone();
@@ -1811,7 +1823,7 @@ impl Shell {
         };
         match closing {
             Closing::Tabs(targets) => targets.contains(&shown.target),
-            Closing::Connection(id) => shown.target.connection() == id,
+            Closing::Connection(id) | Closing::Reconnect(id) => shown.target.connection() == id,
             Closing::Window => false,
         }
     }
@@ -2214,12 +2226,16 @@ impl Shell {
             )
             .when(!self.is_main(), |bar| {
                 bar.child(
-                    Button::new("back-to-main")
-                        .label("Back to main window")
-                        .icon(lucide("square-arrow-down-left"))
-                        .outline()
-                        .xsmall()
-                        .on_click(cx.listener(|this, _, window, cx| this.back_to_main(window, cx))),
+                    div().flex_none().pr_3().child(
+                        Button::new("back-to-main")
+                            .label("Back to main window")
+                            .icon(lucide("square-arrow-down-left"))
+                            .outline()
+                            .xsmall()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.back_to_main(window, cx)),
+                            ),
+                    ),
                 )
             })
     }

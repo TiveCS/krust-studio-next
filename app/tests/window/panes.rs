@@ -2,7 +2,7 @@
 //! screen: which strips there are, what is on them and where the accent line
 //! is.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, ElementId, MouseButton, Pixels, Point, SharedString,
@@ -107,11 +107,7 @@ pub(crate) fn strips(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<St
 }
 
 /// Opens Postgres with the tabs `Query 1` to `Query <count>`.
-pub(crate) fn open_queries(
-    cx: &mut TestAppContext,
-    dir: &std::path::Path,
-    count: usize,
-) -> Fixture {
+pub(crate) fn open_queries(cx: &mut TestAppContext, dir: &Path, count: usize) -> Fixture {
     let (fixture, _) = open_connected_query_tab(cx, dir, Store::Postgres);
     for _ in 1..count {
         step(cx, fixture.window, |window, cx| window.press("ctrl-n", cx));
@@ -470,7 +466,7 @@ fn a_moved_table_keeps_its_pending_edit_and_its_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn panes_and_their_sizes_come_back_after_a_restart(cx: &mut TestAppContext) {
+fn panes_and_their_sizes_come_back_after_a_crash(cx: &mut TestAppContext) {
     if !live() {
         return;
     }
@@ -508,7 +504,7 @@ fn panes_and_their_sizes_come_back_after_a_restart(cx: &mut TestAppContext) {
     );
     assert_eq!(strips(cx, window), ["Query 2 Query 1*", "Query 3*!"]);
 
-    let fixture = restart(cx, fixture, dir.path());
+    let fixture = crash_and_restart(cx, fixture, dir.path());
     let window = fixture.window;
     settle(cx, window, LIVE_WAIT, |window, _| {
         window.try_find(tab_id("Query 3")).is_some()
@@ -525,13 +521,13 @@ fn panes_and_their_sizes_come_back_after_a_restart(cx: &mut TestAppContext) {
     assert_eq!(strips(cx, window), ["Query 2 Query 1*!", "Query 3*"]);
 }
 
-/// Closes krust as its close button does, starts it again on the config
-/// folder `dir`, and connects to `c-local-dev`.
-fn restart(cx: &mut TestAppContext, before: Fixture, dir: &std::path::Path) -> Fixture {
-    let mut visual = gpui_kit::VisualTestContext::from_window(before.window, cx);
-    assert!(visual.simulate_close());
+/// Ends krust without a close, a while after the last change, starts it
+/// again on the config folder `dir`, and connects to `c-local-dev`.
+fn crash_and_restart(cx: &mut TestAppContext, before: Fixture, dir: &Path) -> Fixture {
+    cx.executor().advance_clock(Duration::from_millis(1100));
+    cx.run_until_parked();
     cx.update_window(before.window, |_, window, _| window.remove_window())
-        .ok();
+        .unwrap();
     drop(before);
     cx.run_until_parked();
     let fixture = common::open(cx, dir);

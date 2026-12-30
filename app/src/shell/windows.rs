@@ -13,7 +13,10 @@ use gpui_kit::*;
 use krust_core::{
     layout::TabAt,
     model::ConnectionId,
-    workspace::{MAIN_WINDOW, SavedBounds, WindowState, forget_window, saved_windows, window_dir},
+    workspace::{
+        MAIN_WINDOW, SavedBounds, WindowState, forget_window, is_empty_window, saved_windows,
+        window_dir,
+    },
 };
 
 use super::{
@@ -189,32 +192,45 @@ pub fn open(
 }
 
 /// Opens the windows besides the main one that were open last time, behind
-/// it. One without tabs is not worth opening.
+/// it. One without tabs is not worth opening, and one that fails to open
+/// keeps its files for the next start.
 pub fn open_saved(state: &AppState, cx: &mut App) {
     let Some(dir) = config_folder(state.connections.read(cx)) else {
         return;
     };
+    let mut opening = Vec::new();
     for number in saved_windows(&dir) {
-        let saved = WindowState::load(&window_dir(&dir, number)).unwrap_or_default();
-        if saved.layout.tabs().next().is_none() {
+        if is_empty_window(&dir, number) {
             forget_window(&dir, number).ok();
             continue;
         }
-        let bounds = saved
-            .bounds
+        let bounds = WindowState::load(&window_dir(&dir, number))
+            .and_then(|saved| saved.bounds)
             .map(from_saved)
             .filter(|bounds| on_a_display(bounds, cx))
             .unwrap_or_else(|| default_bounds(cx));
-        open(
+        opening.push(open(
             state.clone(),
             move |_| number,
             bounds,
             false,
             cx,
             |_, _, _| {},
-        )
-        .detach_and_log_err(cx);
+        ));
     }
+    let main = state.windows.read(cx).open.first().map(|main| main.handle);
+    let Some(main) = main.filter(|_| !opening.is_empty()) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        for window in opening {
+            window.await.ok();
+        }
+        // X11 window managers put a new window in front all the same.
+        main.update(cx, |_, window, _| window.activate_window())
+            .ok();
+    })
+    .detach();
 }
 
 pub fn default_bounds(cx: &App) -> Bounds<Pixels> {
@@ -305,8 +321,10 @@ impl Shell {
         if self.open_position(target).is_none() || window.has_active_dialog(cx) {
             return;
         }
-        let mut bounds = default_bounds(cx);
-        bounds.origin = window.bounds().origin + point(CASCADE, CASCADE);
+        let bounds = Bounds::new(
+            window.bounds().origin + point(CASCADE, CASCADE),
+            size(px(1200.), px(780.)),
+        );
         let numbers = self.state.clone();
         let (from, target) = (cx.entity(), target.clone());
         let from_window = window.window_handle();

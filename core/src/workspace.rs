@@ -44,6 +44,19 @@ pub fn saved_windows(config_dir: &Path) -> Vec<u32> {
     numbers
 }
 
+/// Whether window `number` saved no tabs. A file that this krust cannot read
+/// may hold some.
+pub fn is_empty_window(config_dir: &Path, number: u32) -> bool {
+    let workspaces = window_dir(config_dir, number).join("workspace");
+    fs::read_dir(workspaces)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .all(|entry| {
+            read_workspace(&entry.path()).is_some_and(|workspace| workspace.tabs.is_empty())
+        })
+}
+
 /// Forgets what window `number` saved, once the user closed it. The main
 /// window always comes back, so its files stay.
 pub fn forget_window(config_dir: &Path, number: u32) -> io::Result<()> {
@@ -209,14 +222,7 @@ impl Workspace {
     /// Reads the workspace of connection `id`. A missing, unreadable or
     /// corrupt file, or one from another format version, gives no tabs.
     pub fn load(config_dir: &Path, id: &ConnectionId) -> Self {
-        let Some(mut workspace) = fs::read_to_string(path(config_dir, id))
-            .ok()
-            .and_then(|text| serde_json::from_str::<WorkspaceFile<Self>>(&text).ok())
-            .filter(|file| file.version == FORMAT_VERSION)
-            .map(|file| file.workspace)
-        else {
-            return Self::default();
-        };
+        let mut workspace = read_workspace(&path(config_dir, id)).unwrap_or_default();
         workspace.active = workspace
             .active
             .filter(|&index| index < workspace.tabs.len());
@@ -236,6 +242,14 @@ impl Workspace {
             result => result,
         }
     }
+}
+
+fn read_workspace(path: &Path) -> Option<Workspace> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<WorkspaceFile<Workspace>>(&text)
+        .ok()
+        .filter(|file| file.version == FORMAT_VERSION)
+        .map(|file| file.workspace)
 }
 
 fn path(config_dir: &Path, id: &ConnectionId) -> PathBuf {
@@ -559,6 +573,17 @@ mod tests {
             Workspace::load(&window_dir(config, 10), &id()).tabs,
             [query(10, "")]
         );
+
+        // A window without tabs is not worth opening again. One whose file
+        // does not read may be.
+        let file = path(&window_dir(config, 10), &id());
+        assert!(!is_empty_window(config, 10));
+        Workspace::default()
+            .save(&window_dir(config, 10), &id())
+            .unwrap();
+        assert!(is_empty_window(config, 10));
+        fs::write(&file, r#"{"version": 2, "tabs": []}"#).unwrap();
+        assert!(!is_empty_window(config, 10));
 
         forget_window(config, 2).unwrap();
         forget_window(config, 2).expect("forgetting twice is fine");

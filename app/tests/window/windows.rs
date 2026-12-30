@@ -10,7 +10,7 @@ use gpui_kit::{
     test::{TestEventExt as _, TestWindowExt as _},
 };
 use krust_core::{
-    model::{ConnectionConfig, ConnectionId},
+    model::{ConnectionConfig, ConnectionId, SqlConfig, SshAuth, SshTunnel},
     redis::RedisValue,
 };
 
@@ -470,6 +470,89 @@ fn a_disconnect_and_a_delete_reach_every_window(cx: &mut TestAppContext) {
     assert!(!left("") && !left("windows/2"));
 }
 
+#[gpui_kit::test]
+fn saving_a_connections_settings_asks_before_it_reconnects(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let scratch = notes("p3c_save");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let main = fixture.window;
+    let table = format!("public.{}", scratch.name);
+    edit_first_note(cx, main, "pending");
+    menu(cx, main, tab_id(&table), "Move to new window");
+    let second = popped_one(cx, &fixture);
+
+    let save = |cx: &mut TestAppContext| {
+        step(cx, main, |window, cx| window.click("edit-connection", cx));
+        step(cx, main, |window, cx| {
+            window.within("dialog").click("save", cx)
+        });
+    };
+    save(cx);
+    step(cx, main, |window, cx| {
+        assert_eq!(
+            label(window, "discard-dialog"),
+            "Discard 1 change on local-dev?"
+        );
+        window.click("discard-cancel", cx);
+    });
+    cx.update_window(second.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(cell(window, 0, 2).as_deref(), Some("pending"));
+    })
+    .unwrap();
+
+    save(cx);
+    step(cx, main, |window, cx| window.click("discard-confirm", cx));
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        cell(window, 0, 2).as_deref() == Some("one")
+    });
+}
+
+#[gpui_kit::test]
+fn one_window_asks_about_an_unknown_host_key(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 2);
+    let main = fixture.window;
+    menu(cx, main, tab_id("Query 2"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    let tunnel = SshTunnel {
+        host: "127.0.0.1".into(),
+        port: 12222,
+        user: "krust".into(),
+        auth: SshAuth::Password,
+    };
+    let config = SqlConfig {
+        host: "pg_private".into(),
+        port: 5432,
+        ssh: Some(tunnel),
+        ..common::dev_postgres()
+    };
+    common::save_connection(
+        cx,
+        &fixture,
+        "c-tunnel",
+        "tunnel",
+        ConnectionConfig::Postgres(config),
+    );
+    step(cx, second.window, |window, cx| {
+        window.click("rail:c-tunnel", cx)
+    });
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        window.try_find("host-key-dialog").is_some()
+    });
+    cx.update_window(main, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("host-key-dialog").is_none());
+    })
+    .unwrap();
+}
+
 /// Starts krust again on the config folder `dir`, with every window that was
 /// open.
 fn start_again(cx: &mut TestAppContext, before: Fixture, dir: &std::path::Path) -> Fixture {
@@ -506,6 +589,7 @@ fn every_window_comes_back_with_its_own_tabs(cx: &mut TestAppContext) {
     let fixture = start_again(cx, fixture, dir.path());
     let main = fixture.window;
     let second = popped_one(cx, &fixture);
+    assert!(is_front(cx, main));
     assert!(strips(cx, second.window).is_empty(), "not connected yet");
     step(cx, main, |window, cx| window.click("rail:c-local-dev", cx));
     settle(cx, second.window, LIVE_WAIT, |window, _| {
