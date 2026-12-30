@@ -2317,7 +2317,8 @@ impl SqlEditor {
             return base
                 .items_center()
                 .justify_center()
-                .child(Label::new(text).text_color(palette.muted))
+                .px_4()
+                .child(Label::new(text).text_center().text_color(palette.muted))
                 .into_any_element();
         }
 

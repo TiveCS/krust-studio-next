@@ -12,6 +12,7 @@ use gpui_kit::{
 use krust_core::{
     model::{ConnectionConfig, ConnectionId, SqlConfig, SshAuth, SshTunnel},
     redis::RedisValue,
+    workspace::{SavedTab, Workspace, window_dir},
 };
 
 use crate::{
@@ -645,6 +646,55 @@ fn sql_that_waits_for_its_connection_outlives_its_window(cx: &mut TestAppContext
     });
     step(cx, main, |window, cx| window.click(tab_id("Query 2"), cx));
     assert_eq!(sql_of(cx, &fixture.shell), "SELECT 'unseen'");
+}
+
+/// krust can end while a tab moves, after the new window saved it and before
+/// the old one did. An older krust can also have run in between.
+#[gpui_kit::test]
+fn two_windows_that_saved_the_same_tabs_lose_no_sql(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 1);
+    cx.update_window(fixture.window, |_, window, _| window.remove_window())
+        .unwrap();
+    let id = ConnectionId::new("c-local-dev");
+    let query = |number: u32, sql: &str| SavedTab::Query {
+        number,
+        sql: sql.into(),
+    };
+    let table = SavedTab::Table {
+        schema: "public".into(),
+        name: "type_matrix".into(),
+    };
+    for (window, tabs) in [
+        (1, vec![table.clone(), query(1, "SELECT 'main'")]),
+        (
+            2,
+            vec![query(1, "SELECT 'other'"), table, query(2, "SELECT 2")],
+        ),
+    ] {
+        let saved = Workspace {
+            tabs,
+            active: Some(0),
+        };
+        saved.save(&window_dir(dir.path(), window), &id).unwrap();
+    }
+
+    let fixture = start_again(cx, fixture, dir.path());
+    let main = fixture.window;
+    let second = popped_one(cx, &fixture);
+    step(cx, main, |window, cx| window.click("rail:c-local-dev", cx));
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id("Query 2")).is_some()
+    });
+    // The layout of the main window knew Query 1 and not the table.
+    assert_eq!(strips(cx, main), ["Query 1 type_matrix*!"]);
+    assert_eq!(strips(cx, second.window), ["Query 3*! Query 2"]);
+    assert_eq!(sql_of(cx, &second.shell), "SELECT 'other'");
+    step(cx, main, |window, cx| window.click(tab_id("Query 1"), cx));
+    assert_eq!(sql_of(cx, &fixture.shell), "SELECT 'main'");
 }
 
 #[gpui_kit::test]

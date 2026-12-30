@@ -286,6 +286,14 @@ impl Shell {
                     .min_w_0()
                     .min_h_0()
                     .map(|child| if row { child.h_full() } else { child.w_full() })
+                    // The divider's own pixel.
+                    .when(index > 0, |child| {
+                        if row {
+                            child.pl(px(1.))
+                        } else {
+                            child.pt(px(1.))
+                        }
+                    })
                     .child(self.render_view(child, palette, cx))
                     .when(index > 0, |child| {
                         let axis = if row {

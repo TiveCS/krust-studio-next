@@ -139,6 +139,13 @@ impl Shell {
             })
             .collect();
         let restored = restore(state.layout, workspaces);
+        self.state.windows.update(cx, |windows, _| {
+            for tab in restored.tabs() {
+                if let SavedTab::Query { number, .. } = &tab.tab {
+                    windows.saw_query(&tab.connection, *number);
+                }
+            }
+        });
         let mut last_shown = 0;
         self.layout = restored.filter_map(|tab| {
             let (mut target, sql) = target_of(&tab.connection, &tab.tab);
@@ -153,11 +160,6 @@ impl Shell {
                     .state
                     .windows
                     .update(cx, |windows, _| windows.next_query(connection));
-            }
-            if let TabTarget::Query { connection, number } = &target {
-                self.state
-                    .windows
-                    .update(cx, |windows, _| windows.saw_query(connection, *number));
             }
             last_shown += u64::from(tab.last_shown);
             Some(Tab {

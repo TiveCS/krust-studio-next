@@ -342,6 +342,10 @@ fn a_dragged_tab_splits_at_an_edge_and_joins_a_pane_elsewhere(cx: &mut TestAppCo
         assert!(half, "{text} covers {bounds:?}");
         // Escape lets the tab go nowhere.
         step(cx, window, |window, cx| window.press("escape", cx));
+        // GPUI hovers nothing after a key until the pointer moves.
+        step(cx, window, |window, cx| {
+            window.pointer_move(at, Some(MouseButton::Left), cx)
+        });
         release(cx, window, at);
         assert_eq!(zone(cx), None);
         assert_eq!(strips(cx, window), ["Query 1 Query 2 Query 3*!"], "{text}");
@@ -474,11 +478,25 @@ fn panes_and_their_sizes_come_back_after_a_crash(cx: &mut TestAppContext) {
     let fixture = open_queries(cx, dir.path(), 3);
     let window = fixture.window;
     menu(cx, window, tab_id("Query 2"), "Pin tab");
-    menu(cx, window, tab_id("Query 3"), "Split right");
     let editor = cx
         .read(|cx| fixture.shell.read(cx).active_sql_editor())
         .unwrap();
     type_into_editor(cx, window, &editor, "SELECT 3");
+    pause(cx);
+    menu(cx, window, tab_id("Query 3"), "Split right");
+
+    // A split is saved at once, before any pause.
+    let fixture = crash_and_restart(cx, fixture, dir.path());
+    let window = fixture.window;
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id("Query 3")).is_some()
+    });
+    assert_eq!(strips(cx, window), ["Query 2 Query 1*", "Query 3*!"]);
+    let sql = cx.read(|cx| {
+        let editor = fixture.shell.read(cx).active_sql_editor().unwrap();
+        editor.read(cx).editor().read(cx).value().to_string()
+    });
+    assert_eq!(sql, "SELECT 3");
 
     // The divider follows the pointer.
     let left_edge = |cx: &mut TestAppContext, window: AnyWindowHandle| {
@@ -502,7 +520,7 @@ fn panes_and_their_sizes_come_back_after_a_crash(cx: &mut TestAppContext) {
         (after - before - px(150.)).abs() < px(3.),
         "{before:?} to {after:?}"
     );
-    assert_eq!(strips(cx, window), ["Query 2 Query 1*", "Query 3*!"]);
+    pause(cx);
 
     let fixture = crash_and_restart(cx, fixture, dir.path());
     let window = fixture.window;
@@ -511,21 +529,20 @@ fn panes_and_their_sizes_come_back_after_a_crash(cx: &mut TestAppContext) {
     });
     assert_eq!(strips(cx, window), ["Query 2 Query 1*", "Query 3*!"]);
     assert!((left_edge(cx, window) - after).abs() < px(2.));
-    let sql = cx.read(|cx| {
-        let editor = fixture.shell.read(cx).active_sql_editor().unwrap();
-        editor.read(cx).editor().read(cx).value().to_string()
-    });
-    assert_eq!(sql, "SELECT 3");
     // Still pinned.
     menu(cx, window, tab_id("Query 1"), "Close others");
     assert_eq!(strips(cx, window), ["Query 2 Query 1*!", "Query 3*"]);
 }
 
-/// Ends krust without a close, a while after the last change, starts it
-/// again on the config folder `dir`, and connects to `c-local-dev`.
-fn crash_and_restart(cx: &mut TestAppContext, before: Fixture, dir: &Path) -> Fixture {
+/// Lets the saves that wait for a pause run.
+fn pause(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_millis(1100));
     cx.run_until_parked();
+}
+
+/// Ends krust without a close, starts it again on the config folder `dir`,
+/// and connects to `c-local-dev`.
+fn crash_and_restart(cx: &mut TestAppContext, before: Fixture, dir: &Path) -> Fixture {
     cx.update_window(before.window, |_, window, _| window.remove_window())
         .unwrap();
     drop(before);
@@ -569,4 +586,15 @@ fn the_status_bar_and_sidebar_follow_the_focused_pane(cx: &mut TestAppContext) {
     });
     assert_eq!(strips(cx, window), ["Query 1 Query 2*!", "Query 1*"]);
     assert!(shown(cx).contains("local-dev"), "{}", shown(cx));
+
+    // A click in a pane does as much as one on its tab.
+    step(cx, window, |window, cx| {
+        let strip = window.find(tab_id("Query 2")).bounds();
+        let right = window.viewport_size().width - px(100.);
+        let at = point(right, strip.bottom() + px(120.));
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    });
+    assert_eq!(strips(cx, window), ["Query 1 Query 2*", "Query 1*!"]);
+    assert!(shown(cx).contains("maria"), "{}", shown(cx));
 }

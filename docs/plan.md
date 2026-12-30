@@ -447,10 +447,50 @@ P3b findings, 2026-12-13 (Windows 11, Alpine `sshd` bastion on port 12222, Postg
 
 ### P3c: splits, pop-out windows and activity tray
 
-- [ ] Depends on: `P3`, and `P2` and `P8` for the live test.
-- [ ] UI: "Activity tray", and the splits, tab menu and pop-out parts of "Shell" in the UI spec.
-- [ ] Change: many connections at once. Tabs from any connection share one tab strip, and the `Dock` splits the center into panes, so a MariaDB table, a Redis key list, and an S3 prefix can sit side by side. A tab or a pane can move to its own window, by drag or by "Move to new window". Open connections, pools, and SSH tunnels live at the app level, so every window shares them. Each window saves its own layout.
-- [ ] Live: a window test opens a MariaDB tab and a Redis tab in two panes, moves the Redis tab to a new window, and both windows keep working on one shared connection each.
+- [x] Depends on: `P3`, and `P2` and `P8` for the live test.
+- [x] UI: the splits, tab menu and pop-out parts of "Shell" in the UI spec. The "Activity tray" was built with `P9`.
+- [x] Change: many connections at once. Tabs from any connection share the panes, so a MariaDB table, a Redis key and an S3 folder can sit side by side. A tab can move to its own window, by drag or by "Move to new window". Open connections, pools, and SSH tunnels live at the app level, so every window shares them. Each window saves its own layout.
+- [x] Live: a window test opens a MariaDB tab and a Redis tab in two panes, moves the Redis tab to a new window, and both windows keep working on one shared connection each (`windows::a_redis_tab_moves_to_a_new_window_and_both_windows_keep_working`).
+
+#### P3c findings, 2026-12-30
+
+Built on `wip/splits` from `main` at `101f3dc`, on a headless Linux VM with the dev databases in Docker.
+
+- **Can a live view move to another window?** Yes, so a move carries the view itself and rebuilds nothing. A throwaway window test ran it before the design settled.
+  - GPUI 0.3.16 keeps the current window of each entity: the last window that read it while drawing. `subscribe_in`, `observe_in`, `defer_in` and `update_in` all run there, also inside a task that `spawn_in` started in the old window. A running query ended in the new window, and typing, undo and a second run worked there after the old window was gone.
+  - A view that moves behind another tab is not drawn. With the old window closed, its running query then reported to nobody and the tab stayed on "Running…". Reading the view once while the new window draws fixes that (`TabBody::claim`).
+  - Focus and blur listeners do stay with the window they were made in, and gpui-kit inputs make theirs when they are created. In a moved view, an input's caret timer keeps running after it loses the keyboard (2 repaints a second), and an input that is reached with Tab shows no caret until a click. No krust code depends on those events in a long-lived input. gpui-kit has no public call to fix it.
+- **Data shape**:
+  - `krust_core::layout::Layout<T>` is a pure tree of panes and splits. It alone owns the tab order, each pane's shown tab, the pins, the sizes and the focused pane. `Shell` renders it and has no `tabs` or `active_tab` any more.
+  - Not gpui-kit's `Dock`: it holds the panels as entities of its own, knows no pinned tabs and no tabs that wait for a connection, and saves sizes in pixels. Not its resizable group either, which keeps a second copy of the sizes. The dividers use its handle, and the tree keeps the shares.
+  - A tab whose connection is closed keeps its place in the tree, off screen, with its SQL. That is how a pane comes back in the same spot after a disconnect or a restart, whatever changed around it.
+  - `Windows` in `AppState` lists the open windows and holds what they share: the closed tabs and the `Query N` numbers.
+- **Files**: the main window saves as before, in `workspace/<connection>.json`, with the same format, so files from older versions load and an older krust reads the new ones. A new `layout.json` beside `connections.json` holds the panes. Window N has the same two in `windows/<N>/`. The connection's file decides which tabs exist; a tab that the layout does not know goes to the focused pane.
+- **Rules picked** (all can be changed):
+  - Opening something that another window has open goes to that window and tab.
+  - Closing the main window closes krust. It asks once for the pending edits of every window, and every window comes back at the next start, behind the main one. Tabs open once their connection does, in any window.
+  - Closing another window closes its tabs, after the same question, and it does not come back. Reopen closed tab brings its tabs back in any window. Tabs that still waited for their connection go to the main window, because nobody could see them.
+  - "Back to main window" moves all tabs into the main window's focused pane and closes the window. Its splits are not kept.
+  - A disconnect, a delete and a changed connection ask for the pending edits of every window. The window that asked to connect shows the SSH host key question.
+  - A tab splits off only a pane with another tab. In a pane with one tab, the split items are disabled and `Ctrl \\` does nothing.
+- **Where the design was silent**:
+  - The picture's hint "Drop on an edge to split. Drop outside the window…" is left out: "UI rules" allow no explanatory text.
+  - A drop on the centre of another pane tints the whole pane with "Drop to move here". A pane's edge zone is the outer quarter. Escape ends a drag.
+  - A pinned tab shows a pin where its close button was; the pin unpins it. Close all, kept from `F4b`, closes pinned tabs too, and all close items act on the tab's own pane.
+  - The strip's "+" opens a query on a SQL connection and the console on Redis. S3 has none.
+  - Quick open offers Split right, Split down and Move to new window.
+- **Fixed on the way**:
+  - Saving a connection's settings reconnected and dropped its pending edits without a word. It asks now.
+  - Two connections that both had a `Query 1` drew two tabs with one element id, and the second was missing from the accessibility tree.
+  - gpui-kit's own close button, drawn on Linux desktops without server-side title bars, closed the window without the question about pending edits. Read in its source and wired to the question; not run, because the test desktop draws its own title bar.
+- **Tests**: 15 unit tests of the tree and 4 of the files in `core`, 7 window tests in `panes.rs` and 12 in `windows.rs`. The settings test scrolls to "Show completions" now, because the new `Ctrl \\` row pushed it below the fold.
+@@NEG
+@@REAL
+- **Open**:
+  - A tab dragged onto another krust window opens a new window; it does not join the window under the pointer.
+  - No key moves the keyboard from one pane to another.
+  - The main window still opens centered at 1280 by 800; the other windows open where they were.
+  - Not run on Windows or macOS, nor on Wayland. There, check a drop outside the window, the window positions after a restart, and the close button.
 
 ### P4: table browser
 

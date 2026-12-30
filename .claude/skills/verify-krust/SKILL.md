@@ -67,6 +67,10 @@ krustctl key ctrl+z                            # xdotool key names: Return, Esca
 krustctl type "select 1"
 krustctl wait "2 changes"                      # and --gone, --part, --timeout 40
 krustctl drop Objects ./a.txt ./folder         # a real drag from another window
+krustctl drag "Query 1" --to right             # a tab to an edge; also bottom, out, --onto "Query 2"
+krustctl tree --window "krust · Window 2"      # one of several windows; also click, wait, shot, drag
+krustctl close --window "krust · Window 2"     # its close button
+krustctl restart --kill                        # a crash, then krust again on the same config
 krustctl clip --is gamma                       # read the clipboard, and fail unless it is this
 krustctl pg "select count(*) from t" --is 3    # ask the database past krust; also `redis` and `s3`
 ```
