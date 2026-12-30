@@ -366,6 +366,7 @@ impl TableDelegate for List {
             .as_ref()
             .is_some_and(|column| self.hung.as_ref() == Some(&(column.clone(), col)));
         let was = cell.was.clone().filter(|was| !was.is_empty());
+        let shown_was = was.clone().filter(|_| cell.note.is_empty());
         let color = match cell.style {
             _ if cell.was.is_some() => palette.accent,
             Style::Plain | Style::Code => palette.text,
@@ -394,13 +395,12 @@ impl TableDelegate for List {
             .when(!cell.text.is_empty(), |content| {
                 content.child(
                     div()
-                        // The value keeps its room and "was …" gives way first,
-                        // but a note after the value shows whole.
+                        // The value keeps its room and "was …" gives way,
+                        // down to nothing: the color and the tooltip still
+                        // say it. A note after the value shows whole.
                         .min_w_0()
-                        .when(cell.note.is_empty() || was.is_some(), |text| {
-                            text.flex_none()
-                        })
-                        .max_w(relative(if was.is_some() { 0.7 } else { 1. }))
+                        .when(cell.note.is_empty(), |text| text.flex_none())
+                        .max_w_full()
                         .overflow_hidden()
                         .whitespace_nowrap()
                         // Long names keep their start and end.
@@ -433,7 +433,7 @@ impl TableDelegate for List {
                         .child("Set foreign key"),
                 )
             })
-            .when_some(was, |content, was| {
+            .when_some(shown_was, |content, was| {
                 content.child(
                     div()
                         .flex_1()

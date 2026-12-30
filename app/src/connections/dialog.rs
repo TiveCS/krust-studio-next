@@ -1368,6 +1368,7 @@ impl ConnectionDialog {
                                 div()
                                     .id("shown-schemas-count")
                                     .test_support()
+                                    .role(Role::Status)
                                     .aria_label(count.clone())
                                     .text_size(px(11.))
                                     .text_color(palette.muted)

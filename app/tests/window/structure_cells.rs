@@ -996,6 +996,40 @@ fn a_popover_fits_beside_the_lowest_cell(cx: &mut TestAppContext) {
         closed(cx, window);
     }
 
+    // From the middle of the window neither side has room for every row, so
+    // the list scrolls to the last option instead of running out of it.
+    step(cx, window, |window, cx| {
+        let left = ScrollDelta::Pixels(point(px(300.), px(0.)));
+        window
+            .within("structure-columns")
+            .scroll(cell_id(row, KEY), left, cx);
+    });
+    let middle = cx
+        .update_window(window, |_, window, _| {
+            (0..row)
+                .find(|row| {
+                    let cell = window.within("structure-columns").find(cell_id(*row, NAME));
+                    cell.bounds().bottom() > screen.height / 2.
+                })
+                .unwrap()
+        })
+        .unwrap();
+    open_cell(cx, window, middle, TYPE);
+    step(cx, window, |window, cx| window.press("up", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        highlighted(window, "structure-type:pg_lsn")
+    });
+    cx.update_window(window, |_, window, _| {
+        let popover = window.find("structure-popover").bounds();
+        let last = window.find("structure-type:pg_lsn").bounds();
+        assert!(
+            last.top() >= popover.top() && last.bottom() <= popover.bottom(),
+            "{last:?} is not in {popover:?}"
+        );
+    })
+    .unwrap();
+    step(cx, window, |window, cx| window.press("escape", cx));
+
     // The key's own popover, and the tallest list it opens.
     let ours = format!("c{}", row + 1);
     let target = format!("structure-fk:public.{}.id", table.name);
@@ -1008,6 +1042,12 @@ fn a_popover_fits_beside_the_lowest_cell(cx: &mut TestAppContext) {
         .next(),
         Some(ours.as_str())
     );
+    step(cx, window, |window, cx| {
+        let right = ScrollDelta::Pixels(point(px(-300.), px(0.)));
+        window
+            .within("structure-columns")
+            .scroll(cell_id(row, NAME), right, cx);
+    });
     open_cell(cx, window, row, FOREIGN_KEY);
     step(cx, window, |window, cx| window.input(&table.name, cx));
     common::settle(cx, window, LIVE_WAIT, |window, _| {
@@ -1058,6 +1098,17 @@ fn presses_close_the_popover_only_from_outside(cx: &mut TestAppContext) {
             Some("tex"),
             "the search box has the keyboard"
         );
+    })
+    .unwrap();
+    // One more press on the cell keeps the popover as it is.
+    step(cx, window, |window, cx| {
+        window
+            .within("structure-columns")
+            .click(cell_id(1, TYPE), cx)
+    });
+    step(cx, window, |window, cx| window.input("t", cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(window.find("structure-type:search").value(), Some("text"));
     })
     .unwrap();
     // A press on another cell closes this one and opens that one.

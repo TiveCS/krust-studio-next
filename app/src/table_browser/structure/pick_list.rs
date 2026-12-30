@@ -536,6 +536,7 @@ impl<T: Clone + 'static> Render for PickList<T> {
                                 div()
                                     .id(SharedString::from(format!("{}:count", self.id)))
                                     .test_support()
+                                    .role(Role::Status)
                                     .aria_label(count.clone())
                                     .text_size(px(11.))
                                     .text_color(palette.muted)
