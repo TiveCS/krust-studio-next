@@ -808,6 +808,7 @@ impl Render for Browser {
                             .bordered(false)
                             .accessibility_label(self.title.clone()),
                     )
+                    .child(Grid::render_outline(&grid, palette.accent))
                     .when(dragging, |rows| rows.child(Grid::drag_listener(&grid)))
                     .children(notice),
             )
@@ -1316,8 +1317,10 @@ pub(crate) fn review_dialog_max_height(viewport: Size<Pixels>) -> Pixels {
 /// height (clamped to 160..340 px) for longer SQL.
 pub(crate) fn review_sql_height(sql: &str, viewport: Size<Pixels>) -> Pixels {
     let max_h = (viewport.height * 0.28).clamp(px(160.), px(340.));
+    // More lines than this are past `max_h` in any window.
     let visual_lines: usize = sql
         .lines()
+        .take(50)
         .map(|line| line.chars().count().div_ceil(100).max(1))
         .sum::<usize>()
         .max(1);

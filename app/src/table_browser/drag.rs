@@ -1,7 +1,8 @@
 //! The mouse in the grid: a press selects, and a drag extends the selection,
-//! scrolling when the pointer leaves the rows.
+//! scrolling when the pointer leaves the rows. Also the outline of what is
+//! selected, which needs the same places on screen.
 
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use gpui_kit::component::table::{TableDelegate as _, TableState};
 use gpui_kit::*;
@@ -104,6 +105,78 @@ impl Grid {
             pointer: event.position,
             scroll: None,
         });
+    }
+
+    /// The outline around the selected block, or around each group of selected
+    /// rows; dashed around a block that was just pasted. One element draws it
+    /// over the rows, so the line runs on across the lines between them. A
+    /// single cell has the table's own box.
+    pub(super) fn render_outline(
+        table: &Entity<TableState<Self>>,
+        color: Hsla,
+    ) -> impl IntoElement + use<> {
+        let table = table.clone();
+        canvas(
+            |_, _, _| {},
+            move |area, _, window, cx| {
+                let table = table.read(cx);
+                let grid = table.delegate();
+                let pasted = grid.pasted.is_some();
+                if grid.selection.single_cell().is_some() && !pasted {
+                    return;
+                }
+                let viewport = Viewport::of(table);
+                let first = (-viewport.offset.y / ROW_HEIGHT).floor().max(0.) as usize;
+                let shown = (viewport.bounds.size.height / ROW_HEIGHT).ceil() as usize + 1;
+                let visible = first..first + shown;
+                let groups = grid.selection.groups_in(&visible, grid.rows_count(cx));
+                let width = |columns: Range<usize>| -> Pixels {
+                    columns
+                        .filter_map(|column| table.col_width(column + 1))
+                        .fold(px(0.), |sum, width| sum + width)
+                };
+                let count = grid.columns().len();
+                let columns = grid.selection.columns(count);
+                let start = viewport.bounds.left() + viewport.offset.x;
+                let left = start + width(0..columns.start);
+                let right = left + width(columns);
+                // Whole rows take in their numbers, which do not scroll.
+                let (left, clip) = match grid.selection.is_rows() {
+                    true => (area.left(), area.left()),
+                    false => (left, viewport.bounds.left()),
+                };
+                let mask = ContentMask {
+                    bounds: Bounds::from_corners(
+                        point(clip, viewport.bounds.top()),
+                        viewport.bounds.bottom_right(),
+                    ),
+                };
+                let style = if pasted {
+                    BorderStyle::Dashed
+                } else {
+                    BorderStyle::Solid
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    for group in groups {
+                        // Two rows past the edge are enough, and keep the
+                        // numbers small in a table of millions of rows.
+                        let y = |row: usize| {
+                            let row = row.clamp(visible.start.saturating_sub(2), visible.end + 2);
+                            let from_first = row as f32 - visible.start as f32;
+                            let first = viewport.offset.y + ROW_HEIGHT * visible.start as f32;
+                            viewport.bounds.top() + first + ROW_HEIGHT * from_first
+                        };
+                        let bounds = Bounds::from_corners(
+                            point(left, y(group.start)),
+                            point(right, y(group.end)),
+                        );
+                        window.paint_quad(outline(bounds, color, style));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
     }
 
     /// Hears the mouse while a drag runs, wherever the pointer goes.
@@ -261,6 +334,15 @@ impl Grid {
         let Some((row, col)) = table.delegate().selection.head().map(Spot::to_table) else {
             return;
         };
+        Self::reveal_row(table, row);
+        if col > 0 {
+            table.scroll_to_col(col, cx);
+        }
+        cx.notify();
+    }
+
+    /// Scrolls as far as it takes to show table row `row`.
+    pub(super) fn reveal_row(table: &TableState<Self>, row: usize) {
         let above = row < table.visible_range().rows().start;
         let edge = if above {
             ScrollStrategy::Top
@@ -268,9 +350,5 @@ impl Grid {
             ScrollStrategy::Bottom
         };
         table.vertical_scroll_handle.scroll_to_item(row, edge);
-        if col > 0 {
-            table.scroll_to_col(col, cx);
-        }
-        cx.notify();
     }
 }

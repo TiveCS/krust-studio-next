@@ -423,7 +423,7 @@ impl Grid {
     fn start(&self, row: usize, column: usize) -> Option<Start> {
         Some(match self.shown(row, column).0 {
             Shown::Loading => return None,
-            Shown::Default => Start::Default,
+            Shown::Default(_) => Start::Default,
             Shown::Null => Start::Null,
             Shown::Text(text) => Start::Text(text.to_owned()),
             Shown::Bytes { len, preview } => Start::Bytes {

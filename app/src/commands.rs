@@ -89,7 +89,7 @@ impl Key {
 
 /// One command: its label in plain words, its keys (none for a command the
 /// palette runs but no key does), and what the palette runs for it (none for
-/// keys that act in place, such as Copy cell).
+/// keys that act in place, such as Edit cell).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Command {
     pub id: &'static str,
@@ -496,8 +496,47 @@ pub const COMMANDS: &[Command] = &[
     Command::new(
         "copy-cell",
         ShortcutGroup::TableBrowser,
-        "Copy cell",
+        "Copy cells or rows",
         &[&[Key::Primary, Key::Literal("C")]],
+    ),
+    Command::new(
+        "cut-cells",
+        ShortcutGroup::TableBrowser,
+        "Cut cells or rows",
+        &[&[Key::Primary, Key::Literal("X")]],
+    ),
+    Command::new(
+        "paste-cells",
+        ShortcutGroup::TableBrowser,
+        "Paste cells",
+        &[&[Key::Primary, Key::Literal("V")]],
+    ),
+    Command::new(
+        "select-all-rows",
+        ShortcutGroup::TableBrowser,
+        "Select all rows",
+        &[&[Key::Primary, Key::Literal("A")]],
+    ),
+    Command::new(
+        "extend-selection",
+        ShortcutGroup::TableBrowser,
+        "Extend selection",
+        &[
+            &[Key::Shift, Key::Literal("Arrow")],
+            &[Key::Shift, Key::Literal("Click")],
+        ],
+    ),
+    Command::new(
+        "pick-row",
+        ShortcutGroup::TableBrowser,
+        "Add or take out a row",
+        &[&[Key::Primary, Key::Literal("Click")]],
+    ),
+    Command::new(
+        "clear-selection",
+        ShortcutGroup::TableBrowser,
+        "Clear selection",
+        &[&[Key::Literal("Esc")]],
     ),
     Command::new(
         "edit-cell",
@@ -550,13 +589,16 @@ pub const COMMANDS: &[Command] = &[
     Command::new(
         "duplicate-row",
         ShortcutGroup::TableBrowser,
-        "Duplicate row",
-        &[&[Key::Primary, Key::Shift, Key::Literal("D")]],
+        "Duplicate rows",
+        &[
+            &[Key::Primary, Key::Literal("D")],
+            &[Key::Primary, Key::Shift, Key::Literal("D")],
+        ],
     ),
     Command::new(
         "delete-row",
         ShortcutGroup::TableBrowser,
-        "Delete row",
+        "Delete or restore rows",
         &[&[Key::Literal("Delete")]],
     ),
     Command::new(
@@ -689,7 +731,10 @@ mod tests {
         );
         assert_eq!(find("Edit cell").format_keys(Platform::Other), "Enter / F2");
         assert_eq!(find("Edit cell").format_keys(Platform::MacOs), "Enter / F2");
-        assert_eq!(find("Delete row").format_keys(Platform::MacOs), "Delete");
+        assert_eq!(
+            find("Delete or restore rows").format_keys(Platform::MacOs),
+            "Delete"
+        );
     }
 
     #[test]

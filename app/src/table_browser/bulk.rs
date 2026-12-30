@@ -770,6 +770,10 @@ impl Grid {
         let block = Selection::at(corner).extend(Spot::Cell(start));
         Self::select(table, block, cx);
         table.delegate_mut().pasted = Some(pasted);
+        // Show the rows it added, when its first row can stay on screen.
+        if count < table.visible_range().rows().len() {
+            Self::reveal_row(table, corner.row());
+        }
         cx.notify();
     }
 

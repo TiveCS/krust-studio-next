@@ -356,8 +356,8 @@ fn paste_past_the_end(cx: &mut TestAppContext, store: Store) {
     assert_eq!(shows(cx, 3), ["4", "name 4", "two↵lines", "2"]);
     // An empty cell is empty text in a text column, and no value in a
     // number column.
-    assert_eq!(shows(cx, 4), ["DEFAULT", "DEFAULT", "", "NULL"]);
-    assert_eq!(shows(cx, 5), ["DEFAULT", "DEFAULT", "d", "NULL"]);
+    assert_eq!(shows(cx, 4), ["auto", "DEFAULT", "", "NULL"]);
+    assert_eq!(shows(cx, 5), ["auto", "DEFAULT", "d", "NULL"]);
 
     // The outline goes with the next selection.
     click(cx, window, 0, NAME, PLAIN);
@@ -588,7 +588,7 @@ fn duplicating_rows_adds_and_selects_the_new_ones(cx: &mut TestAppContext) {
     assert_eq!(marked(cx, window, 7, "draft"), [(0, 0), (1, 0)]);
     assert_eq!(marked(cx, window, 7, "selected"), whole(&[0, 1]));
     for (row, name, note) in [(0, "name 2", "NULL"), (1, "name 5", "note 5")] {
-        assert_eq!(shown(cx, window, row, ID), "DEFAULT");
+        assert_eq!(shown(cx, window, row, ID), "auto");
         assert_eq!(shown(cx, window, row, NAME), name);
         assert_eq!(shown(cx, window, row, NOTE), note);
     }
@@ -837,4 +837,52 @@ fn a_drag_past_the_edge_scrolls_and_goes_on_selecting(cx: &mut TestAppContext) {
     let copied = clipboard(cx);
     assert_eq!(copied.lines().count(), rows);
     assert!(copied.starts_with("6\tname 6\t"));
+}
+
+/// Review draws only the changes on screen when a bulk action leaves many.
+#[gpui_kit::test]
+fn review_lists_thousands_of_changes(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_review", 1_200);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    click(cx, window, 0, 0, PLAIN);
+    press(cx, window, &key("a"));
+    press(cx, window, "delete");
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "pending-count") == "1200 changes"
+    });
+    step(cx, window, |window, cx| window.click("review-open", cx));
+    let card = |cx: &mut TestAppContext, index: usize| {
+        cx.update_window(window, |_, window, _| {
+            label(window, ("review-change", index))
+        })
+        .unwrap()
+    };
+    assert_eq!(card(cx, 0), "Delete id = 1");
+    assert_eq!(card(cx, 1_100), "", "a change off screen is not drawn");
+
+    // The search finds one far down, and Undo there takes that one back.
+    step(cx, window, |window, cx| {
+        window.click("review-search", cx);
+        window.input("name 1101", cx);
+    });
+    assert_eq!(card(cx, 1_100), "Delete id = 1101");
+    step(cx, window, |window, cx| {
+        window.click(("review-undo", 1_100usize), cx)
+    });
+    step(cx, window, |window, cx| {
+        window.press(&key("a"), cx);
+        window.press("backspace", cx);
+    });
+    step(cx, window, |window, cx| window.click("review-apply", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("review-dialog").is_none() && window.try_find("pending-count").is_none()
+    });
+    assert_eq!(
+        scratch.rows("name", "id"),
+        [[Some("name 1101".to_string())]]
+    );
 }

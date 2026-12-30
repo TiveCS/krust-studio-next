@@ -38,7 +38,7 @@ use super::{
     drag::Drag,
     edit::{self, CellEditor},
     reference::{Reference, ReferenceCell},
-    selection::{At, Outline, Selection, Spot},
+    selection::{At, Selection, Spot},
 };
 use crate::{
     theme::{Palette, lucide},
@@ -129,8 +129,9 @@ pub(super) enum Line<'a> {
 pub(super) enum Shown<'a> {
     /// The row's page has not loaded.
     Loading,
-    /// A column of a new row that the insert leaves out.
-    Default,
+    /// A column of a new row that the insert leaves out, with the word for
+    /// what the server puts there.
+    Default(&'static str),
     Null,
     Text(&'a str),
     Bytes {
@@ -330,7 +331,7 @@ impl Grid {
         let cells = match self.line(row) {
             Line::Draft(draft) => {
                 return match &draft.values[column] {
-                    None => (Shown::Default, false),
+                    None => (Shown::Default(self.default_word(column)), false),
                     Some(value) => (shown_value(value), false),
                 };
             }
@@ -354,6 +355,18 @@ impl Grid {
                 },
                 false,
             ),
+        }
+    }
+
+    /// What a new row shows in a column that its insert leaves out: a number
+    /// the server counts up, the column's default, or `NULL` when it has
+    /// none.
+    fn default_word(&self, column: usize) -> &'static str {
+        let info = &self.columns[column];
+        match &info.default {
+            _ if edit::is_generated_key(info, &self.primary_key) => "auto",
+            None if info.nullable => "NULL",
+            _ => "DEFAULT",
         }
     }
 
@@ -1003,7 +1016,7 @@ impl TableDelegate for Grid {
         Some(match self.shown(row, col - 1).0 {
             Shown::Loading => return None,
             Shown::Null => "NULL".into(),
-            Shown::Default => "DEFAULT".into(),
+            Shown::Default(word) => word.into(),
             Shown::Text(text) => one_line(text),
             Shown::Bytes { len, preview } => {
                 format!("{} · {}", hex(preview, len), byte_size(len)).into()
@@ -1016,7 +1029,7 @@ impl TableDelegate for Grid {
             return String::new();
         };
         match self.shown(row, column).0 {
-            Shown::Loading | Shown::Null | Shown::Default => String::new(),
+            Shown::Loading | Shown::Null | Shown::Default(_) => String::new(),
             Shown::Text(text) => text.to_owned(),
             Shown::Bytes { len, preview } => hex(preview, len),
         }
@@ -1073,42 +1086,22 @@ impl Grid {
         }
     }
 
-    /// The tint of a selected cell or row number, with the parts of the
-    /// outline that run along it. A pasted block has a dashed outline.
+    /// The tint of a selected cell or row number. A pasted block has none:
+    /// its cells show their own marks.
     fn render_selected(&self, spot: Spot, palette: &Palette) -> Option<AnyElement> {
-        let layer = || div().absolute().inset_0();
-        let grid_rows =
-            self.drafts_at(Place::Top) + self.count.rows() as usize + self.drafts_at(Place::End);
+        let layer = |id| div().absolute().inset_0().id(id).test_support();
         if self.selection.contains(spot) {
-            let Outline {
-                top,
-                right,
-                bottom,
-                left,
-            } = self.selection.outline(spot, grid_rows, self.columns.len());
-            let tint = match (spot, &self.pasted) {
-                (_, Some(_)) => 0.,
-                (Spot::Row(_), None) => 0.30,
-                (Spot::Cell(_), None) => 0.12,
-            };
-            let id = if self.pasted.is_some() {
-                "pasted"
+            let tint = if spot == Spot::Row(spot.row()) {
+                0.30
             } else {
-                "selected"
+                0.12
             };
-            return Some(
-                layer()
-                    .id(id)
-                    .test_support()
+            return Some(match self.pasted {
+                Some(_) => layer("pasted").into_any_element(),
+                None => layer("selected")
                     .bg(palette.accent.opacity(tint))
-                    .border_color(palette.accent)
-                    .when(self.pasted.is_some(), |layer| layer.border_dashed())
-                    .when(top, |layer| layer.border_t_1())
-                    .when(right, |layer| layer.border_r_1())
-                    .when(bottom, |layer| layer.border_b_1())
-                    .when(left, |layer| layer.border_l_1())
                     .into_any_element(),
-            );
+            });
         }
         // The rows of a block have their numbers tinted, as its columns have
         // their headers.
@@ -1116,9 +1109,7 @@ impl Grid {
             && self.selection.single_cell().is_none()
             && self.pasted.is_none();
         beside_block.then(|| {
-            layer()
-                .id("beside")
-                .test_support()
+            layer("beside")
                 .bg(palette.accent.opacity(0.14))
                 .into_any_element()
         })
@@ -1335,7 +1326,7 @@ pub(super) fn render_value_element(
         Shown::Loading => render_loading_value(palette).into_any_element(),
         // A muted mono token, so it does not read as the text "NULL".
         Shown::Null => token("null", "NULL", palette, mono),
-        Shown::Default => token("default", "DEFAULT", palette, mono),
+        Shown::Default(word) => token("default", word, palette, mono),
         Shown::Bytes { len, preview } => h_flex()
             .gap_2()
             .overflow_hidden()

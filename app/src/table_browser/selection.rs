@@ -337,33 +337,15 @@ impl Selection {
         Some(At { row, column })
     }
 
-    /// The sides of a selected spot that the outline runs along, in a grid
-    /// of `rows` rows and `columns` data columns.
-    pub fn outline(&self, spot: Spot, rows: usize, columns: usize) -> Outline {
-        let row = spot.row();
-        let span = self.columns(columns);
-        let (left, right) = match (self, spot) {
-            // The outline of whole rows takes in their numbers.
-            (Self::Rows(_), Spot::Row(_)) => (true, columns == 0),
-            (Self::Rows(_), Spot::Cell(at)) => (false, at.column + 1 == columns),
-            (_, Spot::Cell(at)) => (at.column == span.start, at.column + 1 == span.end),
-            (_, Spot::Row(_)) => (false, false),
-        };
-        Outline {
-            top: row == 0 || !self.contains_row(row - 1),
-            bottom: row + 1 >= rows || !self.contains_row(row + 1),
-            left,
-            right,
-        }
+    /// The groups of selected rows that reach into `visible`, each whole, in
+    /// a grid of `rows` rows. The outline runs around each.
+    pub fn groups_in(&self, visible: &Range<usize>, rows: usize) -> Vec<Range<usize>> {
+        self.rows()
+            .into_iter()
+            .map(|group| group.start..group.end.min(rows))
+            .filter(|group| group.start < visible.end && visible.start < group.end)
+            .collect()
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Outline {
-    pub top: bool,
-    pub right: bool,
-    pub bottom: bool,
-    pub left: bool,
 }
 
 fn between(a: usize, b: usize) -> Range<usize> {
@@ -503,30 +485,15 @@ mod tests {
     }
 
     #[test]
-    fn the_outline_runs_around_each_group_of_rows_and_around_a_block() {
-        let sides = |selection: &Selection, spot| {
-            let outline = selection.outline(spot, 100, 4);
-            [
-                (outline.top, 't'),
-                (outline.right, 'r'),
-                (outline.bottom, 'b'),
-                (outline.left, 'l'),
-            ]
-            .into_iter()
-            .filter_map(|(on, side)| on.then_some(side))
-            .collect::<String>()
-        };
-        let block = click(cell(1, 1)).extend(cell(3, 2));
-        assert_eq!(sides(&block, cell(1, 1)), "tl");
-        assert_eq!(sides(&block, cell(2, 1)), "l");
-        assert_eq!(sides(&block, cell(3, 2)), "rb");
-        assert_eq!(sides(&click(cell(0, 0)), cell(0, 0)), "trbl");
-
-        let rows = click(Spot::Row(8)).extend(Spot::Row(9)).toggle_row(99, 100);
-        assert_eq!(sides(&rows, Spot::Row(8)), "tl");
-        assert_eq!(sides(&rows, cell(9, 3)), "rb");
-        assert_eq!(sides(&rows, cell(9, 1)), "b");
-        assert_eq!(sides(&rows, cell(99, 0)), "tb");
+    fn the_outline_runs_around_each_group_on_screen() {
+        let rows = click(Spot::Row(8))
+            .extend(Spot::Row(10))
+            .toggle_row(13, 100)
+            .toggle_row(40, 100);
+        assert_eq!(rows.groups_in(&(10..30), 100), [8..11, 13..14]);
+        assert!(rows.groups_in(&(11..13), 100).is_empty());
+        // All rows end at the last one.
+        assert_eq!(Selection::Nothing.all().groups_in(&(5..30), 20), [0..20]);
     }
 
     #[test]
