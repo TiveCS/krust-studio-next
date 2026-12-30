@@ -134,6 +134,8 @@ pub struct PickList<T> {
     /// The text that `rows` answers.
     searched: String,
     highlight: Option<usize>,
+    /// The user moved the highlight since the text changed.
+    moved: bool,
     /// The height it may take.
     room: Pixels,
     max_rows: usize,
@@ -163,6 +165,7 @@ impl<T: Clone + 'static> PickList<T> {
             rows: Vec::new(),
             searched: String::new(),
             highlight: None,
+            moved: false,
             room: px(600.),
             max_rows: 9,
             focus_handle: cx.focus_handle(),
@@ -213,13 +216,22 @@ impl<T: Clone + 'static> PickList<T> {
         self
     }
 
-    /// Replaces the options and keeps what is typed.
+    /// Replaces the options, and keeps what is typed and the option that the
+    /// user moved to.
     pub fn set_options(&mut self, options: Vec<PickOption<T>>, cx: &mut Context<Self>) {
+        let highlight = self.highlight.filter(|_| self.moved);
+        let moved_to = match highlight.and_then(|at| self.rows.get(at)) {
+            Some(Row::Option(at)) => Some(self.options[*at].label.clone()),
+            _ => None,
+        };
         self.options = options;
-        let highlight = self.highlight;
         self.filter(cx);
-        if let Some(at) = highlight.filter(|at| self.can_pick(*at)) {
+        let same = |row: &Row| matches!(row, Row::Option(at) if Some(&self.options[*at].label) == moved_to.as_ref());
+        if let Some(at) = self.rows.iter().position(same)
+            && self.can_pick(at)
+        {
             self.highlight = Some(at);
+            self.moved = true;
         }
     }
 
@@ -270,6 +282,7 @@ impl<T: Clone + 'static> PickList<T> {
         let typed = self.typed(cx);
         self.rows = rows(&self.options, &typed, self.free);
         self.searched = typed;
+        self.moved = false;
         self.highlight = (0..self.rows.len()).find(|at| self.can_pick(*at));
         cx.notify();
     }
@@ -295,6 +308,7 @@ impl<T: Clone + 'static> PickList<T> {
             .find(|at| self.can_pick(*at));
         if let Some(next) = next {
             self.highlight = Some(next);
+            self.moved = true;
             self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
         }
         cx.notify();

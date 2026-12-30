@@ -16,7 +16,11 @@ use crate::common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell_id, label};
 
 /// Runs one step in the window, then lets the app settle, so events that a
 /// step emits reach their subscribers before the next step.
-fn step(cx: &mut TestAppContext, window: AnyWindowHandle, act: impl FnOnce(&mut Window, &mut App)) {
+pub fn step(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    act: impl FnOnce(&mut Window, &mut App),
+) {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         act(window, cx);
@@ -29,7 +33,7 @@ fn step(cx: &mut TestAppContext, window: AnyWindowHandle, act: impl FnOnce(&mut 
 
 /// Right-clicks `target` inside `scope`, then clicks the menu item
 /// labelled `item`.
-fn menu(
+pub fn menu(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     scope: &'static str,
@@ -48,7 +52,7 @@ fn menu(
 }
 
 /// The text of a cell of the list inside `scope`, when it is on screen.
-fn cell_in(window: &mut Window, scope: &'static str, row: usize, col: usize) -> Option<String> {
+pub fn cell_in(window: &mut Window, scope: &'static str, row: usize, col: usize) -> Option<String> {
     window
         .within(scope)
         .try_find(cell_id(row, col))
@@ -56,20 +60,20 @@ fn cell_in(window: &mut Window, scope: &'static str, row: usize, col: usize) -> 
 }
 
 /// The texts of column `col` of the list inside `scope`, top to bottom.
-fn column_in(window: &mut Window, scope: &'static str, col: usize) -> Vec<String> {
+pub fn column_in(window: &mut Window, scope: &'static str, col: usize) -> Vec<String> {
     (0..)
         .map_while(|row| cell_in(window, scope, row, col))
         .collect()
 }
 
-fn dialect(store: Store) -> Dialect {
+pub fn dialect(store: Store) -> Dialect {
     match store {
         Store::Postgres => Dialect::Postgres,
         Store::MariaDb => Dialect::MariaDb,
     }
 }
 
-fn quoted(store: Store, name: &str) -> String {
+pub fn quoted(store: Store, name: &str) -> String {
     dialect(store).quote_table(&TableRef::new(store.schema(), name))
 }
 
@@ -110,7 +114,7 @@ fn parent_and_child(store: Store, prefix: &str) -> (Scratch, Scratch) {
 }
 
 /// Opens `table` and switches its tab to Structure.
-fn open_structure(
+pub fn open_structure(
     cx: &mut TestAppContext,
     dir: &Path,
     store: Store,
@@ -127,7 +131,7 @@ fn open_structure(
     fixture
 }
 
-fn section_label(window: &mut Window, section: &'static str) -> String {
+pub fn section_label(window: &mut Window, section: &'static str) -> String {
     label(window, section)
 }
 
@@ -278,7 +282,7 @@ fn lists_columns_keys_and_who_points_here(cx: &mut TestAppContext, store: Store)
 
 /// `id`, `name varchar(40) NOT NULL`, `note text`, `qty integer DEFAULT 0`,
 /// with one row.
-fn items(store: Store, prefix: &str) -> Scratch {
+pub fn items(store: Store, prefix: &str) -> Scratch {
     Scratch::create_in(
         store,
         prefix,
@@ -288,7 +292,7 @@ fn items(store: Store, prefix: &str) -> Scratch {
 }
 
 /// The row of column `name` in the Columns list.
-fn row_of(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str) -> usize {
+pub fn row_of(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str) -> usize {
     cx.update_window(window, |_, window, _| {
         column_in(window, "structure-columns", 0)
             .iter()
@@ -299,7 +303,7 @@ fn row_of(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str) -> usize
 }
 
 /// Replaces what the open inline editor holds with `text` and presses Enter.
-fn type_and_enter(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
+pub fn type_and_enter(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
     step(cx, window, |window, cx| {
         assert!(
             window.try_find("structure-editor").is_some(),
@@ -313,7 +317,7 @@ fn type_and_enter(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) 
 }
 
 /// Clicks a cell of the Columns list, which opens its popover.
-fn open_cell(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize) {
+pub fn open_cell(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize) {
     step(cx, window, |window, cx| {
         window
             .within("structure-columns")
@@ -327,7 +331,7 @@ fn open_cell(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: 
 /// Edits a cell of the Columns list: Type and Default in their popover, and
 /// Name and Comment in place after a double click. The Comment column sits
 /// past the test window's right edge, so the list scrolls there and back.
-fn edit(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize, text: &str) {
+pub fn edit(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize, text: &str) {
     if col == TYPE || col == DEFAULT {
         open_cell(cx, window, row, col);
         step(cx, window, |window, cx| {
@@ -367,7 +371,7 @@ fn edit(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize
 
 /// Clicks Apply in Review SQL once it can apply: the server has said how
 /// the type changes convert.
-fn apply_review(cx: &mut TestAppContext, window: AnyWindowHandle) {
+pub fn apply_review(cx: &mut TestAppContext, window: AnyWindowHandle) {
     common::settle(cx, window, LIVE_WAIT, |window, _| {
         window.find("structure-review-apply").disabled() != Some(true)
     });
@@ -376,7 +380,7 @@ fn apply_review(cx: &mut TestAppContext, window: AnyWindowHandle) {
     });
 }
 
-fn review_cards(window: &mut Window) -> Vec<String> {
+pub fn review_cards(window: &mut Window) -> Vec<String> {
     (0..)
         .map_while(|index| {
             window
@@ -387,19 +391,19 @@ fn review_cards(window: &mut Window) -> Vec<String> {
 }
 
 /// The table's columns as the server reads them now.
-fn describe(store: Store, table: &str) -> krust_core::sql::TableDetails {
+pub fn describe(store: Store, table: &str) -> krust_core::sql::TableDetails {
     let driver = store.driver();
     let table = TableRef::new(store.schema(), table);
     common::block(async move { driver.describe(&table).await }).unwrap()
 }
 
-const NAME: usize = 0;
-const TYPE: usize = 1;
-const NULLABLE: usize = 2;
-const DEFAULT: usize = 3;
-const KEY: usize = 4;
-const FOREIGN_KEY: usize = 5;
-const COMMENT: usize = 6;
+pub const NAME: usize = 0;
+pub const TYPE: usize = 1;
+pub const NULLABLE: usize = 2;
+pub const DEFAULT: usize = 3;
+pub const KEY: usize = 4;
+pub const FOREIGN_KEY: usize = 5;
+pub const COMMENT: usize = 6;
 
 #[gpui_kit::test]
 fn column_drafts_review_undo_and_apply(cx: &mut TestAppContext) {
@@ -1014,7 +1018,7 @@ fn indexes(cx: &mut TestAppContext, store: Store) {
 }
 
 /// Opens Add index from its button in the Indexes section.
-fn open_add_index(cx: &mut TestAppContext, window: AnyWindowHandle) {
+pub fn open_add_index(cx: &mut TestAppContext, window: AnyWindowHandle) {
     step(cx, window, |window, cx| {
         window.click("structure-add-index", cx)
     });
@@ -1024,14 +1028,14 @@ fn open_add_index(cx: &mut TestAppContext, window: AnyWindowHandle) {
 }
 
 /// Types a column's name in the open Add index and takes it with Enter.
-fn add_index_column(cx: &mut TestAppContext, window: AnyWindowHandle, column: &str) {
+pub fn add_index_column(cx: &mut TestAppContext, window: AnyWindowHandle, column: &str) {
     step(cx, window, |window, cx| window.input(column, cx));
     step(cx, window, |window, cx| window.press("enter", cx));
 }
 
 /// Clicks dropdown `button` of the foreign key popover, then the option
 /// `item` of its list, which starts with `list`.
-fn pick(
+pub fn pick(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     button: impl Into<ElementId>,
@@ -1072,7 +1076,7 @@ fn draft_zone_key(cx: &mut TestAppContext, window: AnyWindowHandle, store: Store
 
 /// Points column `ours` at `theirs` . `columns` from its own row: a click on
 /// its Foreign key cell, the table's name, and Enter.
-fn draft_key(
+pub fn draft_key(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     store: Store,
@@ -1609,7 +1613,7 @@ fn a_production_key_is_checked_only_when_asked(cx: &mut TestAppContext) {
 }
 
 /// Right-clicks tree row `row`, then clicks the menu item labelled `item`.
-fn tree_menu(cx: &mut TestAppContext, window: AnyWindowHandle, row: String, item: &str) {
+pub fn tree_menu(cx: &mut TestAppContext, window: AnyWindowHandle, row: String, item: &str) {
     let row = ElementId::from(SharedString::from(row));
     step(cx, window, |window, cx| window.right_click(row, cx));
     step(cx, window, |window, cx| {
@@ -1645,7 +1649,7 @@ fn saved_tables(dir: &Path) -> Vec<String> {
 }
 
 /// Drops table `name` when the test ends, however it ends.
-struct DropTable(Store, String);
+pub struct DropTable(pub Store, pub String);
 
 impl Drop for DropTable {
     fn drop(&mut self) {

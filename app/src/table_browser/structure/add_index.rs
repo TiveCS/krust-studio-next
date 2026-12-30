@@ -263,7 +263,7 @@ impl Render for AddIndex {
             .id("structure-index-card")
             .test_support()
             .role(Role::Dialog)
-            .aria_label("Add index")
+            .aria_label("New index")
             .key_context("AddIndex")
             .on_action(cx.listener(Self::remove_last))
             .w_full()
