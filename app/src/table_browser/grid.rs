@@ -1091,6 +1091,11 @@ impl Grid {
     fn render_selected(&self, spot: Spot, palette: &Palette) -> Option<AnyElement> {
         let layer = |id| div().absolute().inset_0().id(id).test_support();
         if self.selection.contains(spot) {
+            // A selected row that is marked for delete still shows its mark.
+            let color = match self.row_mark(spot.row()) {
+                RowMark::Deleted => palette.danger,
+                RowMark::None | RowMark::Draft => palette.accent,
+            };
             let tint = if spot == Spot::Row(spot.row()) {
                 0.30
             } else {
@@ -1098,9 +1103,7 @@ impl Grid {
             };
             return Some(match self.pasted {
                 Some(_) => layer("pasted").into_any_element(),
-                None => layer("selected")
-                    .bg(palette.accent.opacity(tint))
-                    .into_any_element(),
+                None => layer("selected").bg(color.opacity(tint)).into_any_element(),
             });
         }
         // The rows of a block have their numbers tinted, as its columns have
