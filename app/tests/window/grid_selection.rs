@@ -1,0 +1,840 @@
+//! Selecting many cells and rows, and acting on all of them, against the dev
+//! databases in `dev/compose.yaml` and through the real window. Every test
+//! here is live: it runs when `KRUST_LIVE=1`, on a scratch table of its own.
+
+use std::path::Path;
+
+use crate::common::{self, LIVE_WAIT, Scratch, Store, cell, cell_id, label};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, Modifiers, MouseButton, TestAppContext,
+    Window, point, px,
+    test::{TestEventExt as _, TestWindowExt as _},
+};
+
+const ID: usize = 1;
+const NAME: usize = 2;
+const NOTE: usize = 3;
+const QTY: usize = 4;
+
+/// `id` that the server fills, `name text NOT NULL`, `note text`, `qty
+/// integer`, with `rows` rows: id `n`, name `name n`, note `note n` for an
+/// odd `n` and `NULL` for an even one, and qty `n * 10`.
+fn items(store: Store, prefix: &str, rows: usize) -> Scratch {
+    let id = match store {
+        Store::Postgres => "id serial PRIMARY KEY",
+        Store::MariaDb => "id int AUTO_INCREMENT PRIMARY KEY",
+    };
+    let series = match store {
+        Store::Postgres => format!("generate_series(1, {rows}) AS s(n)"),
+        Store::MariaDb => format!("(SELECT seq AS n FROM seq_1_to_{rows}) AS s"),
+    };
+    let text = |word: &str| match store {
+        Store::Postgres => format!("'{word} ' || n"),
+        Store::MariaDb => format!("concat('{word} ', n)"),
+    };
+    Scratch::create_in(
+        store,
+        prefix,
+        &format!("{id}, name text NOT NULL, note text, qty integer"),
+        &format!(
+            "INSERT INTO {{table}} (name, note, qty) \
+             SELECT {}, CASE WHEN n % 2 = 1 THEN {} END, n * 10 FROM {series} ORDER BY n",
+            text("name"),
+            text("note")
+        ),
+    )
+}
+
+/// Opens `scratch` and waits for its first page.
+fn open(cx: &mut TestAppContext, dir: &Path, store: Store, scratch: &Scratch) -> AnyWindowHandle {
+    let window = common::open_table_in(cx, dir, store, &scratch.name, false);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, 0, NAME).as_deref() == Some("name 1")
+    });
+    window
+}
+
+fn step(cx: &mut TestAppContext, window: AnyWindowHandle, act: impl FnOnce(&mut Window, &mut App)) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        act(window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+    step(cx, window, |window, cx| window.press(key, cx));
+}
+
+/// Clicks a cell, or a row number with `col` 0, holding `modifiers`.
+fn click(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    row: usize,
+    col: usize,
+    modifiers: Modifiers,
+) {
+    step(cx, window, |window, cx| {
+        window.click_with_modifiers(cell_id(row, col), modifiers, cx)
+    });
+}
+
+const PLAIN: Modifiers = Modifiers {
+    control: false,
+    alt: false,
+    shift: false,
+    platform: false,
+    function: false,
+};
+const SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..PLAIN
+};
+
+fn ctrl() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers {
+            platform: true,
+            ..PLAIN
+        }
+    } else {
+        Modifiers {
+            control: true,
+            ..PLAIN
+        }
+    }
+}
+
+/// `ctrl-c` with the platform's own modifier.
+fn key(key: &str) -> String {
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    format!("{modifier}-{key}")
+}
+
+fn has(window: &mut Window, row: usize, col: usize, id: &'static str) -> bool {
+    window.try_find(cell_id(row, col)).is_some()
+        && window.within(cell_id(row, col)).try_find(id).is_some()
+}
+
+/// The table cells among the first `rows` rows that hold a `mark`, as
+/// `(row, col)`. Column 0 is the row number.
+fn marked(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    rows: usize,
+    mark: &'static str,
+) -> Vec<(usize, usize)> {
+    cx.update_window(window, |_, window, _| {
+        (0..rows)
+            .flat_map(|row| (0..=QTY).map(move |col| (row, col)))
+            .filter(|&(row, col)| has(window, row, col, mark))
+            .collect()
+    })
+    .unwrap()
+}
+
+/// Every cell of rows `rows`, with their numbers.
+fn whole(rows: &[usize]) -> Vec<(usize, usize)> {
+    let cells = |row: &usize| (0..=QTY).map(|col| (*row, col)).collect::<Vec<_>>();
+    rows.iter().flat_map(cells).collect()
+}
+
+fn text(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) -> String {
+    cx.update_window(window, |_, window, _| label(window, id))
+        .unwrap()
+}
+
+fn shown(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize) -> String {
+    cx.update_window(window, |_, window, _| {
+        cell(window, row, col).unwrap_or_default()
+    })
+    .unwrap()
+}
+
+fn clipboard(cx: &mut TestAppContext) -> String {
+    cx.read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default()
+}
+
+fn wait_for_notice(cx: &mut TestAppContext, window: AnyWindowHandle, notice: &str) {
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "grid-notice") == notice
+    });
+}
+
+fn menu_labels(cx: &mut TestAppContext, window: AnyWindowHandle, labels: &[&str]) -> Vec<String> {
+    cx.update_window(window, |_, window, _| {
+        let menu = window.within("popup-menu");
+        labels
+            .iter()
+            .filter(|label| menu.try_find_by_label(label).is_some())
+            .map(|label| label.to_string())
+            .collect()
+    })
+    .unwrap()
+}
+
+fn menu_click(cx: &mut TestAppContext, window: AnyWindowHandle, item: &str) {
+    step(cx, window, |window, cx| {
+        let item = window
+            .within("popup-menu")
+            .find_by_label(item)
+            .bounds()
+            .center();
+        window.pointer_move(item, None, cx);
+        window.pointer_down(item, MouseButton::Left, cx);
+        window.pointer_up(item, MouseButton::Left, cx);
+    });
+}
+
+#[gpui_kit::test]
+fn a_drag_and_shift_select_a_block_that_copies_as_tab_separated_text(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_block", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+
+    let block = [(1, NAME), (1, NOTE), (2, NAME), (2, NOTE)];
+    step(cx, window, |window, cx| {
+        window.drag_to(cell_id(1, NAME), cell_id(2, NOTE), cx)
+    });
+    assert_eq!(marked(cx, window, 8, "selected"), block);
+    // Only the rows of the block have their number tinted.
+    assert_eq!(marked(cx, window, 8, "beside"), [(1, 0), (2, 0)]);
+    let status = text(cx, window, "grid-status");
+    assert!(
+        status.starts_with("2 rows × 2 columns selected  ·  Rows 1–8 of 8"),
+        "{status}"
+    );
+    press(cx, window, &key("c"));
+    assert_eq!(clipboard(cx), "name 2\t\nname 3\tnote 3");
+    assert_eq!(text(cx, window, "grid-notice"), "Copied 2 rows × 2 columns");
+    // The mouse moves on without the button: the selection stays.
+    step(cx, window, |window, cx| window.hover(cell_id(6, QTY), cx));
+    assert_eq!(marked(cx, window, 8, "selected"), block);
+
+    // Shift click moves the far corner, and Shift with the arrows goes on
+    // from there.
+    click(cx, window, 3, NOTE, PLAIN);
+    click(cx, window, 2, QTY, SHIFT);
+    let block = [(2, NOTE), (2, QTY), (3, NOTE), (3, QTY)];
+    assert_eq!(marked(cx, window, 8, "selected"), block);
+    press(cx, window, "shift-down");
+    press(cx, window, "shift-left");
+    assert_eq!(marked(cx, window, 8, "selected"), [(3, NOTE)]);
+    press(cx, window, "shift-down");
+    press(cx, window, "shift-end");
+    let block = [(3, NOTE), (3, QTY), (4, NOTE), (4, QTY)];
+    assert_eq!(marked(cx, window, 8, "selected"), block);
+
+    // A plain arrow leaves the block for the cell beside its moving corner.
+    press(cx, window, "up");
+    assert_eq!(marked(cx, window, 8, "selected"), [(3, QTY)]);
+    press(cx, window, &key("c"));
+    assert_eq!(clipboard(cx), "40");
+}
+
+#[gpui_kit::test]
+fn rows_picked_apart_copy_delete_and_restore_in_one_step(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_rows", 8);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+
+    click(cx, window, 0, 0, PLAIN);
+    click(cx, window, 1, 0, SHIFT);
+    click(cx, window, 3, 0, ctrl());
+    click(cx, window, 5, 0, ctrl());
+    click(cx, window, 6, 0, SHIFT);
+    // Ctrl takes a picked row out again.
+    click(cx, window, 5, 0, ctrl());
+    let rows = whole(&[0, 1, 3, 6]);
+    assert_eq!(marked(cx, window, 8, "selected"), rows);
+    assert_eq!(text(cx, window, "grid-status"), "4 rows selected");
+    press(cx, window, &key("c"));
+    assert_eq!(
+        clipboard(cx),
+        "1\tname 1\tnote 1\t10\n2\tname 2\t\t20\n4\tname 4\t\t40\n7\tname 7\tnote 7\t70"
+    );
+    assert_eq!(text(cx, window, "grid-notice"), "Copied 4 rows");
+
+    // Delete from the footer. The rows stay selected, so Delete again takes
+    // the marks back.
+    step(cx, window, |window, cx| {
+        window.click("selection-delete", cx)
+    });
+    let numbers = [(0, 0), (1, 0), (3, 0), (6, 0)];
+    assert_eq!(marked(cx, window, 8, "deleted"), numbers);
+    assert_eq!(text(cx, window, "pending-count"), "4 changes");
+    assert_eq!(text(cx, window, "undo-step"), "Undo delete 4 rows");
+    assert_eq!(text(cx, window, "selection-delete"), "Restore");
+    press(cx, window, "delete");
+    assert_eq!(marked(cx, window, 8, "deleted"), []);
+    assert_eq!(text(cx, window, "undo-step"), "Undo restore 4 rows");
+
+    // Each was one step.
+    press(cx, window, &key("z"));
+    assert_eq!(marked(cx, window, 8, "deleted"), numbers);
+    press(cx, window, &key("z"));
+    assert_eq!(marked(cx, window, 8, "deleted"), []);
+    assert_eq!(text(cx, window, "pending-count"), "");
+
+    // With one row marked already, Delete marks the others too.
+    click(cx, window, 2, NAME, PLAIN);
+    press(cx, window, "delete");
+    click(cx, window, 1, 0, PLAIN);
+    click(cx, window, 3, 0, SHIFT);
+    press(cx, window, "delete");
+    assert_eq!(marked(cx, window, 8, "deleted"), [(1, 0), (2, 0), (3, 0)]);
+    assert_eq!(text(cx, window, "undo-step"), "Undo delete 2 rows");
+
+    press(cx, window, "escape");
+    assert_eq!(marked(cx, window, 8, "selected"), []);
+    assert!(text(cx, window, "grid-status").starts_with("Rows 1–8 of 8"));
+}
+
+#[gpui_kit::test]
+fn a_paste_past_the_end_edits_rows_and_adds_new_ones(cx: &mut TestAppContext) {
+    paste_past_the_end(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_paste_past_the_end_edits_rows_and_adds_new_ones(cx: &mut TestAppContext) {
+    paste_past_the_end(cx, Store::MariaDb);
+}
+
+fn paste_past_the_end(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(store, "sel_paste", 4);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), store, &scratch);
+
+    // Four rows of three columns, as a spreadsheet copies them, from the
+    // third row and the third column: two columns fit.
+    let sheet = "a\t1\tx\r\n\"two\nlines\"\t2\tx\r\n\t\tx\r\nd\t\tx\r\n";
+    cx.write_to_clipboard(ClipboardItem::new_string(sheet.into()));
+    // The paste starts at the top left of a selection, whatever its shape.
+    click(cx, window, 3, QTY, PLAIN);
+    click(cx, window, 2, NOTE, SHIFT);
+    press(cx, window, &key("v"));
+
+    let status = text(cx, window, "grid-status");
+    assert!(status.starts_with("Rows 1–4 of 4 + 2 new"), "{status}");
+    assert!(
+        status.ends_with("Pasted 4 rows × 2 columns  ·  1 column didn't fit"),
+        "{status}"
+    );
+    let block: Vec<_> = (2..6).flat_map(|row| [(row, NOTE), (row, QTY)]).collect();
+    assert_eq!(marked(cx, window, 6, "pasted"), block);
+    assert_eq!(marked(cx, window, 6, "draft"), [(4, 0), (5, 0)]);
+    assert_eq!(text(cx, window, "pending-count"), "4 changes");
+    let shows = |cx: &mut TestAppContext, row| {
+        (1..=QTY)
+            .map(|col| shown(cx, window, row, col))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        shown(cx, window, 4, 0),
+        "5",
+        "new rows go on after the last"
+    );
+    assert_eq!(shows(cx, 2), ["3", "name 3", "a", "1"]);
+    assert_eq!(shows(cx, 3), ["4", "name 4", "two↵lines", "2"]);
+    // An empty cell is empty text in a text column, and no value in a
+    // number column.
+    assert_eq!(shows(cx, 4), ["DEFAULT", "DEFAULT", "", "NULL"]);
+    assert_eq!(shows(cx, 5), ["DEFAULT", "DEFAULT", "d", "NULL"]);
+
+    // The outline goes with the next selection.
+    click(cx, window, 0, NAME, PLAIN);
+    assert_eq!(marked(cx, window, 6, "pasted"), []);
+    assert!(!text(cx, window, "grid-status").contains("Pasted"));
+
+    // One step, all of it.
+    assert_eq!(
+        text(cx, window, "undo-step"),
+        "Undo paste 4 rows × 2 columns"
+    );
+    press(cx, window, &key("z"));
+    assert_eq!(text(cx, window, "pending-count"), "");
+    assert_eq!(shown(cx, window, 3, NOTE), "NULL");
+    step(cx, window, |window, cx| {
+        window.click(cell_id(0, NAME), cx);
+        let redo = if cfg!(target_os = "macos") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-y"
+        };
+        window.press(redo, cx);
+    });
+    assert_eq!(text(cx, window, "pending-count"), "4 changes");
+
+    // The new rows need a name; then all of it reaches the table.
+    let name = ClipboardItem::new_string("e\nf".into());
+    cx.write_to_clipboard(name);
+    click(cx, window, 4, NAME, PLAIN);
+    press(cx, window, &key("v"));
+    assert_eq!(text(cx, window, "pending-count"), "4 changes");
+    step(cx, window, |window, cx| window.click("review-open", cx));
+    step(cx, window, |window, cx| window.click("review-apply", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("review-dialog").is_none() && window.try_find("pending-count").is_none()
+    });
+    let some = |value: &str| Some(value.to_string());
+    assert_eq!(
+        scratch.rows("name, note, qty", "id")[2..],
+        [
+            vec![some("name 3"), some("a"), some("1")],
+            vec![some("name 4"), some("two\nlines"), some("2")],
+            vec![some("e"), some(""), None],
+            vec![some("f"), some("d"), None],
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn null_and_empty_text_survive_a_copy_inside_krust(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_null", 4);
+    scratch.run("UPDATE {table} SET note = '' WHERE id = 1");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+
+    // `''` and `NULL` from rows 1 and 2 over `note 3` and `NULL`.
+    click(cx, window, 0, NOTE, PLAIN);
+    click(cx, window, 1, NOTE, SHIFT);
+    press(cx, window, &key("c"));
+    click(cx, window, 2, NOTE, PLAIN);
+    press(cx, window, &key("v"));
+    assert_eq!(shown(cx, window, 2, NOTE), "");
+    assert_eq!(shown(cx, window, 3, NOTE), "NULL");
+    // `NULL` over `NULL` is no change.
+    assert_eq!(text(cx, window, "pending-count"), "1 change");
+
+    // A `NULL` does not go into a NOT NULL column, and the footer says so.
+    click(cx, window, 2, NAME, PLAIN);
+    press(cx, window, &key("v"));
+    assert_eq!(shown(cx, window, 2, NAME), "");
+    assert_eq!(shown(cx, window, 3, NAME), "name 4");
+    let status = text(cx, window, "grid-status");
+    assert!(
+        status.ends_with("1 NULL skipped in NOT NULL columns"),
+        "{status}"
+    );
+}
+
+#[gpui_kit::test]
+fn cut_and_set_null_leave_not_null_columns(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_cut", 6);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+
+    // Cut `name` and `note` of rows 1 to 3, over a row marked for delete.
+    click(cx, window, 1, NAME, PLAIN);
+    press(cx, window, "delete");
+    click(cx, window, 0, NAME, PLAIN);
+    click(cx, window, 2, NOTE, SHIFT);
+    press(cx, window, &key("x"));
+    assert_eq!(clipboard(cx), "name 1\tnote 1\nname 2\t\nname 3\tnote 3");
+    assert_eq!(text(cx, window, "undo-step"), "Undo cut 6 cells");
+    for row in [0, 2] {
+        assert_eq!(shown(cx, window, row, NAME), format!("name {}", row + 1));
+        assert_eq!(shown(cx, window, row, NOTE), "NULL");
+    }
+    press(cx, window, &key("z"));
+    assert_eq!(shown(cx, window, 0, NOTE), "note 1");
+    assert_eq!(text(cx, window, "pending-count"), "1 change");
+
+    // Set NULL on whole rows, from the menu. The marked row does not count.
+    click(cx, window, 0, 0, PLAIN);
+    click(cx, window, 2, 0, SHIFT);
+    step(cx, window, |window, cx| {
+        window.right_click(cell_id(1, QTY), cx)
+    });
+    menu_click(cx, window, "Set 4 cells to NULL");
+    assert_eq!(marked(cx, window, 6, "selected"), whole(&[0, 1, 2]));
+    for row in [0, 2] {
+        assert_eq!(shown(cx, window, row, NOTE), "NULL");
+        assert_eq!(shown(cx, window, row, QTY), "NULL");
+        assert_eq!(shown(cx, window, row, NAME), format!("name {}", row + 1));
+    }
+    press(cx, window, &key("z"));
+
+    // Cut on whole rows marks them for delete.
+    click(cx, window, 3, 0, PLAIN);
+    click(cx, window, 4, 0, SHIFT);
+    press(cx, window, &key("x"));
+    assert_eq!(clipboard(cx), "4\tname 4\t\t40\n5\tname 5\tnote 5\t50");
+    assert_eq!(marked(cx, window, 6, "deleted"), [(1, 0), (3, 0), (4, 0)]);
+}
+
+#[gpui_kit::test]
+fn the_menu_acts_on_the_selection_it_opens_in(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_menu", 6);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    let items = [
+        "Edit cell",
+        "Cut",
+        "Copy",
+        "Copy with column names",
+        "Paste",
+        "Set 4 cells to NULL",
+        "Copy 2 whole rows",
+        "Copy row",
+        "Restore 1 row",
+        "Delete 1 row",
+        "Delete 2 rows",
+        "Delete row",
+    ];
+
+    click(cx, window, 1, NOTE, PLAIN);
+    click(cx, window, 2, QTY, SHIFT);
+    step(cx, window, |window, cx| {
+        window.right_click(cell_id(2, NOTE), cx)
+    });
+    let block = [(1, NOTE), (1, QTY), (2, NOTE), (2, QTY)];
+    assert_eq!(marked(cx, window, 6, "selected"), block);
+    assert_eq!(
+        menu_labels(cx, window, &items),
+        [
+            "Cut",
+            "Copy",
+            "Copy with column names",
+            "Paste",
+            "Set 4 cells to NULL",
+            "Copy 2 whole rows",
+            "Delete 2 rows"
+        ]
+    );
+    menu_click(cx, window, "Copy with column names");
+    assert_eq!(clipboard(cx), "note\tqty\n\t20\nnote 3\t30");
+
+    step(cx, window, |window, cx| {
+        window.right_click(cell_id(1, NOTE), cx)
+    });
+    menu_click(cx, window, "Copy 2 whole rows");
+    assert_eq!(clipboard(cx), "2\tname 2\t\t20\n3\tname 3\tnote 3\t30");
+
+    // Outside the block, the cell under the mouse is selected first.
+    step(cx, window, |window, cx| {
+        window.right_click(cell_id(4, NAME), cx)
+    });
+    assert_eq!(marked(cx, window, 6, "selected"), [(4, NAME)]);
+    assert_eq!(
+        menu_labels(cx, window, &items),
+        [
+            "Edit cell",
+            "Cut",
+            "Copy",
+            "Copy with column names",
+            "Paste",
+            "Copy row",
+            "Delete row"
+        ]
+    );
+    menu_click(cx, window, "Delete row");
+    assert_eq!(marked(cx, window, 6, "deleted"), [(4, 0)]);
+
+    // One marked row among the picked ones: it can be restored alone.
+    click(cx, window, 3, 0, PLAIN);
+    click(cx, window, 4, 0, SHIFT);
+    step(cx, window, |window, cx| {
+        window.right_click(cell_id(3, NAME), cx)
+    });
+    let labels = menu_labels(cx, window, &items);
+    assert!(labels.contains(&"Restore 1 row".into()) && labels.contains(&"Delete 1 row".into()));
+    menu_click(cx, window, "Restore 1 row");
+    assert_eq!(marked(cx, window, 6, "deleted"), []);
+    assert_eq!(text(cx, window, "undo-step"), "Undo restore row");
+}
+
+#[gpui_kit::test]
+fn duplicating_rows_adds_and_selects_the_new_ones(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_dup", 5);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+
+    click(cx, window, 1, 0, PLAIN);
+    click(cx, window, 4, 0, ctrl());
+    press(cx, window, &key("d"));
+    assert_eq!(text(cx, window, "pending-count"), "2 changes");
+    assert_eq!(text(cx, window, "undo-step"), "Undo duplicate 2 rows");
+    assert_eq!(marked(cx, window, 7, "draft"), [(0, 0), (1, 0)]);
+    assert_eq!(marked(cx, window, 7, "selected"), whole(&[0, 1]));
+    for (row, name, note) in [(0, "name 2", "NULL"), (1, "name 5", "note 5")] {
+        assert_eq!(shown(cx, window, row, ID), "DEFAULT");
+        assert_eq!(shown(cx, window, row, NAME), name);
+        assert_eq!(shown(cx, window, row, NOTE), note);
+    }
+
+    // Delete drops the new row and marks the table's row beside it, as one
+    // step. The rows moved, so nothing stays selected.
+    click(cx, window, 1, 0, PLAIN);
+    click(cx, window, 2, 0, SHIFT);
+    press(cx, window, "delete");
+    assert_eq!(marked(cx, window, 6, "draft"), [(0, 0)]);
+    assert_eq!(marked(cx, window, 6, "deleted"), [(1, 0)]);
+    assert_eq!(marked(cx, window, 6, "selected"), []);
+    press(cx, window, &key("z"));
+    assert_eq!(marked(cx, window, 7, "draft"), [(0, 0), (1, 0)]);
+    assert_eq!(marked(cx, window, 7, "deleted"), []);
+}
+
+#[gpui_kit::test]
+fn a_selection_goes_when_the_rows_move(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_moves", 6);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    let pick = |cx: &mut TestAppContext, first: usize| {
+        click(cx, window, first, 0, PLAIN);
+        click(cx, window, first + 1, 0, SHIFT);
+        assert_eq!(
+            marked(cx, window, 7, "selected"),
+            whole(&[first, first + 1])
+        );
+    };
+
+    // Sorted the other way round, the picked places hold other rows.
+    pick(cx, 0);
+    for _ in 0..2 {
+        step(cx, window, |window, cx| window.click(("th", ID), cx));
+    }
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, 0, ID).as_deref() == Some("6")
+    });
+    assert_eq!(marked(cx, window, 6, "selected"), []);
+    press(cx, window, "delete");
+    assert_eq!(text(cx, window, "pending-count"), "");
+
+    // Another client adds a row in front, and the grid reads again.
+    pick(cx, 0);
+    scratch.run("INSERT INTO {table} (id, name) VALUES (99, 'in front')");
+    step(cx, window, |window, cx| window.click("reload-rows", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, 0, ID).as_deref() == Some("99")
+    });
+    assert_eq!(marked(cx, window, 7, "selected"), []);
+
+    // Add row puts a new row in front; its editor is what is selected.
+    pick(cx, 1);
+    step(cx, window, |window, cx| window.click("add-row", cx));
+    assert_eq!(marked(cx, window, 7, "selected"), []);
+}
+
+#[gpui_kit::test]
+fn a_read_only_table_copies_but_does_not_change(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = Scratch::create(
+        "sel_read_only",
+        "id int, name text",
+        "INSERT INTO {table} VALUES (1, 'name 1'), (2, 'name 2')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    press(cx, window, "escape");
+    click(cx, window, 0, 0, PLAIN);
+    press(cx, window, &key("a"));
+    assert_eq!(text(cx, window, "grid-status"), "2 rows selected");
+    press(cx, window, &key("c"));
+    assert_eq!(clipboard(cx), "1\tname 1\n2\tname 2");
+
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("selection-copy").is_some());
+        assert!(window.try_find("selection-delete").is_none());
+        assert!(window.try_find("selection-duplicate").is_none());
+    })
+    .unwrap();
+    for keys in ["x", "v", "d"] {
+        press(cx, window, "escape");
+        click(cx, window, 0, 0, PLAIN);
+        press(cx, window, &key(keys));
+        assert_eq!(
+            text(cx, window, "grid-notice"),
+            "Read-only: this table has no primary key.",
+            "ctrl-{keys}"
+        );
+    }
+    assert_eq!(shown(cx, window, 0, NAME), "name 1");
+    assert_eq!(clipboard(cx), "1\tname 1\n2\tname 2");
+
+    step(cx, window, |window, cx| {
+        window.right_click(cell_id(1, NAME), cx)
+    });
+    let items = ["Edit cell", "Cut", "Copy", "Paste", "Set NULL", "Copy row"];
+    assert_eq!(menu_labels(cx, window, &items), ["Copy", "Copy row"]);
+}
+
+#[gpui_kit::test]
+fn all_rows_reach_past_the_rows_the_grid_holds(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    // The grid holds the first pages; the last rows only come from a read.
+    let scratch = items(Store::Postgres, "sel_all", 2_300);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    click(cx, window, 0, NAME, PLAIN);
+    press(cx, window, &key("a"));
+    press(cx, window, &key("c"));
+    wait_for_notice(cx, window, "Copied 2,300 rows");
+    let copied = clipboard(cx);
+    assert_eq!(copied.lines().count(), 2_300);
+    assert_eq!(copied.lines().last(), Some("2300\tname 2300\t\t23000"));
+
+    press(cx, window, "delete");
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "pending-count") == "2300 changes"
+    });
+    press(cx, window, &key("z"));
+    assert_eq!(text(cx, window, "pending-count"), "");
+}
+
+#[gpui_kit::test]
+fn too_many_rows_do_nothing_and_say_so(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let window = common::open_table(cx, dir.path(), "big_table");
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    click(cx, window, 0, 1, PLAIN);
+    press(cx, window, &key("a"));
+    assert_eq!(
+        text(cx, window, "grid-status"),
+        "about 1,000,000 rows selected"
+    );
+    press(cx, window, &key("c"));
+    assert_eq!(
+        text(cx, window, "grid-notice"),
+        "1,000,000 rows are selected. This works on up to 100,000."
+    );
+    assert_eq!(clipboard(cx), "before");
+    press(cx, window, "delete");
+    assert_eq!(
+        text(cx, window, "grid-notice"),
+        "1,000,000 rows are selected. This works on up to 10,000."
+    );
+    assert_eq!(text(cx, window, "pending-count"), "");
+}
+
+/// A table of exactly one page: the grid shows one row more than there is
+/// until it reads on.
+#[gpui_kit::test]
+fn a_paste_finds_the_real_end_of_the_table(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_end", 1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    // The whole block starts on a held row and runs past the held pages.
+    let lines: Vec<String> = (0..1_002).map(|n| format!("pasted {n}")).collect();
+    cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
+    click(cx, window, 1, NAME, PLAIN);
+    press(cx, window, &key("v"));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "pending-count") == "1002 changes"
+    });
+    let status = text(cx, window, "grid-status");
+    assert!(status.contains("of 1,000 + 3 new"), "{status}");
+
+    // Every row past the first got its own value, and three are new.
+    step(cx, window, |window, cx| window.click("review-open", cx));
+    step(cx, window, |window, cx| window.click("review-apply", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("review-dialog").is_none() && window.try_find("pending-count").is_none()
+    });
+    let names = scratch.rows("name", "id");
+    assert_eq!(names.len(), 1_003);
+    assert_eq!(names[0], [Some("name 1".to_string())]);
+    for (n, name) in names[1..].iter().enumerate() {
+        assert_eq!(name[0].as_deref(), Some(lines[n].as_str()));
+    }
+}
+
+#[gpui_kit::test]
+fn a_drag_past_the_edge_scrolls_and_goes_on_selecting(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_scroll", 400);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    let below = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let start = window.find(cell_id(5, 0)).bounds().center();
+            let below = point(
+                start.x,
+                window.find("grid-status").bounds().center().y + px(40.),
+            );
+            window.pointer_down(start, MouseButton::Left, cx);
+            window.pointer_move(below, Some(MouseButton::Left), cx);
+            below
+        })
+        .unwrap();
+    // Each tick of the clock scrolls once.
+    let on_screen = |cx: &mut TestAppContext, row| {
+        cx.update_window(window, |_, window, _| {
+            window.try_find(cell_id(row, 0)).is_some()
+        })
+        .unwrap()
+    };
+    let mut ticks = 0;
+    while !on_screen(cx, 200) {
+        ticks += 1;
+        assert!(ticks < 400, "the grid does not scroll");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(50));
+        step(cx, window, |_, _| {});
+    }
+    step(cx, window, |window, cx| {
+        window.pointer_up(below, MouseButton::Left, cx)
+    });
+    // Let go, nothing scrolls on.
+    let status = text(cx, window, "grid-status");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(text(cx, window, "grid-status"), status);
+    let rows: usize = status
+        .strip_suffix(" rows selected")
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or_else(|| panic!("{status}"));
+    assert!((190..=395).contains(&rows), "{rows}");
+    press(cx, window, &key("c"));
+    let copied = clipboard(cx);
+    assert_eq!(copied.lines().count(), rows);
+    assert!(copied.starts_with("6\tname 6\t"));
+}

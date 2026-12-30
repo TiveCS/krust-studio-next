@@ -1075,7 +1075,7 @@ impl Grid {
 
     /// The tint of a selected cell or row number, with the parts of the
     /// outline that run along it. A pasted block has a dashed outline.
-    fn render_selected(&self, spot: Spot, palette: &Palette) -> Option<Div> {
+    fn render_selected(&self, spot: Spot, palette: &Palette) -> Option<AnyElement> {
         let layer = || div().absolute().inset_0();
         let grid_rows =
             self.drafts_at(Place::Top) + self.count.rows() as usize + self.drafts_at(Place::End);
@@ -1091,15 +1091,23 @@ impl Grid {
                 (Spot::Row(_), None) => 0.30,
                 (Spot::Cell(_), None) => 0.12,
             };
+            let id = if self.pasted.is_some() {
+                "pasted"
+            } else {
+                "selected"
+            };
             return Some(
                 layer()
+                    .id(id)
+                    .test_support()
                     .bg(palette.accent.opacity(tint))
                     .border_color(palette.accent)
                     .when(self.pasted.is_some(), |layer| layer.border_dashed())
                     .when(top, |layer| layer.border_t_1())
                     .when(right, |layer| layer.border_r_1())
                     .when(bottom, |layer| layer.border_b_1())
-                    .when(left, |layer| layer.border_l_1()),
+                    .when(left, |layer| layer.border_l_1())
+                    .into_any_element(),
             );
         }
         // The rows of a block have their numbers tinted, as its columns have
@@ -1107,7 +1115,13 @@ impl Grid {
         let beside_block = matches!(spot, Spot::Row(row) if self.selection.contains_row(row))
             && self.selection.single_cell().is_none()
             && self.pasted.is_none();
-        beside_block.then(|| layer().bg(palette.accent.opacity(0.14)))
+        beside_block.then(|| {
+            layer()
+                .id("beside")
+                .test_support()
+                .bg(palette.accent.opacity(0.14))
+                .into_any_element()
+        })
     }
 
     fn render_row_number(

@@ -631,6 +631,18 @@ impl Browser {
         })
     }
 
+    /// A click on a control that acts on the selection. The rows take the
+    /// keyboard back, so the next key acts on them too.
+    fn act_by_click(
+        &self,
+        act: impl Fn(&mut TableState<Grid>, &mut Window, &mut Context<TableState<Grid>>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.grid.focus_handle(cx), cx);
+        self.act(act, window, cx);
+    }
+
     /// Runs `act` on what is selected now.
     fn act(
         &self,
@@ -911,7 +923,9 @@ impl Browser {
                 .hover(|action| action.bg(hover).text_color(text))
                 .child(label)
                 .child(div().text_color(muted).child(key))
-                .on_click(cx.listener(move |this, _, window, cx| this.act(act, window, cx)))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.act_by_click(act, window, cx)),
+                )
         };
         h_flex()
             .gap_2()
@@ -1083,9 +1097,9 @@ impl Browser {
                     .icon(lucide("trash"))
                     .tooltip("Mark the selected rows for delete (Delete)")
                     .accessibility_label("Delete row")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.act(Grid::delete, window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.act_by_click(Grid::delete, window, cx)
+                    })),
             )
             .children(steps)
             .when(pending > 0, |controls| {
