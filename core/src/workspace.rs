@@ -1,6 +1,12 @@
-//! The tabs each connection had open, saved as JSON in
-//! `<config_dir>/workspace/<connection_id>.json`, so they reopen when the
+//! The tabs each window had open, saved as JSON so they reopen when their
 //! connection opens again, after a disconnect or a restart.
+//!
+//! Each window has a folder of its own ([`window_dir`]), so two windows
+//! never write the same file. In it, `workspace/<connection_id>.json` says
+//! which tabs a connection had open and holds their SQL ([`Workspace`]), and
+//! `layout.json` says where those tabs sit ([`WindowState`]). The first
+//! decides: [`restore`] gives a tab without a place one in the focused pane,
+//! as for files from before panes, and skips a place without a tab.
 
 use std::{
     fs, io,
@@ -9,9 +15,46 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{atomic_write::write_atomic, model::ConnectionId, redis::RedisKey};
+use crate::{atomic_write::write_atomic, layout::Layout, model::ConnectionId, redis::RedisKey};
 
 const FORMAT_VERSION: u32 = 1;
+
+/// The number of the main window. Windows that a tab moved out to follow.
+pub const MAIN_WINDOW: u32 = 1;
+
+/// The folder that window `number` saves in: the config folder for the main
+/// window, `<config_dir>/windows/<number>` for another.
+pub fn window_dir(config_dir: &Path, number: u32) -> PathBuf {
+    if number == MAIN_WINDOW {
+        config_dir.to_owned()
+    } else {
+        config_dir.join("windows").join(number.to_string())
+    }
+}
+
+/// The numbers of the other windows that were open last time, in order.
+pub fn saved_windows(config_dir: &Path) -> Vec<u32> {
+    let mut numbers: Vec<u32> = fs::read_dir(config_dir.join("windows"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|number| *number > MAIN_WINDOW)
+        .collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+/// Forgets what window `number` saved, once the user closed it. The main
+/// window always comes back, so its files stay.
+pub fn forget_window(config_dir: &Path, number: u32) -> io::Result<()> {
+    if number == MAIN_WINDOW {
+        return Ok(());
+    }
+    match fs::remove_dir_all(window_dir(config_dir, number)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
 
 /// One connection's open tabs, in strip order. Results, grids and pending
 /// row edits are not part of it.
@@ -48,6 +91,113 @@ pub enum SavedTab {
     },
 }
 
+impl SavedTab {
+    /// The tab without its SQL. Two tabs of a connection never have the same
+    /// identity.
+    pub fn identity(&self) -> Self {
+        match self {
+            Self::Query { number, .. } => Self::Query {
+                number: *number,
+                sql: String::new(),
+            },
+            Self::Table { .. }
+            | Self::RedisKey { .. }
+            | Self::RedisConsole
+            | Self::S3Folder { .. } => self.clone(),
+        }
+    }
+}
+
+/// A tab in a window's layout, by its identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPlace {
+    pub connection: ConnectionId,
+    pub tab: SavedTab,
+}
+
+/// A window's frame on the screen, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Where a window's tabs sit, in `layout.json` in its folder.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub layout: Layout<SavedPlace>,
+    pub bounds: Option<SavedBounds>,
+}
+
+impl WindowState {
+    /// Reads the layout in the folder `dir`. `None` when it is missing,
+    /// corrupt or from another format version.
+    pub fn load(dir: &Path) -> Option<Self> {
+        let text = fs::read_to_string(dir.join("layout.json")).ok()?;
+        serde_json::from_str::<WorkspaceFile<Self>>(&text)
+            .ok()
+            .filter(|file| file.version == FORMAT_VERSION)
+            .map(|file| file.workspace)
+    }
+
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        write_versioned(&dir.join("layout.json"), self)
+    }
+}
+
+/// A tab to reopen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoredTab {
+    pub connection: ConnectionId,
+    pub tab: SavedTab,
+    /// The connection showed this tab last.
+    pub last_shown: bool,
+}
+
+/// A window's tabs in their panes, from its layout and from the workspaces
+/// that its connections saved.
+pub fn restore(
+    layout: Layout<SavedPlace>,
+    workspaces: Vec<(ConnectionId, Workspace)>,
+) -> Layout<RestoredTab> {
+    let mut left: Vec<RestoredTab> = workspaces
+        .into_iter()
+        .flat_map(|(connection, workspace)| {
+            let active = workspace.active;
+            workspace
+                .tabs
+                .into_iter()
+                .enumerate()
+                .map(move |(index, tab)| RestoredTab {
+                    connection: connection.clone(),
+                    tab,
+                    last_shown: active == Some(index),
+                })
+        })
+        .collect();
+    let mut restored = layout.filter_map(|place| {
+        let index = left.iter().position(|tab| {
+            tab.connection == place.connection && tab.tab.identity() == place.tab.identity()
+        })?;
+        Some(left.remove(index))
+    });
+    for tab in left {
+        restored.append(tab);
+    }
+    restored
+}
+
+fn write_versioned(path: &Path, content: impl Serialize) -> io::Result<()> {
+    let file = WorkspaceFile {
+        version: FORMAT_VERSION,
+        workspace: content,
+    };
+    let json = serde_json::to_string_pretty(&file).expect("a workspace serializes to JSON");
+    write_atomic(path, json.as_bytes())
+}
+
 #[derive(Serialize, Deserialize)]
 struct WorkspaceFile<W> {
     version: u32,
@@ -76,12 +226,7 @@ impl Workspace {
     /// Writes the workspace of connection `id` atomically, creating the
     /// folder when missing.
     pub fn save(&self, config_dir: &Path, id: &ConnectionId) -> io::Result<()> {
-        let file = WorkspaceFile {
-            version: FORMAT_VERSION,
-            workspace: self,
-        };
-        let json = serde_json::to_string_pretty(&file).expect("a workspace serializes to JSON");
-        write_atomic(&path(config_dir, id), json.as_bytes())
+        write_versioned(&path(config_dir, id), self)
     }
 
     /// Removes the workspace of connection `id`. Nothing to remove is fine.
@@ -131,6 +276,7 @@ mod key_text_or_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{Side, Slot, Target};
 
     fn id() -> ConnectionId {
         ConnectionId::new("c-one")
@@ -249,5 +395,175 @@ mod tests {
         assert_eq!(Workspace::load(dir.path(), &id()), Workspace::default());
         assert_eq!(Workspace::load(dir.path(), &other), every_kind());
         Workspace::delete(dir.path(), &id()).expect("deleting twice is fine");
+    }
+
+    fn table(name: &str) -> SavedTab {
+        SavedTab::Table {
+            schema: "public".into(),
+            name: name.into(),
+        }
+    }
+
+    fn query(number: u32, sql: &str) -> SavedTab {
+        SavedTab::Query {
+            number,
+            sql: sql.into(),
+        }
+    }
+
+    fn place(connection: &str, tab: SavedTab) -> SavedPlace {
+        SavedPlace {
+            connection: ConnectionId::new(connection),
+            tab: tab.identity(),
+        }
+    }
+
+    /// The tabs of each pane, by table name or SQL.
+    fn panes(layout: &Layout<RestoredTab>) -> Vec<Vec<String>> {
+        layout
+            .panes()
+            .iter()
+            .map(|pane| {
+                pane.tabs()
+                    .iter()
+                    .map(|tab| match &tab.tab {
+                        SavedTab::Table { name, .. } => name.clone(),
+                        SavedTab::Query { sql, .. } => sql.clone(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A tab on screen, so a test can split its pane.
+    struct Open(SavedPlace);
+
+    impl Slot for Open {
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn tabs_come_back_in_the_panes_that_held_them() {
+        let mut open = Layout::default();
+        for tab in [
+            place("c-shop", table("orders")),
+            place("c-shop", query(2, "")),
+            place("c-cache", SavedTab::RedisConsole),
+        ] {
+            open.append(Open(tab));
+        }
+        let at = |open: &Layout<Open>, tab: &SavedTab| {
+            open.position(|place| place.0.tab == *tab)
+                .expect("the tab is there")
+        };
+        let console = at(&open, &SavedTab::RedisConsole);
+        open.move_tab(
+            console,
+            Target::Side {
+                pane: console.pane,
+                side: Side::Right,
+            },
+        );
+        let second = at(&open, &query(2, ""));
+        open.set_pinned(second, true);
+        let state = WindowState {
+            layout: open.filter_map(|place| Some(place.0.clone())),
+            bounds: Some(SavedBounds {
+                x: 10.,
+                y: 20.,
+                width: 1200.,
+                height: 780.,
+            }),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        state.save(dir.path()).unwrap();
+        let state = WindowState::load(dir.path()).expect("the layout loads");
+        assert_eq!(state.bounds.unwrap().width, 1200.);
+
+        // The connection's file decides which tabs there are: it does not
+        // know `orders` any more, and `customers` is new to the layout.
+        let shop = Workspace {
+            tabs: vec![table("customers"), query(2, "SELECT 2")],
+            active: Some(1),
+        };
+        let cache = Workspace {
+            tabs: vec![SavedTab::RedisConsole],
+            active: Some(0),
+        };
+        let restored = restore(
+            state.layout.clone(),
+            vec![
+                (ConnectionId::new("c-shop"), shop.clone()),
+                (ConnectionId::new("c-cache"), cache),
+            ],
+        );
+        assert_eq!(
+            panes(&restored),
+            [vec!["SELECT 2"], vec!["RedisConsole", "customers"]]
+        );
+        assert!(restored.panes()[0].is_pinned(0));
+        let last: Vec<bool> = restored.tabs().map(|tab| tab.last_shown).collect();
+        assert_eq!(last, [true, true, false]);
+
+        // Without the console its pane is gone.
+        let restored = restore(state.layout, vec![(ConnectionId::new("c-shop"), shop)]);
+        assert_eq!(panes(&restored), [["SELECT 2", "customers"]]);
+    }
+
+    #[test]
+    fn files_from_before_panes_open_in_one_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(dir.path(), &id());
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            r#"{"version": 1, "tabs": [
+                {"kind": "table", "schema": "public", "name": "orders"},
+                {"kind": "query", "number": 1, "sql": "SELECT 1"}
+            ], "active": 1}"#,
+        )
+        .unwrap();
+        assert_eq!(WindowState::load(dir.path()), None);
+        let restored = restore(
+            Layout::default(),
+            vec![(id(), Workspace::load(dir.path(), &id()))],
+        );
+        assert_eq!(panes(&restored), [["orders", "SELECT 1"]]);
+        assert!(restored.tabs().nth(1).unwrap().last_shown);
+    }
+
+    #[test]
+    fn each_window_has_its_own_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path();
+        assert_eq!(window_dir(config, MAIN_WINDOW), config);
+        assert_eq!(saved_windows(config), Vec::<u32>::new());
+
+        every_kind().save(config, &id()).unwrap();
+        for number in [10, 2] {
+            let window = window_dir(config, number);
+            WindowState::default().save(&window).unwrap();
+            Workspace {
+                tabs: vec![query(number, "")],
+                active: None,
+            }
+            .save(&window, &id())
+            .unwrap();
+        }
+        assert_eq!(saved_windows(config), [2, 10]);
+        assert_eq!(Workspace::load(config, &id()), every_kind());
+        assert_eq!(
+            Workspace::load(&window_dir(config, 10), &id()).tabs,
+            [query(10, "")]
+        );
+
+        forget_window(config, 2).unwrap();
+        forget_window(config, 2).expect("forgetting twice is fine");
+        forget_window(config, MAIN_WINDOW).unwrap();
+        assert_eq!(saved_windows(config), [10]);
+        assert_eq!(Workspace::load(config, &id()), every_kind());
     }
 }
