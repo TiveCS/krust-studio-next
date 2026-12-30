@@ -422,6 +422,7 @@ pub struct SqlEditor {
     link: Link,
     /// The session's reconnect count that `link` already reflects.
     seen_reconnects: u64,
+    _tree_changes: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     session: EditorSession,
     run: RunState,
@@ -498,7 +499,7 @@ impl SqlEditor {
             )
             .searchable(true)
         });
-        let mut subscriptions = vec![
+        let subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor_edits),
             cx.subscribe(&db_select, |this, _, event, cx| {
                 if let SelectEvent::Confirm(Some(picked)) = event {
@@ -514,9 +515,9 @@ impl SqlEditor {
                 }
             }),
         ];
-        if let Some(tree) = &sql_tree {
-            subscriptions.push(cx.observe(tree, Self::on_tree_changed));
-        }
+        let tree_changes = sql_tree
+            .as_ref()
+            .map(|tree| cx.observe(tree, Self::on_tree_changed));
 
         let connect_inputs = {
             let connections = owner.connections.read(cx);
@@ -603,6 +604,7 @@ impl SqlEditor {
             context_error: None,
             link: Link::Ok,
             seen_reconnects: 0,
+            _tree_changes: tree_changes,
             _subscriptions: subscriptions,
             session,
             run: RunState::Idle,
@@ -737,6 +739,13 @@ impl SqlEditor {
             .get(&self.owner.id)
             .and_then(|connection| sql_config(&connection.config))
             .and_then(|sql| sql.shown_schemas.clone())
+    }
+
+    /// Follows `tree`, the object tree of the window the tab moved to.
+    pub fn set_tree(&mut self, tree: Option<Entity<ObjectTree>>, cx: &mut Context<Self>) {
+        self._tree_changes = tree
+            .as_ref()
+            .map(|tree| cx.observe(tree, Self::on_tree_changed));
     }
 
     fn on_tree_changed(&mut self, tree: Entity<ObjectTree>, cx: &mut Context<Self>) {

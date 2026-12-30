@@ -419,6 +419,12 @@ impl<T> Layout<T> {
         self.root.pane_mut(at.pane)?.tabs.get_mut(at.index)
     }
 
+    /// The tab that the focused pane showed last, on screen or not.
+    pub fn focused_tab(&self) -> Option<&T> {
+        let pane = self.pane(self.focused)?;
+        pane.tabs.get(pane.active)
+    }
+
     /// The same panes with only the tabs that `keep` returns, as it returns
     /// them. This also makes a layout read from a file sound: panes left
     /// empty go, and the focus and active tabs point at something.

@@ -1,16 +1,20 @@
-//! The shell's right-click menus: a tab's close items and a connection's
-//! actions (`F4b`). Each item acts through the [`Shell`], so a menu item and
+//! The shell's right-click menus: a tab's actions (`F4b`, `P3c`) and a
+//! connection's (`F4b`). Each item acts through the [`Shell`], so a menu item and
 //! the matching button run the same code, and destructive items ask first.
 
 use gpui_kit::{
     Context, WeakEntity, Window,
     component::menu::{PopupMenu, PopupMenuItem},
     prelude::FluentBuilder as _,
+    px,
 };
-use krust_core::model::{ConnectionConfig, ConnectionId};
+use krust_core::{
+    layout::Side,
+    model::{ConnectionConfig, ConnectionId},
+};
 
-use super::{Closing, Shell, tabs::TabTarget};
-use crate::sessions::SessionState;
+use super::{CloseTab, Closing, ReopenClosedTab, Shell, SplitRight, tabs::TabTarget};
+use crate::{sessions::SessionState, theme::lucide};
 
 /// An item that runs `run` on the shell, if it is still open.
 fn shell_item(
@@ -24,7 +28,8 @@ fn shell_item(
     })
 }
 
-/// The menu of the tab that shows `target`.
+/// The menu of the tab that shows `target`. The close items act on the tab's
+/// pane.
 pub(super) fn tab_menu(
     menu: PopupMenu,
     shell: WeakEntity<Shell>,
@@ -34,21 +39,41 @@ pub(super) fn tab_menu(
     let Some(state) = shell.upgrade() else {
         return menu;
     };
-    let targets: Vec<TabTarget> = state
-        .read(cx)
-        .tabs
-        .iter()
-        .map(|tab| tab.target.clone())
-        .collect();
-    let Some(index) = targets.iter().position(|tab| tab == &target) else {
+    let state = state.read(cx);
+    let Some(at) = state.open_position(&target) else {
         return menu;
     };
-    let others: Vec<TabTarget> = targets
+    let Some(pane) = state.layout.pane(at.pane) else {
+        return menu;
+    };
+    let can_split = state.layout.can_split(at.pane);
+    let has_closed = state.state.windows.read(cx).has_closed();
+    let pinned = pane.is_pinned(at.index);
+    // Each open tab of the pane, with its index.
+    let open: Vec<(usize, TabTarget)> = pane
+        .tabs()
         .iter()
-        .filter(|tab| **tab != target)
-        .cloned()
+        .enumerate()
+        .filter(|(_, tab)| tab.body().is_some())
+        .map(|(index, tab)| (index, tab.target.clone()))
         .collect();
-    let right: Vec<TabTarget> = targets[index + 1..].to_vec();
+    let picked = |pick: &dyn Fn(usize) -> bool| -> Vec<TabTarget> {
+        open.iter()
+            .filter(|(index, _)| pick(*index))
+            .map(|(_, target)| target.clone())
+            .collect()
+    };
+    let others = picked(&|index| index != at.index && !pane.is_pinned(index));
+    let right = picked(&|index| index > at.index && !pane.is_pinned(index));
+    let all = picked(&|_| true);
+
+    let split = |label, icon, side| {
+        shell_item(&shell, label, move |shell, window, cx| {
+            shell.split_tab(at, side, window, cx)
+        })
+        .icon(lucide(icon))
+        .disabled(!can_split)
+    };
     let close = |label, tabs: Vec<TabTarget>| {
         let disabled = tabs.is_empty();
         shell_item(&shell, label, move |shell, window, cx| {
@@ -56,11 +81,42 @@ pub(super) fn tab_menu(
         })
         .disabled(disabled)
     };
-    menu.item(close("Close", vec![target.clone()]))
+    let (moved, pin) = (target.clone(), target.clone());
+    menu.min_w(px(248.))
+        .item(split("Split right", "columns-2", Side::Right).action(Box::new(SplitRight)))
+        .item(split("Split down", "rows-2", Side::Down))
+        .item(
+            shell_item(&shell, "Move to new window", move |shell, window, cx| {
+                shell.move_to_new_window(&moved, window, cx)
+            })
+            .icon(lucide("app-window")),
+        )
+        .separator()
+        .item(
+            shell_item(
+                &shell,
+                if pinned { "Unpin tab" } else { "Pin tab" },
+                move |shell, _, cx| shell.set_pinned(&pin, !pinned, cx),
+            )
+            .icon(lucide(if pinned { "pin-off" } else { "pin" })),
+        )
+        .separator()
+        .item(
+            close("Close", vec![target])
+                .icon(lucide("x"))
+                .action(Box::new(CloseTab)),
+        )
         .item(close("Close others", others))
         .item(close("Close tabs to the right", right))
+        .item(close("Close all", all))
         .separator()
-        .item(close("Close all", targets))
+        .item(
+            shell_item(&shell, "Reopen closed tab", |shell, window, cx| {
+                shell.reopen_closed_tab(window, cx)
+            })
+            .action(Box::new(ReopenClosedTab))
+            .disabled(!has_closed),
+        )
 }
 
 /// The menu of connection `id`, in the rail and on the sidebar header.

@@ -154,6 +154,9 @@ pub enum Run {
     RunQuery,
     RunScript,
     CloseTab,
+    SplitRight,
+    SplitDown,
+    MoveToNewWindow,
     Connect,
     Disconnect,
     NewConnection,
@@ -161,7 +164,7 @@ pub enum Run {
 }
 
 impl Run {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::NewQuery,
         Self::NewTable,
         Self::NewKey,
@@ -170,6 +173,9 @@ impl Run {
         Self::RunQuery,
         Self::RunScript,
         Self::CloseTab,
+        Self::SplitRight,
+        Self::SplitDown,
+        Self::MoveToNewWindow,
         Self::Connect,
         Self::Disconnect,
         Self::NewConnection,
@@ -194,6 +200,9 @@ impl Run {
             Self::RunQuery => "play",
             Self::RunScript => "fast-forward",
             Self::CloseTab => "x",
+            Self::SplitRight => "columns-2",
+            Self::SplitDown => "rows-2",
+            Self::MoveToNewWindow => "app-window",
             Self::Connect => "plug",
             Self::Disconnect => "unplug",
             Self::OpenSettings => "settings",
@@ -228,7 +237,8 @@ impl Run {
             Self::RunQuery | Self::RunScript => {
                 matches!(now.tab, Some(ActiveTab::Query { can_run: true }))
             }
-            Self::CloseTab => now.tab.is_some(),
+            Self::CloseTab | Self::MoveToNewWindow => now.tab.is_some(),
+            Self::SplitRight | Self::SplitDown => now.can_split,
             Self::Connect => matches!(now.connection, Some(C::Closed | C::Failed)),
             Self::Disconnect => matches!(
                 now.connection,
@@ -249,6 +259,8 @@ pub struct Situation {
     pub connection: Option<ActiveConnection>,
     /// The active tab; `None` when no tab is open.
     pub tab: Option<ActiveTab>,
+    /// The focused pane has a tab to split off.
+    pub can_split: bool,
 }
 
 /// The session of the active connection.
@@ -369,6 +381,21 @@ pub const COMMANDS: &[Command] = &[
         "Reopen closed tab",
         &[&[Key::Primary, Key::Shift, Key::Literal("T")]],
     ),
+    Command::new(
+        "split-right",
+        ShortcutGroup::General,
+        "Split right",
+        &[&[Key::Primary, Key::Literal("\\")]],
+    )
+    .runs(Run::SplitRight),
+    Command::new("split-down", ShortcutGroup::General, "Split down", NO_KEYS).runs(Run::SplitDown),
+    Command::new(
+        "move-to-new-window",
+        ShortcutGroup::General,
+        "Move to new window",
+        NO_KEYS,
+    )
+    .runs(Run::MoveToNewWindow),
     Command::new("connect", ShortcutGroup::General, "Connect", NO_KEYS).runs(Run::Connect),
     Command::new("disconnect", ShortcutGroup::General, "Disconnect", NO_KEYS).runs(Run::Disconnect),
     Command::new(
@@ -747,6 +774,7 @@ mod tests {
             can_add_connection: true,
             connection: Some(ActiveConnection::Sql { has_schema: true }),
             tab: None,
+            can_split: false,
         };
         assert_eq!(
             labels(now),
@@ -773,6 +801,7 @@ mod tests {
             can_add_connection: true,
             connection: Some(ActiveConnection::Sql { has_schema: true }),
             tab: Some(tab),
+            can_split: false,
         };
 
         let query = labels(sql(ActiveTab::Query { can_run: true }));
@@ -796,11 +825,35 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_splits_off_only_a_pane_with_another_tab() {
+        let one = Situation {
+            tab: Some(ActiveTab::Table),
+            ..Situation::default()
+        };
+        assert_eq!(
+            labels(one),
+            vec![
+                "Refresh tab",
+                "Close tab",
+                "Move to new window",
+                "Open settings"
+            ]
+        );
+        let two = labels(Situation {
+            can_split: true,
+            ..one
+        });
+        assert!(two.contains(&"Split right") && two.contains(&"Split down"));
+        assert_eq!(find("Split right").format_keys(Platform::Other), "Ctrl \\");
+    }
+
+    #[test]
     fn redis_and_closed_connections_offer_their_own_commands() {
         let redis = labels(Situation {
             can_add_connection: true,
             connection: Some(ActiveConnection::Redis),
             tab: Some(ActiveTab::RedisKey),
+            can_split: false,
         });
         assert_eq!(
             redis,
@@ -809,6 +862,7 @@ mod tests {
                 "Open command console",
                 "Refresh tab",
                 "Close tab",
+                "Move to new window",
                 "Disconnect",
                 "New connection",
                 "Open settings"
@@ -820,6 +874,7 @@ mod tests {
                 can_add_connection: true,
                 connection: Some(state),
                 tab: None,
+                can_split: false,
             });
             assert_eq!(offered, vec!["Connect", "New connection", "Open settings"]);
         }
@@ -828,6 +883,7 @@ mod tests {
             can_add_connection: true,
             connection: Some(ActiveConnection::Connecting),
             tab: None,
+            can_split: false,
         });
         assert_eq!(
             connecting,

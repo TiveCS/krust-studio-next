@@ -1,64 +1,89 @@
-//! `P12`: each connection's open tabs, saved with
-//! [`krust_core::workspace`] and reopened when the connection opens again,
-//! after a disconnect or a restart.
+//! `P12` and `P3c`: each window's tabs and panes, saved with
+//! [`krust_core::workspace`]. They are back in place, off screen, as the
+//! window opens, and each tab opens when its connection does, after a
+//! disconnect or a restart.
 //!
-//! [`Shell::save_workspace`] is the one place that writes a workspace.
-//! Opening and closing a tab save at once and SQL edits after a pause. A
-//! disconnect and closing the window save what is open before the tabs go,
-//! so they do not count as the user closing tabs.
+//! [`Shell::save_workspace`] and [`Shell::save_layout`] are the only places
+//! that write them. Opening, closing and moving a tab save at once, SQL
+//! edits and a dragged divider after a pause. A disconnect and closing krust
+//! keep the tabs, so they do not count as the user closing tabs.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use gpui_kit::{App, Context, Window};
 use krust_core::{
+    layout::TabAt,
     model::ConnectionId,
     sql::TableRef,
-    workspace::{SavedTab, Workspace},
+    workspace::{MAIN_WINDOW, SavedPlace, SavedTab, WindowState, Workspace, restore, window_dir},
 };
 
 use super::{
     Shell,
-    tabs::{Tab, TabBody, TabTarget},
+    tabs::{Content, Tab, TabBody, TabTarget},
 };
 use crate::{s3::Place, settings::config_folder};
 
-/// How long SQL edits wait for a pause in typing before they are saved.
+/// How long SQL edits and a divider wait for a pause before they are saved.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 impl Shell {
-    /// The workspace of connection `id`, from its open tabs.
+    /// The folder this window saves in.
+    fn folder(&self, cx: &App) -> Option<PathBuf> {
+        let dir = config_folder(self.state.connections.read(cx))?;
+        Some(window_dir(&dir, self.number))
+    }
+
+    /// The tabs of connection `id`, open or waiting.
     fn workspace_of(&self, id: &ConnectionId, cx: &App) -> Workspace {
         // A New table tab is not kept: its table does not exist yet.
-        let tabs: Vec<(&Tab, SavedTab)> = self
-            .tabs
-            .iter()
+        let tabs: Vec<(u64, SavedTab)> = self
+            .layout
+            .tabs()
             .filter(|tab| tab.target.connection() == id)
-            .filter_map(|tab| Some((tab, saved_tab(tab, cx)?)))
+            .filter_map(|tab| Some((tab.shown, saved_tab(&tab.target, tab.sql(cx))?)))
             .collect();
-        let active = self
-            .last_active
-            .get(id)
-            .and_then(|target| tabs.iter().position(|(tab, _)| &tab.target == target));
+        let active = (0..tabs.len())
+            .filter(|index| tabs[*index].0 > 0)
+            .max_by_key(|index| tabs[*index].0);
         Workspace {
             tabs: tabs.into_iter().map(|(_, saved)| saved).collect(),
             active,
         }
     }
 
-    /// Writes the workspace of connection `id` from its open tabs, or
-    /// removes it once the connection is deleted, and drops a save that
-    /// waits. A failed write keeps the last file; the tabs stay open.
+    /// Writes the tabs of connection `id` and where they sit, or removes
+    /// them once the connection is deleted, and drops a save that waits. A
+    /// failed write keeps the last file; the tabs stay open.
     pub(super) fn save_workspace(&mut self, id: &ConnectionId, cx: &App) {
         self.pending_saves.remove(id);
-        let connections = self.state.connections.read(cx);
-        let Some(dir) = config_folder(connections) else {
+        let Some(dir) = self.folder(cx) else {
             return;
         };
-        let _ = if connections.get(id).is_some() {
+        let _ = if self.state.connections.read(cx).get(id).is_some() {
             self.workspace_of(id, cx).save(&dir, id)
         } else {
             Workspace::delete(&dir, id)
         };
+        self.save_layout(cx);
+    }
+
+    /// Writes where the tabs sit.
+    pub(super) fn save_layout(&mut self, cx: &App) {
+        self.pending_layout_save = None;
+        let Some(dir) = self.folder(cx) else {
+            return;
+        };
+        let state = WindowState {
+            layout: self.layout.filter_map(|tab| {
+                Some(SavedPlace {
+                    connection: tab.target.connection().clone(),
+                    tab: saved_tab(&tab.target, String::new())?,
+                })
+            }),
+            bounds: self.bounds,
+        };
+        let _ = state.save(&dir);
     }
 
     /// Saves the workspace of connection `id` once SQL edits pause for
@@ -73,92 +98,181 @@ impl Shell {
         self.pending_saves.insert(id.clone(), save);
     }
 
+    /// Saves the layout once a drag of a divider or of the window pauses.
+    pub(super) fn save_layout_soon(&mut self, cx: &mut Context<Self>) {
+        if self.layout.tabs().next().is_none() {
+            return;
+        }
+        self.pending_layout_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            this.update(cx, |this, cx| this.save_layout(cx)).ok();
+        }));
+    }
+
     /// Saves the workspace of every connection with open tabs, as the
     /// window closes.
     pub(super) fn save_all_workspaces(&mut self, cx: &App) {
         let ids: BTreeSet<ConnectionId> = self
-            .tabs
-            .iter()
-            .map(|tab| tab.target.connection().clone())
+            .open_tabs()
+            .map(|(tab, _)| tab.target.connection().clone())
             .collect();
         for id in &ids {
             self.save_workspace(id, cx);
         }
     }
 
-    /// Reopens the tabs connection `id` had open last time, in order, with
-    /// their SQL and the same tab active, unless it has tabs open already.
-    pub(super) fn restore_workspace(
+    /// Puts the saved tabs back in their panes, to wait for their
+    /// connections.
+    pub(super) fn load_layout(&mut self, cx: &mut Context<Self>) {
+        let connections = self.state.connections.read(cx);
+        let ids: Vec<ConnectionId> = connections.list().iter().map(|c| c.id.clone()).collect();
+        self.active = ids.first().cloned();
+        let Some(dir) = self.folder(cx) else {
+            return;
+        };
+        let state = WindowState::load(&dir).unwrap_or_default();
+        let workspaces = ids
+            .into_iter()
+            .map(|id| {
+                let workspace = Workspace::load(&dir, &id);
+                (id, workspace)
+            })
+            .collect();
+        let restored = restore(state.layout, workspaces);
+        let mut last_shown = 0;
+        self.layout = restored.filter_map(|tab| {
+            let (mut target, sql) = target_of(&tab.connection, &tab.tab);
+            if self.holds(&target, cx) {
+                // Two windows saved the same tab, as krust ended while it
+                // moved. A query tab may hold other SQL, so it stays, under
+                // a number of its own.
+                let TabTarget::Query { connection, number } = &mut target else {
+                    return None;
+                };
+                *number = self
+                    .state
+                    .windows
+                    .update(cx, |windows, _| windows.next_query(connection));
+            }
+            if let TabTarget::Query { connection, number } = &target {
+                self.state
+                    .windows
+                    .update(cx, |windows, _| windows.saw_query(connection, *number));
+            }
+            last_shown += u64::from(tab.last_shown);
+            Some(Tab {
+                target,
+                content: Content::Waiting { sql },
+                shown: if tab.last_shown { last_shown } else { 0 },
+            })
+        });
+        self.shown = last_shown;
+        // Another window opens on the connection of the tab it showed.
+        if self.number != MAIN_WINDOW
+            && let Some(tab) = self.layout.focused_tab()
+        {
+            self.active = Some(tab.target.connection().clone());
+        }
+    }
+
+    /// Whether another window has a tab for `target`, open or waiting.
+    fn holds(&self, target: &TabTarget, cx: &App) -> bool {
+        self.others(cx).iter().any(|window| {
+            window
+                .shell()
+                .is_some_and(|shell| shell.read(cx).position(target).is_some())
+        })
+    }
+
+    /// Opens the tabs that wait for connection `id`, whose session is open
+    /// now. When the sidebar shows this connection, the tab it showed last
+    /// is active again.
+    pub(super) fn wake_tabs(
         &mut self,
         id: &ConnectionId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.tabs.iter().any(|tab| tab.target.connection() == id) {
+        let waits = |tab: &Tab| {
+            tab.target.connection() == id && matches!(tab.content, Content::Waiting { .. })
+        };
+        // A query tab takes the keyboard as it opens.
+        let focused = window.focused(cx);
+        let mut woken = false;
+        while let Some(at) = self.layout.position(waits) {
+            woken |= self.wake_tab(at, window, cx);
+        }
+        if !woken || self.active.as_ref() != Some(id) {
+            window.focus(focused.as_ref().unwrap_or(&self.focus_handle), cx);
             return;
         }
-        let Some(dir) = config_folder(self.state.connections.read(cx)) else {
-            return;
+        let last = self
+            .open_tabs()
+            .filter(|(tab, _)| tab.target.connection() == id)
+            .max_by_key(|(tab, _)| tab.shown)
+            .map(|(tab, _)| tab.target.clone());
+        if let Some(at) = last.and_then(|target| self.position(&target)) {
+            // The shell takes the keyboard back first: it may sit in a query
+            // tab that is hidden now.
+            window.focus(&self.focus_handle, cx);
+            self.focus_tab(at);
+            self.focus_shown(window, cx);
+        }
+    }
+
+    /// Opens the waiting tab at `at`, or drops one that its session cannot
+    /// show: a SQL tab on a Redis connection, or the other way round.
+    fn wake_tab(&mut self, at: TabAt, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.layout.get(at) else {
+            return false;
         };
-        let workspace = Workspace::load(&dir, id);
+        let (target, sql) = (tab.target.clone(), tab.sql(cx));
+        let content = self
+            .can_show(&target, cx)
+            .then(|| self.open_content(&target, window, cx))
+            .flatten();
+        let Some(content) = content else {
+            self.layout.remove(at);
+            return false;
+        };
+        if let Content::Open {
+            body: TabBody::Query(editor),
+            ..
+        } = &content
+        {
+            let input = editor.read(cx).editor().clone();
+            input.update(cx, |input, cx| input.set_value(sql, window, cx));
+        }
+        if let Some(tab) = self.layout.get_mut(at) {
+            tab.content = content;
+        }
+        true
+    }
+
+    fn can_show(&self, target: &TabTarget, cx: &App) -> bool {
         let sessions = self.state.sessions.read(cx);
-        let kind = if sessions.sql(id).is_some() {
-            Kind::Sql
-        } else if sessions.redis(id).is_some() {
-            Kind::Redis
-        } else {
-            Kind::S3
-        };
-        let mut shown_any = false;
-        let mut active = None;
-        for (index, saved) in workspace.tabs.into_iter().enumerate() {
-            let Some((target, sql)) = restored_tab(id, saved, kind) else {
-                continue;
-            };
-            if let TabTarget::Query { number, .. } = target {
-                let last = self.last_query_number.entry(id.clone()).or_insert(0);
-                *last = (*last).max(number);
+        let id = target.connection();
+        match target {
+            TabTarget::Table { .. } | TabTarget::Query { .. } | TabTarget::NewTable { .. } => {
+                sessions.sql(id).is_some()
             }
-            let Some(shown) = self.show_tab(target, window, cx) else {
-                continue;
-            };
-            shown_any = true;
-            if let (Some(sql), TabBody::Query(editor)) = (sql, &self.tabs[shown].body) {
-                let input = editor.read(cx).editor().clone();
-                input.update(cx, |input, cx| input.set_value(sql, window, cx));
+            TabTarget::RedisKey { .. } | TabTarget::RedisConsole { .. } => {
+                sessions.redis(id).is_some()
             }
-            if workspace.active == Some(index) {
-                active = Some(shown);
-            }
+            TabTarget::S3Folder { .. } => sessions.s3(id).is_some(),
         }
-        if !shown_any {
-            return;
-        }
-        if let Some(index) = active {
-            self.focus_tab(index);
-        }
-        // Each query tab took the focus as it opened, so the keyboard may
-        // sit in one that is now hidden, out of reach of the shortcuts.
-        window.focus(&self.focus_handle, cx);
-        self.focus_shown(window, cx);
     }
 }
 
-fn saved_tab(tab: &Tab, cx: &App) -> Option<SavedTab> {
-    Some(match &tab.target {
+fn saved_tab(target: &TabTarget, sql: String) -> Option<SavedTab> {
+    Some(match target {
         TabTarget::Table { table, .. } => SavedTab::Table {
             schema: table.schema.clone(),
             name: table.name.clone(),
         },
         TabTarget::Query { number, .. } => SavedTab::Query {
             number: *number,
-            sql: match &tab.body {
-                TabBody::Query(editor) => editor.read(cx).editor().read(cx).text().to_string(),
-                TabBody::Table(_)
-                | TabBody::RedisKey(_)
-                | TabBody::RedisConsole(_)
-                | TabBody::S3Folder(_) => String::new(),
-            },
+            sql,
         },
         TabTarget::RedisKey { database, key, .. } => SavedTab::RedisKey {
             database: *database,
@@ -173,56 +287,26 @@ fn saved_tab(tab: &Tab, cx: &App) -> Option<SavedTab> {
     })
 }
 
-/// The store family of a session, which decides the tabs it can show.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Sql,
-    Redis,
-    S3,
-}
-
 /// The tab that `saved` reopens on connection `id`, and the SQL a query tab
-/// starts with. `None` for a tab its session cannot show: a SQL tab on a
-/// Redis connection, or the other way round.
-fn restored_tab(
-    id: &ConnectionId,
-    saved: SavedTab,
-    kind: Kind,
-) -> Option<(TabTarget, Option<String>)> {
+/// starts with.
+fn target_of(id: &ConnectionId, saved: &SavedTab) -> (TabTarget, String) {
     let connection = id.clone();
-    match saved {
-        SavedTab::Table { schema, name } if kind == Kind::Sql => Some((
-            TabTarget::Table {
-                connection,
-                table: TableRef::new(schema, name),
-            },
-            None,
-        )),
-        SavedTab::Query { number, sql } if kind == Kind::Sql => {
-            Some((TabTarget::Query { connection, number }, Some(sql)))
-        }
-        SavedTab::RedisKey { database, key } if kind == Kind::Redis => Some((
-            TabTarget::RedisKey {
-                connection,
-                database,
-                key,
-            },
-            None,
-        )),
-        SavedTab::RedisConsole if kind == Kind::Redis => {
-            Some((TabTarget::RedisConsole { connection }, None))
-        }
-        SavedTab::S3Folder { bucket, prefix } if kind == Kind::S3 => Some((
-            TabTarget::S3Folder {
-                connection,
-                place: Place { bucket, prefix },
-            },
-            None,
-        )),
-        SavedTab::Table { .. }
-        | SavedTab::Query { .. }
-        | SavedTab::RedisKey { .. }
-        | SavedTab::RedisConsole
-        | SavedTab::S3Folder { .. } => None,
-    }
+    let target = match saved.clone() {
+        SavedTab::Table { schema, name } => TabTarget::Table {
+            connection,
+            table: TableRef::new(schema, name),
+        },
+        SavedTab::Query { number, sql } => return (TabTarget::Query { connection, number }, sql),
+        SavedTab::RedisKey { database, key } => TabTarget::RedisKey {
+            connection,
+            database,
+            key,
+        },
+        SavedTab::RedisConsole => TabTarget::RedisConsole { connection },
+        SavedTab::S3Folder { bucket, prefix } => TabTarget::S3Folder {
+            connection,
+            place: Place { bucket, prefix },
+        },
+    };
+    (target, String::new())
 }

@@ -1,12 +1,14 @@
-//! The main window: a rail with one button per connection, the object tree
-//! of the active connection, a tab strip, and a status bar. See "Shell" in
-//! the UI spec. Splits and pop-out windows come in `P3c`.
+//! A krust window: a rail with one button per connection, the object tree
+//! of the active connection, the panes with the tabs, and a status bar. See
+//! "Shell" in the UI spec.
 
 pub(crate) mod discard;
 mod menus;
+mod panes;
 mod rename;
 pub mod tabs;
 pub mod tree;
+pub mod windows;
 mod workspace;
 
 use std::{collections::HashMap, path::PathBuf, time::Duration};
@@ -23,16 +25,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
     connections::PasswordChange,
+    layout::{Layout, PaneId, Side, TabAt},
     model::{Connection, ConnectionConfig, ConnectionId},
     sql::{TableKind, TableRef, ddl::SchemaChange},
     ssh::{HostKey, KNOWN_HOSTS_ENV, KnownHosts},
+    workspace::{MAIN_WINDOW, SavedBounds},
 };
 
 use self::{
     discard::Discard,
+    panes::{Dragging, PaneFocus},
     rename::RenameDialog,
-    tabs::{Tab, TabBody, TabTarget, tab_body},
+    tabs::{Content, Tab, TabBody, TabTarget, tab_body},
     tree::{ObjectTree, TreeEvent},
+    windows::{ClosedTab, OpenWindow},
 };
 use crate::{
     AppState,
@@ -68,11 +74,11 @@ actions!(
         NextTab,
         PrevTab,
         ReopenClosedTab,
+        SplitRight,
     ]
 );
 
 const CONTEXT: &str = "Shell";
-const MAX_CLOSED_TABS: usize = 20;
 /// How long a closing window waits for stopped transfers to clean up.
 const STOP_WAIT: Duration = Duration::from_millis(1500);
 
@@ -108,6 +114,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-t", ReopenClosedTab, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-t", ReopenClosedTab, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-\\", SplitRight, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-\\", SplitRight, Some(CONTEXT)),
     ]);
 }
 
@@ -141,30 +151,31 @@ struct QuickOpenSession {
     _subscriptions: Vec<Subscription>,
 }
 
-struct ClosedTab {
-    target: TabTarget,
-    sql: Option<String>,
-}
-
 pub struct Shell {
     state: AppState,
+    number: u32,
     focus_handle: FocusHandle,
     /// The connection whose tree the sidebar shows.
     active: Option<ConnectionId>,
     trees: HashMap<ConnectionId, SidebarTree>,
-    tabs: Vec<Tab>,
-    active_tab: Option<usize>,
-    /// Recently closed tabs, most recent last, for Reopen closed tab.
-    closed_tabs: Vec<ClosedTab>,
-    /// Scrolls the tab strip so the active tab is in view.
-    tab_scroll: ScrollHandle,
-    last_query_number: HashMap<ConnectionId, u32>,
-    /// The tab each connection showed last, kept in its saved workspace
-    /// while another connection's tab is active.
-    last_active: HashMap<ConnectionId, TabTarget>,
+    /// Every tab, in its pane. The tabs of a closed connection wait there
+    /// off screen.
+    layout: Layout<Tab>,
+    /// Counts tabs as they are shown, for [`Tab::shown`].
+    shown: u64,
+    pane_focus: HashMap<PaneId, PaneFocus>,
+    /// Scrolls each tab strip so its shown tab is in view.
+    pane_scroll: HashMap<PaneId, ScrollHandle>,
+    dragging: Option<Dragging>,
+    /// Tabs that came from another window and were not drawn here yet. See
+    /// [`TabBody::claim`].
+    unclaimed: Vec<TabTarget>,
     /// A workspace save that waits for a pause in SQL edits, per connection.
     /// Replacing or removing one cancels it.
     pending_saves: HashMap<ConnectionId, Task<()>>,
+    pending_layout_save: Option<Task<()>>,
+    /// Where this window is, unless it is the main one, which opens centered.
+    bounds: Option<SavedBounds>,
     /// The last connection dialog opened. Holding it keeps the view alive
     /// after it closes, so its Saved or Deleted event still arrives.
     dialog: Option<(Entity<ConnectionDialog>, Subscription)>,
@@ -198,63 +209,91 @@ impl Closing {
 }
 
 impl Shell {
-    pub fn new(state: AppState, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The shell of window `number`, with the tabs it had open last time
+    /// waiting for their connections.
+    pub fn new(state: AppState, number: u32, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let shell = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             shell
                 .update(cx, |shell, cx| {
                     let close = shell.may_close(&Closing::Window, window, cx);
                     if close {
-                        shell.save_all_workspaces(cx);
-                        shell.cancel_all_tabs(cx);
+                        shell.leave(cx);
                     }
                     close
                 })
                 .unwrap_or(true)
         });
+        if number != MAIN_WINDOW {
+            window.set_window_title(&format!("krust · Window {number}"));
+        }
         let focus_handle = cx.focus_handle();
         let subscriptions = vec![
             cx.observe(&state.connections, |this, connections, cx| {
                 // Keep the active connection when it still exists.
                 let list = connections.read(cx).list();
-                if !this
+                let exists = |id: &ConnectionId| list.iter().any(|c| &c.id == id);
+                let active = this
                     .active
-                    .as_ref()
-                    .is_some_and(|id| list.iter().any(|c| &c.id == id))
-                {
-                    this.active = list.first().map(|c| c.id.clone());
+                    .clone()
+                    .filter(exists)
+                    .or_else(|| list.first().map(|c| c.id.clone()));
+                let mut gone: Vec<ConnectionId> = Vec::new();
+                for tab in this.layout.tabs() {
+                    let id = tab.target.connection();
+                    if !exists(id) && !gone.contains(id) {
+                        gone.push(id.clone());
+                    }
+                }
+                this.active = active;
+                for id in gone {
+                    this.close_tabs_of(&id, cx);
                 }
                 cx.notify();
             }),
             cx.observe(&state.sessions, |_, _, cx| cx.notify()),
             cx.subscribe_in(&state.sessions, window, Self::on_session_event),
             cx.observe(&state.update, |_, _, cx| cx.notify()),
-            // A click on something that takes no keyboard, such as the tab
-            // strip or the sidebar, focuses the shell. The table on screen
-            // still draws its selected cell, so its keys must keep working.
+            cx.observe_window_bounds(window, |this, window, cx| {
+                if !this.is_main() {
+                    this.note_bounds(window);
+                    this.save_layout_soon(cx);
+                }
+            }),
+            // A click on something that takes no keyboard, such as the
+            // sidebar, focuses the shell. The table on screen still draws
+            // its selected cell, so its keys must keep working.
             cx.on_focus(&focus_handle, window, |this, window, cx| {
                 this.focus_shown_table(window, cx);
             }),
+            Self::watch_escape(cx),
+            cx.on_release({
+                let shell = cx.entity_id();
+                move |this, cx| {
+                    this.state
+                        .windows
+                        .update(cx, |windows, _| windows.remove(shell));
+                }
+            }),
         ];
         window.focus(&focus_handle, cx);
-        let active = state
-            .connections
-            .read(cx)
-            .list()
-            .first()
-            .map(|connection| connection.id.clone());
-        Self {
+        let this = OpenWindow::new(number, window.window_handle(), cx.weak_entity());
+        state.windows.update(cx, |windows, _| windows.add(this));
+        let mut shell = Self {
             state,
+            number,
             focus_handle,
-            active,
+            active: None,
             trees: HashMap::new(),
-            tabs: Vec::new(),
-            active_tab: None,
-            closed_tabs: Vec::new(),
-            tab_scroll: ScrollHandle::new(),
-            last_query_number: HashMap::new(),
-            last_active: HashMap::new(),
+            layout: Layout::default(),
+            shown: 0,
+            pane_focus: HashMap::new(),
+            pane_scroll: HashMap::new(),
+            dragging: None,
+            unclaimed: Vec::new(),
             pending_saves: HashMap::new(),
+            pending_layout_save: None,
+            bounds: None,
             dialog: None,
             new_key_dialog: None,
             quick_open_dialog: None,
@@ -262,101 +301,35 @@ impl Shell {
             table_review: None,
             key_delete_dialog: None,
             _subscriptions: subscriptions,
+        };
+        if !shell.is_main() {
+            shell.note_bounds(window);
         }
+        shell.load_layout(cx);
+        for id in shell.state.sessions.read(cx).open() {
+            shell.open_tree(&id, window, cx);
+            shell.wake_tabs(&id, window, cx);
+        }
+        shell
     }
 
     fn on_session_event(
         &mut self,
-        sessions: &Entity<crate::sessions::Sessions>,
+        _: &Entity<crate::sessions::Sessions>,
         event: &SessionEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
             SessionEvent::Opened(id) => {
-                if let Some(driver) = sessions.read(cx).sql(id) {
-                    // Postgres opens `public`. MariaDB opens the connection's
-                    // database, which is a schema there.
-                    let (open, shown) =
-                        match self.state.connections.read(cx).get(id).map(|c| &c.config) {
-                            Some(ConnectionConfig::MariaDb(sql)) => {
-                                (sql.database.clone(), sql.shown_schemas.clone())
-                            }
-                            Some(ConnectionConfig::Postgres(sql)) => {
-                                (Some("public".into()), sql.shown_schemas.clone())
-                            }
-                            _ => (Some("public".into()), None),
-                        };
-                    let tree = cx.new(|cx| ObjectTree::new(driver, open, shown, window, cx));
-                    let connection = id.clone();
-                    cx.subscribe_in(
-                        &tree,
-                        window,
-                        move |this, _, event, window, cx| match event {
-                            TreeEvent::OpenTable(table) => this.open_tab(
-                                TabTarget::Table {
-                                    connection: connection.clone(),
-                                    table: table.clone(),
-                                },
-                                window,
-                                cx,
-                            ),
-                            TreeEvent::OpenInEditor(table) => {
-                                this.open_table_in_editor(&connection, table, window, cx)
-                            }
-                            TreeEvent::NewTable(schema) => {
-                                this.open_new_table(&connection, schema.clone(), window, cx)
-                            }
-                            TreeEvent::RenameTable(table) => {
-                                this.review_table_change(&connection, table, true, window, cx)
-                            }
-                            TreeEvent::DeleteTable(table) => {
-                                this.review_table_change(&connection, table, false, window, cx)
-                            }
-                        },
-                    )
-                    .detach();
-                    self.trees.insert(id.clone(), SidebarTree::Sql(tree));
-                } else if let Some(driver) = sessions.read(cx).redis(id) {
-                    let tree = cx.new(|cx| RedisKeyTree::new(driver, window, cx));
-                    let connection = id.clone();
-                    cx.subscribe_in(
-                        &tree,
-                        window,
-                        move |this, _, event, window, cx| match event {
-                            RedisTreeEvent::OpenKey { database, key } => this.open_tab(
-                                TabTarget::RedisKey {
-                                    connection: connection.clone(),
-                                    database: *database,
-                                    key: key.clone(),
-                                },
-                                window,
-                                cx,
-                            ),
-                            RedisTreeEvent::DatabaseChanged(db) => {
-                                this.on_redis_db_changed(&connection, *db, cx);
-                            }
-                            RedisTreeEvent::DeleteKey { database, key } => {
-                                this.review_key_delete(&connection, *database, key, window, cx)
-                            }
-                        },
-                    )
-                    .detach();
-                    self.trees.insert(id.clone(), SidebarTree::Redis(tree));
-                } else if let Some(client) = sessions.read(cx).s3(id) {
-                    let tree = cx.new(|cx| S3Tree::new(client, window, cx));
-                    let connection = id.clone();
-                    cx.subscribe_in(&tree, window, move |this, _, event, window, cx| {
-                        let S3TreeEvent::Open { place, new_tab } = event;
-                        this.open_s3(&connection, place.clone(), *new_tab, window, cx);
-                    })
-                    .detach();
-                    self.trees.insert(id.clone(), SidebarTree::S3(tree));
-                }
-                self.restore_workspace(id, window, cx);
+                self.open_tree(id, window, cx);
+                self.wake_tabs(id, window, cx);
             }
             SessionEvent::UnknownHostKey(id, key) => {
-                self.prompt_host_key(id.clone(), key.clone(), window, cx);
+                // Every window hears of it; one of them asks.
+                if self.state.windows.read(cx).connects(id) == Some(self.number) {
+                    self.prompt_host_key(id.clone(), key.clone(), window, cx);
+                }
             }
             SessionEvent::Closed(id) => {
                 self.state
@@ -367,6 +340,89 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+
+    /// Builds the sidebar tree of connection `id`, whose session is open.
+    fn open_tree(&mut self, id: &ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        let sessions = self.state.sessions.clone();
+        if let Some(driver) = sessions.read(cx).sql(id) {
+            // Postgres opens `public`. MariaDB opens the connection's
+            // database, which is a schema there.
+            let (open, shown) = match self.state.connections.read(cx).get(id).map(|c| &c.config) {
+                Some(ConnectionConfig::MariaDb(sql)) => {
+                    (sql.database.clone(), sql.shown_schemas.clone())
+                }
+                Some(ConnectionConfig::Postgres(sql)) => {
+                    (Some("public".into()), sql.shown_schemas.clone())
+                }
+                _ => (Some("public".into()), None),
+            };
+            let tree = cx.new(|cx| ObjectTree::new(driver, open, shown, window, cx));
+            let connection = id.clone();
+            cx.subscribe_in(
+                &tree,
+                window,
+                move |this, _, event, window, cx| match event {
+                    TreeEvent::OpenTable(table) => this.open_tab(
+                        TabTarget::Table {
+                            connection: connection.clone(),
+                            table: table.clone(),
+                        },
+                        window,
+                        cx,
+                    ),
+                    TreeEvent::OpenInEditor(table) => {
+                        this.open_table_in_editor(&connection, table, window, cx)
+                    }
+                    TreeEvent::NewTable(schema) => {
+                        this.open_new_table(&connection, schema.clone(), window, cx)
+                    }
+                    TreeEvent::RenameTable(table) => {
+                        this.review_table_change(&connection, table, true, window, cx)
+                    }
+                    TreeEvent::DeleteTable(table) => {
+                        this.review_table_change(&connection, table, false, window, cx)
+                    }
+                },
+            )
+            .detach();
+            self.trees.insert(id.clone(), SidebarTree::Sql(tree));
+        } else if let Some(driver) = sessions.read(cx).redis(id) {
+            let tree = cx.new(|cx| RedisKeyTree::new(driver, window, cx));
+            let connection = id.clone();
+            cx.subscribe_in(
+                &tree,
+                window,
+                move |this, _, event, window, cx| match event {
+                    RedisTreeEvent::OpenKey { database, key } => this.open_tab(
+                        TabTarget::RedisKey {
+                            connection: connection.clone(),
+                            database: *database,
+                            key: key.clone(),
+                        },
+                        window,
+                        cx,
+                    ),
+                    RedisTreeEvent::DatabaseChanged(db) => {
+                        this.on_redis_db_changed(&connection, *db, cx);
+                    }
+                    RedisTreeEvent::DeleteKey { database, key } => {
+                        this.review_key_delete(&connection, *database, key, window, cx)
+                    }
+                },
+            )
+            .detach();
+            self.trees.insert(id.clone(), SidebarTree::Redis(tree));
+        } else if let Some(client) = sessions.read(cx).s3(id) {
+            let tree = cx.new(|cx| S3Tree::new(client, window, cx));
+            let connection = id.clone();
+            cx.subscribe_in(&tree, window, move |this, _, event, window, cx| {
+                let S3TreeEvent::Open { place, new_tab } = event;
+                this.open_s3(&connection, place.clone(), *new_tab, window, cx);
+            })
+            .detach();
+            self.trees.insert(id.clone(), SidebarTree::S3(tree));
+        }
     }
 
     fn prompt_host_key(
@@ -457,6 +513,10 @@ impl Shell {
             Ok(None)
         };
         let known_hosts = self.state.known_hosts.clone();
+        let number = self.number;
+        self.state
+            .windows
+            .update(cx, |windows, _| windows.connecting(id, number));
         self.state
             .sessions
             .update(cx, |sessions, cx| match (password, ssh_secret) {
@@ -470,11 +530,7 @@ impl Shell {
     }
 
     fn disconnect(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            if tab.target.connection() == id {
-                tab.body.cancel_running(cx);
-            }
-        }
+        // Every window closes its tabs as it hears of this.
         self.state
             .sessions
             .update(cx, |sessions, cx| sessions.close(id, cx));
@@ -519,8 +575,8 @@ impl Shell {
         if window.has_active_dialog(cx) {
             return;
         }
-        if let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index)) {
-            tab.body.refresh(window, cx);
+        if let Some(body) = self.active_body() {
+            body.refresh(window, cx);
         }
     }
 
@@ -586,14 +642,11 @@ impl Shell {
             connection: connection.clone(),
             table,
         };
-        self.open_tab(target.clone(), window, cx);
-        if let Some(Tab {
-            body: TabBody::Table(browser),
-            ..
-        }) = self.tabs.iter().find(|tab| tab.target == target)
-        {
-            browser.update(cx, |browser, cx| browser.focus_column(column, cx));
-        }
+        self.open_tab_then(target, window, cx, |body, _, cx| {
+            if let TabBody::Table(browser) = body {
+                browser.update(cx, |browser, cx| browser.focus_column(column, cx));
+            }
+        });
     }
 
     fn sync_quick_open(&mut self, cx: &mut Context<Self>) {
@@ -731,9 +784,9 @@ impl Shell {
             }
         });
         let tab = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| match (&tab.target, &tab.body) {
+            .active_tab()
+            .and_then(|tab| Some((&tab.target, tab.body()?)))
+            .map(|tab| match tab {
                 (TabTarget::NewTable { .. }, _) => ActiveTab::NewTable,
                 (_, TabBody::Table(_)) => ActiveTab::Table,
                 (_, TabBody::Query(editor)) => ActiveTab::Query {
@@ -747,6 +800,7 @@ impl Shell {
             can_add_connection: self.state.connections.read(cx).load_error().is_none(),
             connection,
             tab,
+            can_split: self.layout.can_split(self.layout.focused()),
         }
     }
 
@@ -754,11 +808,7 @@ impl Shell {
     /// when it shows a table of the active connection, else the sidebar's.
     fn new_table_schema(&self, cx: &App) -> Option<String> {
         let id = self.active.as_ref()?;
-        match self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| &tab.target)
-        {
+        match self.active_tab().map(|tab| &tab.target) {
             Some(TabTarget::Table { connection, table }) if connection == id => {
                 return Some(table.schema.clone());
             }
@@ -796,9 +846,12 @@ impl Shell {
                     editor.update(cx, |editor, cx| editor.execute(mode, window, cx));
                 }
             }
-            (Run::CloseTab, _) => {
-                if let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index)) {
-                    self.close(Closing::Tabs(vec![tab.target.clone()]), window, cx);
+            (Run::CloseTab, _) => self.close_active_tab(window, cx),
+            (Run::SplitRight, _) => self.split_active(Side::Right, window, cx),
+            (Run::SplitDown, _) => self.split_active(Side::Down, window, cx),
+            (Run::MoveToNewWindow, _) => {
+                if let Some(target) = self.active_tab().map(|tab| tab.target.clone()) {
+                    self.move_to_new_window(&target, window, cx);
                 }
             }
             (Run::Connect, Some(id)) => self.activate(id, cx),
@@ -820,9 +873,10 @@ impl Shell {
         if self.state.sessions.read(cx).sql(&id).is_none() {
             return;
         }
-        let last = self.last_query_number.entry(id.clone()).or_insert(0);
-        *last += 1;
-        let number = *last;
+        let number = self
+            .state
+            .windows
+            .update(cx, |windows, _| windows.next_query(&id));
         self.open_tab(
             TabTarget::Query {
                 connection: id,
@@ -878,15 +932,22 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let last = |shell: &Self| {
+            shell
+                .layout
+                .tabs()
+                .filter_map(|tab| match &tab.target {
+                    TabTarget::NewTable {
+                        connection, number, ..
+                    } if connection == id => Some(*number),
+                    _ => None,
+                })
+                .max()
+        };
         let number = self
-            .tabs
-            .iter()
-            .filter_map(|tab| match &tab.target {
-                TabTarget::NewTable {
-                    connection, number, ..
-                } if connection == id => Some(*number),
-                _ => None,
-            })
+            .in_all_windows(cx, last)
+            .into_iter()
+            .flatten()
             .max()
             .unwrap_or(0)
             + 1;
@@ -911,17 +972,11 @@ impl Shell {
             connection: id.clone(),
             table: table.clone(),
         };
-        if let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|tab| matches!(&tab.body, TabBody::Table(body) if body == browser))
-        {
-            let old = std::mem::replace(&mut tab.target, target.clone());
-            for active in self.last_active.values_mut() {
-                if *active == old {
-                    *active = target.clone();
-                }
-            }
+        let tab = self
+            .layout
+            .position(|tab| matches!(tab.body(), Some(TabBody::Table(body)) if body == browser));
+        if let Some(tab) = tab.and_then(|at| self.layout.get_mut(at)) {
+            tab.target = target;
         }
         self.save_workspace(id, cx);
         cx.notify();
@@ -964,7 +1019,11 @@ impl Shell {
             window,
             move |this, _, event: &ReviewEvent, window, cx| {
                 let ReviewEvent::Applied(changes) = event;
-                this.table_changed(&connection, &table, changes, window, cx);
+                let (connection, table, changes) =
+                    (connection.clone(), table.clone(), changes.clone());
+                this.in_every_window(window, cx, move |this, window, cx| {
+                    this.table_changed(&connection, &table, &changes, window, cx)
+                });
             },
         );
         self.table_review = Some((review, applied));
@@ -992,19 +1051,12 @@ impl Shell {
                         connection: id.clone(),
                         table: renamed.clone(),
                     };
-                    for tab in &mut self.tabs {
-                        if tab.target == old {
-                            tab.target = target.clone();
-                            if let TabBody::Table(browser) = &tab.body {
-                                browser.update(cx, |browser, cx| {
-                                    browser.retarget(renamed.clone(), window, cx)
-                                });
-                            }
-                        }
-                    }
-                    for active in self.last_active.values_mut() {
-                        if *active == old {
-                            *active = target.clone();
+                    if let Some(at) = self.position(&old)
+                        && let Some(tab) = self.layout.get_mut(at)
+                    {
+                        tab.target = target;
+                        if let Some(TabBody::Table(browser)) = tab.body() {
+                            browser.update(cx, |browser, cx| browser.retarget(renamed, window, cx));
                         }
                     }
                 }
@@ -1031,14 +1083,11 @@ impl Shell {
             connection: id.clone(),
             table: table.clone(),
         };
-        self.open_tab(target.clone(), window, cx);
-        if let Some(Tab {
-            body: TabBody::Table(browser),
-            ..
-        }) = self.tabs.iter().find(|tab| tab.target == target)
-        {
-            browser.update(cx, |browser, cx| browser.set_view(View::Structure, cx));
-        }
+        self.open_tab_then(target, window, cx, |body, _, cx| {
+            if let TabBody::Table(browser) = body {
+                browser.update(cx, |browser, cx| browser.set_view(View::Structure, cx));
+            }
+        });
     }
 
     /// Reviews deleting `key` from the key tree's menu, with the Production
@@ -1073,21 +1122,40 @@ impl Shell {
         );
         let connection = id.clone();
         let key = key.clone();
-        let events = cx.subscribe(&dialog, move |this, _, event: &ProdDeleteEvent, cx| {
-            let ProdDeleteEvent::Deleted = event;
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, _, event: &ProdDeleteEvent, window, cx| {
+                let ProdDeleteEvent::Deleted = event;
+                this.key_deleted(&connection, database, &key, window, cx);
+            },
+        );
+        self.key_delete_dialog = Some((dialog, events));
+    }
+
+    /// `key` is gone: in every window its tab closes and it leaves the tree.
+    fn key_deleted(
+        &mut self,
+        id: &ConnectionId,
+        database: u16,
+        key: &krust_core::redis::RedisKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, key) = (id.clone(), key.clone());
+        self.in_every_window(window, cx, move |this, _, cx| {
             this.remove_tab(
                 &TabTarget::RedisKey {
-                    connection: connection.clone(),
+                    connection: id.clone(),
                     database,
                     key: key.clone(),
                 },
                 cx,
             );
-            if let Some(SidebarTree::Redis(tree)) = this.trees.get(&connection) {
+            if let Some(SidebarTree::Redis(tree)) = this.trees.get(&id) {
                 tree.update(cx, |tree, cx| tree.remove_key(database, &key, cx));
             }
         });
-        self.key_delete_dialog = Some((dialog, events));
     }
 
     /// Opens the Redis command console tab for `id`.
@@ -1123,14 +1191,20 @@ impl Shell {
         let connection = id.clone();
         let events = cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
             let NewKeyEvent::Created { database, key } = event;
-            if let Some(SidebarTree::Redis(tree)) = this.trees.get(&connection) {
-                tree.update(cx, |tree, cx| tree.insert_key(*database, key.clone(), cx));
-            }
+            let (id, database, key) = (connection.clone(), *database, key.clone());
+            this.in_every_window(window, cx, {
+                let key = key.clone();
+                move |this, _, cx| {
+                    if let Some(SidebarTree::Redis(tree)) = this.trees.get(&id) {
+                        tree.update(cx, |tree, cx| tree.insert_key(database, key.clone(), cx));
+                    }
+                }
+            });
             this.open_tab(
                 TabTarget::RedisKey {
                     connection: connection.clone(),
-                    database: *database,
-                    key: key.clone(),
+                    database,
+                    key,
                 },
                 window,
                 cx,
@@ -1145,36 +1219,69 @@ impl Shell {
         {
             tree.update(cx, |tree, cx| tree.sync_database(new_db, cx));
         }
-        let active = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.target.clone());
-        self.tabs.retain(|tab| {
-            !matches!(
-                &tab.target,
-                TabTarget::RedisKey {
-                    connection,
-                    database,
-                    ..
-                } if connection == id && *database != new_db
-            )
-        });
-        self.active_tab = active
-            .and_then(|target| self.tabs.iter().position(|tab| tab.target == target))
-            .or((!self.tabs.is_empty()).then_some(0));
+        let elsewhere = |tab: &Tab| {
+            tab.body().is_some()
+                && matches!(
+                    &tab.target,
+                    TabTarget::RedisKey {
+                        connection,
+                        database,
+                        ..
+                    } if connection == id && *database != new_db
+                )
+        };
+        while let Some(at) = self.layout.position(elsewhere) {
+            self.layout.remove(at);
+        }
         self.save_workspace(id, cx);
         cx.notify();
     }
 
-    /// What the open tabs show, in strip order.
+    /// What the open tabs show, pane by pane in strip order.
     pub fn tab_targets(&self) -> Vec<TabTarget> {
-        self.tabs.iter().map(|tab| tab.target.clone()).collect()
+        self.open_tabs()
+            .map(|(tab, _)| tab.target.clone())
+            .collect()
+    }
+
+    /// The tabs on the strips, with their views.
+    fn open_tabs(&self) -> impl Iterator<Item = (&Tab, &TabBody)> {
+        self.layout
+            .tabs()
+            .filter_map(|tab| Some((tab, tab.body()?)))
+    }
+
+    /// The place of the tab of `target`, on a strip or waiting for its
+    /// connection.
+    fn position(&self, target: &TabTarget) -> Option<TabAt> {
+        self.layout.position(|tab| &tab.target == target)
+    }
+
+    fn open_position(&self, target: &TabTarget) -> Option<TabAt> {
+        self.layout
+            .position(|tab| &tab.target == target && tab.body().is_some())
+    }
+
+    /// The shown tab of the focused pane. The sidebar, the breadcrumb, the
+    /// status bar and every shortcut follow it.
+    fn active_tab(&self) -> Option<&Tab> {
+        self.layout.get(self.layout.active()?)
+    }
+
+    fn active_body(&self) -> Option<&TabBody> {
+        self.active_tab()?.body()
+    }
+
+    fn sql_tree(&self, id: &ConnectionId) -> Option<Entity<ObjectTree>> {
+        match self.trees.get(id) {
+            Some(SidebarTree::Sql(tree)) => Some(tree.clone()),
+            _ => None,
+        }
     }
 
     /// The currently active tab's [`SqlEditor`], if the active tab is a query tab.
     pub fn active_sql_editor(&self) -> Option<Entity<SqlEditor>> {
-        let tab = self.tabs.get(self.active_tab?)?;
-        match &tab.body {
+        match self.active_body()? {
             TabBody::Query(editor) => Some(editor.clone()),
             TabBody::Table(_)
             | TabBody::RedisKey(_)
@@ -1185,8 +1292,7 @@ impl Shell {
 
     /// The currently active tab's [`TableBrowser`], if the active tab is a table tab.
     pub fn active_table_browser(&self) -> Option<Entity<TableBrowser>> {
-        let tab = self.tabs.get(self.active_tab?)?;
-        match &tab.body {
+        match self.active_body()? {
             TabBody::Table(browser) => Some(browser.clone()),
             TabBody::Query(_)
             | TabBody::RedisKey(_)
@@ -1197,8 +1303,7 @@ impl Shell {
 
     /// The currently active tab's [`RedisKeyView`], if the active tab is a Redis key tab.
     pub fn active_redis_key_view(&self) -> Option<Entity<RedisKeyView>> {
-        let tab = self.tabs.get(self.active_tab?)?;
-        match &tab.body {
+        match self.active_body()? {
             TabBody::RedisKey(view) => Some(view.clone()),
             TabBody::Table(_)
             | TabBody::Query(_)
@@ -1209,8 +1314,7 @@ impl Shell {
 
     /// The currently active tab's [`S3Browser`], if the active tab is an S3 folder.
     pub fn active_s3_browser(&self) -> Option<Entity<S3Browser>> {
-        let tab = self.tabs.get(self.active_tab?)?;
-        match &tab.body {
+        match self.active_body()? {
             TabBody::S3Folder(browser) => Some(browser.clone()),
             TabBody::Table(_)
             | TabBody::Query(_)
@@ -1234,13 +1338,9 @@ impl Shell {
             place: place.clone(),
         };
         let reuse = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
+            .active_tab()
             .filter(|tab| tab.target.connection() == id)
-            .and_then(|tab| match &tab.body {
-                TabBody::S3Folder(browser) => Some(browser.clone()),
-                _ => None,
-            });
+            .and_then(|_| self.active_s3_browser());
         match reuse {
             Some(browser) if !new_tab => self.navigate_s3(&browser, place, window, cx),
             _ => self.open_tab(target, window, cx),
@@ -1256,188 +1356,225 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| matches!(&tab.body, TabBody::S3Folder(body) if body == browser))
+        let Some(at) = self
+            .layout
+            .position(|tab| matches!(tab.body(), Some(TabBody::S3Folder(body)) if body == browser))
         else {
             return;
         };
-        let connection = self.tabs[index].target.connection().clone();
+        let Some(connection) = self
+            .layout
+            .get(at)
+            .map(|tab| tab.target.connection().clone())
+        else {
+            return;
+        };
         let target = TabTarget::S3Folder {
             connection: connection.clone(),
             place: place.clone(),
         };
-        if self.tabs.iter().any(|tab| tab.target == target) {
+        if self.open_position(&target).is_some() || self.window_of(&target, cx).is_some() {
             return self.open_tab(target, window, cx);
         }
-        self.tabs[index].target = target;
+        if let Some(tab) = self.layout.get_mut(at) {
+            tab.target = target;
+        }
         browser.update(cx, |browser, cx| browser.show(place, window, cx));
-        self.focus_tab(index);
+        self.focus_tab(at);
         self.focus_shown(window, cx);
         self.save_workspace(&connection, cx);
         cx.notify();
     }
 
-    /// Shows the tab of `target`, opening it if needed, and saves the
-    /// workspace when it opened.
+    /// Goes to the tab of `target`, in whichever window has it, or opens it
+    /// in the focused pane.
     fn open_tab(&mut self, target: TabTarget, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.tabs.len();
+        self.open_tab_then(target, window, cx, |_, _, _| {});
+    }
+
+    /// [`Shell::open_tab`], then runs `then` on the tab's view.
+    fn open_tab_then(
+        &mut self,
+        target: TabTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&TabBody, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let is_new = self.open_position(&target).is_none();
+        if is_new && let Some(other) = self.window_of(&target, cx) {
+            return other.update_later(cx, move |shell, window, cx| {
+                window.activate_window();
+                if !window.has_active_dialog(cx) {
+                    shell.open_tab_then(target, window, cx, then);
+                }
+            });
+        }
         let connection = target.connection().clone();
-        self.show_tab(target, window, cx);
-        if self.tabs.len() > open {
-            self.save_workspace(&connection, cx);
+        if let Some(at) = self.show_tab(target, window, cx) {
+            if is_new {
+                self.save_workspace(&connection, cx);
+            }
+            if let Some(body) = self.layout.get(at).and_then(Tab::body).cloned() {
+                then(&body, window, cx);
+            }
         }
         cx.notify();
     }
 
     /// Makes the tab of `target` active, opening it when it is not open,
-    /// and returns its index. `None` when its connection is not open.
+    /// and returns its place. `None` when its connection is not open.
     fn show_tab(
         &mut self,
         target: TabTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        if let Some(index) = self.tabs.iter().position(|tab| tab.target == target) {
-            if self.active_tab != Some(index) && self.focus_handle.contains_focused(window, cx) {
-                window.focus(&self.focus_handle, cx);
-            }
-            self.focus_tab(index);
-            self.focus_shown(window, cx);
-            Some(index)
-        } else {
-            let connected = self
-                .state
-                .sessions
-                .read(cx)
-                .connected(target.connection())?;
-            let sql_tree = match self.trees.get(target.connection()) {
-                Some(SidebarTree::Sql(tree)) => Some(tree.clone()),
-                _ => None,
-            };
-            let take_shell_focus = !matches!(
-                target,
-                TabTarget::Query { .. }
-                    | TabTarget::NewTable { .. }
-                    | TabTarget::RedisConsole { .. }
-            ) && self.focus_handle.contains_focused(window, cx);
-            let body = tab_body(
-                &target,
-                connected,
-                self.state.connections.clone(),
-                self.state.preferences.clone(),
-                self.state.activity.clone(),
-                sql_tree,
+    ) -> Option<TabAt> {
+        if let Some(at) = self.open_position(&target) {
+            self.show_at(at, window, cx);
+            return Some(at);
+        }
+        let take_shell_focus = !matches!(
+            target,
+            TabTarget::Query { .. } | TabTarget::NewTable { .. } | TabTarget::RedisConsole { .. }
+        ) && self.focus_handle.contains_focused(window, cx);
+        let content = self.open_content(&target, window, cx)?;
+        let tab = Tab {
+            target,
+            content,
+            shown: 0,
+        };
+        let at = self.layout.insert(tab, false, self.layout.focused(), None);
+        if take_shell_focus {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.focus_tab(at);
+        self.mark_s3_folder(cx);
+        Some(at)
+    }
+
+    /// Shows the open tab at `at` and gives it the keyboard.
+    fn show_at(&mut self, at: TabAt, window: &mut Window, cx: &mut Context<Self>) {
+        // The tab on screen until now may hold the keyboard, and it goes
+        // away.
+        if self.layout.active() != Some(at) && self.focus_handle.contains_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.focus_tab(at);
+        self.focus_shown(window, cx);
+        cx.notify();
+    }
+
+    /// Builds the view of `target`. `None` when its connection is not open.
+    fn open_content(
+        &mut self,
+        target: &TabTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Content> {
+        let connected = self
+            .state
+            .sessions
+            .read(cx)
+            .connected(target.connection())?;
+        let body = tab_body(
+            target,
+            connected,
+            self.state.connections.clone(),
+            self.state.preferences.clone(),
+            self.state.activity.clone(),
+            self.sql_tree(target.connection()),
+            window,
+            cx,
+        );
+        let _events = self.watch(target, &body, window, cx);
+        Some(Content::Open { body, _events })
+    }
+
+    /// Acts on what the view of a tab reports, for as long as the tab is in
+    /// this window.
+    fn watch(
+        &self,
+        target: &TabTarget,
+        body: &TabBody,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let connection = target.connection().clone();
+        match body {
+            TabBody::RedisKey(view) => cx.subscribe_in(
+                view,
                 window,
-                cx,
-            );
-            let subscription = match &body {
-                TabBody::RedisKey(view) => {
-                    let connection = target.connection().clone();
-                    Some(
-                        cx.subscribe(view, move |this, _, event: &RedisKeyEvent, cx| {
-                            let RedisKeyEvent::Deleted { database, key } = event;
-                            let target = TabTarget::RedisKey {
-                                connection: connection.clone(),
-                                database: *database,
-                                key: key.clone(),
-                            };
-                            this.remove_tab(&target, cx);
-                            if let Some(SidebarTree::Redis(tree)) = this.trees.get(&connection) {
-                                tree.update(cx, |tree, cx| tree.remove_key(*database, key, cx));
-                            }
-                        }),
-                    )
-                }
-                TabBody::RedisConsole(console) => {
-                    let connection = target.connection().clone();
-                    Some(
-                        cx.subscribe(console, move |this, _, event: &ConsoleEvent, cx| {
-                            let ConsoleEvent::DatabaseChanged(new_db) = event;
-                            this.on_redis_db_changed(&connection, *new_db, cx);
-                        }),
-                    )
-                }
-                TabBody::S3Folder(browser) => {
-                    let connection = target.connection().clone();
-                    Some(cx.subscribe_in(
-                        browser,
-                        window,
-                        move |this, browser, event: &S3BrowserEvent, window, cx| match event {
-                            S3BrowserEvent::Navigate(place) => {
-                                this.navigate_s3(browser, place.clone(), window, cx)
-                            }
-                            S3BrowserEvent::OpenInNewTab(place) => {
-                                this.open_s3(&connection, place.clone(), true, window, cx)
-                            }
-                            S3BrowserEvent::FoldersChanged(place) => {
-                                if let Some(SidebarTree::S3(tree)) = this.trees.get(&connection) {
-                                    tree.update(cx, |tree, cx| tree.refresh(place, cx));
-                                }
-                            }
-                        },
-                    ))
-                }
-                TabBody::Query(editor) => {
-                    let connection = target.connection().clone();
-                    Some(cx.subscribe(editor, move |this, _, event, cx| {
-                        let SqlEditorEvent::SqlChanged = event;
-                        this.save_workspace_soon(&connection, cx);
-                    }))
-                }
-                TabBody::Table(browser) => {
-                    let connection = target.connection().clone();
-                    Some(cx.subscribe_in(
-                        browser,
-                        window,
-                        move |this, browser, event: &TableTabEvent, window, cx| match event {
-                            // The tab opened before its rows could take the
-                            // keyboard.
-                            TableTabEvent::Loaded => {
-                                if this.active_table_browser().as_ref() == Some(browser) {
-                                    this.focus_shown_table(window, cx);
-                                }
-                            }
-                            TableTabEvent::OpenTable(table) => {
-                                let target = TabTarget::Table {
-                                    connection: connection.clone(),
-                                    table: table.clone(),
-                                };
-                                this.open_tab(target, window, cx);
-                            }
-                            TableTabEvent::OpenStructure(table) => {
-                                this.open_structure(&connection, table, window, cx)
-                            }
-                            TableTabEvent::StructureChanged(table) => {
-                                if let Some(SidebarTree::Sql(tree)) = this.trees.get(&connection) {
-                                    tree.update(cx, |tree, cx| {
-                                        tree.reload_schema(&table.schema, cx)
-                                    });
-                                }
-                            }
-                            TableTabEvent::ShowSql(sql) => {
-                                this.open_sql_in_editor(&connection, sql.clone(), window, cx)
-                            }
-                            TableTabEvent::Created(table) => {
-                                this.table_created(&connection, browser, table, cx)
-                            }
-                        },
-                    ))
-                }
-            };
-            self.tabs.push(Tab {
-                target,
-                body,
-                _subscription: subscription,
-            });
-            let index = self.tabs.len() - 1;
-            if take_shell_focus {
-                window.focus(&self.focus_handle, cx);
+                move |this, _, event: &RedisKeyEvent, window, cx| {
+                    let RedisKeyEvent::Deleted { database, key } = event;
+                    this.key_deleted(&connection, *database, key, window, cx);
+                },
+            ),
+            TabBody::RedisConsole(console) => {
+                cx.subscribe(console, move |this, _, event: &ConsoleEvent, cx| {
+                    let ConsoleEvent::DatabaseChanged(new_db) = event;
+                    this.on_redis_db_changed(&connection, *new_db, cx);
+                })
             }
-            self.focus_tab(index);
-            self.mark_s3_folder(cx);
-            Some(index)
+            TabBody::S3Folder(browser) => cx.subscribe_in(
+                browser,
+                window,
+                move |this, browser, event: &S3BrowserEvent, window, cx| match event {
+                    S3BrowserEvent::Navigate(place) => {
+                        this.navigate_s3(browser, place.clone(), window, cx)
+                    }
+                    S3BrowserEvent::OpenInNewTab(place) => {
+                        this.open_s3(&connection, place.clone(), true, window, cx)
+                    }
+                    S3BrowserEvent::FoldersChanged(place) => {
+                        let (id, place) = (connection.clone(), place.clone());
+                        this.in_every_window(window, cx, move |this, _, cx| {
+                            if let Some(SidebarTree::S3(tree)) = this.trees.get(&id) {
+                                tree.update(cx, |tree, cx| tree.refresh(&place, cx));
+                            }
+                        });
+                    }
+                },
+            ),
+            TabBody::Query(editor) => cx.subscribe(editor, move |this, _, event, cx| {
+                let SqlEditorEvent::SqlChanged = event;
+                this.save_workspace_soon(&connection, cx);
+            }),
+            TabBody::Table(browser) => cx.subscribe_in(
+                browser,
+                window,
+                move |this, browser, event: &TableTabEvent, window, cx| match event {
+                    // The tab opened before its rows could take the keyboard.
+                    TableTabEvent::Loaded => {
+                        if this.active_table_browser().as_ref() == Some(browser) {
+                            this.focus_shown_table(window, cx);
+                        }
+                    }
+                    TableTabEvent::OpenTable(table) => {
+                        let target = TabTarget::Table {
+                            connection: connection.clone(),
+                            table: table.clone(),
+                        };
+                        this.open_tab(target, window, cx);
+                    }
+                    TableTabEvent::OpenStructure(table) => {
+                        this.open_structure(&connection, table, window, cx)
+                    }
+                    TableTabEvent::StructureChanged(table) => {
+                        let (id, table) = (connection.clone(), table.clone());
+                        this.in_every_window(window, cx, move |this, _, cx| {
+                            if let Some(tree) = this.sql_tree(&id) {
+                                tree.update(cx, |tree, cx| tree.reload_schema(&table.schema, cx));
+                            }
+                        });
+                    }
+                    TableTabEvent::ShowSql(sql) => {
+                        this.open_sql_in_editor(&connection, sql.clone(), window, cx)
+                    }
+                    TableTabEvent::Created(table) => {
+                        this.table_created(&connection, browser, table, cx)
+                    }
+                },
+            ),
         }
     }
 
@@ -1446,7 +1583,7 @@ impl Shell {
         if let Some(Tab {
             target: TabTarget::S3Folder { connection, place },
             ..
-        }) = self.active_tab.and_then(|index| self.tabs.get(index))
+        }) = self.active_tab()
             && let Some(SidebarTree::S3(tree)) = self.trees.get(connection)
         {
             tree.update(cx, |tree, cx| tree.set_current(Some(place.clone()), cx));
@@ -1461,22 +1598,21 @@ impl Shell {
         if let Some(editor) = self.active_sql_editor() {
             let input = editor.read(cx).editor().clone();
             input.update(cx, |input, cx| input.focus(window, cx));
-        } else if let Some(TabBody::RedisConsole(console)) = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| &tab.body)
-        {
+        } else if let Some(TabBody::RedisConsole(console)) = self.active_body() {
             console.update(cx, |console, cx| console.focus_input(window, cx));
         } else {
             self.focus_shown_table(window, cx);
         }
     }
 
-    /// Hands the keyboard from the shell to the rows of the shown table or
-    /// S3 folder.
+    /// Hands the keyboard from the shell, or from the frame of the focused
+    /// pane, to the rows of the shown table or S3 folder.
     /// Does nothing while something else has it.
     fn focus_shown_table(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus_handle.is_focused(window) {
+        let pane = self.pane_focus.get(&self.layout.focused());
+        if !self.focus_handle.is_focused(window)
+            && !pane.is_some_and(|pane| pane.handle.is_focused(window))
+        {
             return;
         }
         if let Some(browser) = self.active_table_browser() {
@@ -1486,16 +1622,26 @@ impl Shell {
         }
     }
 
-    /// Makes tab `index` active, and its connection with it, so the
-    /// sidebar, breadcrumb and status bar follow the tab (UI spec, "Shell").
-    fn focus_tab(&mut self, index: usize) {
-        self.active_tab = Some(index);
-        self.tab_scroll.scroll_to_item(index);
-        if let Some(tab) = self.tabs.get(index) {
+    /// Makes the tab at `at` active, and its pane and connection with it, so
+    /// the sidebar, breadcrumb and status bar follow the tab (UI spec,
+    /// "Shell").
+    fn focus_tab(&mut self, at: TabAt) {
+        self.layout.activate(at);
+        self.follow_active();
+    }
+
+    /// Notes that the active tab is on screen, after it changed.
+    fn follow_active(&mut self) {
+        let Some(at) = self.layout.active() else {
+            return;
+        };
+        self.shown += 1;
+        let shown = self.shown;
+        if let Some(tab) = self.layout.get_mut(at) {
+            tab.shown = shown;
             self.active = Some(tab.target.connection().clone());
-            self.last_active
-                .insert(tab.target.connection().clone(), tab.target.clone());
         }
+        self.scroll_to(at);
     }
 
     /// Closes `closing` unless it would drop pending edits; then asks first.
@@ -1513,18 +1659,26 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let pending: Vec<(SharedString, usize)> = self
-            .tabs
-            .iter()
-            .filter(|tab| closing.closes(&tab.target))
-            .map(|tab| (tab.target.title(), tab.body.pending_edits(cx)))
-            .filter(|(_, edits)| *edits > 0)
-            .collect();
-        // Transfers belong to the connection, not to a tab.
+        let edits = |shell: &Self| -> Vec<(SharedString, usize)> {
+            shell
+                .layout
+                .tabs()
+                .filter(|tab| closing.closes(&tab.target))
+                .map(|tab| (tab.target.title(), tab.pending_edits(cx)))
+                .filter(|(_, edits)| *edits > 0)
+                .collect()
+        };
+        // A disconnect and closing the main window reach every window.
+        let pending = match closing {
+            Closing::Connection(_) => self.in_all_windows(cx, edits).concat(),
+            Closing::Window if self.is_main() => self.in_all_windows(cx, edits).concat(),
+            Closing::Tabs(_) | Closing::Window => edits(self),
+        };
+        // Transfers belong to the connection, not to a tab or a window.
         let moving = match closing {
-            Closing::Tabs(_) => 0,
             Closing::Connection(id) => self.state.activity.read(cx).active(Some(id)),
-            Closing::Window => self.state.activity.read(cx).active(None),
+            Closing::Window if self.is_main() => self.state.activity.read(cx).active(None),
+            Closing::Tabs(_) | Closing::Window => 0,
         };
         let transfers = format!(
             "{moving} {}",
@@ -1587,7 +1741,12 @@ impl Shell {
             Closing::Window => Discard {
                 title: format!("Discard {changes}?").into(),
                 detail: format!(
-                    "Changes in {tabs} wait for Review & apply. Closing krust drops them.{stops}"
+                    "Changes in {tabs} wait for Review & apply. Closing {} drops them.{stops}",
+                    if self.is_main() {
+                        "krust"
+                    } else {
+                        "the window"
+                    }
                 )
                 .into(),
                 action: "Discard and close",
@@ -1628,10 +1787,9 @@ impl Shell {
             }
             Closing::Connection(id) => self.disconnect(&id, cx),
             Closing::Window => {
-                self.save_all_workspaces(cx);
-                self.cancel_all_tabs(cx);
+                self.leave(cx);
                 let activity = self.state.activity.clone();
-                if activity.read(cx).active(None) == 0 {
+                if !self.is_main() || activity.read(cx).active(None) == 0 {
                     return window.remove_window();
                 }
                 // A stopped upload removes the parts it sent; give it a
@@ -1648,7 +1806,7 @@ impl Shell {
 
     /// Whether `closing` removes the tab on screen.
     fn closes_shown_tab(&self, closing: &Closing) -> bool {
-        let Some(shown) = self.active_tab.and_then(|index| self.tabs.get(index)) else {
+        let Some(shown) = self.active_tab() else {
             return false;
         };
         match closing {
@@ -1658,45 +1816,56 @@ impl Shell {
         }
     }
 
+    /// The user closes this window. Closing the main one closes krust: every
+    /// window saves its tabs, to open them again next time.
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        if !self.is_main() {
+            return self.dissolve(cx);
+        }
+        self.save_all_workspaces(cx);
+        self.cancel_all_tabs(cx);
+        for shell in self.others(cx).iter().filter_map(OpenWindow::shell) {
+            shell.update(cx, |shell, cx| {
+                shell.save_all_workspaces(cx);
+                shell.cancel_all_tabs(cx);
+            });
+        }
+        self.close_others(cx);
+    }
+
     fn cancel_all_tabs(&self, cx: &mut App) {
-        for tab in &self.tabs {
-            tab.body.cancel_running(cx);
+        for (_, body) in self.open_tabs() {
+            body.cancel_running(cx);
         }
     }
 
+    /// Lets Reopen closed tab bring `tab` back.
+    fn remember_closed(&self, tab: &Tab, cx: &mut App) {
+        if matches!(tab.target, TabTarget::NewTable { .. }) {
+            return;
+        }
+        let closed = ClosedTab {
+            target: tab.target.clone(),
+            sql: tab.sql(cx),
+        };
+        self.state
+            .windows
+            .update(cx, |windows, _| windows.push_closed(closed));
+    }
+
     fn remove_tab(&mut self, target: &TabTarget, cx: &mut Context<Self>) {
-        let Some(index) = self.tabs.iter().position(|tab| &tab.target == target) else {
+        let Some((tab, _)) = self
+            .open_position(target)
+            .and_then(|at| self.layout.remove(at))
+        else {
             return;
         };
-        let tab = self.tabs.remove(index);
-        if !matches!(tab.target, TabTarget::NewTable { .. }) {
-            let sql = match &tab.body {
-                TabBody::Query(editor) => {
-                    Some(editor.read(cx).editor().read(cx).text().to_string())
-                }
-                TabBody::Table(_)
-                | TabBody::RedisKey(_)
-                | TabBody::RedisConsole(_)
-                | TabBody::S3Folder(_) => None,
-            };
-            self.closed_tabs.retain(|entry| entry.target != tab.target);
-            self.closed_tabs.push(ClosedTab {
-                target: tab.target.clone(),
-                sql,
-            });
-            if self.closed_tabs.len() > MAX_CLOSED_TABS {
-                let overflow = self.closed_tabs.len() - MAX_CLOSED_TABS;
-                self.closed_tabs.drain(..overflow);
-            }
+        self.remember_closed(&tab, cx);
+        if let Some(body) = tab.body() {
+            body.cancel_running(cx);
         }
-        tab.body.cancel_running(cx);
-        match self.active_tab {
-            _ if self.tabs.is_empty() => self.active_tab = None,
-            Some(active) if active > index => self.active_tab = Some(active - 1),
-            Some(active) => self.focus_tab(active.min(self.tabs.len() - 1)),
-            None => {}
-        }
-        self.save_workspace(tab.target.connection(), cx);
+        self.follow_active();
+        self.save_workspace(target.connection(), cx);
         cx.notify();
     }
 
@@ -1704,35 +1873,48 @@ impl Shell {
         if window.has_active_dialog(cx) {
             return;
         }
-        let Some(target) = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.target.clone())
-        else {
+        let Some(target) = self.active_tab().map(|tab| tab.target.clone()) else {
             return;
         };
         self.close(Closing::Tabs(vec![target]), window, cx);
     }
 
+    /// Shows the next tab of the focused pane, or the one before.
     fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) || self.tabs.len() < 2 {
+        let Some(at) = self.layout.active() else {
+            return;
+        };
+        let open: Vec<usize> = self.layout.pane(at.pane).map_or_else(Vec::new, |pane| {
+            (0..pane.tabs().len())
+                .filter(|index| pane.tabs()[*index].body().is_some())
+                .collect()
+        });
+        let Some(current) = open.iter().position(|index| *index == at.index) else {
+            return;
+        };
+        if window.has_active_dialog(cx) || open.len() < 2 {
             return;
         }
-        let current = self.active_tab.unwrap_or(0);
-        let next = (current as isize + delta).rem_euclid(self.tabs.len() as isize) as usize;
-        if self.focus_handle.contains_focused(window, cx) {
-            window.focus(&self.focus_handle, cx);
-        }
-        self.focus_tab(next);
-        self.focus_shown(window, cx);
-        cx.notify();
+        let next = (current as isize + delta).rem_euclid(open.len() as isize) as usize;
+        self.show_at(
+            TabAt {
+                pane: at.pane,
+                index: open[next],
+            },
+            window,
+            cx,
+        );
     }
 
     fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }
-        while let Some(closed) = self.closed_tabs.pop() {
+        while let Some(closed) = self
+            .state
+            .windows
+            .update(cx, |windows, _| windows.pop_closed())
+        {
             let connection = closed.target.connection().clone();
             if self
                 .state
@@ -1743,48 +1925,50 @@ impl Shell {
             {
                 continue;
             }
-            if let TabTarget::Query { number, .. } = &closed.target {
-                let last = self
-                    .last_query_number
-                    .entry(connection.clone())
-                    .or_insert(0);
-                *last = (*last).max(*number);
-            }
-            let Some(index) = self.show_tab(closed.target, window, cx) else {
-                continue;
-            };
-            if let Some(sql) = closed.sql
-                && let Some(TabBody::Query(editor)) = self.tabs.get(index).map(|tab| &tab.body)
-            {
-                let input = editor.read(cx).editor().clone();
-                input.update(cx, |input, cx| input.set_value(sql, window, cx));
-            }
+            self.open_tab_then(closed.target, window, cx, move |body, window, cx| {
+                if let TabBody::Query(editor) = body {
+                    let input = editor.read(cx).editor().clone();
+                    input.update(cx, |input, cx| input.set_value(closed.sql, window, cx));
+                }
+            });
             self.save_workspace(&connection, cx);
-            cx.notify();
             return;
         }
     }
 
     /// Closes the tabs of connection `id` as it disconnects or is deleted.
-    /// It saves them first, so they reopen on the next connect; a deleted
-    /// connection's workspace is removed instead.
+    /// Each keeps its place and waits there for the next connect. A deleted
+    /// connection's tabs go, and what was saved of them.
     fn close_tabs_of(&mut self, id: &ConnectionId, cx: &mut App) {
-        self.save_workspace(id, cx);
-        self.closed_tabs
-            .retain(|closed| closed.target.connection() != id);
-        for tab in &self.tabs {
-            if tab.target.connection() == id {
-                tab.body.cancel_running(cx);
+        self.state
+            .windows
+            .update(cx, |windows, _| windows.forget_closed(id));
+        let deleted = self.state.connections.read(cx).get(id).is_none();
+        let goes = |tab: &Tab| {
+            tab.target.connection() == id
+                && (deleted || matches!(tab.target, TabTarget::NewTable { .. }))
+        };
+        while let Some(at) = self.layout.position(goes) {
+            if let Some((tab, _)) = self.layout.remove(at)
+                && let Some(body) = tab.body()
+            {
+                body.cancel_running(cx);
             }
         }
-        let active = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.target.clone());
-        self.tabs.retain(|tab| tab.target.connection() != id);
-        self.active_tab = active
-            .and_then(|target| self.tabs.iter().position(|tab| tab.target == target))
-            .or((!self.tabs.is_empty()).then_some(0));
+        while let Some(at) = self
+            .layout
+            .position(|tab| tab.target.connection() == id && tab.body().is_some())
+        {
+            let Some(tab) = self.layout.get_mut(at) else {
+                break;
+            };
+            let sql = tab.sql(cx);
+            let was = std::mem::replace(&mut tab.content, Content::Waiting { sql });
+            if let Content::Open { body, .. } = was {
+                body.cancel_running(cx);
+            }
+        }
+        self.save_workspace(id, cx);
     }
 
     /// Opens the Rename dialog for connection `id`.
@@ -1856,17 +2040,15 @@ impl Shell {
         else {
             return;
         };
-        let tabs = self
-            .tabs
-            .iter()
-            .filter(|tab| tab.target.connection() == id)
-            .count();
-        let edits: usize = self
-            .tabs
-            .iter()
-            .filter(|tab| tab.target.connection() == id)
-            .map(|tab| tab.body.pending_edits(cx))
-            .sum();
+        let edits_of = |shell: &Self| -> Vec<usize> {
+            shell
+                .open_tabs()
+                .filter(|(tab, _)| tab.target.connection() == id)
+                .map(|(_, body)| body.pending_edits(cx))
+                .collect()
+        };
+        let edits = self.in_all_windows(cx, edits_of).concat();
+        let (tabs, edits) = (edits.len(), edits.iter().sum::<usize>());
         let mut detail = String::from(
             "Its settings and the secrets saved in the OS keychain are removed. \
              This cannot be undone.",
@@ -1921,8 +2103,16 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
+        for target in std::mem::take(&mut self.unclaimed) {
+            if let Some(body) = self
+                .open_position(&target)
+                .and_then(|at| self.layout.get(at)?.body())
+            {
+                body.claim(cx);
+            }
+        }
         v_flex()
             .id("shell")
             .key_context(CONTEXT)
@@ -1947,6 +2137,9 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
                 this.reopen_closed_tab(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                this.split_active(Side::Right, window, cx)
+            }))
             .relative()
             .size_full()
             .bg(palette.background)
@@ -1968,12 +2161,15 @@ impl Render for Shell {
                                         .size_range(px(180.)..px(480.))
                                         .child(self.render_sidebar(&palette, cx)),
                                 )
-                                .child(resizable_panel().child(self.render_main(&palette, cx))),
+                                .child(
+                                    resizable_panel().child(self.render_main(&palette, window, cx)),
+                                ),
                         ),
                     ),
             )
             .child(self.render_status_bar(&palette, cx))
             .child(wake_mouse_for_file_drags())
+            .child(self.end_tab_drags(cx))
             .child(
                 div()
                     .absolute()
@@ -1987,22 +2183,65 @@ impl Render for Shell {
 impl Shell {
     fn render_title_bar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let crumbs = self.breadcrumb(cx);
-        TitleBar::new().child(
-            h_flex()
-                .gap_3()
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("krust"),
+        let shell = cx.entity().downgrade();
+        TitleBar::new()
+            // The close button that gpui-kit draws on Linux skips
+            // `on_window_should_close`, and with it the question about
+            // pending edits.
+            .on_close_window(move |_, window, cx| {
+                shell
+                    .update(cx, |shell, cx| shell.close(Closing::Window, window, cx))
+                    .ok();
+            })
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("krust"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.muted)
+                            .child(crumbs.join("  /  ")),
+                    )
+                    .when(!self.is_main(), |left| {
+                        left.child(self.window_label(palette))
+                    }),
+            )
+            .when(!self.is_main(), |bar| {
+                bar.child(
+                    Button::new("back-to-main")
+                        .label("Back to main window")
+                        .icon(lucide("square-arrow-down-left"))
+                        .outline()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, window, cx| this.back_to_main(window, cx))),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(palette.muted)
-                        .child(crumbs.join("  /  ")),
-                ),
-        )
+            })
+    }
+
+    fn window_label(&self, palette: &Palette) -> impl IntoElement {
+        let text: SharedString = format!("Window {}", self.number).into();
+        div()
+            .id("window-label")
+            .test_support()
+            .aria_label(text.clone())
+            .h(px(18.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                Label::new(text)
+                    .text_size(px(11.))
+                    .text_color(palette.muted),
+            )
     }
 
     /// The title bar's path: the active connection, its database, and the
@@ -2017,7 +2256,7 @@ impl Shell {
             {
                 crumbs.push(database.clone().into());
             }
-            if let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index))
+            if let Some(tab) = self.active_tab()
                 && tab.target.connection() == &connection.id
             {
                 crumbs.push(tab.target.path());
@@ -2467,8 +2706,13 @@ impl Shell {
         base.child(header).child(body).into_any_element()
     }
 
-    fn render_main(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        if self.tabs.is_empty() {
+    fn render_main(
+        &mut self,
+        palette: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.open_tabs().next().is_none() {
             let empty = self.state.connections.read(cx).list().is_empty();
             let active_sql_open = self
                 .active
@@ -2572,119 +2816,7 @@ impl Shell {
                 })
                 .into_any_element();
         }
-        let active = self.active_tab.unwrap_or(0);
-        let shell = cx.entity().downgrade();
-        let connections = self.state.connections.read(cx);
-        v_flex()
-            .size_full()
-            .min_w_0()
-            .child(
-                div()
-                    .h(px(34.))
-                    .flex_none()
-                    .relative()
-                    .bg(palette.panel)
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .child(
-                        h_flex()
-                            .id("tab-strip")
-                            .test_support()
-                            .absolute()
-                            .inset_0()
-                            .overflow_x_scroll()
-                            .track_scroll(&self.tab_scroll)
-                            .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                                let selected = index == active;
-                                let color = connections
-                                    .get(tab.target.connection())
-                                    .map_or(palette.muted, |c| connection_color(c.color));
-                                h_flex()
-                                    .id(SharedString::from(format!("tab:{}", tab.target.path())))
-                                    .test_support()
-                                    .role(Role::Tab)
-                                    .aria_label(tab.target.title())
-                                    .aria_selected(selected)
-                                    .h_full()
-                                    .pl_3()
-                                    .pr_1()
-                                    .gap_2()
-                                    .flex_none()
-                                    .cursor_pointer()
-                                    .border_r_1()
-                                    .border_color(palette.border)
-                                    .text_size(px(12.))
-                                    .relative()
-                                    .when(selected, |tab| {
-                                        tab.bg(palette.background).text_color(palette.text).child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .right_0()
-                                                .h(px(2.))
-                                                .bg(palette.accent),
-                                        )
-                                    })
-                                    .when(!selected, |tab| tab.text_color(palette.muted))
-                                    .child(
-                                        lucide(tab.target.icon()).size(px(13.)).text_color(
-                                            if selected { color } else { palette.muted },
-                                        ),
-                                    )
-                                    .child(tab.target.title())
-                                    .child({
-                                        let target = tab.target.clone();
-                                        Button::new(SharedString::from(format!(
-                                            "tab-close:{}",
-                                            tab.target.path()
-                                        )))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(lucide("x"))
-                                        .tooltip("Close")
-                                        .accessibility_label("Close tab")
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.close(
-                                                    Closing::Tabs(vec![target.clone()]),
-                                                    window,
-                                                    cx,
-                                                )
-                                            }),
-                                        )
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        // The tab on screen until now may hold
-                                        // the keyboard, and it goes away.
-                                        window.focus(&this.focus_handle, cx);
-                                        this.focus_tab(index);
-                                        this.focus_shown(window, cx);
-                                        cx.notify();
-                                    }))
-                                    .context_menu({
-                                        let shell = shell.clone();
-                                        let target = tab.target.clone();
-                                        move |menu, _, cx| {
-                                            menus::tab_menu(menu, shell.clone(), target.clone(), cx)
-                                        }
-                                    })
-                            })),
-                    ),
-            )
-            // The tab fills the space left over, whatever its content's
-            // natural width: an absolute child adds nothing to the min-content
-            // size, so a wide grid cannot push the main area past the window.
-            .child(
-                div().flex_1().min_h_0().relative().child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(self.tabs[active].body.view()),
-                ),
-            )
-            .into_any_element()
+        self.render_panes(palette, window, cx)
     }
 
     fn render_status_bar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
