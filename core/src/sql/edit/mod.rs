@@ -5,8 +5,11 @@
 //! Rows are keyed by primary key, never by position. A sort, a filter or a
 //! reload moves rows, and each edit finds its row again by key.
 
-use std::sync::Arc;
+mod index;
 
+use std::{collections::HashSet, sync::Arc};
+
+use self::index::Index;
 use super::{Dialect, Statement, TableRef};
 use crate::{
     history::History,
@@ -24,6 +27,12 @@ pub struct Edits {
     /// Every entry holds a change; an entry left empty is removed. Shared
     /// with the steps in `history`, so a step costs no copy of the rows.
     entries: Vec<Arc<Entry>>,
+    /// Finds an entry without a walk over `entries`: the grid asks for every
+    /// cell it paints, and a bulk action for every row it changes.
+    index: Index,
+    /// A step runs. The entries it leaves empty go when it ends, so a step
+    /// over many rows moves the others once.
+    stepping: bool,
     next_draft: u64,
     history: History<Vec<Arc<Entry>>>,
 }
@@ -59,6 +68,16 @@ impl RowEdit {
     }
 }
 
+/// Where the grid shows a new row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Place {
+    /// Above the table's rows.
+    #[default]
+    Top,
+    /// After the table's last row.
+    End,
+}
+
 /// Names a new row while it is pending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DraftId(u64);
@@ -66,13 +85,14 @@ pub struct DraftId(u64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Draft {
     pub id: DraftId,
+    pub place: Place,
     /// One slot per column. `None` leaves the column out of the insert, so
     /// the database fills in its default.
     pub values: Vec<Option<Value>>,
 }
 
 /// The row that an entry changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Row(RowKey),
     Draft(DraftId),
@@ -84,6 +104,11 @@ impl Entry {
             Self::Row(edit) => Target::Row(edit.key.clone()),
             Self::Draft(draft) => Target::Draft(draft.id),
         }
+    }
+
+    /// Whether the entry no longer changes anything.
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Row(edit) if !edit.deleted && edit.after.is_empty())
     }
 }
 
@@ -102,6 +127,8 @@ impl Edits {
             columns,
             key,
             entries: Vec::new(),
+            index: Index::default(),
+            stepping: false,
             next_draft: 0,
             history: History::default(),
         })
@@ -140,8 +167,25 @@ impl Edits {
         })
     }
 
+    /// How many new rows show at `place`.
+    pub fn drafts_at(&self, place: Place) -> usize {
+        self.index.drafts(place).len()
+    }
+
+    /// New row `nth` of those at `place`.
+    pub fn draft_at(&self, place: Place, nth: usize) -> Option<&Draft> {
+        self.as_draft(*self.index.drafts(place).get(nth)?)
+    }
+
     pub fn draft(&self, id: DraftId) -> Option<&Draft> {
-        self.drafts().find(|draft| draft.id == id)
+        self.as_draft(self.index.draft(id)?)
+    }
+
+    fn as_draft(&self, index: usize) -> Option<&Draft> {
+        match &*self.entries[index] {
+            Entry::Draft(draft) => Some(draft),
+            Entry::Row(_) => None,
+        }
     }
 
     /// The primary key of `row`, or `None` when a key cell is not text.
@@ -159,10 +203,10 @@ impl Edits {
 
     /// The pending edit of `row`, found by its primary key.
     pub fn row(&self, row: &[Cell]) -> Option<&RowEdit> {
-        self.entries.iter().find_map(|entry| match &**entry {
-            Entry::Row(edit) if self.has_key(row, &edit.key) => Some(edit),
-            _ => None,
-        })
+        match &*self.entries[self.row_index(row)?] {
+            Entry::Row(edit) => Some(edit),
+            Entry::Draft(_) => None,
+        }
     }
 
     /// Stages `value` for `column` of `row`. A value equal to the row's own
@@ -183,7 +227,7 @@ impl Edits {
             Err(_) if unchanged => {}
             Err(index) => edit.after.insert(index, (column, value)),
         }
-        self.prune();
+        self.drop_idle();
         true
     }
 
@@ -194,29 +238,48 @@ impl Edits {
         {
             edit.after.retain(|(staged, _)| *staged != column);
         }
-        self.prune();
+        self.drop_idle();
     }
 
     /// Marks `row` for delete, or takes the mark back. Returns `false` when
     /// `row` has no key.
     pub fn toggle_delete(&mut self, row: &[Cell]) -> bool {
+        let deleted = self.row(row).is_some_and(|edit| edit.deleted);
+        self.set_deleted(row, !deleted)
+    }
+
+    /// Marks `row` for delete (`deleted`), or takes the mark back. Returns
+    /// `false` when `row` has no key.
+    pub fn set_deleted(&mut self, row: &[Cell], deleted: bool) -> bool {
         let Some(edit) = self.row_entry(row) else {
             return false;
         };
-        edit.deleted = !edit.deleted;
-        self.prune();
+        edit.deleted = deleted;
+        self.drop_idle();
         true
     }
 
-    /// Adds a new row with every column left to its default.
+    /// Adds a new row above the table's rows, with every column left to its
+    /// default.
     pub fn add_draft(&mut self) -> DraftId {
+        self.add_draft_at(Place::Top)
+    }
+
+    /// [`add_draft`](Self::add_draft) at `place`.
+    pub fn add_draft_at(&mut self, place: Place) -> DraftId {
         let id = DraftId(self.next_draft);
         self.next_draft += 1;
-        self.entries.push(Arc::new(Entry::Draft(Draft {
+        self.push(Entry::Draft(Draft {
             id,
+            place,
             values: vec![None; self.columns.len()],
-        })));
+        }));
         id
+    }
+
+    /// Drops new rows.
+    pub fn remove_drafts(&mut self, ids: &HashSet<DraftId>) {
+        self.keep(|entry| !matches!(entry, Entry::Draft(draft) if ids.contains(&draft.id)));
     }
 
     /// Sets `column` of a new row. `None` leaves it to its default.
@@ -242,8 +305,9 @@ impl Edits {
             edit.deleted = false;
         } else {
             self.entries.remove(index);
+            self.reindex();
         }
-        self.prune();
+        self.drop_idle();
     }
 
     /// Runs one user action that changes the edits, as one step of undo
@@ -251,7 +315,10 @@ impl Edits {
     /// step.
     pub fn step<R>(&mut self, label: impl Into<String>, act: impl FnOnce(&mut Self) -> R) -> R {
         let before = self.entries.clone();
+        self.stepping = true;
         let result = act(self);
+        self.stepping = false;
+        self.drop_idle();
         if self.entries != before {
             self.history.record(label, before);
         }
@@ -260,13 +327,17 @@ impl Edits {
 
     /// Takes back the last step. Returns `false` when there is none.
     pub fn undo_step(&mut self) -> bool {
-        self.history.undo(&mut self.entries)
+        let crossed = self.history.undo(&mut self.entries);
+        self.reindex();
+        crossed
     }
 
     /// Does the last step taken back again. Returns `false` when there is
     /// none.
     pub fn redo_step(&mut self) -> bool {
-        self.history.redo(&mut self.entries)
+        let crossed = self.history.redo(&mut self.entries);
+        self.reindex();
+        crossed
     }
 
     /// The steps that undo and redo can take.
@@ -274,17 +345,20 @@ impl Edits {
         &self.history
     }
 
-    /// Drops the entry of `target` once its change is applied. The steps go
-    /// too: undo must not bring back a change that the table already has.
-    pub fn applied(&mut self, target: &Target) {
-        self.history.clear();
-        if let Some(index) = self.position(target) {
-            self.entries.remove(index);
+    /// Drops the entries of `targets` once their changes are applied. The
+    /// steps go too: undo must not bring back a change that the table already
+    /// has.
+    pub fn applied(&mut self, targets: &[Target]) {
+        if targets.is_empty() {
+            return;
         }
+        self.history.clear();
+        let targets: HashSet<&Target> = targets.iter().collect();
+        self.keep(|entry| !targets.contains(&entry.target()));
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.keep(|_| false);
     }
 
     /// The change of each entry with its target, in order.
@@ -342,9 +416,16 @@ impl Edits {
     }
 
     fn row_index(&self, row: &[Cell]) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|entry| matches!(&**entry, Entry::Row(edit) if self.has_key(row, &edit.key)))
+        if self.entries.is_empty() {
+            return None;
+        }
+        let key = self.key.iter().map(|&index| match row.get(index) {
+            Some(Cell::Text(text)) => Some(text.as_str()),
+            _ => None,
+        });
+        self.index.rows(key)?.iter().copied().find(
+            |&index| matches!(&*self.entries[index], Entry::Row(edit) if self.has_key(row, &edit.key)),
+        )
     }
 
     /// The entry of `row`, made when it has none.
@@ -353,12 +434,12 @@ impl Edits {
             Some(index) => index,
             None => {
                 let key = self.key(row)?;
-                self.entries.push(Arc::new(Entry::Row(RowEdit {
+                self.push(Entry::Row(RowEdit {
                     key,
                     before: row.to_vec(),
                     after: Vec::new(),
                     deleted: false,
-                })));
+                }));
                 self.entries.len() - 1
             }
         };
@@ -369,17 +450,42 @@ impl Edits {
     }
 
     fn position(&self, target: &Target) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|entry| entry.target() == *target)
+        match target {
+            Target::Draft(id) => self.index.draft(*id),
+            Target::Row(key) => {
+                let texts = key.columns().iter().map(|(_, text)| Some(text.as_str()));
+                self.index.rows(texts)?.iter().copied().find(
+                    |&index| matches!(&*self.entries[index], Entry::Row(edit) if edit.key == *key),
+                )
+            }
+        }
     }
 
-    /// Removes rows that no longer change anything.
-    fn prune(&mut self) {
-        self.entries.retain(|entry| match &**entry {
-            Entry::Row(edit) => edit.deleted || !edit.after.is_empty(),
-            Entry::Draft(_) => true,
-        });
+    fn push(&mut self, entry: Entry) {
+        self.index.push(self.entries.len(), &entry);
+        self.entries.push(Arc::new(entry));
+    }
+
+    /// Drops rows that no longer change anything, at the end of a step.
+    fn drop_idle(&mut self) {
+        if !self.stepping {
+            self.keep(|entry| !entry.is_idle());
+        }
+    }
+
+    fn keep(&mut self, keeps: impl Fn(&Entry) -> bool) {
+        let before = self.entries.len();
+        self.entries.retain(|entry| keeps(entry));
+        if self.entries.len() != before {
+            self.reindex();
+        }
+    }
+
+    fn reindex(&mut self) {
+        self.index = Index::default();
+        for (at, entry) in self.entries.iter().enumerate() {
+            self.index.push(at, entry);
+        }
     }
 }
 

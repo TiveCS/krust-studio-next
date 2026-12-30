@@ -224,9 +224,7 @@ impl Review {
         let done = applied.targets.len();
         self.grid.update(cx, |table, cx| {
             if let Some(edits) = &mut table.delegate_mut().edits {
-                for target in &applied.targets {
-                    edits.applied(target);
-                }
+                edits.applied(&applied.targets);
             }
             if done > 0 {
                 table.clear_selection(cx);

@@ -23,7 +23,10 @@ use krust_core::{
     sql::{
         Browse, ColumnDefault, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome, ReferencingKey,
         ReferentialAction, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
-        browse::{Anchor, PAGE_ROWS, Query, REFERENCED_PAGE_ROWS, ReferencedRows, search_filter},
+        browse::{
+            Anchor, PAGE_ROWS, PageCache, Query, REFERENCED_PAGE_ROWS, ReferencedRows, RowsError,
+            search_filter,
+        },
         mariadb::MariaDbDriver,
         postgres::PgDriver,
     },
@@ -1507,6 +1510,46 @@ async fn keyset_pages_match_offset_pages(store: Store) {
     }
 }
 
+/// An action on rows that the grid does not hold reads them, up to a limit.
+#[allow(clippy::single_range_in_vec_init)] // `0..MAX` is one range, not many rows.
+async fn rows_at_positions_are_read_up_to_a_limit(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let table = store.table("big_table");
+    let columns = [Column {
+        name: "id".into(),
+        db_type: "bigint".into(),
+        kind: ColumnKind::Integer,
+    }];
+    let query = Query {
+        filter: None,
+        sort: Some(Sort {
+            column: "id".into(),
+            direction: Direction::Desc,
+        }),
+    };
+    let key = ["id".to_string()];
+    let read = async |ranges, limit| {
+        PageCache::new(1)
+            .rows(ranges)
+            .read(&*db, &query, &table, &columns, &key, limit)
+            .await
+    };
+    // Across a page boundary, and past the end of the table.
+    let rows = read(vec![1_498..1_502, 999_999..u64::MAX], 5)
+        .await
+        .unwrap();
+    let ids: Vec<_> = rows.iter().map(|(_, cells)| cells[0].clone()).collect();
+    let want = ["998502", "998501", "998500", "998499", "1"];
+    assert_eq!(ids, want.map(|id| Cell::Text(id.into())));
+    assert_eq!(rows.end(), Some(1_000_000));
+    assert!(matches!(
+        read(vec![0..u64::MAX], 5_000).await,
+        Err(RowsError::TooMany)
+    ));
+}
+
 /// The rows behind a foreign key: the referenced row first, then the rows
 /// after it in key order over several pages, without a gap or a repeat. The
 /// key is composite, not the primary key, and its text differs only in case
@@ -1786,5 +1829,6 @@ for_each_store!(
     table_browser_reads_of_big_table,
     keyset_pages_match_offset_pages,
     referenced_rows_start_at_the_key,
+    rows_at_positions_are_read_up_to_a_limit,
     describe_reads_single_and_composite_foreign_keys,
 );

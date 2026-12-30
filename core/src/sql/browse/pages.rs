@@ -1,6 +1,6 @@
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
-use super::{Anchor, PAGE_ROWS};
+use super::{Anchor, PAGE_ROWS, Rows};
 use crate::model::{Cell, ResultSet};
 
 /// The pages of one query that the grid holds, and the page to read next.
@@ -10,7 +10,8 @@ use crate::model::{Cell, ResultSet};
 /// pages and drops the ones farthest from the viewport, so memory stays flat
 /// however far the user scrolls.
 pub struct PageCache {
-    pages: HashMap<u64, ResultSet>,
+    /// Shared with the actions that work on [`Rows`].
+    pages: HashMap<u64, Arc<ResultSet>>,
     reading: Option<Ticket>,
     generation: u64,
     capacity: usize,
@@ -70,18 +71,20 @@ impl PageCache {
     /// A held row to read `page` from: the last row of the page before when
     /// that page is full, else the first row of the page after.
     pub fn anchor(&self, page: u64) -> Option<Anchor<'_>> {
-        let before = page
-            .checked_sub(1)
-            .and_then(|before| self.pages.get(&before))
-            .filter(|before| before.len() as u64 == PAGE_ROWS);
-        if let Some(before) = before {
-            return Some(Anchor::After(before.row(before.len() - 1)));
-        }
-        let after = self
-            .pages
-            .get(&(page + 1))
-            .filter(|after| !after.is_empty())?;
-        Some(Anchor::Before(after.row(0)))
+        anchor(&self.pages, page)
+    }
+
+    /// The rows at `ranges`, which are in order and apart, from the held
+    /// pages. [`Rows::read`] fetches the ones that are missing.
+    pub fn rows(&self, ranges: impl IntoIterator<Item = Range<u64>>) -> Rows {
+        Rows::new(ranges, self.pages.clone())
+    }
+
+    /// Every held row with its position, in no order.
+    pub fn held(&self) -> impl Iterator<Item = (u64, &[Cell])> {
+        self.pages
+            .iter()
+            .flat_map(|(page, rows)| (page * PAGE_ROWS..).zip(rows.rows()))
     }
 
     /// The next page to read for the rows in `viewport` of a grid that shows
@@ -117,7 +120,7 @@ impl PageCache {
             self.reading = None;
         }
         if let Some(rows) = rows {
-            self.pages.insert(ticket.page, rows);
+            self.pages.insert(ticket.page, Arc::new(rows));
             while self.pages.len() > self.capacity {
                 let farthest = *self
                     .pages
@@ -129,6 +132,19 @@ impl PageCache {
         }
         true
     }
+}
+
+/// See [`PageCache::anchor`].
+pub(super) fn anchor(pages: &HashMap<u64, Arc<ResultSet>>, page: u64) -> Option<Anchor<'_>> {
+    let before = page
+        .checked_sub(1)
+        .and_then(|before| pages.get(&before))
+        .filter(|before| before.len() as u64 == PAGE_ROWS);
+    if let Some(before) = before {
+        return Some(Anchor::After(before.row(before.len() - 1)));
+    }
+    let after = pages.get(&(page + 1)).filter(|after| !after.is_empty())?;
+    Some(Anchor::Before(after.row(0)))
 }
 
 /// The pages that hold the viewport and half a page beyond each edge.

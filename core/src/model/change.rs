@@ -28,7 +28,7 @@ pub enum Value {
 ///
 /// A key always has at least one column, so an update or a delete can never
 /// lose its `WHERE` clause and hit every row.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RowKey(Vec<(String, String)>);
 
 impl RowKey {

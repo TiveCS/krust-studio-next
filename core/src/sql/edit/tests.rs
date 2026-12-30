@@ -229,13 +229,13 @@ fn an_applied_change_leaves_the_rest_pending() {
     edits.set(&alpha, 1, Value::Text("a".into()));
     edits.toggle_delete(&alpha);
     let draft = edits.add_draft();
-    edits.applied(&Target::Row(key("1")));
+    edits.applied(&[Target::Row(key("1"))]);
     assert!(
         edits.row(&alpha).is_none(),
         "the edits went with the delete"
     );
     assert_eq!(edits.len(), 1);
-    edits.applied(&Target::Draft(draft));
+    edits.applied(&[Target::Draft(draft)]);
     assert!(edits.is_empty());
 
     edits.set(&alpha, 1, Value::Text("a".into()));
@@ -310,7 +310,7 @@ fn undo_does_not_bring_back_an_applied_change() {
     let mut edits = edits();
     let ada = row("1", "ada", None);
     edits.step("delete row", |edits| edits.toggle_delete(&ada));
-    edits.applied(&Target::Row(key("1")));
+    edits.applied(&[Target::Row(key("1"))]);
     assert!(!edits.undo_step());
     assert!(edits.is_empty());
 }
@@ -322,4 +322,74 @@ fn a_new_row_after_undo_does_not_reuse_an_id() {
     edits.undo_step();
     let second = edits.step("add row", Edits::add_draft);
     assert_ne!(first, second);
+}
+
+#[test]
+fn a_bulk_step_marks_restores_and_drops_rows_as_one() {
+    let mut edits = edits();
+    let ada = row("1", "ada", None);
+    let bob = row("2", "bob", None);
+    edits.step("edit name", |edits| {
+        edits.set(&bob, 1, Value::Text("Bob".into()))
+    });
+    edits.step("delete 2 rows", |edits| {
+        for row in [&ada, &bob] {
+            edits.set_deleted(row, true);
+            // A row that is marked already stays marked.
+            edits.set_deleted(row, true);
+        }
+    });
+    assert_eq!((edits.len(), edits.deletes()), (2, 2));
+    edits.step("restore 2 rows", |edits| {
+        for row in [&ada, &bob] {
+            edits.set_deleted(row, false);
+        }
+    });
+    // Ada had no edit of her own, so nothing is left of her.
+    assert_eq!((edits.len(), edits.deletes()), (1, 0));
+    assert!(edits.row(&ada).is_none());
+    assert_eq!(
+        edits.row(&bob).and_then(|edit| edit.value(1)),
+        Some(&Value::Text("Bob".into()))
+    );
+
+    edits.undo_step();
+    assert_eq!(edits.deletes(), 2);
+    assert!(edits.row(&ada).is_some_and(|edit| edit.deleted));
+}
+
+#[test]
+fn new_rows_show_at_the_place_they_were_added() {
+    let mut edits = edits();
+    let end = edits.add_draft_at(Place::End);
+    let top = edits.add_draft();
+    let last = edits.add_draft_at(Place::End);
+    let at = |edits: &Edits, place| -> Vec<DraftId> {
+        (0..edits.drafts_at(place))
+            .map(|nth| edits.draft_at(place, nth).unwrap().id)
+            .collect()
+    };
+    assert_eq!(at(&edits, Place::Top), [top]);
+    assert_eq!(at(&edits, Place::End), [end, last]);
+    assert!(edits.draft_at(Place::Top, 1).is_none());
+
+    edits.step("remove 2 new rows", |edits| {
+        edits.remove_drafts(&[end, top].into())
+    });
+    assert_eq!(at(&edits, Place::End), [last]);
+    assert_eq!(edits.drafts_at(Place::Top), 0);
+    edits.undo_step();
+    assert_eq!(at(&edits, Place::End), [end, last]);
+}
+
+#[test]
+fn keys_that_join_to_the_same_text_stay_apart() {
+    let mut edits = Edits::new(
+        vec!["a".into(), "b".into(), "c".into()],
+        &["a".into(), "b".into()],
+    )
+    .unwrap();
+    edits.set_deleted(&[text("1"), text("23"), Cell::Null], true);
+    assert!(edits.row(&[text("12"), text("3"), Cell::Null]).is_none());
+    assert!(edits.row(&[text("1"), text("23"), Cell::Null]).is_some());
 }

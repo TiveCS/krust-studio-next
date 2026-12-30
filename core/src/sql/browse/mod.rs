@@ -6,11 +6,13 @@ mod count;
 mod ops;
 mod pages;
 mod referenced;
+mod rows;
 
 pub use count::RowCount;
 pub use ops::{OpKind, search_filter};
 pub use pages::{PageCache, Ticket};
 pub use referenced::{REFERENCED_PAGE_ROWS, ReferencedRows, Typed};
+pub use rows::{Rows, RowsError};
 
 use super::{Browse, Seek, TableRef};
 use crate::model::{Cell, Column, ColumnKind, Direction, Filter, Sort};
