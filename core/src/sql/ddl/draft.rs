@@ -722,6 +722,29 @@ impl Draft {
             .collect()
     }
 
+    /// The key that card `id` adds or changes, over the columns by the names
+    /// they have now, before any change ran. `None` when one of them, or the
+    /// table, does not exist yet.
+    pub fn key_over_what_is_there(&self, id: CardId) -> Option<ForeignKey> {
+        let key = self.foreign_key(&KeyRef::New(id))?;
+        self.table.as_ref()?;
+        let columns = key.columns.into_iter().map(|(ours, theirs)| match ours {
+            ColumnKey::Read(column) => Some(ForeignKeyColumn {
+                column,
+                referenced_column: theirs,
+            }),
+            ColumnKey::New(_) => None,
+        });
+        Some(ForeignKey {
+            name: key.name,
+            columns: columns.collect::<Option<_>>()?,
+            referenced_table: key.referenced_table,
+            on_delete: key.on_delete,
+            on_update: key.on_update,
+            options: key.options,
+        })
+    }
+
     /// Deletes foreign key `name`, as [`Self::remove_foreign_key`] does.
     pub fn drop_foreign_key(&mut self, name: &str) {
         let added = self.cards.iter().find(|card| {

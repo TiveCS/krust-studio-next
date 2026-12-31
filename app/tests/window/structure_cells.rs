@@ -4,11 +4,12 @@
 
 use std::path::Path;
 
+use app::table_browser::TableTabEvent;
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, ElementId, ScrollDelta, SharedString, TestAppContext,
     VisualTestContext, Window, point, px, size, test::TestWindowExt as _,
 };
-use krust_core::sql::{ColumnDefault, ReferentialAction, TableDetails};
+use krust_core::sql::{ColumnDefault, ReferentialAction, TableDetails, TableRef};
 
 use crate::{
     common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell_id, label},
@@ -52,6 +53,9 @@ on_both_stores!(
     an_existing_key_changes_and_goes => change_a_key,
     a_refused_change_leaves_the_key => refuse_a_key,
     a_change_made_elsewhere_stops_the_apply => stop_a_stale_apply,
+    the_current_default_changes_nothing => current_default,
+    the_key_cell_offers_what_the_column_lacks => key_choices,
+    a_check_reads_the_columns_the_table_has => check_before_a_rename,
     a_new_table_takes_keys_and_indexes_from_its_rows => new_table,
     a_view_offers_no_edits => view,
 );
@@ -1481,4 +1485,396 @@ fn a_deleted_column_opens_no_popover(cx: &mut TestAppContext) {
         assert_eq!(label(window, "structure-pending"), "2 changes");
     })
     .unwrap();
+}
+
+/// Enter on the default marked "Current" drafts nothing, whatever the catalog
+/// calls it.
+fn current_default(cx: &mut TestAppContext, store: Store) {
+    let table = Scratch::create_in(
+        store,
+        "f14_current",
+        "id integer PRIMARY KEY, qty integer DEFAULT 0, note varchar(9) DEFAULT '', \
+         placed timestamp DEFAULT CURRENT_TIMESTAMP",
+        "INSERT INTO {table} (id) VALUES (1)",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_structure(cx, dir.path(), store, &table.name, false).window;
+    for name in ["qty", "note", "placed"] {
+        let row = row_of(cx, window, name);
+        open_cell(cx, window, row, DEFAULT);
+        step(cx, window, |window, cx| window.press("enter", cx));
+        closed(cx, window);
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(label(window, "structure-pending"), "", "{name}");
+        })
+        .unwrap();
+    }
+}
+
+/// "Current" stands beside an index over this column alone. An index that a
+/// stronger key hides still marks the row, and a second index over the same
+/// columns gets a name of its own.
+fn key_choices(cx: &mut TestAppContext, store: Store) {
+    let table = Scratch::create_in(
+        store,
+        "f14_choices",
+        "id integer PRIMARY KEY, a integer, b integer",
+        "INSERT INTO {table} VALUES (1, 1, 1)",
+    );
+    let pair = format!("{}_a_b_idx", table.name);
+    table.run(&format!("CREATE INDEX {pair} ON {{table}} (a, b)"));
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_structure(cx, dir.path(), store, &table.name, false).window;
+    let row = row_of(cx, window, "b");
+    open_cell(cx, window, row, KEY);
+    step(cx, window, |window, cx| {
+        assert_eq!(
+            options(window, "structure-key", &["INDEX", "UNIQUE"]),
+            ["INDEX", "UNIQUE"]
+        );
+        window.click("structure-key:INDEX", cx);
+    });
+    open_cell(cx, window, row, KEY);
+    step(cx, window, |window, cx| {
+        assert_eq!(
+            options(window, "structure-key", &["INDEX", "UNIQUE"]),
+            ["INDEX / Current", "UNIQUE"]
+        );
+        window.press("escape", cx);
+    });
+    let id = row_of(cx, window, "id");
+    open_cell(cx, window, id, KEY);
+    step(cx, window, |window, cx| {
+        window.click("structure-key:INDEX", cx)
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-changed", cx)
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(column_in(window, "structure-columns", NAME), ["id", "b"]);
+        window.click("section-indexes", cx);
+    });
+    open_add_index(cx, window);
+    add_index_column(cx, window, "a");
+    add_index_column(cx, window, "b");
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("structure-index-name").value(),
+            Some(format!("{pair}_2").as_str())
+        );
+    })
+    .unwrap();
+}
+
+/// The rows without a match are counted, and listed, by the names the table
+/// has now, not the ones the draft gives it. A key that keeps its ends has
+/// nothing to count.
+fn check_before_a_rename(cx: &mut TestAppContext, store: Store) {
+    let (old, new, child) = family(store);
+    child.run("ALTER TABLE {table} ADD COLUMN second integer");
+    child.run("UPDATE {table} SET second = 7");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &child.name, false);
+    let window = fixture.window;
+    let row = row_of(cx, window, "parent_id");
+    open_cell(cx, window, row, FOREIGN_KEY);
+    pick(
+        cx,
+        window,
+        "structure-key-on-delete",
+        "structure-key-rule",
+        "RESTRICT",
+    );
+    step(cx, window, |window, cx| {
+        assert_eq!(label(window, "structure-pending"), "1 change");
+        assert!(
+            window.try_find("structure-key-check-result").is_none(),
+            "the server knows that these rows match"
+        );
+        window.press("escape", cx);
+    });
+
+    draft_key(cx, window, store, "second", &new.name, "id");
+    let one = format!("1 row has no match in {}", new.name);
+    let counted = |cx: &mut TestAppContext| {
+        common::settle(cx, window, LIVE_WAIT, |window, _| {
+            label(window, "structure-key-check-result") == one
+        });
+    };
+    counted(cx);
+    step(cx, window, |window, cx| window.press("escape", cx));
+    let row = row_of(cx, window, "second");
+    edit(cx, window, row, NAME, "other_id");
+    open_cell(cx, window, row, FOREIGN_KEY);
+    counted(cx);
+    // Another table is counted again, with the same column.
+    let target = format!("structure-fk:{}.{}.id", store.schema(), old.name);
+    step(cx, window, |window, cx| {
+        window.click("structure-key-target", cx)
+    });
+    step(cx, window, |window, cx| window.input(&old.name, cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        highlighted(window, &target)
+    });
+    step(cx, window, |window, cx| window.press("enter", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "structure-key-check-result") == format!("1 row has no match in {}", old.name)
+    });
+    step(cx, window, |window, cx| {
+        window.click("structure-key-show-rows", cx)
+    });
+    let editor = cx
+        .read(|cx| fixture.shell.read(cx).active_sql_editor())
+        .expect("a query tab opened");
+    let sql = cx.read(|cx| editor.read(cx).editor().read(cx).text().to_string());
+    assert!(
+        sql.contains("second") && !sql.contains("other_id"),
+        "the server has no other_id yet: {sql}"
+    );
+}
+
+/// A new pair takes the column that the key's only pair points at. That pair
+/// waits for another one, and the key stays as it was until then.
+#[gpui_kit::test]
+fn a_pair_that_loses_its_column_stays_in_the_key(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let store = Store::Postgres;
+    let depots = Scratch::create(
+        "f14_pairs",
+        "id integer PRIMARY KEY, region integer, UNIQUE (id, region)",
+        "INSERT INTO {table} VALUES (1, 1)",
+    );
+    let table = Scratch::create(
+        "f14_taken",
+        &format!(
+            "id integer PRIMARY KEY, a integer REFERENCES {} (id), b integer",
+            quoted(store, &depots.name)
+        ),
+        "INSERT INTO {table} VALUES (1, 1, 1)",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_structure(cx, dir.path(), store, &table.name, false).window;
+    open_cell(cx, window, 1, FOREIGN_KEY);
+    step(cx, window, |window, cx| {
+        window.click("structure-key-add-pair", cx)
+    });
+    // The pick of `b` asks for its other end at once.
+    for column in ["b", "id"] {
+        let option = format!("structure-key-column:{column}");
+        common::settle(cx, window, LIVE_WAIT, |window, _| {
+            window.try_find(option.clone()).is_some()
+        });
+        step(cx, window, |window, cx| window.click(option.clone(), cx));
+    }
+    let theirs = |at: usize| ElementId::from(("structure-key-theirs", at));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, theirs(0)), "Pick a column");
+        assert_eq!(label(window, theirs(1)), "id");
+        assert_eq!(label(window, "structure-pending"), "", "the key is whole");
+        assert_eq!(
+            cell_in(window, "structure-columns", 1, FOREIGN_KEY),
+            Some(format!("{}.id NO ACTION", depots.name))
+        );
+    })
+    .unwrap();
+    pick(cx, window, theirs(0), "structure-key-column", "region");
+    apply(cx, window);
+    let [key] = describe(store, &table.name)
+        .foreign_keys
+        .try_into()
+        .unwrap();
+    let pairs: Vec<(&str, &str)> = key
+        .columns
+        .iter()
+        .map(|pair| (pair.column.as_str(), pair.referenced_column.as_str()))
+        .collect();
+    assert_eq!(pairs, [("a", "region"), ("b", "id")]);
+}
+
+/// Tab stays in a popover that is one list, and in the list of a control.
+/// Ctrl+F closes the popover and goes to the filter.
+#[gpui_kit::test]
+fn tab_stays_in_a_list_and_ctrl_f_closes_it(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let store = Store::Postgres;
+    let (_old, new, child) = family(store);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_structure(cx, dir.path(), store, &child.name, false).window;
+    let press = |cx: &mut TestAppContext, keys: &[&str]| {
+        for key in keys {
+            step(cx, window, |window, cx| window.press(key, cx));
+        }
+    };
+    let id = row_of(cx, window, "id");
+    for (col, back) in [
+        (FOREIGN_KEY, "tab"),
+        (FOREIGN_KEY, "shift-tab"),
+        (KEY, "tab"),
+        (TYPE, "shift-tab"),
+    ] {
+        open_cell(cx, window, id, col);
+        press(cx, &[back, "down", "escape"]);
+        closed(cx, window);
+    }
+    open_cell(cx, window, id, FOREIGN_KEY);
+    press(cx, &["tab"]);
+    step(cx, window, |window, cx| window.input(&new.name, cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("structure-fk:search").value(),
+            Some(new.name.as_str())
+        );
+    })
+    .unwrap();
+    press(cx, &["escape"]);
+
+    let row = row_of(cx, window, "parent_id");
+    open_cell(cx, window, row, FOREIGN_KEY);
+    step(cx, window, |window, cx| {
+        window.click("structure-key-on-update", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-key-menu").is_some()
+    });
+    press(cx, &["tab", "escape"]);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("structure-key-menu").is_none());
+        assert!(window.try_find("structure-key-details").is_some());
+    })
+    .unwrap();
+
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    press(cx, &[find]);
+    closed(cx, window);
+    step(cx, window, |window, cx| window.input("parent", cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(window.find("structure-filter").value(), Some("parent"));
+    })
+    .unwrap();
+}
+
+/// A typed constraint name is kept on the way to the search, and Escape
+/// takes it back, as in Name and Comment.
+#[gpui_kit::test]
+fn a_typed_key_name_is_kept_unless_escape_takes_it_back(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let store = Store::Postgres;
+    let (old, _new, child) = family(store);
+    let read = format!("{}_fk", old.name);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_structure(cx, dir.path(), store, &child.name, false).window;
+    open_cell(cx, window, 1, FOREIGN_KEY);
+    let type_name = |cx: &mut TestAppContext, name: &str| {
+        step(cx, window, |window, cx| {
+            window.click("structure-key-name", cx);
+            window.press("ctrl-a", cx);
+            window.input(name, cx);
+        });
+    };
+    type_name(cx, "wrong_name");
+    step(cx, window, |window, cx| window.press("escape", cx));
+    closed(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "structure-pending"), "");
+    })
+    .unwrap();
+
+    open_cell(cx, window, 1, FOREIGN_KEY);
+    step(cx, window, |window, _| {
+        assert_eq!(
+            window.find("structure-key-name").value(),
+            Some(read.as_str())
+        );
+    });
+    type_name(cx, "f14_right_name");
+    step(cx, window, |window, cx| {
+        window.click("structure-key-target", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-fk:search").is_some()
+    });
+    step(cx, window, |window, cx| window.press("escape", cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            window.find("structure-key-name").value(),
+            Some("f14_right_name")
+        );
+        assert_eq!(label(window, "structure-pending"), "1 change");
+    })
+    .unwrap();
+}
+
+/// The table's structure is read again under an open search: it reads its
+/// tables again too. An apply that ends under the popover of a new column,
+/// which the table has now, closes it.
+#[gpui_kit::test]
+fn an_open_popover_survives_the_end_of_an_apply(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let store = Store::Postgres;
+    let (_old, new, child) = family(store);
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_structure(cx, dir.path(), store, &child.name, false);
+    let window = fixture.window;
+    open_cell(cx, window, 0, FOREIGN_KEY);
+    step(cx, window, |window, cx| window.input(&new.name, cx));
+    let option = format!("structure-fk:public.{}.id", new.name);
+    let listed = |cx: &mut TestAppContext| {
+        common::settle(cx, window, LIVE_WAIT, |window, _| {
+            window.try_find(option.clone()).is_some()
+        });
+    };
+    listed(cx);
+    let browser = cx
+        .read(|cx| fixture.shell.read(cx).active_table_browser())
+        .expect("the table's tab");
+    let table = TableRef::new("public", &child.name);
+    browser.update(cx, |_, cx| {
+        cx.emit(TableTabEvent::StructureChanged(table.clone()))
+    });
+    cx.run_until_parked();
+    listed(cx);
+    step(cx, window, |window, cx| window.press("escape", cx));
+
+    // Another session holds the table, so the apply waits.
+    let holder = store.driver();
+    let read = format!("SELECT * FROM {}", quoted(store, &child.name));
+    let session = holder.clone();
+    common::block(async move {
+        session.execute("BEGIN").await?;
+        session.execute(&read).await
+    })
+    .unwrap();
+    step(cx, window, |window, cx| {
+        window.click("structure-add-column", cx)
+    });
+    type_and_enter(cx, window, "extra");
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    apply_review(cx, window);
+    step(cx, window, |window, cx| window.press("escape", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+    });
+    let extra = row_of(cx, window, "extra");
+    open_cell(cx, window, extra, TYPE);
+    common::block(async move { holder.execute("ROLLBACK").await }).unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-popover").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    let details = describe(store, &child.name);
+    assert_eq!(column(&details, "extra").column.db_type, "text");
 }

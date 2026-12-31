@@ -36,7 +36,9 @@ use krust_core::sql::{
     ColumnDefault, ForeignKey, ReferencingKey, SqlDriver, TableDetails, TableKind, TableRef,
     ddl::{
         ColumnDef,
-        draft::{CardId, ColumnKey, ColumnState, Draft, DraftColumn, KeyRef, NewForeignKey},
+        draft::{
+            CardId, ColumnKey, ColumnState, Draft, DraftColumn, KeyRef, NewForeignKey, Pending,
+        },
     },
 };
 
@@ -860,6 +862,8 @@ impl Structure {
     /// Takes in the changes that ran, then reads the structure again. A
     /// change of which only a part ran is not in `ran`.
     pub(super) fn applied(&mut self, ran: &[CardId], window: &mut Window, cx: &mut Context<Self>) {
+        // What it shows may name a card that ran.
+        self.close_popover(window, cx);
         self.draft.applied(ran);
         // Undo must not bring back a change that the table already has.
         self.history.clear();
@@ -947,6 +951,7 @@ impl Structure {
     }
 
     fn focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popover(window, cx);
         self.filter.update(cx, |filter, cx| {
             filter.focus(window, cx);
             filter.select_all(window, cx);
@@ -1053,11 +1058,19 @@ impl Structure {
             .into_iter()
             .filter_map(|column| {
                 let key = self.key_text(&column);
+                // The cell names the strongest key alone, so another index
+                // can change under it.
+                let indexed = self.draft.cards().iter().any(|card| match &card.pending {
+                    Pending::AddIndex { columns, .. } => columns.contains(&column.key),
+                    Pending::DropIndex(index) => {
+                        let read = |name: &String| column.key == ColumnKey::Read(name.clone());
+                        index.columns.iter().any(read)
+                    }
+                    _ => false,
+                });
                 let foreign_key = self.foreign_key_text(&column);
                 let mark = match column.state {
-                    ColumnState::Unchanged if key.was.is_some() || foreign_key.was.is_some() => {
-                        Mark::Changed
-                    }
+                    ColumnState::Unchanged if indexed || foreign_key.was.is_some() => Mark::Changed,
                     ColumnState::Unchanged => Mark::None,
                     ColumnState::Changed => Mark::Changed,
                     ColumnState::New => Mark::New,

@@ -354,6 +354,19 @@ impl Structure {
         }
     }
 
+    /// Escape in the name's input takes back what was typed.
+    pub(super) fn forget_key_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, details)) = self.details() else {
+            return;
+        };
+        let input = details.name.clone();
+        if input.read(cx).focus_handle(cx).is_focused(window)
+            && let Some(key) = self.key_of(details)
+        {
+            input.update(cx, |input, cx| input.set_value(key.name, window, cx));
+        }
+    }
+
     /// Changes the shown pair `at`.
     fn set_pair(
         &mut self,
@@ -399,6 +412,17 @@ impl Structure {
             pairs[at].theirs = same;
         }
         let lacks_theirs = pairs[at].theirs.is_none();
+        // A pair of the key lost its column to one that had none. The key
+        // stays as it is until every pair is whole again.
+        if pairs[..whole].iter().any(|pair| pair.theirs.is_none()) {
+            let table = self.theirs(details);
+            if let Some(details) = self.details_mut() {
+                details.table = table;
+                details.open = pairs;
+            }
+            cx.notify();
+            return;
+        }
         let open = pairs.split_off(whole);
         if let Some(details) = self.details_mut() {
             details.open = open;
@@ -457,7 +481,7 @@ impl Structure {
         self.refresh(cx);
     }
 
-    fn load_catalog(&self, cx: &mut Context<Self>) {
+    pub(super) fn load_catalog(&self, cx: &mut Context<Self>) {
         if let Some(tree) = &self.sql_tree {
             tree.update(cx, |tree, cx| tree.load_visible_columns(cx));
         }
@@ -589,11 +613,7 @@ impl Structure {
                 let option = PickOption::new(rule.sql(), MenuPick::Rule(rule))
                     .help(rule_help(rule, delete, dialect))
                     .disabled(off.then_some("FK column is NOT NULL"));
-                if rule == now {
-                    option.current()
-                } else {
-                    option
-                }
+                option.current(rule == now)
             })
             .collect()
     }
@@ -615,9 +635,9 @@ impl Structure {
             })
             .map(|ours| {
                 let current = now.as_ref() == Some(&ours.key);
-                let option = PickOption::new(ours.name, MenuPick::Ours(ours.key))
-                    .note(ours.data_type, false);
-                if current { option.current() } else { option }
+                PickOption::new(ours.name, MenuPick::Ours(ours.key))
+                    .note(ours.data_type, false)
+                    .current(current)
             })
             .collect()
     }
@@ -632,9 +652,9 @@ impl Structure {
             .into_iter()
             .map(|(name, data_type)| {
                 let current = now.as_ref() == Some(&name);
-                let option =
-                    PickOption::new(name.clone(), MenuPick::Theirs(name)).note(data_type, false);
-                if current { option.current() } else { option }
+                PickOption::new(name.clone(), MenuPick::Theirs(name))
+                    .note(data_type, false)
+                    .current(current)
             })
             .collect()
     }
@@ -668,21 +688,19 @@ impl Structure {
     }
 
     /// Counts again after a change of the key's ends, at once unless on
-    /// Production. A key with a column the server does not have under its
-    /// name has nothing to count, and the server keeps the keys it has.
+    /// Production. A key with a new column has nothing to count, and neither
+    /// has one with the ends it was read with: its rows match already.
     fn recheck(&mut self, key: &KeyRef, cx: &mut Context<Self>) {
         let KeyRef::New(id) = key else {
             return;
         };
-        let Some(drafted) = self.draft.foreign_key(key) else {
-            return;
-        };
-        let exists = !self.draft.is_new_table()
-            && drafted.columns.iter().all(
-                |(ours, _)| matches!(ours, ColumnKey::Read(read) if *read == self.column_name(ours)),
-            );
+        let countable = self.draft.key_over_what_is_there(*id).is_some_and(|key| {
+            self.draft.key_as_read(*id).is_none_or(|read| {
+                (&read.columns, &read.referenced_table) != (&key.columns, &key.referenced_table)
+            })
+        });
         let (_, production) = self.owner.name_and_production(cx);
-        match (exists, production) {
+        match (countable, production) {
             (true, false) => self.check_key(*id, cx),
             (true, true) => {
                 self.checks.insert(*id, Check::NotChecked);
@@ -696,13 +714,7 @@ impl Structure {
 
     /// Counts the rows card `id`'s new key would refuse.
     pub(super) fn check_key(&mut self, id: CardId, cx: &mut Context<Self>) {
-        let named = move |this: &Self| {
-            let keys = this.draft.added_keys().into_iter();
-            keys.into_iter()
-                .find(|(card, _)| *card == id)
-                .map(|(_, key)| key)
-        };
-        let Some(key) = named(self) else {
+        let Some(key) = self.draft.key_over_what_is_there(id) else {
             return;
         };
         self.checks.insert(id, Check::Checking);
@@ -711,7 +723,7 @@ impl Structure {
             let check = counting.await;
             this.update(cx, |this, cx| {
                 // A later change of the key has its own count.
-                let same = named(this).is_none_or(|now| {
+                let same = this.draft.key_over_what_is_there(id).is_none_or(|now| {
                     now.columns == key.columns && now.referenced_table == key.referenced_table
                 });
                 if same {
@@ -731,8 +743,7 @@ impl Structure {
         else {
             return;
         };
-        let mut keys = self.draft.added_keys().into_iter();
-        let Some((_, key)) = keys.find(|(card, _)| *card == id) else {
+        let Some(key) = self.draft.key_over_what_is_there(id) else {
             return;
         };
         let sql = self.driver.dialect().select_unmatched(&self.table, &key);
@@ -1036,13 +1047,8 @@ impl Structure {
                 .into_any_element()
             })
             .child(div().flex_none().text_color(palette.muted).child("→"));
-        if own {
-            let target = format!(
-                "{}.{}.{}",
-                theirs.schema,
-                theirs.name,
-                pair.theirs.clone().unwrap_or_default()
-            );
+        if let (true, Some(their_column)) = (own, &pair.theirs) {
+            let target = format!("{}.{}.{}", theirs.schema, theirs.name, their_column);
             return row
                 .child(div().flex_1().min_w_0().child(
                     choice("structure-key-target", target).on_click(cx.listener(
@@ -1051,6 +1057,10 @@ impl Structure {
                                 return;
                             };
                             let (column, key) = (column.clone(), details.key.clone());
+                            // The button takes no focus, so the name's input
+                            // goes without a blur.
+                            this.commit_key_name(window, cx);
+                            let key = this.details().map_or(key, |(_, now)| now.key.clone());
                             let search = this.key_search(&column, key, window, cx);
                             this.swap(search, window, cx);
                         },
@@ -1064,14 +1074,18 @@ impl Structure {
             pair.theirs.clone().unwrap_or_else(pick),
             cx,
         ))
-        .child(
-            Button::new(("structure-key-remove-pair", at))
-                .ghost()
-                .xsmall()
-                .icon(lucide("x"))
-                .accessibility_label("Remove column pair")
-                .on_click(cx.listener(move |this, _, window, cx| this.remove_pair(at, window, cx))),
-        )
+        .when(!own, |row| {
+            row.child(
+                Button::new(("structure-key-remove-pair", at))
+                    .ghost()
+                    .xsmall()
+                    .icon(lucide("x"))
+                    .accessibility_label("Remove column pair")
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.remove_pair(at, window, cx)),
+                    ),
+            )
+        })
         .into_any_element()
     }
 

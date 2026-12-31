@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use gpui_kit::base::A11yDisabledExt as _;
+use gpui_kit::base::{A11yDisabledExt as _, FocusTrapElement as _};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, h_flex,
     input::{Input, InputEvent, InputState},
@@ -89,8 +89,8 @@ impl<T> PickOption<T> {
         self
     }
 
-    pub fn current(mut self) -> Self {
-        self.current = true;
+    pub fn current(mut self, current: bool) -> Self {
+        self.current = current;
         self
     }
 
@@ -139,6 +139,8 @@ pub struct PickList<T> {
     /// The height it may take.
     room: Pixels,
     max_rows: usize,
+    /// It is one control among others, so Tab leaves it.
+    in_form: bool,
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
     _typing: Option<Subscription>,
@@ -168,6 +170,7 @@ impl<T: Clone + 'static> PickList<T> {
             moved: false,
             room: px(600.),
             max_rows: 9,
+            in_form: false,
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             _typing: None,
@@ -213,6 +216,12 @@ impl<T: Clone + 'static> PickList<T> {
 
     pub fn max_rows(mut self, rows: usize) -> Self {
         self.max_rows = rows;
+        self
+    }
+
+    /// Puts it beside other controls, which Tab goes to.
+    pub fn in_form(mut self) -> Self {
+        self.in_form = true;
         self
     }
 
@@ -510,13 +519,12 @@ impl<T: Clone + 'static> Render for PickList<T> {
         } else {
             "PickList"
         };
-        v_flex()
+        let list = v_flex()
             .id(self.id)
             .test_support()
             .role(Role::ListBox)
             .aria_label(self.title)
             .key_context(context)
-            .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &PickUp, _, cx| this.step(false, cx)))
             .on_action(cx.listener(|this, _: &PickDown, _, cx| this.step(true, cx)))
             .on_action(cx.listener(|this, _: &PickThis, _, cx| this.pick_highlighted(cx)))
@@ -559,7 +567,15 @@ impl<T: Clone + 'static> Render for PickList<T> {
                         .text_color(palette.muted)
                         .child(note),
                 )
-            })
+            });
+        // On its own, the list closes with a pick or Escape. Tab would leave
+        // it open without the keyboard.
+        if self.in_form {
+            list.track_focus(&self.focus_handle).into_any_element()
+        } else {
+            list.focus_trap(self.id, &self.focus_handle)
+                .into_any_element()
+        }
     }
 }
 

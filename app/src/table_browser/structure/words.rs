@@ -114,16 +114,18 @@ pub fn key_columns(key: &ForeignKey) -> String {
 /// `customers . id`, with the schema when it is not `schema`, and the
 /// columns in brackets when there are several.
 pub fn key_target(key: &ForeignKey, schema: &str) -> String {
-    let columns: Vec<&str> = key
-        .columns
-        .iter()
-        .map(|pair| pair.referenced_column.as_str())
-        .collect();
-    let columns = match columns.as_slice() {
+    let columns = key.columns.iter().map(|pair| &pair.referenced_column);
+    let columns = column_list(columns);
+    format!("{} . {columns}", table_name(&key.referenced_table, schema))
+}
+
+/// `id` for one column, `(id, region)` for several.
+pub fn column_list<'a>(columns: impl IntoIterator<Item = &'a String>) -> String {
+    let columns: Vec<&str> = columns.into_iter().map(String::as_str).collect();
+    match columns.as_slice() {
         [one] => (*one).to_owned(),
         many => format!("({})", many.join(", ")),
-    };
-    format!("{} . {columns}", table_name(&key.referenced_table, schema))
+    }
 }
 
 /// The table's name, with its schema when it is not `schema`.
@@ -171,6 +173,17 @@ pub fn free_name(name: String, taken: &[String]) -> String {
         })
         .find(|name| !taken.contains(name))
         .unwrap_or(name)
+}
+
+/// A name for a new index of `table` over `columns` that none of `taken` is.
+pub fn index_name(table: &str, columns: &[&str], unique: bool, taken: &[String]) -> String {
+    let end = if unique { "key" } else { "idx" };
+    let parts: Vec<&str> = [table]
+        .into_iter()
+        .chain(columns.iter().copied())
+        .chain([end])
+        .collect();
+    free_name(new_name(&parts), taken)
 }
 
 /// Whether table `table` reads like what column `column` points at:

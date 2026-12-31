@@ -148,7 +148,7 @@ pub fn types(
         .chain(named)
         .chain(rest.iter().map(option))
         .filter(|option| option.value != current);
-    std::iter::once(PickOption::new(current.to_owned(), current.to_owned()).current())
+    std::iter::once(PickOption::new(current.to_owned(), current.to_owned()).current(true))
         .chain(others)
         .collect()
 }
@@ -264,11 +264,14 @@ pub fn defaults(
         let shown = default_text(Some(default), column.nullable, dialect);
         // The catalog reads `CURRENT_TIMESTAMP` back as a call on MariaDB.
         let same = |label: &str| label.eq_ignore_ascii_case(shown.trim_end_matches("()"));
-        let own = match options.iter().position(|option| same(&option.label)) {
+        let mut own = match options.iter().position(|option| same(&option.label)) {
             Some(at) => options.remove(at).disabled(None),
-            None => PickOption::new(shown, Some(default.clone())),
+            None => PickOption::new(shown, None),
         };
-        options.insert(0, own.current());
+        // The catalog has every default as an expression, and picking the
+        // current one must change nothing.
+        own.value = Some(default.clone());
+        options.insert(0, own.current(true));
     }
     options
 }
@@ -313,14 +316,15 @@ impl KeyKind {
     }
 }
 
-/// What the Key cell offers for a column that reads `now`.
-pub fn keys(now: Option<KeyKind>) -> Vec<PickOption<KeyChoice>> {
-    let option = |kind: KeyKind, choice| {
-        PickOption::new(kind.text(), choice).disabled((now == Some(kind)).then_some("Current"))
+/// What the Key cell offers for a column that has an index over it alone, and
+/// one that is `UNIQUE`, or not.
+pub fn keys(has_index: bool, has_unique: bool) -> Vec<PickOption<KeyChoice>> {
+    let option = |kind: KeyKind, choice, has: bool| {
+        PickOption::new(kind.text(), choice).disabled(has.then_some("Current"))
     };
     vec![
-        option(KeyKind::Index, KeyChoice::Index),
-        option(KeyKind::Unique, KeyChoice::Unique),
+        option(KeyKind::Index, KeyChoice::Index, has_index),
+        option(KeyKind::Unique, KeyChoice::Unique, has_unique),
         PickOption::new("Index with more columns…", KeyChoice::MoreColumns),
     ]
 }
@@ -425,6 +429,21 @@ mod tests {
             ["'gold'::text", "''", "No default", "NULL"]
         );
         assert!(options[0].current);
+        // Picking it changes nothing, whatever the catalog calls it.
+        for (data_type, dialect, default) in [
+            ("integer", Dialect::Postgres, "0"),
+            ("varchar(20)", Dialect::MariaDb, "''"),
+            ("datetime", Dialect::MariaDb, "current_timestamp()"),
+            ("text", Dialect::Postgres, "lower('A')"),
+        ] {
+            let read = column(
+                data_type,
+                true,
+                Some(ColumnDefault::Expression(default.into())),
+            );
+            let options = defaults(&read, dialect, None);
+            assert_eq!(options[0].value, read.default);
+        }
         // MariaDB reads `CURRENT_TIMESTAMP` back as a call: it is not listed
         // twice.
         let now = column(
@@ -496,9 +515,8 @@ mod tests {
 
     #[test]
     fn the_key_cell_never_offers_what_the_column_has() {
-        let offered = |now| off(&keys(now)).len();
-        assert_eq!(offered(None), 0);
-        assert_eq!(off(&keys(Some(KeyKind::Unique))), [("UNIQUE", "Current")]);
-        assert_eq!(offered(Some(KeyKind::Primary)), 0);
+        assert!(off(&keys(false, false)).is_empty());
+        assert_eq!(off(&keys(false, true)), [("UNIQUE", "Current")]);
+        assert_eq!(off(&keys(true, false)), [("INDEX", "Current")]);
     }
 }

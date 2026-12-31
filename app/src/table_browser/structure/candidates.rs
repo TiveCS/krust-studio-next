@@ -4,7 +4,7 @@
 
 use krust_core::sql::{Dialect, TableRef, query::CatalogTable};
 
-use super::words::names_match;
+use super::words::{column_list, names_match};
 
 /// The column that wants a foreign key.
 pub struct Asking<'a> {
@@ -33,13 +33,7 @@ impl Candidate {
     /// `public.zones.id`, with the columns in brackets when there are
     /// several.
     pub fn label(&self) -> String {
-        let columns = match self.columns.as_slice() {
-            [(one, _)] => one.clone(),
-            many => {
-                let names: Vec<&str> = many.iter().map(|(name, _)| name.as_str()).collect();
-                format!("({})", names.join(", "))
-            }
-        };
+        let columns = column_list(self.columns.iter().map(|(name, _)| name));
         format!("{}.{}.{columns}", self.table.schema, self.table.name)
     }
 
@@ -151,12 +145,11 @@ fn rank(asking: &Asking, candidate: &Candidate) -> Rank {
 /// another column of ours, or else the first.
 fn place(asking: &Asking, table: &TableRef, columns: &[(String, String)]) -> usize {
     let named = |name: &str| {
-        name.eq_ignore_ascii_case(asking.column)
-            || asking
-                .column
-                .to_lowercase()
-                .ends_with(&format!("_{}", name.to_lowercase()))
-                && names_match(asking.column, &table.name)
+        asking
+            .column
+            .to_lowercase()
+            .ends_with(&format!("_{}", name.to_lowercase()))
+            && names_match(asking.column, &table.name)
     };
     let of_type = |sql: &str| same_type(asking.dialect, asking.data_type, sql);
     columns

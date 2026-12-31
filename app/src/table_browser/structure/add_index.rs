@@ -17,7 +17,7 @@ use krust_core::sql::ddl::draft::ColumnKey;
 
 use super::{
     pick_list::{PickEvent, PickList, PickOption},
-    words::new_name,
+    words::index_name,
 };
 use crate::theme::{Palette, lucide};
 
@@ -52,6 +52,8 @@ pub struct Offered {
 
 pub struct AddIndex {
     table: String,
+    /// The names that the table's indexes have.
+    taken: Vec<String>,
     /// The columns to pick from, in list order.
     offered: Vec<Offered>,
     /// The picked columns, in index order.
@@ -71,6 +73,7 @@ impl AddIndex {
     /// Starts with `first` in the index, if there is one.
     pub fn new(
         table: String,
+        taken: Vec<String>,
         offered: Vec<Offered>,
         first: Option<ColumnKey>,
         window: &mut Window,
@@ -81,6 +84,7 @@ impl AddIndex {
             PickList::new("structure-index-columns", "Columns", Vec::new(), cx)
                 .searchable("Search columns", window, cx)
                 .max_rows(6)
+                .in_form()
         });
         let subscriptions = [
             cx.subscribe_in(
@@ -102,6 +106,7 @@ impl AddIndex {
         ];
         let mut card = Self {
             table,
+            taken,
             offered,
             picked: first.into_iter().collect(),
             unique: false,
@@ -169,10 +174,9 @@ impl AddIndex {
         let made_up = if self.picked.is_empty() {
             String::new()
         } else {
-            let mut parts = vec![self.table.as_str()];
-            parts.extend(self.picked.iter().map(|picked| self.name_of(picked)));
-            parts.push(if self.unique { "key" } else { "idx" });
-            new_name(&parts)
+            let columns = self.picked.iter().map(|picked| self.name_of(picked));
+            let columns: Vec<&str> = columns.collect();
+            index_name(&self.table, &columns, self.unique, &self.taken)
         };
         self.made_up = made_up.clone();
         self.name

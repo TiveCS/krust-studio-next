@@ -6,7 +6,7 @@ use gpui_kit::base::{Align, Placement, Positioner};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
 use krust_core::sql::{
-    ColumnDefault, Dialect, NamedType, TableKind,
+    ColumnDefault, Dialect, IndexInfo, NamedType, TableKind,
     ddl::draft::{ColumnKey, ColumnState, KeyRef},
 };
 
@@ -17,7 +17,7 @@ use super::{
     key_details::{KeyDetails, OpenPair},
     options::{self, KeyChoice, KeyKind},
     pick_list::{PickEvent, PickList, PickOption},
-    words::{free_name, new_name},
+    words::{column_list, index_name},
 };
 use crate::{shell::tree::Load, theme::Palette};
 
@@ -408,8 +408,25 @@ impl Structure {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Content {
-        let (now, _) = self.key_kinds(column);
-        let list = cx.new(|cx| PickList::new("structure-key", "Key", options::keys(now), cx));
+        let ours = [self.column_name(column)];
+        let added = self
+            .draft
+            .added_indexes()
+            .into_iter()
+            .map(|(_, index)| index);
+        let read = self.draft.indexes().iter();
+        let read = read.filter(|index| {
+            matches!(column, ColumnKey::Read(name) if index.columns == [name.as_str()])
+                && !index.primary
+                && self.draft.dropped_index(&index.name).is_none()
+        });
+        let alone: Vec<IndexInfo> = added
+            .filter(|index| index.columns == ours)
+            .chain(read.cloned())
+            .collect();
+        let has = |unique| alone.iter().any(|index| index.unique == unique);
+        let options = options::keys(has(false), has(true));
+        let list = cx.new(|cx| PickList::new("structure-key", "Key", options, cx));
         let column = column.clone();
         Content::Key(Self::picker(
             list,
@@ -441,23 +458,22 @@ impl Structure {
             .filter(|(_, index)| index.columns == [ours.as_str()])
             .map(|(_, index)| index.name)
             .collect();
-        let mut taken: Vec<String> = self
-            .draft
-            .indexes()
-            .iter()
-            .map(|i| i.name.clone())
-            .collect();
-        let added = self.draft.added_indexes().into_iter();
-        taken.extend(added.map(|(_, index)| index.name));
+        let mut taken = self.index_names();
         taken.retain(|name| !drafted.contains(name));
-        let end = if unique { "key" } else { "idx" };
-        let name = free_name(new_name(&[&self.name_now(cx), &ours, end]), &taken);
+        let name = index_name(&self.name_now(cx), &[&ours], unique, &taken);
         self.step(format!("add index {name}"), |draft| {
             for drafted in &drafted {
                 draft.drop_index(drafted);
             }
             draft.add_index(name.clone(), vec![column.clone()], unique);
         });
+    }
+
+    /// The names of the indexes that the table has and the draft adds.
+    fn index_names(&self) -> Vec<String> {
+        let read = self.draft.indexes().iter().map(|index| index.name.clone());
+        let added = self.draft.added_indexes().into_iter();
+        read.chain(added.map(|(_, index)| index.name)).collect()
     }
 
     /// Add index, with `first` as its first column.
@@ -468,8 +484,8 @@ impl Structure {
         cx: &mut Context<Self>,
     ) -> Content {
         let table = self.name_now(cx);
-        let offered = self.live_columns();
-        let card = cx.new(|cx| AddIndex::new(table, offered, first, window, cx));
+        let (taken, offered) = (self.index_names(), self.live_columns());
+        let card = cx.new(|cx| AddIndex::new(table, taken, offered, first, window, cx));
         let events = cx.subscribe_in(
             &card,
             window,
@@ -537,16 +553,9 @@ impl Structure {
                     .iter()
                     .map(|(at, key)| {
                         let table = super::words::table_name(&key.referenced_table, schema);
-                        let theirs: Vec<&str> = key
-                            .columns
-                            .iter()
-                            .map(|(_, theirs)| theirs.as_str())
-                            .collect();
-                        let target = match theirs.as_slice() {
-                            [one] => format!("{table}.{one}"),
-                            many => format!("{table}.({})", many.join(", ")),
-                        };
-                        PickOption::new(target, at.clone()).note(key.name.clone(), false)
+                        let theirs = column_list(key.columns.iter().map(|(_, theirs)| theirs));
+                        PickOption::new(format!("{table}.{theirs}"), at.clone())
+                            .note(key.name.clone(), false)
                     })
                     .collect();
                 let list =
@@ -576,9 +585,7 @@ impl Structure {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Content {
-        if let Some(tree) = &self.sql_tree {
-            tree.update(cx, |tree, cx| tree.load_visible_columns(cx));
-        }
+        self.load_catalog(cx);
         let (options, status) = self.candidate_options(column, cx);
         let list = cx.new(|cx| {
             let mut list = PickList::new("structure-fk", "Foreign key", options, cx)
@@ -642,7 +649,8 @@ impl Structure {
         (options, status)
     }
 
-    /// The tree read more tables: the open search lists them.
+    /// The tree read more tables, or forgot some that changed: the open
+    /// search lists them, once they are read again.
     pub(super) fn sync_candidates(&mut self, cx: &mut Context<Self>) {
         let Some(Popover {
             at: At::Cell(column, _),
@@ -652,6 +660,10 @@ impl Structure {
         else {
             return;
         };
+        let tree = self.sql_tree.as_ref().map(|tree| tree.read(cx));
+        if tree.is_some_and(|tree| tree.catalog().unread) {
+            self.load_catalog(cx);
+        }
         let (options, status) = self.candidate_options(column, cx);
         picker.list.clone().update(cx, |list, cx| {
             list.set_options(options, cx);
@@ -750,9 +762,10 @@ impl Structure {
             .w(open.content.width())
             .max_h(room)
             .overflow_y_scroll()
-            .on_action(
-                cx.listener(|this, _: &ClosePopover, window, cx| this.close_popover(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ClosePopover, window, cx| {
+                this.forget_key_name(window, cx);
+                this.close_popover(window, cx)
+            }))
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 this.press_outside(event, window, cx)
             }))
