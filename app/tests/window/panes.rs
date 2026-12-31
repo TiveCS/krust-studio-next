@@ -625,6 +625,8 @@ fn a_pane_acts_on_its_own_connection_after_the_rail_chose_another(cx: &mut TestA
     let dir = tempfile::tempdir().unwrap();
     let fixture = open_queries(cx, dir.path(), 1);
     let window = fixture.window;
+    // GPUI tells focus changes only to the front window.
+    step(cx, window, |window, _| window.activate_window());
     common::save_connection(cx, &fixture, "c-maria", "maria", Store::MariaDb.config());
     let look_at_maria = |cx: &mut TestAppContext| {
         step(cx, window, |window, cx| window.click("rail:c-maria", cx));

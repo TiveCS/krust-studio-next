@@ -1076,8 +1076,8 @@ mod tests {
         split(&mut layout, 'c', Side::Down);
         assert_eq!(draw(&layout), "[a*] | ([b*] / [c*]!)");
 
-        // Nor does a tab that comes after the last one went.
-        let mut layout = layout.filter_map(|_| None);
+        // Nor do the tabs of a layout that was saved without any.
+        let mut layout = Layout::<Letter>::default().filter_map(|tab| Some(tab.clone()));
         for tab in ['d', 'e'] {
             layout.insert(Letter(tab), false, layout.focused, None);
         }

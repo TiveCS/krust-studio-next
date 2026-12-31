@@ -1047,6 +1047,7 @@ fn shortcuts_work_on_after_another_window_took_the_tab_away(cx: &mut TestAppCont
         window.click(tab_id(&table), cx)
     });
     let quick_open = |cx: &mut TestAppContext| {
+        assert!(is_front(cx, second.window));
         step(cx, second.window, |window, cx| window.press("ctrl-p", cx));
         cx.update_window(second.window, |_, window, _| {
             assert!(window.try_find("quick-open-input").is_some());
@@ -1096,6 +1097,7 @@ fn a_dialog_keeps_the_keyboard_when_tabs_arrive_behind_it(cx: &mut TestAppContex
     let main = fixture.window;
     let open_dialog = |cx: &mut TestAppContext| {
         step(cx, main, |window, cx| {
+            window.activate_window();
             fixture
                 .shell
                 .update(cx, |shell, cx| shell.open_dialog(None, window, cx));
