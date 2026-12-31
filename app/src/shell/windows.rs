@@ -533,8 +533,8 @@ impl Shell {
 
     /// Adds tabs that another window gave up, each with whether it was
     /// pinned, and shows the one of `show`, or the last one that is open.
-    /// Behind a dialog (`in_dialog`) the tab on screen stays: the dialog
-    /// keeps the keyboard and gives it back to that tab.
+    /// The tab on screen stays when none of them is open, and behind a dialog
+    /// (`in_dialog`), which keeps the keyboard and gives it back to that tab.
     fn adopt(
         &mut self,
         tabs: Vec<(Tab, bool)>,
@@ -560,12 +560,16 @@ impl Shell {
                 ids.push(id);
             }
         }
-        let show = on_screen.filter(|_| in_dialog).or(show);
-        let show = show.and_then(|target| self.open_position(&target));
-        match show.or(shown) {
-            Some(at) if in_dialog => self.focus_tab(at),
-            Some(at) => self.show_at(at, window, cx),
-            None => {}
+        let position = |target: TabTarget| self.open_position(&target);
+        let stays = on_screen.filter(|_| in_dialog || shown.is_none());
+        if let Some(at) = stays.and_then(position) {
+            self.layout.activate(at);
+        } else if let Some(at) = show.and_then(position).or(shown) {
+            if in_dialog {
+                self.focus_tab(at);
+            } else {
+                self.show_at(at, window, cx);
+            }
         }
         self.save_workspaces(&ids, cx);
         cx.notify();

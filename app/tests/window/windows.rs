@@ -657,6 +657,45 @@ fn sql_that_waits_for_its_connection_outlives_its_window(cx: &mut TestAppContext
     assert_eq!(sql_of(cx, &fixture.shell), "SELECT 'unseen'");
 }
 
+#[gpui_kit::test]
+fn tabs_that_still_wait_join_the_main_window_unseen(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 2);
+    let main = fixture.window;
+    common::save_connection(cx, &fixture, "c-maria", "maria", Store::MariaDb.config());
+    step(cx, main, |window, cx| window.click("rail:c-maria", cx));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find("new-query").is_some()
+    });
+    // Up to a number that no query of local-dev has.
+    for number in 1..=3 {
+        step(cx, main, |window, cx| window.click("rail:c-maria", cx));
+        step(cx, main, |window, cx| window.press("ctrl-n", cx));
+        if number < 3 {
+            step(cx, main, |window, cx| window.press("ctrl-w", cx));
+        }
+    }
+    menu(cx, main, tab_id("Query 3"), "Move to new window");
+    popped_one(cx, &fixture);
+    assert!(close(cx, main));
+
+    let fixture = start_again(cx, fixture, dir.path());
+    let main = fixture.window;
+    let second = popped_one(cx, &fixture);
+    step(cx, main, |window, cx| window.click("rail:c-local-dev", cx));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id("Query 1")).is_some()
+    });
+    step(cx, main, |window, cx| window.click(tab_id("Query 1"), cx));
+    assert!(close(cx, second.window));
+    assert_eq!(strips(cx, main), ["Query 1*! Query 2"]);
+    type_keys(cx, main, "SELECT 1");
+    assert_eq!(sql_of(cx, &fixture.shell), "SELECT 1");
+}
+
 /// krust can end while a tab moves, after the new window saved it and before
 /// the old one did. An older krust can also have run in between.
 #[gpui_kit::test]
