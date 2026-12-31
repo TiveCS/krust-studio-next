@@ -990,12 +990,12 @@ impl Draft {
         }
     }
 
-    /// Takes in the structure read again, and keeps each card that still
-    /// fits it: an edit or delete of a column, index or key the table still
-    /// has as it was, a move, index or key whose columns are there, and every
-    /// new column. A changed key that MariaDB left under its temporary name
-    /// ([`temporary_key_name`]) keeps its card, which has only the name to
-    /// change then.
+    /// Takes in the structure read again, and keeps each card whose column,
+    /// index or key the table still has, and every new column. An edit stays
+    /// what the user changed: the other parts are as the table has them now,
+    /// and the card goes when nothing is left of it. A changed key that
+    /// MariaDB left under its temporary name ([`temporary_key_name`]) keeps
+    /// its card, which has only the name to change then.
     pub fn rebase(&mut self, details: &TableDetails) {
         if self.new_table.is_some() {
             return;
@@ -1004,30 +1004,8 @@ impl Draft {
         self.indexes = details.indexes.clone();
         self.foreign_keys = details.foreign_keys.clone();
         let mut cards = std::mem::take(&mut self.cards);
-        for card in &mut cards {
-            if let Pending::ChangeForeignKey { from, .. } = &mut card.pending
-                && !self.foreign_keys.contains(from)
-                && let Some(left) = self.read_key(&temporary_key_name(&from.name))
-            {
-                *from = left.clone();
-            }
-        }
-        self.cards = cards
-            .into_iter()
-            .filter(|card| match &card.pending {
-                Pending::AlterColumn { from, .. } | Pending::DropColumn(from) => {
-                    self.read.contains(from)
-                }
-                Pending::DropIndex(index) => self.indexes.contains(index),
-                Pending::DropForeignKey(key) | Pending::ChangeForeignKey { from: key, .. } => {
-                    self.foreign_keys.contains(key)
-                }
-                Pending::MoveColumn { .. }
-                | Pending::AddColumn(_)
-                | Pending::AddIndex { .. }
-                | Pending::AddForeignKey(_) => true,
-            })
-            .collect();
+        cards.retain_mut(|card| self.still_fits(&mut card.pending));
+        self.cards = cards;
         let keys: Vec<ColumnKey> = self
             .columns()
             .into_iter()
@@ -1040,6 +1018,42 @@ impl Draft {
                 .into_iter()
                 .all(|key| keys.contains(key))
         });
+    }
+
+    /// Brings `pending` onto the structure read last. False when what it
+    /// changes is gone, or has the change already.
+    fn still_fits(&self, pending: &mut Pending) -> bool {
+        let column = |name: &str| self.read.iter().find(|read| read.name == name);
+        match pending {
+            Pending::AlterColumn { from, to } => {
+                let Some(now) = column(&from.name) else {
+                    return false;
+                };
+                *to = edited_column(from, to, now);
+                *from = now.clone();
+                from != to
+            }
+            Pending::ChangeForeignKey { from, to, .. } => {
+                if let Some(now) = self.read_key(&from.name) {
+                    *to = edited_key(&(&*from).into(), to, &now.into());
+                    *from = now.clone();
+                } else if let Some(left) = self.read_key(&temporary_key_name(&from.name)) {
+                    *from = left.clone();
+                } else {
+                    return false;
+                }
+                NewForeignKey::from(&*from) != *to
+            }
+            Pending::DropColumn(from) => renew(from, column(&from.name)),
+            Pending::DropIndex(from) => {
+                renew(from, self.indexes.iter().find(|now| now.name == from.name))
+            }
+            Pending::DropForeignKey(from) => renew(from, self.read_key(&from.name)),
+            Pending::MoveColumn { .. }
+            | Pending::AddColumn(_)
+            | Pending::AddIndex { .. }
+            | Pending::AddForeignKey(_) => true,
+        }
     }
 
     fn new_id(&mut self) -> CardId {
@@ -1113,6 +1127,46 @@ impl Draft {
             Pending::MoveColumn { column, .. } if column == key => Some(card.id),
             _ => None,
         })
+    }
+}
+
+/// Puts `now` in the place of `was`; false when there is none.
+fn renew<T: Clone>(was: &mut T, now: Option<&T>) -> bool {
+    if let Some(now) = now {
+        was.clone_from(now);
+    }
+    now.is_some()
+}
+
+/// One part of an edit from `from` to `to`, made to `now` instead: what the
+/// edit left alone is as in `now`.
+fn edited<T: Clone + PartialEq>(from: &T, to: &T, now: &T) -> T {
+    if from == to { now } else { to }.clone()
+}
+
+fn edited_column(from: &ColumnDef, to: &ColumnDef, now: &ColumnDef) -> ColumnDef {
+    ColumnDef {
+        name: edited(&from.name, &to.name, &now.name),
+        data_type: edited(&from.data_type, &to.data_type, &now.data_type),
+        nullable: edited(&from.nullable, &to.nullable, &now.nullable),
+        default: edited(&from.default, &to.default, &now.default),
+        comment: edited(&from.comment, &to.comment, &now.comment),
+        collation: edited(&from.collation, &to.collation, &now.collation),
+        on_update: edited(&from.on_update, &to.on_update, &now.on_update),
+    }
+}
+
+fn edited_key(from: &NewForeignKey, to: &NewForeignKey, now: &NewForeignKey) -> NewForeignKey {
+    NewForeignKey {
+        name: edited(&from.name, &to.name, &now.name),
+        columns: edited(&from.columns, &to.columns, &now.columns),
+        referenced_table: edited(
+            &from.referenced_table,
+            &to.referenced_table,
+            &now.referenced_table,
+        ),
+        on_delete: edited(&from.on_delete, &to.on_delete, &now.on_delete),
+        on_update: edited(&from.on_update, &to.on_update, &now.on_update),
     }
 }
 
@@ -1602,6 +1656,55 @@ mod tests {
         details.indexes.clear();
         draft.rebase(&details);
         assert_eq!(kinds(&draft), ["drop", "add"]);
+    }
+
+    #[test]
+    fn rebase_makes_an_edit_to_what_the_table_has_now() {
+        let mut draft = Draft::of(&orders());
+        draft.edit_column(&read("note"), |c| c.comment = Some("mine".into()));
+        draft.edit_column(&read("id"), |c| c.data_type = "integer".into());
+        draft.move_column(&read("customer_id"), None);
+        let at = KeyRef::Read("orders_customer_fk".into());
+        draft.edit_foreign_key(&at, |key| key.on_update = ReferentialAction::Cascade);
+
+        // Someone else changed the same column, key and type meanwhile.
+        let mut details = orders();
+        details.columns[0].column.db_type = "integer".into();
+        details.columns[1].comment = Some("theirs".into());
+        details.columns[2].column.db_type = "varchar(200)".into();
+        details.columns[2].nullable = false;
+        details.foreign_keys[0].on_delete = ReferentialAction::Cascade;
+        draft.rebase(&details);
+        assert_eq!(kinds(&draft), ["alter", "move", "change key"]);
+        let note = ColumnDef::from(&details.columns[2]);
+        let changes = draft.changes();
+        assert_eq!(
+            changes[0].1,
+            SchemaChange::AlterColumn {
+                to: ColumnDef {
+                    comment: Some("mine".into()),
+                    ..note.clone()
+                },
+                from: note,
+                cast: None,
+            }
+        );
+        let SchemaChange::MoveColumn { column, .. } = &changes[1].1 else {
+            unreachable!()
+        };
+        assert_eq!(column.comment.as_deref(), Some("theirs"));
+        let SchemaChange::ChangeForeignKey { from, to, .. } = &changes[2].1 else {
+            unreachable!()
+        };
+        assert_eq!(from, &details.foreign_keys[0]);
+        let cascade = ReferentialAction::Cascade;
+        assert_eq!((to.on_delete, to.on_update), (cascade, cascade));
+
+        // Both are gone now, and so are their cards.
+        details.columns.pop();
+        details.foreign_keys.clear();
+        draft.rebase(&details);
+        assert_eq!(kinds(&draft), ["move"]);
     }
 
     /// The columns of each added index and key, as `changes` runs them.

@@ -51,6 +51,7 @@ on_both_stores!(
     the_key_cell_adds_an_index => key_cell,
     an_existing_key_changes_and_goes => change_a_key,
     a_refused_change_leaves_the_key => refuse_a_key,
+    a_change_made_elsewhere_stops_the_apply => stop_a_stale_apply,
     a_new_table_takes_keys_and_indexes_from_its_rows => new_table,
     a_view_offers_no_edits => view,
 );
@@ -709,9 +710,93 @@ fn refuse_a_key(cx: &mut TestAppContext, store: Store) {
     assert_eq!(key.referenced_table.name, new.name);
 }
 
-/// MariaDB takes the new key and then cannot give it its name back: someone
-/// made an index with that name after the structure was read. Review SQL says
-/// what the key is called, and one more Apply names it.
+/// Someone changes a column and the key after the structure was read. Apply
+/// runs nothing then, and shows the drafts over what the table has now. The
+/// next one keeps both changes. Without it, the drafted key, and on MariaDB
+/// the drafted column, took back what the other session did.
+fn stop_a_stale_apply(cx: &mut TestAppContext, store: Store) {
+    let (old, new, child) = family(store);
+    let name = format!("{}_fk", old.name);
+    child.run("ALTER TABLE {table} ADD COLUMN note varchar(20)");
+    child.run("ALTER TABLE {table} ADD COLUMN gone integer");
+    child.run("UPDATE {table} SET note = 'a'");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_structure(cx, dir.path(), store, &child.name, false).window;
+    let (row, note) = (row_of(cx, window, "parent_id"), row_of(cx, window, "note"));
+    edit(cx, window, note, COMMENT, "mine");
+    let gone = row_of(cx, window, "gone");
+    edit(cx, window, gone, COMMENT, "mine too");
+    open_cell(cx, window, row, FOREIGN_KEY);
+    pick(
+        cx,
+        window,
+        "structure-key-on-update",
+        "structure-key-rule",
+        "CASCADE",
+    );
+    step(cx, window, |window, cx| window.press("escape", cx));
+
+    let (drop, retype) = match store {
+        Store::Postgres => ("CONSTRAINT", "ALTER COLUMN note TYPE varchar(200)"),
+        Store::MariaDb => (
+            "FOREIGN KEY",
+            "MODIFY note varchar(200) NOT NULL DEFAULT 'q'",
+        ),
+    };
+    child.run(&format!("ALTER TABLE {{table}} DROP {drop} {name}"));
+    child.run(&format!(
+        "ALTER TABLE {{table}} ADD CONSTRAINT {name} FOREIGN KEY (parent_id) REFERENCES {} (id) \
+         ON DELETE SET NULL",
+        quoted(store, &new.name)
+    ));
+    child.run(&format!("ALTER TABLE {{table}} {retype}, DROP COLUMN gone"));
+    let theirs = describe(store, &child.name);
+
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(review_cards(window).len(), 3);
+    })
+    .unwrap();
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review-error").is_some()
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(
+            label(window, "structure-review-error"),
+            "Nothing was changed. The table changed on the server after it was read. Review \
+             the changes and apply again."
+        );
+        assert_eq!(
+            review_cards(window),
+            [
+                "Change column note".to_owned(),
+                format!("Change foreign key {name}")
+            ],
+            "the deleted column has nothing to change"
+        );
+    })
+    .unwrap();
+    assert_eq!(describe(store, &child.name), theirs, "nothing ran");
+
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    let mut both = theirs.clone();
+    both.columns[2].comment = Some("mine".into());
+    both.foreign_keys[0].on_update = ReferentialAction::Cascade;
+    let after = describe(store, &child.name);
+    assert_eq!(after.columns, both.columns);
+    assert_eq!(after.foreign_keys, both.foreign_keys);
+}
+
+/// MariaDB takes the new key and then cannot give it its name back: an index
+/// over the start of the column has that name, and no key can use it. Review
+/// SQL says what the key is called, and one more Apply names it.
 #[gpui_kit::test]
 fn a_key_without_its_name_gets_it_on_the_next_apply(cx: &mut TestAppContext) {
     if !common::live() {
@@ -721,8 +806,8 @@ fn a_key_without_its_name_gets_it_on_the_next_apply(cx: &mut TestAppContext) {
     let parent = Scratch::create_in(
         store,
         "f14_up",
-        "id integer PRIMARY KEY",
-        "INSERT INTO {table} VALUES (1)",
+        "id varchar(20) PRIMARY KEY",
+        "INSERT INTO {table} VALUES ('a')",
     );
     // The server names this key after the table and its index after the
     // column.
@@ -730,17 +815,20 @@ fn a_key_without_its_name_gets_it_on_the_next_apply(cx: &mut TestAppContext) {
         store,
         "f14_ibfk",
         &format!(
-            "id integer PRIMARY KEY, parent_id integer, note integer, \
+            "id integer PRIMARY KEY, parent_id varchar(20), \
              FOREIGN KEY (parent_id) REFERENCES {} (id)",
             quoted(store, &parent.name)
         ),
-        "INSERT INTO {table} VALUES (1, 1, 1)",
+        "INSERT INTO {table} VALUES (1, 'a')",
     );
     let [read] = describe(store, &child.name)
         .foreign_keys
         .try_into()
         .unwrap();
     let temporary = krust_core::sql::ddl::temporary_key_name(&read.name);
+    let index = quoted(store, &read.name);
+    let index = index.rsplit_once('.').unwrap().1;
+    child.run(&format!("CREATE INDEX {index} ON {{table}} (parent_id(5))"));
     let dir = tempfile::tempdir().unwrap();
     let window = open_structure(cx, dir.path(), store, &child.name, false).window;
     let row = row_of(cx, window, "parent_id");
@@ -752,9 +840,6 @@ fn a_key_without_its_name_gets_it_on_the_next_apply(cx: &mut TestAppContext) {
         "structure-key-rule",
         "SET NULL",
     );
-    let index = quoted(store, &read.name);
-    let index = index.rsplit_once('.').unwrap().1;
-    child.run(&format!("CREATE INDEX {index} ON {{table}} (note)"));
     step(cx, window, |window, cx| window.press("escape", cx));
     step(cx, window, |window, cx| {
         window.click("structure-review-open", cx)

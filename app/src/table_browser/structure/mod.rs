@@ -878,10 +878,7 @@ impl Structure {
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(Ok(details)) if !details.columns.is_empty() => {
-                        this.notice = None;
-                        this.draft.rebase(&details);
-                        this.history.clear();
-                        this.details = details.clone();
+                        this.take_in(details.clone(), window, cx);
                         if !this.draft.is_new_table() {
                             this.naming = None;
                         }
@@ -905,6 +902,29 @@ impl Structure {
             .ok();
         })
         .detach();
+    }
+
+    /// Takes in the table's structure as the server has it now, with the
+    /// drafts that still fit it. False when that changes what Review SQL
+    /// showed.
+    pub(super) fn take_in(
+        &mut self,
+        details: TableDetails,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let shown = self.draft.clone();
+        self.notice = None;
+        self.draft.rebase(&details);
+        self.details = details;
+        if self.draft != shown {
+            // An older step has the structure as it was read then.
+            self.history.clear();
+            self.forget_checks();
+            self.close_popover(window, cx);
+        }
+        self.refresh(cx);
+        self.draft.changes() == shown.changes()
     }
 
     fn set_section(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {

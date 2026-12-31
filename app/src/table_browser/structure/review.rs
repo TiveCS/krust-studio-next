@@ -19,7 +19,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::sql::{
-    ColumnDefault, Dialect, ForeignKey, ReferentialAction, SqlDriver, SqlError, TableRef,
+    ColumnDefault, Dialect, ForeignKey, ReferentialAction, SqlDriver, SqlError, TableDetails,
+    TableRef,
     ddl::{ChangeSql, ColumnDef, DdlWarning, SchemaChange, draft::CardId, temporary_key_name},
 };
 
@@ -350,9 +351,18 @@ impl ReviewSql {
             .collect();
         let together = self.together();
         let driver = self.driver.clone();
-        let running = krust_core::spawn(run(driver, batches, together));
+        let reading = self.read_again(cx);
         self.state = State::Applying {
             _task: cx.spawn_in(window, async move |this, cx| {
+                if let Some(reading) = reading {
+                    let read = reading.await;
+                    let goes_on =
+                        this.update_in(cx, |this, window, cx| this.check_shown(read, window, cx));
+                    if !goes_on.unwrap_or(false) {
+                        return;
+                    }
+                }
+                let running = krust_core::spawn(run(driver, batches, together));
                 let ran = running.await.unwrap_or_else(|error| Ran {
                     cards: Vec::new(),
                     stop: Some(Stop::before_any(format!("the call stopped: {error}"))),
@@ -364,6 +374,69 @@ impl ReviewSql {
             }),
         };
         cx.notify();
+    }
+
+    /// Reads the table that the drafts change once more: MariaDB restates a
+    /// whole column, and both stores a whole key, so SQL made from an older
+    /// read would take back what someone else changed since. A new table and
+    /// a rename or delete of a table restate nothing.
+    fn read_again(
+        &self,
+        cx: &App,
+    ) -> Option<impl Future<Output = Result<TableDetails, String>> + use<>> {
+        let Source::Draft(structure) = &self.source else {
+            return None;
+        };
+        if structure.read(cx).draft().is_new_table() {
+            return None;
+        }
+        let (driver, table) = (self.driver.clone(), self.table.clone());
+        let reading = krust_core::spawn(async move { driver.describe(&table).await });
+        Some(async move {
+            match reading.await {
+                Ok(Ok(details)) if details.columns.is_empty() => {
+                    Err("The table has no columns, or it no longer exists.".to_owned())
+                }
+                Ok(Ok(details)) => Ok(details),
+                Ok(Err(error)) => Err(error_text(&error)),
+                Err(error) => Err(format!("The call stopped: {error}")),
+            }
+        })
+    }
+
+    /// Whether the changes on screen still are what the drafts do to the
+    /// table as `read` has it. If not, the apply stops before it runs
+    /// anything, and the review shows the changes as they are now.
+    fn check_shown(
+        &mut self,
+        read: Result<TableDetails, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Source::Draft(structure) = &self.source else {
+            return true;
+        };
+        let why = match read {
+            Ok(details) => {
+                let same =
+                    structure.update(cx, |structure, cx| structure.take_in(details, window, cx));
+                if same {
+                    return true;
+                }
+                "The table changed on the server after it was read. Review the changes and \
+                 apply again."
+                    .to_owned()
+            }
+            Err(why) => why,
+        };
+        self.state = State::Failed {
+            message: format!("Nothing was changed. {why}").into(),
+            card: None,
+        };
+        self.casts = None;
+        self.ask_casts(cx);
+        cx.notify();
+        false
     }
 
     /// Hands the changes that ran to the view, and closes the dialog, or
@@ -719,7 +792,7 @@ impl Render for ReviewSql {
                                 list.child(
                                     Label::new(match self.source {
                                         Source::Rename(_) => "Type the new name.",
-                                        _ if total == 0 => "Every change was undone.",
+                                        _ if total == 0 => "No changes left.",
                                         _ => "No matching changes.",
                                     })
                                     .text_color(palette.muted),
