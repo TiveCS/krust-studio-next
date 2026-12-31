@@ -379,28 +379,6 @@ def click(args):
     print(f"clicked {role} {name!r} at {x},{y}")
 
 
-def drag(args):
-    """Presses on one control and lets go on another, or some pixels further on."""
-    load()
-    role, name, x, y = locate(args)
-    if args.to:
-        _, _, end_x, end_y = locate(argparse.Namespace(**{**vars(args), "name": args.to, "nth": args.to_nth}))
-    else:
-        end_x, end_y = x + args.by[0], y + args.by[1]
-    window = krust_window()
-    move(window, x, y)
-    run("xdotool", "mousedown", "1")
-    for step in range(1, 9):
-        move(window, x + (end_x - x) * step // 8, y + (end_y - y) * step // 8)
-        time.sleep(0.03)
-    time.sleep(args.rest)
-    if args.shot:
-        shot(argparse.Namespace(label=args.shot))
-    run("xdotool", "mouseup", "1")
-    time.sleep(0.25)
-    print(f"dragged {role} {name!r} from {x},{y} to {end_x},{end_y}")
-
-
 def key(args):
     load()
     for keys in args.keys:
@@ -535,13 +513,15 @@ def drop(args):
 
 
 def drag(args):
-    """Drags a control, such as a tab, inside krust."""
+    """Drags from a control to another one, an edge of the window, or some pixels further on."""
     load()
     _, name, x, y, title = locate(args)
     window = krust_window(title)
     if args.onto:
         args.name, args.role, args.nth = args.onto, args.onto_role, 0
         _, onto, to_x, to_y, _ = locate(args)
+    elif args.by:
+        onto, to_x, to_y = "a place beside it", x + args.by[0], y + args.by[1]
     else:
         size = re.search(r"WIDTH=(\d+)\s+HEIGHT=(\d+)", run("xdotool", "getwindowgeometry", "--shell", window))
         width, height = map(int, size.groups())
@@ -560,7 +540,7 @@ def drag(args):
     for step in range(1, 11):
         move(window, x + (to_x - x) * step // 10, y + (to_y - y) * step // 10)
         time.sleep(0.05)
-    time.sleep(0.3)
+    time.sleep(args.rest)
     if args.shot:
         run("import", "-window", window, str(EVIDENCE / f"{args.shot}.png"))
     if args.escape:
@@ -633,13 +613,6 @@ def main():
     sub.add_argument("--double", action="store_true")
     sub.add_argument("--right", action="store_true")
     sub.add_argument("--hold", action="append", default=[], metavar="KEY", help="ctrl or shift, held while clicking")
-    sub = command("drag", drag, "press on a control, and let go on another one")
-    target(sub)
-    sub.add_argument("--to", metavar="NAME", help="the control to let go on, of the same role")
-    sub.add_argument("--to-nth", type=int, default=0)
-    sub.add_argument("--by", nargs=2, type=int, default=(0, 0), metavar=("X", "Y"), help="instead, how many pixels to go")
-    sub.add_argument("--rest", type=float, default=0.1, metavar="SECONDS", help="hold still there first")
-    sub.add_argument("--shot", metavar="LABEL", help="also save the screen just before letting go")
     sub = command("key", key, "press keys, such as ctrl+z or Escape")
     sub.add_argument("keys", nargs="+")
     sub = command("type", type_text, "type text where the keyboard is")
@@ -671,11 +644,13 @@ def main():
     target(sub)
     sub.add_argument("--shot", metavar="LABEL", help="also save the screen just before the drop")
     sub.add_argument("paths", nargs="+")
-    sub = command("drag", drag, "drag a control inside krust, such as a tab")
+    sub = command("drag", drag, "drag a control inside krust, such as a tab, or select from one cell to another")
     target(sub)
     sub.add_argument("--to", choices=["right", "bottom", "out"], default="right", help="an edge of the window, or past it")
     sub.add_argument("--onto", metavar="NAME", help="another control instead")
     sub.add_argument("--onto-role", metavar="ROLE")
+    sub.add_argument("--by", nargs=2, type=int, metavar=("X", "Y"), help="instead, how many pixels to go")
+    sub.add_argument("--rest", type=float, default=0.3, metavar="SECONDS", help="hold still there first")
     sub.add_argument("--shot", metavar="LABEL", help="also save the window just before the drop")
     sub.add_argument("--escape", action="store_true", help="press Escape before letting go")
     sub = commands.add_parser("drag-source")

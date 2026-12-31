@@ -24,7 +24,7 @@ Preconditions: the baseline.
 
 - **Make the table.** Six rows, made past krust. `krustctl pg "drop table if exists verify_many; create table verify_many(id serial primary key, name text not null, note text, qty integer); insert into verify_many(name,note,qty) select 'name '||n, case when n%2=1 then 'note '||n end, n*10 from generate_series(1,6) n"`
 - **Open it.** Choose the table in the sidebar. `krustctl click verify-postgres --role "page tab"` `krustctl click verify_many --role "tree item"` `krustctl wait "name 6" --role "table cell"`
-- **Drag a block.** From `name 1` to `note 3`. `krustctl drag "name 1" --to "note 3" --role "table cell"` `krustctl wait "3 rows × 2 columns selected" --part`
+- **Drag a block.** From `name 1` to `note 3`. `krustctl drag "name 1" --onto "note 3" --role "table cell"` `krustctl wait "3 rows × 2 columns selected" --part`
 - **Copy it.** Another app gets its cells, tab-separated. `krustctl clip --set before` `krustctl key ctrl+c` `krustctl wait "Copied 3 rows × 2 columns"` `krustctl clip --is "$(printf 'name 1\tnote 1\nname 2\t\nname 3\tnote 3')"` `krustctl shot select-block`
 - **The menu keeps the block.** Right-click inside it, then copy with the names. `krustctl click "name 2" --role "table cell" --right` `krustctl wait "Set 3 cells to NULL"` `krustctl shot select-block-menu` `krustctl click "Copy with column names"` `krustctl clip --is "$(printf 'name\tnote\nname 1\tnote 1\nname 2\t\nname 3\tnote 3')"`
 - **Pick rows apart.** Rows 1, 2 and 4. `krustctl click 1 --role "table cell"` `krustctl click 2 --role "table cell" --hold shift` `krustctl click 4 --role "table cell" --hold ctrl` `krustctl wait "3 rows selected"` `krustctl shot select-rows`

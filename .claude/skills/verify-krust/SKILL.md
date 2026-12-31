@@ -63,7 +63,7 @@ krustctl click Delete --nth -1                 # the last match: the button of a
 krustctl click verify_rows --role "tree item" --right
 krustctl click alpha --role "table cell" --double
 krustctl click b.txt --role "table row" --hold ctrl
-krustctl drag "name 1" --to "note 3" --role "table cell"  # or --by 0 200, and --shot
+krustctl drag "name 1" --onto "note 3" --role "table cell"  # or --by 0 200, and --shot
 krustctl key ctrl+z                            # xdotool key names: Return, Escape, Delete, Prior
 krustctl type "select 1"
 krustctl wait "2 changes"                      # and --gone, --part, --timeout 40
