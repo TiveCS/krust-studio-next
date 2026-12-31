@@ -40,5 +40,6 @@ Preconditions: the baseline.
 - In Type and Default, Enter takes the text as typed unless it is a listed option. Press Down, or click, for an option that only contains the text.
 - The cells that open a popover are also buttons named after their column, such as `Foreign key of zone_id`. An empty cell has no other name.
 - A change of a key that the table has is one change. With another type for one of its columns it is a delete and an add, and Undo on either takes both back.
+- Apply reads the table once more. When `krustctl pg` changed a column or key that the drafts change too, the first Apply runs nothing and says so, and the second one goes on.
 - The search lists only the schemas that the connection shows, and reads their keys once, on its first use.
 - `verify_st_…` tables from a run that failed stay in the search of other runs. Clean up by hand.
