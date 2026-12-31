@@ -735,13 +735,21 @@ fn mariadb_column_info(
     table_collation: Option<&str>,
 ) -> Result<ColumnInfo> {
     let data_type: String = get(row, offset + 2)?;
-    // `extra` holds one attribute, such as `auto_increment` or
-    // `on update current_timestamp()`.
+    // `extra` lists attributes, such as `auto_increment, INVISIBLE`.
     let extra: String = get::<Option<String>>(row, offset + 6)?.unwrap_or_default();
-    let on_update = extra
-        .get(..10)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("on update "))
-        .map(|_| extra[10..].trim().to_owned());
+    let mut attributes: Vec<String> = Vec::new();
+    let (mut auto_increment, mut on_update) = (false, None);
+    for attribute in extra.split(", ").filter(|attribute| !attribute.is_empty()) {
+        match attribute.to_ascii_lowercase().as_str() {
+            "auto_increment" => auto_increment = true,
+            // The expression is a column of its own.
+            "stored generated" | "virtual generated" => {}
+            lower if lower.starts_with("on update ") => {
+                on_update = Some(attribute["on update ".len()..].trim().to_owned());
+            }
+            _ => attributes.push(attribute.to_owned()),
+        }
+    }
     // A nullable column without a default reports the default `NULL`; a
     // string default comes quoted, as `'new'`.
     let default: Option<String> = get(row, offset + 4)?;
@@ -751,7 +759,7 @@ fn mariadb_column_info(
             expression,
             stored: extra.starts_with("STORED"),
         }),
-        None if extra.eq_ignore_ascii_case("auto_increment") => Some(ColumnDefault::AutoIncrement),
+        None if auto_increment => Some(ColumnDefault::AutoIncrement),
         None => default
             .filter(|default| default != "NULL")
             .map(ColumnDefault::Expression),
@@ -769,6 +777,7 @@ fn mariadb_column_info(
         comment: comment.filter(|comment| !comment.is_empty()),
         collation: collation.filter(|collation| Some(collation.as_str()) != table_collation),
         on_update,
+        attributes,
     })
 }
 

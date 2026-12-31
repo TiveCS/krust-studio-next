@@ -1171,6 +1171,7 @@ fn edited_column(from: &ColumnDef, to: &ColumnDef, now: &ColumnDef) -> ColumnDef
         comment: edited(&from.comment, &to.comment, &now.comment),
         collation: edited(&from.collation, &to.collation, &now.collation),
         on_update: edited(&from.on_update, &to.on_update, &now.on_update),
+        attributes: edited(&from.attributes, &to.attributes, &now.attributes),
     }
 }
 
@@ -1220,6 +1221,7 @@ mod tests {
             comment: None,
             collation: None,
             on_update: None,
+            attributes: Vec::new(),
         }
     }
 

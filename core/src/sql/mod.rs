@@ -342,6 +342,10 @@ pub struct ColumnInfo {
     /// `current_timestamp()`. Kept through a column edit like `collation`.
     /// Always `None` on Postgres.
     pub on_update: Option<String>,
+    /// MariaDB: what else the column has, as the server names it, such as
+    /// `INVISIBLE`. Kept through a column edit like `collation`. Always empty
+    /// on Postgres.
+    pub attributes: Vec<String>,
 }
 
 /// A column default.

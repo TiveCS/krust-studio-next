@@ -81,6 +81,7 @@ fn non_live_sql_editor_completion_and_result_grid_render(cx: &mut TestAppContext
                 comment: Some("buyer contact".into()),
                 collation: None,
                 on_update: None,
+                attributes: Vec::new(),
             }],
             keys: Vec::new(),
         }],

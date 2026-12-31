@@ -149,6 +149,7 @@ mod tests {
                         comment: Some("primary order id".into()),
                         collation: None,
                         on_update: None,
+                        attributes: Vec::new(),
                     },
                     ColumnInfo {
                         column: Column {
@@ -161,6 +162,7 @@ mod tests {
                         comment: Some("buyer contact".into()),
                         collation: None,
                         on_update: None,
+                        attributes: Vec::new(),
                     },
                 ],
                 keys: Vec::new(),

@@ -39,6 +39,8 @@ pub struct ColumnDef {
     pub collation: Option<String>,
     /// See [`ColumnInfo::on_update`].
     pub on_update: Option<String>,
+    /// See [`ColumnInfo::attributes`].
+    pub attributes: Vec<String>,
 }
 
 impl ColumnDef {
@@ -53,6 +55,7 @@ impl ColumnDef {
             comment: None,
             collation: None,
             on_update: None,
+            attributes: Vec::new(),
         }
     }
 }
@@ -67,6 +70,7 @@ impl From<&ColumnInfo> for ColumnDef {
             comment: info.comment.clone(),
             collation: info.collation.clone(),
             on_update: info.on_update.clone(),
+            attributes: info.attributes.clone(),
         }
     }
 }
@@ -484,6 +488,9 @@ impl Dialect {
         if mariadb {
             if let Some(on_update) = &column.on_update {
                 sql += &format!(" ON UPDATE {}", self.term(column, on_update)?);
+            }
+            for attribute in &column.attributes {
+                sql += &format!(" {}", self.term(column, attribute)?);
             }
             if let Some(text) = comment(column) {
                 sql += &format!(" COMMENT {}", self.literal(text));

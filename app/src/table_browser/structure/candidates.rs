@@ -239,6 +239,7 @@ mod tests {
                     comment: None,
                     collation: None,
                     on_update: None,
+                    attributes: Vec::new(),
                 })
                 .collect(),
             keys: keys

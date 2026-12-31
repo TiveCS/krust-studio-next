@@ -1601,6 +1601,7 @@ mod tests {
             comment: comment.map(str::to_owned),
             collation: None,
             on_update: None,
+            attributes: Vec::new(),
         }
     }
 

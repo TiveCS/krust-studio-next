@@ -1334,6 +1334,48 @@ async fn an_edit_keeps_a_generated_column(store: Store) {
     .await;
 }
 
+/// `extra` of a MariaDB column can hold two attributes, and an edit or a move
+/// keeps both.
+#[tokio::test]
+async fn mariadb_an_edit_keeps_an_invisible_column_and_what_else_it_has() {
+    let store = Store::MariaDb;
+    let table = store.table(&unique("f14_invisible"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        db.execute(&format!(
+            "CREATE TABLE {quoted} (
+                note varchar(20),
+                id int NOT NULL AUTO_INCREMENT INVISIBLE PRIMARY KEY,
+                touched timestamp NOT NULL DEFAULT current_timestamp()
+                    ON UPDATE current_timestamp() INVISIBLE,
+                twice int AS (id_of * 2) VIRTUAL INVISIBLE,
+                id_of int DEFAULT 3 INVISIBLE
+            )"
+        ))
+        .await
+        .unwrap();
+        let before = db.describe(&table).await.unwrap();
+        let id = find(&before.columns, "id");
+        assert_eq!(id.default, Some(ColumnDefault::AutoIncrement));
+        assert_eq!(id.attributes, ["INVISIBLE"]);
+        assert!(find(&before.columns, "note").attributes.is_empty());
+
+        let mut draft = Draft::of(&before);
+        let mut expected = before.columns.clone();
+        for info in &mut expected[1..] {
+            draft.edit_column(&ours(&info.column.name), |column| {
+                column.comment = Some("hi".into());
+            });
+            info.comment = Some("hi".into());
+        }
+        draft.move_column(&ours("id"), None);
+        expected.swap(0, 1);
+        apply(&db, &table, &draft).await.unwrap();
+        assert_eq!(db.describe(&table).await.unwrap().columns, expected);
+    })
+    .await;
+}
+
 /// The check before Add foreign key counts the rows whose value has no
 /// match, leaves out rows with `NULL`, and agrees with the server: the key
 /// fails while the count is above zero and goes on once it is zero.
