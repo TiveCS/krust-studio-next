@@ -38,6 +38,7 @@ Each file has an H1, one paragraph on what the user sees, and four H2 sections i
 - [S3 objects](./s3-objects.md) covers a new bucket, upload by drop, a taken name, a presigned URL and delete.
 - [Panes and windows](./panes-and-windows.md) covers split panes, dragging tabs, a tab in its own window, closing, reopening and a restart on Postgres, and two windows on one Redis connection.
 - [Redis keys](./redis-keys.md) covers opening a key, saving a new value and the command console.
+- [Structure](./structure.md) covers a column's type, default, key and foreign key from its own row, composite and changed keys, and Review SQL on Postgres.
 - [Value editor](./value-editor.md) covers reading and editing long text and JSON from a cell, a Redis value and a query result.
 
-Not mapped yet: the Structure tab, quick open, Settings, the connection dialog, MariaDB, SSH tunnels and Production guards.
+Not mapped yet: new, renamed and deleted tables, quick open, Settings, the connection dialog, MariaDB, SSH tunnels and Production guards.

@@ -13,6 +13,10 @@ pub fn default_text(default: Option<&ColumnDefault>, nullable: bool, dialect: Di
         Some(ColumnDefault::Value(value)) => format!("'{}'", value.replace('\'', "''")),
         Some(ColumnDefault::Expression(sql)) => sql.clone(),
         Some(ColumnDefault::AutoIncrement) => auto_increment_term(dialect).into(),
+        Some(ColumnDefault::Generated { expression, stored }) => {
+            let kind = if *stored { "STORED" } else { "VIRTUAL" };
+            format!("GENERATED ALWAYS AS ({expression}) {kind}")
+        }
         None if nullable => "NULL".into(),
         None => String::new(),
     }
@@ -110,16 +114,18 @@ pub fn key_columns(key: &ForeignKey) -> String {
 /// `customers . id`, with the schema when it is not `schema`, and the
 /// columns in brackets when there are several.
 pub fn key_target(key: &ForeignKey, schema: &str) -> String {
-    let columns: Vec<&str> = key
-        .columns
-        .iter()
-        .map(|pair| pair.referenced_column.as_str())
-        .collect();
-    let columns = match columns.as_slice() {
+    let columns = key.columns.iter().map(|pair| &pair.referenced_column);
+    let columns = column_list(columns);
+    format!("{} . {columns}", table_name(&key.referenced_table, schema))
+}
+
+/// `id` for one column, `(id, region)` for several.
+pub fn column_list<'a>(columns: impl IntoIterator<Item = &'a String>) -> String {
+    let columns: Vec<&str> = columns.into_iter().map(String::as_str).collect();
+    match columns.as_slice() {
         [one] => (*one).to_owned(),
         many => format!("({})", many.join(", ")),
-    };
-    format!("{} . {columns}", table_name(&key.referenced_table, schema))
+    }
 }
 
 /// The table's name, with its schema when it is not `schema`.
@@ -131,18 +137,53 @@ pub fn table_name(table: &TableRef, schema: &str) -> String {
     }
 }
 
-/// A name for a new index or key: `parts` joined with `_`, cut to the
-/// limit of both stores (Postgres keeps 63 bytes, MariaDB 64 characters).
-pub fn new_name(parts: &[&str]) -> String {
-    let mut name = parts.join("_");
-    if name.len() > 63 {
-        let mut end = 63;
-        while !name.is_char_boundary(end) {
-            end -= 1;
-        }
-        name.truncate(end);
+/// What both stores keep of a name: 63 bytes on Postgres, 64 characters on
+/// MariaDB.
+const NAME_LIMIT: usize = 63;
+
+/// The start of `name`, at most `limit` bytes.
+fn cut(name: &str, limit: usize) -> &str {
+    let mut end = name.len().min(limit);
+    while !name.is_char_boundary(end) {
+        end -= 1;
     }
-    name
+    &name[..end]
+}
+
+/// A name for a new index or key: `parts` joined with `_`, cut to the
+/// limit of both stores.
+pub fn new_name(parts: &[&str]) -> String {
+    let named: Vec<&str> = parts
+        .iter()
+        .copied()
+        .filter(|part| !part.is_empty())
+        .collect();
+    cut(&named.join("_"), NAME_LIMIT).to_owned()
+}
+
+/// `name`, or `name_2` and so on when `taken` has it already.
+pub fn free_name(name: String, taken: &[String]) -> String {
+    if !taken.contains(&name) {
+        return name;
+    }
+    (2..)
+        .map(|n| {
+            let end = format!("_{n}");
+            format!("{}{end}", cut(&name, NAME_LIMIT - end.len()))
+        })
+        .find(|name| !taken.contains(name))
+        .unwrap_or(name)
+}
+
+/// A name for a new index of `table` over `columns` that none of `taken` is.
+pub fn index_name(table: &str, columns: &[&str], unique: bool, taken: &[String]) -> String {
+    let end = if unique { "key" } else { "idx" };
+    let parts: Vec<&str> = [table]
+        .into_iter()
+        .chain(columns.iter().copied())
+        .chain([end])
+        .collect();
+    free_name(new_name(&parts), taken)
 }
 
 /// Whether table `table` reads like what column `column` points at:
@@ -240,6 +281,14 @@ mod tests {
         }
         assert_eq!(default_text(None, false, Dialect::Postgres), "");
         assert_eq!(default_text(None, false, Dialect::MariaDb), "");
+        let generated = ColumnDefault::Generated {
+            expression: "`a` + 1".into(),
+            stored: true,
+        };
+        assert_eq!(
+            default_text(Some(&generated), true, Dialect::MariaDb),
+            "GENERATED ALWAYS AS (`a` + 1) STORED"
+        );
         assert_eq!(parse_default(""), None);
         assert_eq!(parse_default("  "), None);
         assert_eq!(
@@ -307,6 +356,19 @@ mod tests {
         let name = new_name(&[&long, "fkey"]);
         assert!(name.len() <= 63 && name.chars().count() <= 64);
         assert!(name.starts_with('é'));
+        // A new table can have no name yet.
+        assert_eq!(new_name(&["", "zone_id", "fkey"]), "zone_id_fkey");
+    }
+
+    #[test]
+    fn a_new_name_steps_past_the_ones_taken() {
+        let taken = ["t_a_idx".to_owned(), "t_a_idx_2".to_owned()];
+        assert_eq!(free_name("t_b_idx".into(), &taken), "t_b_idx");
+        assert_eq!(free_name("t_a_idx".into(), &taken), "t_a_idx_3");
+        // A name at the limit gives up its end.
+        let long = "x".repeat(63);
+        let next = free_name(long.clone(), std::slice::from_ref(&long));
+        assert_eq!(next, format!("{}_2", "x".repeat(61)));
     }
 
     #[test]

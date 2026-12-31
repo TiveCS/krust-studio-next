@@ -1193,6 +1193,8 @@ mod tests {
             comment: None,
             collation: None,
             on_update: None,
+            attributes: Vec::new(),
+            check: None,
             generated: false,
         }
     }

@@ -29,6 +29,7 @@ use crate::{
         RedisKeyGuard, dev_redis_config, dev_redis_driver, open_redis_connection, unique_prefix,
     },
     sql_editor::{open_connected_query_tab, set_editor_sql, type_into_editor},
+    structure,
 };
 
 struct Popped {
@@ -1374,4 +1375,54 @@ fn the_key_list_never_shows_another_database_under_its_label(cx: &mut TestAppCon
     // Picking the shown database again puts the connection right.
     pick_database(cx, main, 0);
     wait_for_keys(cx, main, &[in0]);
+}
+
+/// A Structure tab moves with its drafts while a popover is open. The popover
+/// stays behind, and the foreign key search follows the new window's tree.
+#[gpui_kit::test]
+fn a_structure_tab_moves_with_its_drafts_and_goes_on(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let store = Store::Postgres;
+    let zones = Scratch::create("f14_mzone", "id int PRIMARY KEY", "SELECT 1");
+    let table = notes("f14_move");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = structure::open_structure(cx, dir.path(), store, &table.name, false);
+    let main = fixture.window;
+    // A query tab stays, so the main window goes on.
+    step(cx, main, |window, cx| window.press("ctrl-n", cx));
+    let tab = tab_id(&format!("public.{}", table.name));
+    step(cx, main, |window, cx| window.click(tab.clone(), cx));
+    structure::edit(cx, main, 1, structure::TYPE, "varchar(80)");
+    structure::open_cell(cx, main, 0, structure::FOREIGN_KEY);
+    step(cx, main, |window, cx| window.press("ctrl-p", cx));
+    step(cx, main, |window, cx| {
+        window.input("Move to new window", cx)
+    });
+    step(cx, main, |window, cx| window.press("enter", cx));
+
+    let second = popped_one(cx, &fixture);
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        label(window, "structure-pending") == "1 change"
+    });
+    cx.update_window(second.window, |_, window, _| {
+        assert!(window.try_find("structure-popover").is_none());
+    })
+    .unwrap();
+    structure::draft_key(cx, second.window, store, "id", &zones.name, "id");
+    step(cx, second.window, |window, cx| window.press("escape", cx));
+    step(cx, second.window, |window, cx| {
+        assert_eq!(label(window, "structure-pending"), "2 changes");
+        window.click("structure-review-open", cx)
+    });
+    zones.run("INSERT INTO {table} VALUES (1), (2)");
+    structure::apply_review(cx, second.window);
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    let details = structure::describe(store, &table.name);
+    assert_eq!(details.foreign_keys.len(), 1);
+    assert_eq!(details.columns[1].column.db_type, "character varying(80)");
 }

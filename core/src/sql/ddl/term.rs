@@ -109,7 +109,12 @@ fn is_word(ch: char) -> bool {
 /// The index of the quote that closes the text that opens at `open`, or
 /// `None` when nothing closes it. A doubled quote stands for one, and with
 /// `escapes` a backslash takes the character after it as is.
-pub(super) fn close(chars: &[char], open: usize, quote: char, escapes: bool) -> Option<usize> {
+pub(in crate::sql) fn close(
+    chars: &[char],
+    open: usize,
+    quote: char,
+    escapes: bool,
+) -> Option<usize> {
     let mut at = open + 1;
     while at < chars.len() {
         match chars[at] {

@@ -11,15 +11,19 @@
 //! [`SqlDriver::apply_ddl`]: super::SqlDriver::apply_ddl
 
 pub mod draft;
-mod term;
+pub(super) mod term;
 #[cfg(test)]
 mod tests;
 mod unmatched;
 
-use std::fmt;
+use std::{
+    fmt,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+};
 
 use super::{
-    ColumnDefault, ColumnInfo, Dialect, ForeignKey, IndexInfo, ReferentialAction, TableRef,
+    ColumnDefault, ColumnInfo, Deferrable, Dialect, ForeignKey, IndexInfo, ReferentialAction,
+    TableRef,
 };
 
 /// A column as a create or an alter writes it.
@@ -35,6 +39,10 @@ pub struct ColumnDef {
     pub collation: Option<String>,
     /// See [`ColumnInfo::on_update`].
     pub on_update: Option<String>,
+    /// See [`ColumnInfo::attributes`].
+    pub attributes: Vec<String>,
+    /// See [`ColumnInfo::check`].
+    pub check: Option<String>,
 }
 
 impl ColumnDef {
@@ -49,6 +57,8 @@ impl ColumnDef {
             comment: None,
             collation: None,
             on_update: None,
+            attributes: Vec::new(),
+            check: None,
         }
     }
 }
@@ -63,6 +73,8 @@ impl From<&ColumnInfo> for ColumnDef {
             comment: info.comment.clone(),
             collation: info.collation.clone(),
             on_update: info.on_update.clone(),
+            attributes: info.attributes.clone(),
+            check: info.check.clone(),
         }
     }
 }
@@ -104,6 +116,17 @@ pub enum SchemaChange {
         after: Option<String>,
     },
     AddForeignKey(ForeignKey),
+    /// Puts key `to` in the place of `from`, or leaves `from` when the
+    /// server refuses `to`. `from` names our columns as they are when the
+    /// change runs.
+    ChangeForeignKey {
+        from: ForeignKey,
+        to: ForeignKey,
+        /// Whether the table has an index with the name of `to` that cannot
+        /// serve it. MariaDB makes an index with a key's name and refuses
+        /// the key when the name is taken, unless it made that index itself.
+        takes_index: bool,
+    },
     DropForeignKey(ForeignKey),
     AddIndex {
         name: String,
@@ -151,6 +174,8 @@ pub enum DdlError {
     /// end its clause: it holds `;`, a comment, a comma or a closing bracket
     /// outside its own brackets, an unclosed quote or bracket, or nothing.
     NotSelfContained { column: String, text: String },
+    /// MariaDB takes no `NOT NULL` on a generated column.
+    GeneratedNotNull { column: String },
 }
 
 impl fmt::Display for DdlError {
@@ -163,7 +188,11 @@ impl fmt::Display for DdlError {
             Self::NotSelfContained { column, text } => write!(
                 f,
                 "{text:?} on column {column:?} is not one piece of SQL: it must not hold `;`, a \
-                 comment, or a comma outside parentheses"
+                 comment, a comma outside parentheses, or a quote after a backslash"
+            ),
+            Self::GeneratedNotNull { column } => write!(
+                f,
+                "MariaDB takes no NOT NULL on the generated column {column:?}"
             ),
         }
     }
@@ -278,35 +307,62 @@ impl Dialect {
                 out.warnings.push(DdlWarning::MayRewriteTable);
             }
             SchemaChange::AddForeignKey(key) => {
-                for rule in [key.on_delete, key.on_update] {
-                    if !self.referential_actions().contains(&rule) {
-                        return Err(DdlError::UnsupportedRule(rule));
-                    }
-                }
-                let (columns, referenced): (Vec<_>, Vec<_>) = key
-                    .columns
-                    .iter()
-                    .map(|pair| (pair.column.clone(), pair.referenced_column.clone()))
-                    .unzip();
                 statements.push(format!(
-                    "ALTER TABLE {t} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) \
-                     ON DELETE {} ON UPDATE {}",
-                    self.quote_ident(&key.name),
-                    self.idents(&columns),
-                    self.quote_table(&key.referenced_table),
-                    self.idents(&referenced),
-                    key.on_delete.sql(),
-                    key.on_update.sql(),
+                    "ALTER TABLE {t} {}",
+                    self.add_key_sql(&key.name, key)?
+                ));
+                statements.extend(self.key_comment(&t, key));
+            }
+            // A new constraint would check every row again.
+            SchemaChange::ChangeForeignKey { from, to, .. }
+                if self == Self::Postgres
+                    && *to
+                        == ForeignKey {
+                            name: to.name.clone(),
+                            ..from.clone()
+                        } =>
+            {
+                statements.push(format!(
+                    "ALTER TABLE {t} RENAME CONSTRAINT {} TO {}",
+                    self.quote_ident(&from.name),
+                    self.quote_ident(&to.name)
                 ));
             }
-            SchemaChange::DropForeignKey(key) => statements.push(format!(
-                "ALTER TABLE {t} DROP {} {}",
-                match self {
-                    Self::Postgres => "CONSTRAINT",
-                    Self::MariaDb => "FOREIGN KEY",
-                },
-                self.quote_ident(&key.name)
-            )),
+            SchemaChange::ChangeForeignKey {
+                from,
+                to,
+                takes_index,
+            } => {
+                let swap = |from: &str, more: &str, to: &str, key: &ForeignKey| {
+                    let (drop, add) = (self.drop_key_sql(from), self.add_key_sql(to, key)?);
+                    Ok(format!("ALTER TABLE {t} {drop}, {more}{add}"))
+                };
+                // MariaDB commits each statement, so the old key goes in the
+                // same one that adds the new key. It refuses the name that
+                // the statement drops (errno 121), so a key that keeps its
+                // name has a temporary one for the time of one statement.
+                if self == Self::MariaDb && draft::same_name(&from.name, &to.name) {
+                    let temporary = temporary_key_name(&from.name);
+                    // The index is refused here, while the old key is there,
+                    // and not in the second statement.
+                    let index = if *takes_index {
+                        let columns: Vec<String> =
+                            to.columns.iter().map(|pair| pair.column.clone()).collect();
+                        let name = self.quote_ident(&to.name);
+                        format!("ADD INDEX {name} ({}), ", self.idents(&columns))
+                    } else {
+                        String::new()
+                    };
+                    statements.push(swap(&from.name, &index, &temporary, to)?);
+                    statements.push(swap(&temporary, "", &to.name, to)?);
+                } else {
+                    statements.push(swap(&from.name, "", &to.name, to)?);
+                    statements.extend(self.key_comment(&t, to));
+                }
+            }
+            SchemaChange::DropForeignKey(key) => {
+                statements.push(format!("ALTER TABLE {t} {}", self.drop_key_sql(&key.name)));
+            }
             SchemaChange::AddIndex {
                 name,
                 columns,
@@ -333,6 +389,67 @@ impl Dialect {
         Ok(out)
     }
 
+    /// The part of an `ALTER TABLE` that adds `key` under the name `name`.
+    fn add_key_sql(self, name: &str, key: &ForeignKey) -> Result<String, DdlError> {
+        for rule in [key.on_delete, key.on_update] {
+            if !self.referential_actions().contains(&rule) {
+                return Err(DdlError::UnsupportedRule(rule));
+            }
+        }
+        let (columns, referenced): (Vec<_>, Vec<_>) = key
+            .columns
+            .iter()
+            .map(|pair| (pair.column.clone(), pair.referenced_column.clone()))
+            .unzip();
+        let options = &key.options;
+        let full = if options.match_full {
+            " MATCH FULL"
+        } else {
+            ""
+        };
+        let sets = [ReferentialAction::SetNull, ReferentialAction::SetDefault];
+        let delete_columns = if sets.contains(&key.on_delete) && !options.delete_columns.is_empty()
+        {
+            format!(" ({})", self.idents(&options.delete_columns))
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){full} \
+             ON DELETE {}{delete_columns} ON UPDATE {}{}",
+            self.quote_ident(name),
+            self.idents(&columns),
+            self.quote_table(&key.referenced_table),
+            self.idents(&referenced),
+            key.on_delete.sql(),
+            key.on_update.sql(),
+            match options.deferrable {
+                Deferrable::No => "",
+                Deferrable::Immediate => " DEFERRABLE",
+                Deferrable::Deferred => " DEFERRABLE INITIALLY DEFERRED",
+            }
+        ))
+    }
+
+    /// The comment of a Postgres key, which goes with the constraint it is on.
+    fn key_comment(self, t: &str, key: &ForeignKey) -> Option<String> {
+        let text = key.options.comment.as_deref()?;
+        Some(format!(
+            "COMMENT ON CONSTRAINT {} ON {t} IS {}",
+            self.quote_ident(&key.name),
+            self.literal(text)
+        ))
+    }
+
+    /// The part of an `ALTER TABLE` that drops the foreign key `name`.
+    fn drop_key_sql(self, name: &str) -> String {
+        let kind = match self {
+            Self::Postgres => "CONSTRAINT",
+            Self::MariaDb => "FOREIGN KEY",
+        };
+        format!("DROP {kind} {}", self.quote_ident(name))
+    }
+
     /// The column as `CREATE TABLE` and `ADD COLUMN` write it. On Postgres the
     /// comment is a statement of its own ([`Self::pg_comment`]).
     fn column_sql(self, column: &ColumnDef) -> Result<String, DdlError> {
@@ -348,9 +465,18 @@ impl Dialect {
         if let (false, Some(ColumnDefault::AutoIncrement)) = (mariadb, &column.default) {
             sql += " GENERATED BY DEFAULT AS IDENTITY";
         }
+        let generated = self.generated_sql(column)?;
+        if let Some(generated) = &generated {
+            sql += &format!(" GENERATED ALWAYS {generated}");
+        }
         if !column.nullable {
+            if mariadb && generated.is_some() {
+                return Err(DdlError::GeneratedNotNull {
+                    column: column.name.clone(),
+                });
+            }
             sql += " NOT NULL";
-        } else if mariadb {
+        } else if mariadb && generated.is_none() {
             // Without it an old server makes a `timestamp` column NOT NULL.
             sql += " NULL";
         }
@@ -367,15 +493,31 @@ impl Dialect {
             if let Some(on_update) = &column.on_update {
                 sql += &format!(" ON UPDATE {}", self.term(column, on_update)?);
             }
+            for attribute in &column.attributes {
+                sql += &format!(" {}", self.term(column, attribute)?);
+            }
             if let Some(text) = comment(column) {
                 sql += &format!(" COMMENT {}", self.literal(text));
+            }
+            if let Some(check) = &column.check {
+                sql += &format!(" CHECK ({})", self.term(column, check)?);
             }
         }
         Ok(sql)
     }
 
-    /// What follows `DEFAULT`, or `None` for [`ColumnDefault::AutoIncrement`],
-    /// which is not a `DEFAULT` clause.
+    /// `AS (<expression>) STORED` for a generated column.
+    fn generated_sql(self, column: &ColumnDef) -> Result<Option<String>, DdlError> {
+        let Some(ColumnDefault::Generated { expression, stored }) = &column.default else {
+            return Ok(None);
+        };
+        let kind = if *stored { "STORED" } else { "VIRTUAL" };
+        let expression = self.term(column, expression)?;
+        Ok(Some(format!("AS ({expression}) {kind}")))
+    }
+
+    /// What follows `DEFAULT`, or `None` for [`ColumnDefault::AutoIncrement`]
+    /// and [`ColumnDefault::Generated`], which are not a `DEFAULT` clause.
     fn default_sql(
         self,
         column: &ColumnDef,
@@ -392,7 +534,7 @@ impl Dialect {
                     Self::MariaDb => format!("({sql})"),
                 })
             }
-            ColumnDefault::AutoIncrement => None,
+            ColumnDefault::AutoIncrement | ColumnDefault::Generated { .. } => None,
         })
     }
 
@@ -411,10 +553,20 @@ impl Dialect {
         let column = self.quote_ident(&from.name);
         let retype = from.data_type != to.data_type;
         let redefault = from.default != to.default;
+        // The server computes a generated column again, and takes no cast.
+        let computed = matches!(to.default, Some(ColumnDefault::Generated { .. }));
+        let cast = cast.filter(|_| retype && !computed);
+        let recast = match cast {
+            Some(cast) if !redefault => self.recast_default(to, cast)?,
+            _ => None,
+        };
         let mut actions = Vec::new();
         if redefault {
             match (&from.default, &to.default) {
                 (Some(ColumnDefault::AutoIncrement), _) => actions.push("DROP IDENTITY".to_owned()),
+                (Some(ColumnDefault::Generated { .. }), _) => {
+                    actions.push("DROP EXPRESSION".to_owned());
+                }
                 // A new type converts the old default, which may not fit it,
                 // and an identity needs the default gone.
                 (Some(_), Some(ColumnDefault::Value(_) | ColumnDefault::Expression(_)))
@@ -422,6 +574,9 @@ impl Dialect {
                 (Some(_), _) => actions.push("DROP DEFAULT".to_owned()),
                 (None, _) => {}
             }
+        }
+        if recast.is_some() {
+            actions.push("DROP DEFAULT".to_owned());
         }
         if retype {
             let mut action = format!("TYPE {}", self.term(to, &to.data_type)?);
@@ -453,12 +608,29 @@ impl Dialect {
                 None => {}
             }
         }
+        if let Some(value) = recast {
+            actions.push(format!("SET DEFAULT {value}"));
+        }
         if !actions.is_empty() {
             let actions: Vec<String> = actions
                 .iter()
                 .map(|action| format!("ALTER COLUMN {column} {action}"))
                 .collect();
             statements.push(format!("ALTER TABLE {t} {}", actions.join(", ")));
+        }
+        if redefault && to.default == Some(ColumnDefault::AutoIncrement) {
+            // The new sequence starts at 1, whatever numbers the rows have.
+            // A `serial` column owns its old sequence too, and
+            // `pg_get_serial_sequence` answers with that one.
+            statements.push(format!(
+                "SELECT setval(objid::regclass, (SELECT GREATEST(max({column}), 0) + 1 FROM {t}), \
+                 false) FROM pg_depend WHERE deptype = 'i' AND classid = 'pg_class'::regclass \
+                 AND refclassid = 'pg_class'::regclass AND refobjid = {table}::regclass \
+                 AND refobjsubid = (SELECT attnum FROM pg_attribute \
+                 WHERE attrelid = refobjid AND attname = {name})",
+                table = self.literal(t),
+                name = self.literal(&from.name),
+            ));
         }
         if comment(from) != comment(to) {
             let text = comment(to).map_or_else(|| "NULL".to_owned(), |text| self.literal(text));
@@ -471,6 +643,24 @@ impl Dialect {
             ));
         }
         Ok(())
+    }
+
+    /// The default of `column` for its new type, when existing values need
+    /// `cast`: the server refuses to convert the default itself then ("default
+    /// for column … cannot be cast automatically"). Text goes in as a plain
+    /// literal, which the server reads as the new type at once, so one that
+    /// does not fit is refused now and not at the next insert.
+    fn recast_default(self, column: &ColumnDef, cast: &str) -> Result<Option<String>, DdlError> {
+        let Some(default) = &column.default else {
+            return Ok(None);
+        };
+        let Some(sql) = self.default_sql(column, default)? else {
+            return Ok(None);
+        };
+        Ok(Some(match text_literal(&sql) {
+            Some(literal) => literal.to_owned(),
+            None => format!("({sql})::{}", self.term(column, cast)?),
+        }))
     }
 
     /// Postgres's `COMMENT ON COLUMN` for a new column that has a comment.
@@ -531,7 +721,30 @@ impl Dialect {
     }
 }
 
+/// `'new'` of a Postgres default such as `'new'::text`, or of `'new'` alone.
+fn text_literal(sql: &str) -> Option<&str> {
+    let literal = ["::text", "::character varying", "::bpchar"]
+        .iter()
+        .find_map(|name| sql.strip_suffix(name))
+        .unwrap_or(sql);
+    let chars: Vec<char> = literal.chars().collect();
+    let whole = chars.first() == Some(&'\'')
+        && !chars.contains(&'\\')
+        && term::close(&chars, 0, '\'', false) == Some(chars.len() - 1);
+    whole.then_some(literal)
+}
+
 /// The column's comment; an empty one is none.
 fn comment(column: &ColumnDef) -> Option<&str> {
     column.comment.as_deref().filter(|text| !text.is_empty())
+}
+
+/// The name that the MariaDB key `name` has while it is changed and keeps its
+/// name. A key's name is unique in its database, and so is one made from it.
+/// It fits the 64 characters that MariaDB gives a name.
+pub fn temporary_key_name(name: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    let start: String = name.chars().take(48).collect();
+    format!("{start}_krust_{:08x}", hasher.finish() as u32)
 }

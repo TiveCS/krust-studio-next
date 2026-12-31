@@ -309,7 +309,7 @@ impl TableBrowser {
         if let Load::Ready(views) = &self.state {
             views
                 .structure
-                .update(cx, |structure, _| structure.set_tree(tree));
+                .update(cx, |structure, cx| structure.set_tree(tree, cx));
         }
     }
 

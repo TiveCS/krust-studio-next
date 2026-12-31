@@ -128,20 +128,31 @@ pub trait SqlDriver: Send + Sync {
         Ok(())
     }
 
-    /// Loads tables, views, and their columns across `schemas` in `schemas` slice order.
+    /// The enums and domains that the database defines, which a column's
+    /// type can name. MariaDB has none.
+    async fn named_types(&self) -> Result<Vec<NamedType>> {
+        Ok(Vec::new())
+    }
+
+    /// Loads tables, views, their columns and their keys across `schemas` in
+    /// `schemas` slice order.
     async fn catalog_tables(&self, schemas: &[String]) -> Result<Vec<query::CatalogTable>> {
         let mut tables = Vec::new();
         for schema in schemas {
             for info in self.tables(schema).await? {
-                let columns = self
-                    .describe(&TableRef::new(schema, &info.name))
-                    .await?
-                    .columns;
+                let details = self.describe(&TableRef::new(schema, &info.name)).await?;
+                let keys = details.indexes.into_iter().filter(|index| index.unique);
                 tables.push(query::CatalogTable {
                     schema: schema.clone(),
                     name: info.name,
                     kind: info.kind,
-                    columns,
+                    columns: details.columns,
+                    keys: keys
+                        .map(|index| query::CatalogKey {
+                            columns: index.columns,
+                            primary: index.primary,
+                        })
+                        .collect(),
                 });
             }
         }
@@ -209,8 +220,17 @@ pub enum TableKind {
     ForeignTable,
 }
 
+/// A type that a database defines: a Postgres enum or domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedType {
+    pub schema: String,
+    /// The type as SQL names it, with its schema when the session needs it.
+    pub sql: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableDetails {
+    pub kind: TableKind,
     pub columns: Vec<ColumnInfo>,
     /// Primary key columns in key order. Empty when the table has no primary
     /// key, and then the table is read-only.
@@ -236,6 +256,31 @@ pub struct ForeignKey {
     pub on_delete: ReferentialAction,
     /// What happens to the pointing rows when the key they point at changes.
     pub on_update: ReferentialAction,
+    pub options: KeyOptions,
+}
+
+/// What else a Postgres foreign key can have. krust offers none of it, and a
+/// change of the key keeps it. Always the default on MariaDB.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyOptions {
+    /// `MATCH FULL`: the columns are all `NULL`, or none is.
+    pub match_full: bool,
+    pub deferrable: Deferrable,
+    /// Our columns that `ON DELETE SET NULL` or `SET DEFAULT` sets. Empty
+    /// when it sets every column of the key.
+    pub delete_columns: Vec<String>,
+    pub comment: Option<String>,
+}
+
+/// Whether a transaction can put off the check of a foreign key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Deferrable {
+    #[default]
+    No,
+    /// `DEFERRABLE`, checked at once unless the transaction says otherwise.
+    Immediate,
+    /// `DEFERRABLE INITIALLY DEFERRED`: checked at the commit.
+    Deferred,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,6 +342,15 @@ pub struct ColumnInfo {
     /// `current_timestamp()`. Kept through a column edit like `collation`.
     /// Always `None` on Postgres.
     pub on_update: Option<String>,
+    /// MariaDB: what else the column has, as the server names it, such as
+    /// `INVISIBLE`. Kept through a column edit like `collation`. Always empty
+    /// on Postgres.
+    pub attributes: Vec<String>,
+    /// MariaDB: the condition of the `CHECK` that is part of the column, such
+    /// as the ``json_valid(`doc`)`` of a `json` column. Kept through a column
+    /// edit like `collation`. A constraint of the table is not listed. Always
+    /// `None` on Postgres, where an edit leaves every constraint in place.
+    pub check: Option<String>,
     /// The server computes every value and refuses a written one: a
     /// generated column, or `GENERATED ALWAYS AS IDENTITY` on Postgres.
     pub generated: bool,
@@ -315,6 +369,9 @@ pub enum ColumnDefault {
     /// The server numbers new rows: an identity column on Postgres,
     /// `AUTO_INCREMENT` on MariaDB.
     AutoIncrement,
+    /// The server computes the column from the others: `GENERATED ALWAYS AS
+    /// (expression)`, `STORED` or `VIRTUAL`.
+    Generated { expression: String, stored: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

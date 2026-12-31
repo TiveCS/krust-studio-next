@@ -1179,13 +1179,13 @@ Built on the `p11a-ddl` branch, on a headless Linux VM with Postgres 17.12 and M
 - **Per-store differences**, measured on the dev stores:
   - Postgres edits a column with one `ALTER TABLE` holding only the parts that changed, in order: drop the identity or default, type, `NULL`, then the new identity or default. A comment change follows, and a rename comes last so the statements before it use the old name.
   - Postgres refuses a text to number type change without `USING` ("cannot be cast automatically", 42804), even on an empty table. krust writes no `USING`, because an explicit cast to `varchar(n)` cuts text without an error.
-  - MariaDB edits a column with `CHANGE COLUMN old <whole definition>`. `MODIFY` or `CHANGE` without `COLLATE` resets the column to the table's collation, and without `ON UPDATE` drops it, so `describe` reads both and the edit writes them back. A generated column refuses `CHANGE` without its expression (error 1907); krust does not read the expression, so the server refuses rather than losing it.
+  - MariaDB edits a column with `CHANGE COLUMN old <whole definition>`. `MODIFY` or `CHANGE` without `COLLATE` resets the column to the table's collation, and without `ON UPDATE` drops it, so `describe` reads both and the edit writes them back. It does the same with a generated column's expression, `INVISIBLE` and the column's own `CHECK` (since `F14`): without its expression, a `STORED` column becomes a plain one without an error, and only a `VIRTUAL` one is refused (error 1907).
   - MariaDB needs a default expression in parentheses (`DEFAULT 1 + 1` is a syntax error) and reads it back simplified (`(0)` as `0`).
   - MariaDB moves a column with `MODIFY COLUMN <definition> FIRST` or `AFTER x`. On 11.8 it ran with `ALGORITHM=INSTANT`, so the "table rewrite" in the approved design is not what MariaDB 10.4+ does (MySQL rebuilds the table). The warning is named `MayRewriteTable`; the review's words for it are open.
   - MariaDB takes `SET DEFAULT` rules without an error and stores `RESTRICT`. A rule left out reads as `NO ACTION` on Postgres and `RESTRICT` on MariaDB. InnoDB refuses `SET NULL` on a `NOT NULL` column.
   - MariaDB keeps the index InnoDB made for a foreign key after the key is dropped.
   - `RENAME TO` names the schema on MariaDB; a bare name moves the table to the session's database.
-  - MariaDB's `information_schema.columns.extra` holds one attribute at a time (`auto_increment`, `on update …`, `VIRTUAL GENERATED`, `INVISIBLE`).
+  - MariaDB's `information_schema.columns.extra` lists attributes with a comma between them, such as `auto_increment, INVISIBLE` or `on update current_timestamp(), INVISIBLE`. The others are `VIRTUAL GENERATED`, `STORED GENERATED` and `WITHOUT SYSTEM VERSIONING`.
 - **Tests**:
   - 16 unit tests in `core/src/sql/ddl/tests.rs`: SQL for every change on both dialects; names with quotes, backticks and `; DROP TABLE`; nine nasty values (quotes, backslashes, `\'`, `*/`, `--`, `#`, `$$`, `;`, NUL, line breaks) decoded back from each literal under each reading; types and expressions that pass or fail the self-contained check, including texts that only one reading splits.
   - 13 live tests in `core/tests/ddl_conformance.rs`, 6 on each store and 1 on MariaDB only, each on scratch tables it drops even when it fails:
@@ -1789,9 +1789,9 @@ Status: feedback collection only, nothing is built yet (operator, 2026-12-17). A
 | Item | Needs design | Why |
 |---|---|---|
 | 1. Terms | No | Same layout, only the words change. The two-line `ON DELETE` / `ON UPDATE` items wait with item 2. |
-| 2. Add foreign key card | Approved 2026-12-22 in F14 | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
-| 3. Type and Default | Approved 2026-12-22 in F14 | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
-| 4. Sweep | Partly | SQL editor database and schema pickers, new table schema picker and filter operator picker reuse the filter bar's searchable `Select`: no design. Add index columns (chips) and the Databases to show search: need design. |
+| 2. Add foreign key card | Built 2026-12-30 in F14 | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
+| 3. Type and Default | Built 2026-12-30 in F14 | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
+| 4. Sweep | Partly | SQL editor database and schema pickers, new table schema picker and filter operator picker reuse the filter bar's searchable `Select`: no design. Add index columns (chips) and the Databases to show search: built 2026-12-30 in F14. |
 
 Build order once go is given: the no-design parts first (terms, the FK table list filter, the searchable `Select` swaps), then each designed part as its screens land. One branch, one commit per item, pushed only when the operator says so and once all pass, so CI runs as few times as possible (the operator's CI minutes are limited).
 
@@ -1848,6 +1848,91 @@ Feedback (operator, 2026-12-17, on `v0.4.0`): "I cannot quickly change or add a 
   - The popover then shows the column pairs, `ON DELETE` / `ON UPDATE`, the constraint name, the check for rows without a match, "Open table" and "Remove foreign key". Clicking an existing key opens the same popover.
   - `/ 3` draws the pickers: Type and Default with free text, Key, the `ON DELETE` menu, Add index columns as ordered chips, and the search in Databases to show.
   - The Key cell adds `INDEX` or `UNIQUE` only: `SchemaChange` in `core` cannot change a primary key.
+
+- [x] One click on a Foreign key cell opens the search; Enter drafts the key, and the popover shows its pairs, rules, name, rows without a match, "Open table" and "Remove foreign key".
+- [x] An existing key opens the same popover, and a change of it is one change, which the server takes or refuses as a whole.
+- [x] "Add column pair" makes composite keys, and a composite key shows on each of its columns.
+- [x] Type and Default list what the store has and take typed text. The Key cell adds `INDEX`, `UNIQUE`, or an index with more columns.
+- [x] Add index with ordered chips and a search. Databases to show with a search, "Select all N" and "Clear".
+- [x] An edit leaves every part of the column or key that the user did not change, also when another session changed the table since it was read.
+- [x] The Add foreign key card is gone. The Foreign keys section is a list.
+
+#### F14 findings, 2026-12-30
+
+Built on `wip/structure` from `101f3dc`, on headless Linux with Postgres 17.12 and MariaDB 11.8.10 in Docker. It holds `F13` items 2 and 3, the Add index chips and the Databases to show search.
+
+- **Shape** (`app/src/table_browser/structure/`): one `Popover` with a typed `Content` (type, default, key, key search, key details, index) beside a cell or under Add index. `pick_list.rs` is the one list behind all of them. `candidates.rs` ranks what a column can point at, and `options.rs` holds the types and defaults; both are pure. Every pending change lives in the `Draft`. The popover holds only pairs that still lack a column, which no key can have.
+- **Core**: `Draft::edit_foreign_key` gives a key the table has one `ChangeForeignKey { from, to }` card, as `AlterColumn` does for a column. Editing the key back drops the card. `CatalogTable.keys` lists the `PRIMARY KEY` and `UNIQUE` keys that a foreign key can point at, without partial, expression, deferrable or prefix indexes. `TableDetails.kind` tells a view from a table. `SqlDriver::named_types` reads Postgres enums and domains.
+- **Catalog cost**: the search reuses the bulk read of quick open, so it costs no query per table. The keys are one more query per read, warm on 636 scratch tables 5 ms on MariaDB and 2 ms on Postgres, measured in the servers' own clients, not in the app.
+- **Tests**: `structure_cells.rs` (18 window tests), the old card's tests in `structure.rs` moved to the popover, `database_filter.rs` (1 more), `ddl_conformance.rs` (5 more), and unit tests beside the pure modules. Both stores apply the SQL and read the catalog back.
+- **Negative checks**: 23 fixes were removed one at a time and each made its test fail. Three tests passed without the fix at first and were made stricter: a press on the popover's own cell, a list taller than the room beside its cell, and the database filter, which holds in two places, so both had to go.
+- **Found in the real app, not by the tests**, all fixed: the popover waited for the next key press before it showed, as a notify during a draw did not start another frame; the cell's tooltip covered the search box; `shipping_zones` was suggested before `zones`; an empty cell had no accessible name; the Foreign key column was outside the window at its first size of 1280 px.
+- **Choices where the design is silent**:
+  - Type, Default, Key and Foreign key open on one click, or Enter and F2. Name, Comment and Nullable keep the double click.
+  - Tab puts the highlighted type or default into the search box, to change a part of it.
+  - The Key cell reads `INDEX` for a column of a unique index over several columns, as only the set is unique.
+  - Picking `IDENTITY` or `AUTO_INCREMENT` makes the column `NOT NULL`. On MariaDB `AUTO_INCREMENT` is off with "Column is not a key" or "Table has an AUTO_INCREMENT column".
+  - A key of several columns fills our other columns by name. It is drafted once no column is missing, and closing the popover before drops it.
+  - Their column belongs to one pair, so picking a taken one swaps the two pairs.
+  - "Clear" in Databases to show unticks only the names that the search lists, as "Select all N" ticks only those.
+  - A column in several keys first asks which one to open.
+  - A view offers none of these cells. Its Postgres columns can still be renamed and commented.
+- **Gotchas**: in Type and Default the typed text is the first option, so Enter on `st_tier` writes `st_tier`, not the enum `verify_st_tier`. A changed key is one change, but with a type change of its column it is a delete and an add, so Review SQL then shows three cards.
+- **Open**:
+  - A changed key can still be lost when a column in it also gets another type. The old key must go before the type changes, so Review SQL shows Delete, Change column and Add as three cards. On MariaDB, or on Postgres without "Run as one transaction", a refused add leaves no key, and the add stays in Review SQL. The same holds when the draft deletes a column or index and takes its name again. MariaDB takes the delete, the type and the add in one `ALTER TABLE` under another key name (measured), which would close this, but it makes one card of two changes.
+  - On MariaDB a key that keeps its name cannot move to other columns while an index with that name is on the old ones. The server refuses it with 1061 and the old key stays. Another name for the key works.
+  - Two keys that swap their names are refused, and both stay.
+  - A key that keeps its name is checked and built twice on MariaDB, which takes longer on a big table. The time was not measured.
+  - Another key on a column that is in a key already cannot be added from its row. A composite key can, from its other column.
+  - `integer` to `bigint` is flagged as another type, though Postgres takes that key.
+  - Not offered, though other clients do: `MATCH FULL`, `DEFERRABLE`, index methods, sort order, partial and expression indexes.
+  - The three open decisions of `P11b` are as they were.
+- **Changing a key without losing it** (later the same day). Before, a refused new key left the table with none: MariaDB commits each `ALTER TABLE`, and Postgres did the same without "Run as one transaction". Measured on MariaDB 11.8.10:
+  - `DROP FOREIGN KEY a, ADD CONSTRAINT b ...` in one `ALTER TABLE` is taken or refused as a whole. Under the same name it always fails with 1005 / errno 121, also when only the case differs.
+  - So a key that keeps its name takes two statements: to a temporary name with the new definition, then to its own. Only the first can meet rows without a match. Postgres takes one statement with the same name.
+  - The temporary name is made from the key's name with a hash. Key names are unique in a MariaDB database, so it is free, and it fits 64 characters. If it is taken, the first statement fails and the old key stays.
+  - The index that the server made for the key follows its name in each statement, so none is lost or left with the temporary name. When an index with the key's name does not cover the new columns, the second statement would fail with 1061. The first one then adds that index itself, so the server answers before the old key goes: it replaces an index it made on a prefix of the columns, and refuses any other.
+  - When the second statement fails, the table has the new key under the temporary name. Review SQL says so, and the card then only renames it on the next Apply.
+  - A delete of the old key's column or index, and `NOT NULL` on a column of a `SET NULL` key, run after the changed key, so a refused key stops them.
+  - Tests: 6 in `ddl_conformance.rs` on both stores and 1 on MariaDB, 2 on both stores in `structure_cells.rs` (one of them new) and 1 on MariaDB, and unit tests of the draft. `a_refused_key_leaves_the_old_one` failed on both stores before the fix. 12 rules were removed one at a time and each made a test fail.
+  - Screenshot: `docs/screens/f14-foreign-key-refused.png`.
+- **Real app**: `krustctl recipe structure` passed (89 commands, Postgres). The MariaDB flows were driven by hand and read back with `SHOW CREATE TABLE`. Screenshots: `docs/screens/f14-*.png`.
+- **Not checked**: Windows and macOS, MySQL 8, a real database of hundreds of tables in the app, and the whole workspace suite. `connections_ui::verify_checks_the_certificate_and_takes_a_ca_file` fails in this container with the dialog of `101f3dc` too, as in `P11b`.
+
+#### F14 review findings, 2026-12-31
+
+Two reviews of `F14` found 20 problems, on the same branch and stores. 18 are fixed, each with a test that fails without the fix. Two are open, below. Most were in core code from before `F14`, which one-click editing makes easy to hit.
+
+- **What an edit lost, or took back**:
+  - MariaDB restates the whole column in `CHANGE` and `MODIFY`. krust left out the expression of a generated column, `AUTO_INCREMENT` beside `INVISIBLE`, and `INVISIBLE`. Each is read and written back now (`ColumnDefault::Generated`, `ColumnInfo.attributes`). An attribute that krust does not know is written back as the server names it, so the server takes it or refuses the edit.
+  - Not in the reviews, found while testing them: the column's own `CHECK` went too. A `json` column is `longtext` with ``CHECK (json_valid(`doc`))``, so an edit of its comment left a column that takes any text. `ColumnInfo.check` comes from `SHOW CREATE TABLE`, as `information_schema.check_constraints` keeps the old name of a renamed column. Another type goes without the check of `json`, and Review SQL lists that.
+  - A changed Postgres key lost `DEFERRABLE`, `MATCH FULL`, the columns of `ON DELETE SET NULL (a)`, and its comment. They are in `ForeignKey.options`. A new name alone is `RENAME CONSTRAINT`.
+  - Apply reads the table again. When the drafts do something else to it than Review SQL showed, nothing runs, the review shows them over what the table has now, and the error area says "The table changed on the server after it was read. Review the changes and apply again." An edit keeps what the user changed, and takes the rest from the server (`Draft::rebase`). It covers columns, moves, keys and indexes. A change in the moment between that read and the first statement is not seen.
+- **What the server refused, or took and then failed on**:
+  - `IDENTITY` on a table with rows: the card has a second statement, `SELECT setval(…)`, that starts the sequence past the highest value. The fix proposed in the review, with `pg_get_serial_sequence`, does not work on a `serial` column: it returns the old sequence, which the column still owns (measured). The statement finds the identity's own in `pg_depend`. The old sequence stays, unused, until the table goes.
+  - A Postgres type change that needs a cast drops the default and sets it again for the new type. Text goes in as a plain literal, so one that does not fit is refused at once. Anything else is cast.
+  - A key to its own table follows a rename of the column it points at (`Draft` knows its table).
+  - Order beside a changed key: a deleted column waits with the deleted index over it, an added key runs last, and a type change of the column that a key to its own table points at waits for that key.
+- **`runs_apart` and `waits_for_the_end_of` stay.** The simpler rule, to block Apply with "Apply the foreign key first", is not as good: a key that moves to a column of another type together with the type of its own column could then not be applied on MariaDB in either order.
+- **Popovers and the connection dialog**:
+  - A pair that loses its column to a new pair waits for another one, and the key stays as it was until then.
+  - Tab stays in a popover that is one list. In Add index it goes to the next control.
+  - "Current" in the Key cell stands beside an index over that column alone. A row is marked when the draft adds or deletes an index over its column, also when the cell reads the same.
+  - The check of rows without a match uses the names the table has now, and does not run for a key with the ends it was read with.
+  - Escape in the constraint name takes back what was typed and closes the popover. Every other way out keeps it.
+  - Enter in a field of the connection dialog does what its primary button says, "Save" or "Save and connect". In the search of Databases to show, and while the footer asks about a delete or a host key, it does nothing. On a button it presses that button.
+- **With panes, windows and grid selection** (merged into this branch, 2026-12-31): `ColumnInfo.generated` of the grid says that the server refuses a written value, and both drivers derive it from `ColumnDefault::Generated`, or from `GENERATED ALWAYS AS IDENTITY`. A Structure tab that moves to another window keeps its drafts, follows that window's object tree, and leaves an open popover behind.
+- **Simplifications taken**: one `column_list` for `id` and `(id, region)`, `PickOption::current(bool)`, one `Draft::key_over_what_is_there` for the check and "Show N rows", one `index_name` for the Key cell and Add index (which gave a taken name before), a condition in `candidates.rs` that decided nothing, and a second copy of `load_catalog`.
+- **Tests**: 12 more live tests in `ddl_conformance.rs` (49 in all), 12 more in `structure_cells.rs` (33 in all), 1 in `database_filter.rs`, and unit tests beside the code. 37 parts of the fixes were removed one at a time, and each made a test fail. `a_key_without_its_name_gets_it_on_the_next_apply` made its index after the structure was read, which the new check now finds, so it uses an index over the start of the column.
+- **Open**:
+  - MariaDB: an index that serves a key cannot be replaced in one Apply. The old one is deleted before the new one is added, and the server refuses that: `Cannot drop index 'f_fk': needed in a foreign key constraint` (1553). Nothing is damaged. Adding the new index first, in an Apply of its own, works. It was so before `F14`.
+  - Column edits run in the order their cards were made. With `a` edited first, `b` renamed to `c` and `a` to `b` fails: `column "b" of relation … already exists` on Postgres, 1060 on MariaDB. So does a swap of two names, and on MariaDB `AUTO_INCREMENT` that moves to a column that was edited first (1075). The first statement fails and nothing is damaged. It was so before `F14`.
+  - The same order on MariaDB: a rename of `a`, and then an edit of a column that is computed from `a` or has it in its `CHECK`. The rename runs and the edit fails with 1054. The next Apply works, as the server renames `a` in the expression.
+  - **For the operator to decide**: one `ALTER TABLE` for a whole MariaDB draft. The server takes or refuses it as a whole. The review ran a drop and add of a key, a `CHANGE`, a dropped and added column and index as one statement, and also the swap of two names and the replaced index. It would close the two items above, the order beside a changed key, and "A changed key can still be lost" in the findings of 2026-12-30. It changes what the operator approved: Review SQL would show one statement for several cards, a failure would no longer name one card, and "MariaDB runs these changes one at a time" would go.
+  - A generation or `CHECK` expression with a quote in a string (`'it\'s'`) is refused, with the reason: the server writes it with a backslash, which another `sql_mode` reads as the end of the string.
+  - A Postgres key that is `NOT VALID` is checked over every row when it changes, and refused when one has no match.
+- **Real app**: `krustctl recipe structure` passed (89 commands, Postgres). On MariaDB by hand, read back with `SHOW CREATE TABLE`: a `STORED`, a `VIRTUAL` and a `json` column renamed, a column that another session changed between the draft and Apply, and a rename beside an edit of the column computed from it. Screenshot: `docs/screens/f14-table-changed.png`.
+- **Not checked**: MySQL 8, accounts with limited rights, partitioned tables, Postgres before 17, Windows and macOS.
 
 ### F15: inline editors use smaller text than the cell they replace
 

@@ -2,6 +2,7 @@
 //! columns whose widths drag. Each draws the [`Line`]s that [`Structure`]
 //! computes from the draft, and hands clicks, edits and menus back to it.
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{
     ActiveTheme as _,
     input::{Input, InputState},
@@ -13,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::sql::{TableRef, ddl::draft::ColumnKey};
 
-use super::{CancelStructureEdit, Structure};
+use super::{CancelStructureEdit, FOREIGN_KEY, Structure, popover::At};
 use crate::theme::{Palette, lucide};
 use gpui_kit::component::menu::PopupMenu;
 
@@ -21,17 +22,15 @@ const CELL_PAD_X: Pixels = px(8.);
 const CELL_FONT_SIZE: Pixels = px(13.);
 const CODE_FONT_SIZE: Pixels = px(12.);
 
-/// Builds the inline Structure column input matching the cell's font family,
-/// text size, height, and horizontal padding (accounting for the 1 px editor
-/// border). Columns 1 (`Type`) and 3 (`Default`) render in mono code style.
-pub(crate) fn structure_input(input: &Entity<InputState>, col: usize, mono: SharedString) -> Input {
-    let code = matches!(col, 1 | 3);
+/// The inline input of a Name or Comment cell, with the cell's text size,
+/// height and horizontal padding (less the 1 px editor border), so the text
+/// stays where it was.
+fn structure_input(input: &Entity<InputState>) -> Input {
     Styled::h_full(Input::new(input).id("structure-input").appearance(false))
         .py_0()
         .pl(CELL_PAD_X - px(1.))
         .pr(CELL_PAD_X - px(1.))
-        .text_size(if code { CODE_FONT_SIZE } else { CELL_FONT_SIZE })
-        .when(code, |el| el.font_family(mono))
+        .text_size(CELL_FONT_SIZE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,11 +46,14 @@ impl ListKind {
     fn headers(self) -> &'static [(&'static str, f32)] {
         match self {
             Self::Columns => &[
-                ("Name", 220.),
-                ("Type", 170.),
-                ("Nullable", 90.),
-                ("Default", 190.),
-                ("Key", 220.),
+                // Up to Foreign key they fit the smallest pane that the
+                // window starts with.
+                ("Name", 170.),
+                ("Type", 140.),
+                ("Nullable", 72.),
+                ("Default", 98.),
+                ("Key", 104.),
+                ("Foreign key", 184.),
                 ("Comment", 280.),
             ],
             Self::Indexes => &[("Name", 280.), ("Columns", 280.), ("Kind", 180.)],
@@ -122,7 +124,10 @@ pub enum Style {
 #[derive(Clone, Debug, Default)]
 pub struct Text {
     pub text: SharedString,
-    /// The value as read, when the draft changes it.
+    /// Muted, after the text: a foreign key's `ON DELETE` rule.
+    pub note: SharedString,
+    /// The value as read, when the draft changes it; empty when there was
+    /// none.
     pub was: Option<SharedString>,
     pub style: Style,
 }
@@ -131,8 +136,23 @@ impl Text {
     pub fn new(text: impl Into<SharedString>, style: Style) -> Self {
         Self {
             text: text.into(),
+            note: SharedString::default(),
             was: None,
             style,
+        }
+    }
+
+    pub fn note(mut self, note: String) -> Self {
+        self.note = note.into();
+        self
+    }
+
+    /// The text and its note.
+    fn whole(&self) -> SharedString {
+        if self.note.is_empty() {
+            self.text.clone()
+        } else {
+            SharedString::from(format!("{} {}", self.text, self.note))
         }
     }
 
@@ -160,6 +180,10 @@ pub struct List {
     lines: Vec<Line>,
     structure: WeakEntity<Structure>,
     pub editor: Option<CellEditor>,
+    /// The cell that a popover hangs on.
+    pub hung: Option<(ColumnKey, usize)>,
+    /// The list columns whose cells open a popover.
+    pub popovers: Vec<usize>,
 }
 
 impl List {
@@ -169,6 +193,8 @@ impl List {
             lines: Vec::new(),
             structure,
             editor: None,
+            hung: None,
+            popovers: Vec::new(),
         }
     }
 
@@ -180,12 +206,7 @@ impl List {
         self.lines = lines;
     }
 
-    fn render_editor(
-        &self,
-        editor: &CellEditor,
-        palette: &Palette,
-        mono: SharedString,
-    ) -> AnyElement {
+    fn render_editor(&self, editor: &CellEditor, palette: &Palette) -> AnyElement {
         let structure = self.structure.clone();
         div()
             .id("structure-editor")
@@ -203,11 +224,13 @@ impl List {
                     .update(cx, |structure, cx| structure.close_editor(window, cx))
                     .ok();
             })
-            .child(div().flex_1().min_w_0().h_full().child(structure_input(
-                &editor.input,
-                editor.col,
-                mono,
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(structure_input(&editor.input)),
+            )
             .into_any_element()
     }
 }
@@ -284,7 +307,7 @@ impl TableDelegate for List {
             && editor.row == row
             && editor.col == col
         {
-            return self.render_editor(editor, &palette, mono);
+            return self.render_editor(editor, &palette);
         }
         let Some(line) = self.lines.get(row) else {
             return div().into_any_element();
@@ -331,42 +354,86 @@ impl TableDelegate for List {
                 None => menu,
             }
         };
+        let opens = match &line.target {
+            Target::Column(column)
+                if self.kind == ListKind::Columns && !deleted && self.popovers.contains(&col) =>
+            {
+                Some(column.clone())
+            }
+            _ => None,
+        };
+        let hung = opens
+            .as_ref()
+            .is_some_and(|column| self.hung.as_ref() == Some(&(column.clone(), col)));
+        let was = cell.was.clone().filter(|was| !was.is_empty());
+        let shown_was = was.clone().filter(|_| cell.note.is_empty());
         let color = match cell.style {
+            _ if cell.was.is_some() => palette.accent,
             Style::Plain | Style::Code => palette.text,
             Style::Muted => palette.muted,
             Style::PrimaryKey => palette.warning,
             Style::ForeignKey => cx.theme().info,
             Style::Open => palette.accent,
         };
-        let hint = match &cell.was {
-            Some(was) => SharedString::from(format!("{}  (was {was})", cell.text)),
-            None => cell.text.clone(),
+        let whole = cell.whole();
+        let hint = match &was {
+            Some(was) => SharedString::from(format!("{whole}  (was {was})").trim().to_owned()),
+            None => whole,
         };
+        // The cell names what a click sets while it is empty.
+        let asks = opens.is_some() && col == FOREIGN_KEY && cell.text.is_empty() && was.is_none();
+        let structure = self.structure.clone();
         div()
             .id("structure-cell")
+            .group("structure-cell")
             .size_full()
             .flex()
             .items_center()
             .gap_2()
             .overflow_hidden()
             .text_size(CELL_FONT_SIZE)
-            .child(
-                div()
-                    // The value keeps its room; "was …" gives way first.
-                    .flex_none()
-                    .max_w(relative(if cell.was.is_some() { 0.7 } else { 1. }))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    // Long names keep their start and end.
-                    .text_ellipsis_middle()
-                    .text_color(if deleted { palette.danger } else { color })
-                    .when(cell.style == Style::Code, |text| {
-                        text.font_family(mono.clone()).text_size(CODE_FONT_SIZE)
-                    })
-                    .when(deleted, |text| text.line_through())
-                    .child(cell.text.clone()),
-            )
-            .when_some(cell.was.clone(), |content, was| {
+            .when(!cell.text.is_empty(), |content| {
+                content.child(
+                    div()
+                        // The value keeps its room and "was …" gives way,
+                        // down to nothing: the color and the tooltip still
+                        // say it. A note after the value shows whole.
+                        .min_w_0()
+                        .when(cell.note.is_empty(), |text| text.flex_none())
+                        .max_w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        // Long names keep their start and end.
+                        .text_ellipsis_middle()
+                        .text_color(if deleted { palette.danger } else { color })
+                        .when(cell.style == Style::Code, |text| {
+                            text.font_family(mono.clone()).text_size(CODE_FONT_SIZE)
+                        })
+                        .when(deleted, |text| text.line_through())
+                        .child(cell.text.clone()),
+                )
+            })
+            .when(!cell.note.is_empty(), |content| {
+                content.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(palette.muted)
+                        .child(cell.note.clone()),
+                )
+            })
+            .when(asks, |content| {
+                content.child(
+                    div()
+                        .text_color(palette.muted)
+                        .when(!hung, |hint| {
+                            hint.invisible()
+                                .group_hover("structure-cell", |hint| hint.visible())
+                        })
+                        .child("Set foreign key"),
+                )
+            })
+            .when_some(shown_was, |content, was| {
                 content.child(
                     div()
                         .flex_1()
@@ -379,8 +446,51 @@ impl TableDelegate for List {
                         .child(SharedString::from(format!("was {was}"))),
                 )
             })
-            .when(!cell.text.is_empty(), |content| {
+            // It would cover the popover's search box.
+            .when(!hint.is_empty() && !hung, |content| {
                 content.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+            })
+            .when_some(opens, |content, column| {
+                let (clicked, measured) = (structure.clone(), structure);
+                let at = At::Cell(column.clone(), col);
+                let title = self.kind.headers()[col].0;
+                // An empty cell has no other name to be found by.
+                let name = format!("{title} of {}", line.cells[0].text);
+                content
+                    .relative()
+                    .role(Role::Button)
+                    .aria_label(name)
+                    .aria_expanded(hung)
+                    .cursor_pointer()
+                    .hover(|cell| cell.bg(palette.hover))
+                    .child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .invisible()
+                            .group_hover("structure-cell", |caret| caret.visible())
+                            .child(
+                                lucide("chevron-down")
+                                    .size(px(13.))
+                                    .text_color(palette.muted),
+                            ),
+                    )
+                    .on_click(move |_, window, cx| {
+                        clicked
+                            .update(cx, |structure, cx| {
+                                structure.open_popover(&column, col, window, cx)
+                            })
+                            .ok();
+                    })
+                    .when(hung, |cell| {
+                        cell.on_prepaint(move |bounds, window, cx| {
+                            measured
+                                .update(cx, |structure, cx| {
+                                    structure.set_anchor(&at, bounds, window, cx)
+                                })
+                                .ok();
+                        })
+                    })
             })
             .context_menu(menu)
             .into_any_element()
@@ -391,7 +501,7 @@ impl TableDelegate for List {
         let cell = line.cells.get(col)?;
         Some(match cell.style {
             Style::Open => "Open".into(),
-            _ => cell.text.clone(),
+            _ => cell.whole(),
         })
     }
 
@@ -426,55 +536,29 @@ impl TableDelegate for List {
 #[cfg(test)]
 mod tests {
     use gpui_kit::{
-        AbsoluteLength, AppContext as _, DefiniteLength, Length, SharedString, Styled as _,
-        TestAppContext, component::input::InputState, px, relative,
+        AbsoluteLength, AppContext as _, DefiniteLength, Length, Styled as _, TestAppContext,
+        component::input::InputState, px, relative,
     };
 
-    use super::{CELL_FONT_SIZE, CELL_PAD_X, CODE_FONT_SIZE, structure_input};
+    use super::{CELL_FONT_SIZE, CELL_PAD_X, structure_input};
 
     #[gpui_kit::test]
     fn structure_input_matches_column_typography_and_padding(cx: &mut TestAppContext) {
-        let mono = SharedString::from("JetBrains Mono");
         let pad = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(
             CELL_PAD_X - px(1.),
         )));
         cx.add_window(|window, cx| {
             let state = cx.new(|cx| InputState::new(window, cx));
-
-            // Name (0) and Comment (5): 13 px default font.
-            for col in [0usize, 5] {
-                let mut input = structure_input(&state, col, mono.clone());
-                let style = input.style();
-                assert_eq!(
-                    style.text.font_size,
-                    Some(AbsoluteLength::Pixels(CELL_FONT_SIZE)),
-                    "font size for col {col}"
-                );
-                assert_eq!(style.text.font_family, None, "font family for col {col}");
-                assert_eq!(style.padding.left, pad, "left padding for col {col}");
-                assert_eq!(style.padding.right, pad, "right padding for col {col}");
-                assert_eq!(style.size.height, Some(Length::Definite(relative(1.))));
-            }
-
-            // Type (1) and Default (3): 12 px mono font.
-            for col in [1usize, 3] {
-                let mut input = structure_input(&state, col, mono.clone());
-                let style = input.style();
-                assert_eq!(
-                    style.text.font_size,
-                    Some(AbsoluteLength::Pixels(CODE_FONT_SIZE)),
-                    "font size for col {col}"
-                );
-                assert_eq!(
-                    style.text.font_family,
-                    Some(mono.clone()),
-                    "mono font family for col {col}"
-                );
-                assert_eq!(style.padding.left, pad, "left padding for col {col}");
-                assert_eq!(style.padding.right, pad, "right padding for col {col}");
-                assert_eq!(style.size.height, Some(Length::Definite(relative(1.))));
-            }
-
+            let mut input = structure_input(&state);
+            let style = input.style();
+            assert_eq!(
+                style.text.font_size,
+                Some(AbsoluteLength::Pixels(CELL_FONT_SIZE))
+            );
+            assert_eq!(style.text.font_family, None);
+            assert_eq!(style.padding.left, pad);
+            assert_eq!(style.padding.right, pad);
+            assert_eq!(style.size.height, Some(Length::Definite(relative(1.))));
             gpui_kit::Empty
         });
     }

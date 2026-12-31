@@ -3,7 +3,10 @@
 //! lists the connection's "Databases to show", and the filter box narrows
 //! that list.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use gpui_kit::component::{
     Sizable as _, h_flex,
@@ -13,7 +16,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use krust_core::sql::{Dialect, SqlDriver, TableInfo, TableKind, TableRef};
+use krust_core::sql::{Dialect, SqlDriver, TableInfo, TableKind, TableRef, query::CatalogTable};
 
 use crate::theme::{Palette, lucide};
 
@@ -27,15 +30,26 @@ pub enum Load<T> {
     Failed(SharedString),
 }
 
-type SchemaColumns = Vec<(TableRef, Vec<String>)>;
+/// The bulk-loaded tables of the schemas that the tree lists.
+#[derive(Default)]
+pub struct Catalog<'a> {
+    pub tables: Vec<&'a CatalogTable>,
+    /// Some schemas are not read yet.
+    pub loading: bool,
+    /// Some schemas are not even asked for: nobody did, or their tables
+    /// changed since.
+    pub unread: bool,
+    pub failed: Option<SharedString>,
+}
 
 struct Schema {
     name: String,
     open: bool,
     /// `None` until the schema first opens.
     objects: Option<Load<Vec<TableInfo>>>,
-    /// Bulk-loaded table column names for Quick Open (`None` until first requested).
-    columns: Option<Load<SchemaColumns>>,
+    /// Bulk-loaded columns and keys of the schema's tables, for Quick Open
+    /// and the foreign key search (`None` until first requested).
+    columns: Option<Load<Vec<CatalogTable>>>,
     tables_open: bool,
     views_open: bool,
 }
@@ -122,6 +136,34 @@ pub enum TreeEvent {
     DeleteTable(TableRef),
 }
 
+/// The last read of each schema's columns, by the schema's name. A read
+/// that began before the schema's tables changed is out of date when its
+/// answer comes.
+#[derive(Default)]
+struct ColumnReads {
+    last: HashMap<String, u64>,
+    count: u64,
+}
+
+impl ColumnReads {
+    /// Starts a read of `schemas`, and returns what names it.
+    fn begin(&mut self, schemas: &[String]) -> u64 {
+        self.count += 1;
+        let read = schemas.iter().map(|name| (name.clone(), self.count));
+        self.last.extend(read);
+        self.count
+    }
+
+    /// The tables of `schema` changed.
+    fn forget(&mut self, schema: &str) {
+        self.last.remove(schema);
+    }
+
+    fn is_last(&self, schema: &str, read: u64) -> bool {
+        self.last.get(schema) == Some(&read)
+    }
+}
+
 pub struct ObjectTree {
     driver: Arc<dyn SqlDriver>,
     /// The schema to open when the schemas load.
@@ -132,6 +174,7 @@ pub struct ObjectTree {
     show_all: bool,
     schemas: Load<Vec<Schema>>,
     generation: u64,
+    column_reads: ColumnReads,
     load_visible_when_ready: bool,
     load_columns_when_ready: bool,
     filter: Entity<InputState>,
@@ -170,6 +213,7 @@ impl ObjectTree {
             show_all: false,
             schemas: Load::Loading,
             generation: 0,
+            column_reads: ColumnReads::default(),
             load_visible_when_ready: false,
             load_columns_when_ready: false,
             filter,
@@ -198,6 +242,39 @@ impl ObjectTree {
             return Vec::new();
         };
         loaded_columns_from(schemas, self.shown.as_ref(), self.show_all)
+    }
+
+    /// The columns and keys of the listed tables, as far as
+    /// [`Self::load_visible_columns`] has read them.
+    pub fn catalog(&self) -> Catalog<'_> {
+        let schemas = match &self.schemas {
+            Load::Ready(schemas) => schemas.as_slice(),
+            Load::Loading => {
+                return Catalog {
+                    loading: true,
+                    ..Catalog::default()
+                };
+            }
+            Load::Failed(error) => {
+                return Catalog {
+                    failed: Some(error.clone()),
+                    ..Catalog::default()
+                };
+            }
+        };
+        let mut catalog = Catalog::default();
+        for schema in schemas {
+            if object_filter(schema, self.shown.as_ref(), self.show_all, "").is_none() {
+                continue;
+            }
+            match &schema.columns {
+                Some(Load::Ready(tables)) => catalog.tables.extend(tables),
+                Some(Load::Loading) => catalog.loading = true,
+                Some(Load::Failed(error)) => catalog.failed = Some(error.clone()),
+                None => (catalog.loading, catalog.unread) = (true, true),
+            }
+        }
+        catalog
     }
 
     /// Names of schemas currently visible under the connection's database filter.
@@ -243,8 +320,8 @@ impl ObjectTree {
         }
     }
 
-    /// Lazily bulk-loads column names for every visible schema not yet cached,
-    /// using one `catalog_tables` call per batch.
+    /// Lazily bulk-loads the columns and keys of every visible schema not yet
+    /// cached, using one `catalog_tables` call per batch.
     pub fn load_visible_columns(&mut self, cx: &mut Context<Self>) {
         let Load::Ready(schemas) = &mut self.schemas else {
             if matches!(self.schemas, Load::Loading) {
@@ -264,6 +341,7 @@ impl ObjectTree {
             return;
         }
         let generation = self.generation;
+        let read = self.column_reads.begin(&requested);
         let driver = self.driver.clone();
         let names = requested.clone();
         let loading = krust_core::spawn(async move { driver.catalog_tables(&names).await });
@@ -276,23 +354,16 @@ impl ObjectTree {
                 let Load::Ready(schemas) = &mut this.schemas else {
                     return;
                 };
+                requested.retain(|name| this.column_reads.is_last(name, read));
                 match result {
                     Ok(Ok(catalog_tables)) => {
-                        let mut by_schema: std::collections::HashMap<
-                            String,
-                            Vec<(TableRef, Vec<String>)>,
-                        > = requested
+                        let mut by_schema: HashMap<String, Vec<CatalogTable>> = requested
                             .into_iter()
                             .map(|name| (name, Vec::new()))
                             .collect();
                         for table in catalog_tables {
                             if let Some(list) = by_schema.get_mut(&table.schema) {
-                                let cols = table
-                                    .columns
-                                    .into_iter()
-                                    .map(|col| col.column.name)
-                                    .collect();
-                                list.push((TableRef::new(table.schema, table.name), cols));
+                                list.push(table);
                             }
                         }
                         for schema in schemas.iter_mut() {
@@ -408,6 +479,7 @@ impl ObjectTree {
         };
         schemas[index].objects = None;
         schemas[index].columns = None;
+        self.column_reads.forget(name);
         if schemas[index].open {
             self.load_schema(index, cx);
         }
@@ -787,9 +859,10 @@ fn loaded_columns_from(
             _ => None,
         })
         .flat_map(|tables| {
-            tables.iter().flat_map(|(table, cols)| {
-                cols.iter()
-                    .map(move |column| (table.clone(), column.clone()))
+            tables.iter().flat_map(|table| {
+                let at = TableRef::new(&table.schema, &table.name);
+                let columns = table.columns.iter();
+                columns.map(move |info| (at.clone(), info.column.name.clone()))
             })
         })
         .collect()
@@ -993,12 +1066,28 @@ impl Render for ObjectTree {
 mod tests {
     use std::collections::BTreeSet;
 
-    use krust_core::sql::{TableInfo, TableKind, TableRef};
+    use krust_core::{
+        model::{Column, ColumnKind},
+        sql::{ColumnInfo, TableInfo, TableKind, TableRef, query::CatalogTable},
+    };
 
     use super::{
-        Load, Schema, default_schema_from, loaded_columns_from, loaded_tables_from,
+        ColumnReads, Load, Schema, default_schema_from, loaded_columns_from, loaded_tables_from,
         loading_visible_schema_count, unloaded_visible_schemas,
     };
+
+    #[test]
+    fn a_read_from_before_a_change_is_out_of_date() {
+        let mut reads = ColumnReads::default();
+        let first = reads.begin(&["app".into(), "crm".into()]);
+        assert!(reads.is_last("app", first));
+        reads.forget("app");
+        assert!(!reads.is_last("app", first));
+        // The next one does not bring the first back.
+        let second = reads.begin(&["app".into()]);
+        assert!(!reads.is_last("app", first) && reads.is_last("app", second));
+        assert!(reads.is_last("crm", first));
+    }
 
     fn ready_schema(name: &str, open: bool, objects: Vec<(&str, TableKind)>) -> Schema {
         Schema {
@@ -1016,6 +1105,33 @@ mod tests {
             columns: None,
             tables_open: true,
             views_open: false,
+        }
+    }
+
+    fn catalog_table(schema: &str, name: &str, columns: &[&str]) -> CatalogTable {
+        CatalogTable {
+            schema: schema.into(),
+            name: name.into(),
+            kind: TableKind::Table,
+            columns: columns
+                .iter()
+                .map(|name| ColumnInfo {
+                    column: Column {
+                        name: name.to_string(),
+                        db_type: "integer".into(),
+                        kind: ColumnKind::Integer,
+                    },
+                    nullable: false,
+                    default: None,
+                    comment: None,
+                    collation: None,
+                    on_update: None,
+                    attributes: Vec::new(),
+                    check: None,
+                    generated: false,
+                })
+                .collect(),
+            keys: Vec::new(),
         }
     }
 
@@ -1065,14 +1181,16 @@ mod tests {
     #[test]
     fn loaded_columns_excludes_hidden_schemas_and_reveals_on_show_all() {
         let mut visible = ready_schema("billing", true, vec![("invoices", TableKind::Table)]);
-        visible.columns = Some(Load::Ready(vec![(
-            TableRef::new("billing", "invoices"),
-            vec!["id".into(), "total_cents".into()],
+        visible.columns = Some(Load::Ready(vec![catalog_table(
+            "billing",
+            "invoices",
+            &["id", "total_cents"],
         )]));
         let mut hidden = ready_schema("internal", false, vec![("audit", TableKind::Table)]);
-        hidden.columns = Some(Load::Ready(vec![(
-            TableRef::new("internal", "audit"),
-            vec!["secret_token".into()],
+        hidden.columns = Some(Load::Ready(vec![catalog_table(
+            "internal",
+            "audit",
+            &["secret_token"],
         )]));
         let schemas = vec![visible, hidden];
         let shown = BTreeSet::from(["billing".to_owned()]);

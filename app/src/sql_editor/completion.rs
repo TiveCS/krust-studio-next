@@ -149,6 +149,8 @@ mod tests {
                         comment: Some("primary order id".into()),
                         collation: None,
                         on_update: None,
+                        attributes: Vec::new(),
+                        check: None,
                         generated: false,
                     },
                     ColumnInfo {
@@ -162,9 +164,12 @@ mod tests {
                         comment: Some("buyer contact".into()),
                         collation: None,
                         on_update: None,
+                        attributes: Vec::new(),
+                        check: None,
                         generated: false,
                     },
                 ],
+                keys: Vec::new(),
             }],
             focused_schema: Some("public".into()),
         }

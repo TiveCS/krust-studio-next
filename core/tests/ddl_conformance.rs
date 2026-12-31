@@ -17,9 +17,14 @@ use std::{
 use krust_core::{
     model::{Cell, RowChange, Secret, SqlConfig, TlsMode},
     sql::{
-        ColumnDefault, ColumnInfo, DDL_LOCK_TIMEOUT, ForeignKey, ForeignKeyColumn, Outcome,
-        ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableRef,
-        ddl::{ColumnDef, SchemaChange},
+        ColumnDefault, ColumnInfo, DDL_LOCK_TIMEOUT, Deferrable, ForeignKey, ForeignKeyColumn,
+        KeyOptions, Outcome, ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableDetails,
+        TableKind, TableRef,
+        ddl::{
+            ColumnDef, SchemaChange,
+            draft::{ColumnKey, Draft, KeyRef},
+            temporary_key_name,
+        },
         mariadb::MariaDbDriver,
         postgres::PgDriver,
     },
@@ -462,6 +467,7 @@ async fn foreign_keys_and_indexes_come_and_go(store: Store) {
             referenced_table: parent.clone(),
             on_delete: ReferentialAction::SetNull,
             on_update: ReferentialAction::Cascade,
+            options: KeyOptions::default(),
         };
         change(&db, &child, SchemaChange::AddForeignKey(key.clone())).await;
 
@@ -517,6 +523,680 @@ async fn foreign_keys_and_indexes_come_and_go(store: Store) {
     .await;
 }
 
+/// Applies `draft` as Review SQL does without a transaction: one change at a
+/// time, until one fails.
+async fn apply(db: &Arc<dyn SqlDriver>, table: &TableRef, draft: &Draft) -> Result<(), SqlError> {
+    for (_, change) in draft.changes() {
+        let sql = db.dialect().schema_change(table, &change).unwrap();
+        db.apply_ddl(&sql.statements).await?;
+    }
+    Ok(())
+}
+
+/// The tables of a test that changes a foreign key: `old` holds the ids 1 and
+/// 2, `new` holds 1 only, and each row of `child` points at one of `old`.
+#[derive(Clone)]
+struct Family {
+    old: TableRef,
+    new: TableRef,
+    child: TableRef,
+    /// The name of the key from `child` . `a` to `old` . `id`.
+    key: String,
+}
+
+impl Family {
+    fn new(store: Store, prefix: &str) -> Self {
+        let name = unique(prefix);
+        Self {
+            old: store.table(&format!("{name}_old")),
+            new: store.table(&format!("{name}_new")),
+            child: store.table(&format!("{name}_child")),
+            key: format!("{name}_fk"),
+        }
+    }
+
+    fn tables(&self) -> Vec<TableRef> {
+        vec![self.child.clone(), self.old.clone(), self.new.clone()]
+    }
+
+    /// Creates the tables. `rule` follows the key, such as `ON DELETE CASCADE`.
+    async fn create(&self, db: &Arc<dyn SqlDriver>, rule: &str) -> TableDetails {
+        let t = |table: &TableRef| db.dialect().quote_table(table);
+        let (old, new, child) = (t(&self.old), t(&self.new), t(&self.child));
+        let parent = "(id integer PRIMARY KEY, region integer, UNIQUE (id, region))";
+        for sql in [
+            format!("CREATE TABLE {old} {parent}"),
+            format!("CREATE TABLE {new} {parent}"),
+            format!("INSERT INTO {old} VALUES (1, 10), (2, 20)"),
+            format!("INSERT INTO {new} VALUES (1, 10)"),
+            format!(
+                "CREATE TABLE {child} (id integer PRIMARY KEY, a integer, b integer, \
+                 CONSTRAINT {} FOREIGN KEY (a) REFERENCES {old} (id) {rule})",
+                self.key
+            ),
+            format!("INSERT INTO {child} VALUES (1, 1, 10), (2, 2, 20)"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        db.describe(&self.child).await.unwrap()
+    }
+
+    fn read_key(&self) -> KeyRef {
+        KeyRef::Read(self.key.clone())
+    }
+}
+
+fn index_names(details: &TableDetails) -> Vec<&str> {
+    let mut names: Vec<&str> = details.indexes.iter().map(|i| i.name.as_str()).collect();
+    names.sort_unstable();
+    names
+}
+
+fn ours(name: &str) -> ColumnKey {
+    ColumnKey::Read(name.into())
+}
+
+/// A column that becomes an identity numbers new rows past the ones it has,
+/// also when it was a `serial`, which keeps the sequence it had.
+#[tokio::test]
+async fn postgres_an_identity_starts_past_the_rows() {
+    let store = Store::Postgres;
+    let table = store.table(&unique("f14 \"Ident"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        for (data_type, values, next) in [
+            ("serial", "(1), (2)", "3"),
+            ("integer", "(7), (40), (12)", "41"),
+            ("smallint", "(-5)", "1"),
+            ("bigint", "", "1"),
+        ] {
+            db.execute(&format!(
+                "CREATE TABLE {quoted} (\"it's Id\" {data_type} PRIMARY KEY)"
+            ))
+            .await
+            .unwrap();
+            if !values.is_empty() {
+                db.execute(&format!("INSERT INTO {quoted} VALUES {values}"))
+                    .await
+                    .unwrap();
+            }
+            let mut draft = Draft::of(&table, &db.describe(&table).await.unwrap());
+            draft.edit_column(&ours("it's Id"), |column| {
+                column.default = Some(ColumnDefault::AutoIncrement);
+            });
+            apply(&db, &table, &draft).await.unwrap();
+            insert_defaults(&db, &table).await;
+            let last = format!("SELECT max(\"it's Id\")::text FROM {quoted}");
+            assert_eq!(value(&db, &last).await, next, "{data_type}");
+            db.execute(&format!("DROP TABLE {quoted}")).await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// A change of one part of a Postgres key leaves the parts that krust does
+/// not offer, and a new name alone leaves the constraint in place.
+#[tokio::test]
+async fn postgres_a_changed_key_keeps_what_krust_does_not_offer() {
+    let store = Store::Postgres;
+    let family = Family::new(store, "f14_options");
+    with_scratch(store, family.tables(), move |db| async move {
+        family.create(&db, "").await;
+        let t = |table: &TableRef| db.dialect().quote_table(table);
+        let (old, child) = (t(&family.old), t(&family.child));
+        let key = &family.key;
+        for sql in [
+            format!("ALTER TABLE {child} DROP CONSTRAINT {key}, ALTER COLUMN b SET NOT NULL"),
+            format!(
+                "ALTER TABLE {child} ADD CONSTRAINT {key} FOREIGN KEY (a, b) \
+                 REFERENCES {old} (id, region) ON DELETE SET NULL (a) \
+                 DEFERRABLE INITIALLY DEFERRED, \
+                 ADD CONSTRAINT {key}_full FOREIGN KEY (a, b) \
+                 REFERENCES {old} (id, region) MATCH FULL DEFERRABLE"
+            ),
+            format!("COMMENT ON CONSTRAINT {key} ON {child} IS 'it''s ours'"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let before = db.describe(&family.child).await.unwrap();
+        assert_eq!(
+            before.foreign_keys[0].options,
+            KeyOptions {
+                match_full: false,
+                deferrable: Deferrable::Deferred,
+                delete_columns: vec!["a".into()],
+                comment: Some("it's ours".into()),
+            }
+        );
+        assert_eq!(
+            before.foreign_keys[1].options,
+            KeyOptions {
+                match_full: true,
+                deferrable: Deferrable::Immediate,
+                ..KeyOptions::default()
+            }
+        );
+
+        let mut draft = Draft::of(&family.child, &before);
+        for name in [key.clone(), format!("{key}_full")] {
+            draft.edit_foreign_key(&KeyRef::Read(name), |key| {
+                key.on_update = ReferentialAction::Cascade;
+            });
+        }
+        // `ON DELETE SET NULL (a)` follows the rename of `a`.
+        draft.edit_column(&ours("a"), |column| column.name = "parent".into());
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        let expected: Vec<ForeignKey> = before
+            .foreign_keys
+            .iter()
+            .map(|key| {
+                let mut key = key.clone();
+                key.columns[0].column = "parent".into();
+                key.on_update = ReferentialAction::Cascade;
+                for name in &mut key.options.delete_columns {
+                    *name = "parent".into();
+                }
+                key
+            })
+            .collect();
+        assert_eq!(after.foreign_keys, expected);
+
+        // The same constraint gets a new name.
+        let oid = format!(
+            "SELECT string_agg(oid::text, ',' ORDER BY conname) FROM pg_constraint \
+             WHERE conrelid = '{child}'::regclass AND contype = 'f'"
+        );
+        let was = value(&db, &oid).await;
+        let mut draft = Draft::of(&family.child, &after);
+        draft.edit_foreign_key(&family.read_key(), |key| key.name += "_2");
+        apply(&db, &family.child, &draft).await.unwrap();
+        let renamed = db.describe(&family.child).await.unwrap();
+        assert_eq!(renamed.foreign_keys[0].name, format!("{key}_2"));
+        assert_eq!(renamed.foreign_keys[0].options, expected[0].options);
+        assert_eq!(value(&db, &oid).await, was);
+    })
+    .await;
+}
+
+/// The server refuses the changed key, as a row has no match in the table it
+/// points at now: the old key is still there, whether or not the name changes.
+async fn a_refused_key_leaves_the_old_one(store: Store) {
+    let family = Family::new(store, "f14_refused");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "ON DELETE CASCADE").await;
+        for name in [family.key.clone(), format!("{}_2", family.key)] {
+            let mut draft = Draft::of(&family.child, &before);
+            draft.edit_foreign_key(&family.read_key(), |key| {
+                key.name = name.clone();
+                key.referenced_table = family.new.clone();
+            });
+            let refused = apply(&db, &family.child, &draft).await;
+            assert!(refused.is_err(), "row 2 has no match");
+            let after = db.describe(&family.child).await.unwrap();
+            assert_eq!(after.foreign_keys, before.foreign_keys, "renamed to {name}");
+            assert_eq!(index_names(&after), index_names(&before));
+        }
+    })
+    .await;
+}
+
+/// A new rule leaves the name of the key and every index as they were.
+async fn a_changed_rule_keeps_the_name_of_the_key(store: Store) {
+    let family = Family::new(store, "f14_rule");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "ON DELETE CASCADE").await;
+        let mut draft = Draft::of(&family.child, &before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.on_delete = ReferentialAction::SetNull;
+        });
+        assert_eq!(draft.len(), 1);
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        let expected = ForeignKey {
+            on_delete: ReferentialAction::SetNull,
+            ..before.foreign_keys[0].clone()
+        };
+        assert_eq!(after.foreign_keys, [expected]);
+        assert_eq!(after.indexes, before.indexes);
+    })
+    .await;
+}
+
+/// A key gets another name and rule. The index that MariaDB made for the key
+/// goes by the new name, too.
+async fn a_changed_key_gets_another_name(store: Store) {
+    let family = Family::new(store, "f14_renamed");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "").await;
+        let name = format!("{}_2", family.key);
+        let mut draft = Draft::of(&family.child, &before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.name = name.clone();
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        let expected = ForeignKey {
+            name: name.clone(),
+            on_delete: ReferentialAction::Cascade,
+            ..before.foreign_keys[0].clone()
+        };
+        assert_eq!(after.foreign_keys, [expected]);
+        let indexes = index_names(&before)
+            .into_iter()
+            .map(|index| if index == family.key { &name } else { index });
+        assert_eq!(index_names(&after), indexes.collect::<Vec<&str>>());
+    })
+    .await;
+}
+
+/// A key keeps its name and gets other columns. MariaDB has an index with
+/// that name on the old column: it goes when the new key covers it, and else
+/// the server refuses the change before the old key is gone.
+async fn a_key_moves_to_other_columns_or_stays(store: Store) {
+    let family = Family::new(store, "f14_moved");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "").await;
+        let mut draft = Draft::of(&family.child, &before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.columns.push((ours("b"), "region".into()));
+        });
+        apply(&db, &family.child, &draft).await.unwrap();
+        let wide = db.describe(&family.child).await.unwrap();
+        assert_eq!(wide.foreign_keys[0].name, family.key);
+        assert_eq!(wide.foreign_keys[0].columns.len(), 2);
+        assert_eq!(index_names(&wide), index_names(&before));
+
+        // `b` is a region, so point it at an id first.
+        db.execute(&format!(
+            "UPDATE {} SET a = NULL, b = 1",
+            db.dialect().quote_table(&family.child)
+        ))
+        .await
+        .unwrap();
+        let mut draft = Draft::of(&family.child, &wide);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.columns = vec![(ours("b"), "id".into())];
+        });
+        let moved = apply(&db, &family.child, &draft).await;
+        let after = db.describe(&family.child).await.unwrap();
+        if store == Store::Postgres {
+            moved.unwrap();
+            assert_eq!(after.foreign_keys[0].columns[0].column, "b");
+            assert_eq!(after.foreign_keys[0].name, family.key);
+        } else {
+            let error = moved.unwrap_err().to_string();
+            assert!(error.contains(&family.key), "{error}");
+            assert_eq!(after.foreign_keys, wide.foreign_keys);
+        }
+        assert_eq!(index_names(&after), index_names(&wide));
+
+        // Under another name both stores take it.
+        let mut draft = Draft::of(&family.child, &after);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.name = format!("{}_b", family.key);
+            key.columns = vec![(ours("b"), "id".into())];
+        });
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.foreign_keys[0].columns[0].column, "b");
+    })
+    .await;
+}
+
+/// A column of the key gets another type, which MariaDB refuses while the key
+/// is there: the key is deleted, the type changes, and the key is added.
+async fn a_changed_key_and_its_columns_type(store: Store) {
+    let family = Family::new(store, "f14_type");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "").await;
+        let new = db.dialect().quote_table(&family.new);
+        for sql in [
+            format!("ALTER TABLE {new} ADD COLUMN big bigint UNIQUE"),
+            format!("UPDATE {new} SET big = 1"),
+            format!("INSERT INTO {new} VALUES (2, 20, 2)"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let mut draft = Draft::of(&family.child, &before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.referenced_table = family.new.clone();
+            key.columns[0].1 = "big".into();
+        });
+        draft.edit_column(&ours("a"), |column| column.data_type = "bigint".into());
+        assert_eq!(draft.len(), 3);
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.columns[1].column.db_type, store.type_name("bigint"));
+        let expected = ForeignKey {
+            columns: vec![ForeignKeyColumn {
+                column: "a".into(),
+                referenced_column: "big".into(),
+            }],
+            referenced_table: family.new.clone(),
+            ..before.foreign_keys[0].clone()
+        };
+        assert_eq!(after.foreign_keys, [expected]);
+        assert_eq!(index_names(&after), index_names(&before));
+    })
+    .await;
+}
+
+/// A key that points at its own table changes in the same draft that renames
+/// the column it points at.
+async fn a_key_to_its_own_table_follows_a_rename(store: Store) {
+    let table = store.table(&unique("f14_tree"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        let key = format!("{}_fk", table.name);
+        db.execute(&format!(
+            "CREATE TABLE {quoted} (id integer PRIMARY KEY, parent integer, second integer, \
+             CONSTRAINT {key} FOREIGN KEY (parent) REFERENCES {quoted} (id))"
+        ))
+        .await
+        .unwrap();
+        let before = db.describe(&table).await.unwrap();
+        let mut draft = Draft::of(&table, &before);
+        draft.edit_column(&ours("id"), |column| column.name = "node_id".into());
+        let at = draft.edit_foreign_key(&KeyRef::Read(key.clone()), |key| {
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        let mut second = draft.foreign_key(&at).unwrap();
+        second.name = format!("{key}_2");
+        second.columns[0].0 = ours("second");
+        draft.add_foreign_key(second);
+        apply(&db, &table, &draft).await.unwrap();
+        let after = db.describe(&table).await.unwrap();
+        let read = |name: String, column: &str| ForeignKey {
+            name,
+            columns: vec![ForeignKeyColumn {
+                column: column.into(),
+                referenced_column: "node_id".into(),
+            }],
+            on_delete: ReferentialAction::Cascade,
+            ..before.foreign_keys[0].clone()
+        };
+        assert_eq!(
+            after.foreign_keys,
+            [
+                read(key.clone(), "parent"),
+                read(format!("{key}_2"), "second")
+            ]
+        );
+    })
+    .await;
+}
+
+/// The old column of a key is deleted only once the new key is in, and
+/// `NOT NULL` waits for the end of `SET NULL`.
+async fn a_refused_key_stops_the_deletes_behind_it(store: Store) {
+    let family = Family::new(store, "f14_behind");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "ON DELETE SET NULL").await;
+        let mut draft = Draft::of(&family.child, &before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.name = format!("{}_b", family.key);
+            key.columns = vec![(ours("b"), "id".into())];
+        });
+        draft.delete_column(&ours("a"));
+        assert!(apply(&db, &family.child, &draft).await.is_err());
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.foreign_keys, before.foreign_keys);
+        assert_eq!(after.columns, before.columns, "`a` is still there");
+
+        let mut not_null = Draft::of(&family.child, &before);
+        not_null.edit_foreign_key(&family.read_key(), |key| {
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        not_null.edit_column(&ours("a"), |column| column.nullable = false);
+        apply(&db, &family.child, &not_null).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert!(!after.columns[1].nullable);
+        assert_eq!(after.foreign_keys[0].on_delete, ReferentialAction::Cascade);
+
+        db.execute(&format!(
+            "UPDATE {} SET b = 1",
+            db.dialect().quote_table(&family.child)
+        ))
+        .await
+        .unwrap();
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.foreign_keys[0].columns[0].column, "b");
+        assert!(!after.columns.iter().any(|info| info.column.name == "a"));
+    })
+    .await;
+}
+
+/// The index that a changed key had goes with a column of it, which would
+/// take the index along if it went first.
+#[tokio::test]
+async fn postgres_an_index_goes_before_its_column_behind_a_changed_key() {
+    let store = Store::Postgres;
+    let family = Family::new(store, "f14_order");
+    with_scratch(store, family.tables(), move |db| async move {
+        family.create(&db, "").await;
+        let index = format!("{}_i", family.key);
+        db.execute(&format!(
+            "CREATE INDEX {index} ON {} (a, b)",
+            db.dialect().quote_table(&family.child)
+        ))
+        .await
+        .unwrap();
+        let before = db.describe(&family.child).await.unwrap();
+        let mut draft = Draft::of(&family.child, &before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        draft.delete_column(&ours("b"));
+        draft.drop_index(&index);
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.foreign_keys[0].on_delete, ReferentialAction::Cascade);
+        assert_eq!(after.columns.len(), 2);
+        assert_eq!(after.indexes.len(), 1, "the primary key");
+    })
+    .await;
+}
+
+/// A key moves away from a column, which gets another type for a new key.
+async fn a_new_key_waits_for_the_type_behind_a_changed_key(store: Store) {
+    let family = Family::new(store, "f14_second");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "").await;
+        let t = |table: &TableRef| db.dialect().quote_table(table);
+        for sql in [
+            format!(
+                "ALTER TABLE {} ADD COLUMN big bigint UNIQUE",
+                t(&family.new)
+            ),
+            format!("UPDATE {} SET big = 1", t(&family.new)),
+            format!("UPDATE {} SET a = 1, b = 1", t(&family.child)),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let mut draft = Draft::of(&family.child, &before);
+        let moved = draft.edit_foreign_key(&family.read_key(), |key| {
+            key.name = format!("{}_b", family.key);
+            key.columns[0].0 = ours("b");
+        });
+        let mut second = draft.foreign_key(&moved).unwrap();
+        second.name = format!("{}_c", family.key);
+        second.referenced_table = family.new.clone();
+        second.columns = vec![(ours("a"), "big".into())];
+        draft.add_foreign_key(second);
+        draft.edit_column(&ours("a"), |column| column.data_type = "bigint".into());
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        let keys: Vec<(&str, &str)> = after
+            .foreign_keys
+            .iter()
+            .map(|key| {
+                let pair = &key.columns[0];
+                (pair.column.as_str(), pair.referenced_column.as_str())
+            })
+            .collect();
+        assert_eq!(keys, [("b", "id"), ("a", "big")]);
+        assert_eq!(after.columns[1].column.db_type, store.type_name("bigint"));
+    })
+    .await;
+}
+
+/// MariaDB keeps its name for a key in two statements. When the second one
+/// does not run, the new key is there under its temporary name, and what is
+/// left of the draft names it.
+#[tokio::test]
+async fn a_key_left_with_a_temporary_name_gets_its_own_back() {
+    let store = Store::MariaDb;
+    let family = Family::new(store, "f14_halfway");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "").await;
+        let mut draft = Draft::of(&family.child, &before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        let changes = draft.changes();
+        let sql = db
+            .dialect()
+            .schema_change(&family.child, &changes[0].1)
+            .unwrap();
+        assert_eq!(sql.statements.len(), 2);
+        db.apply_ddl(&sql.statements[..1]).await.unwrap();
+        let halfway = db.describe(&family.child).await.unwrap();
+        assert_eq!(
+            halfway.foreign_keys[0].name,
+            temporary_key_name(&family.key)
+        );
+        assert_eq!(
+            halfway.foreign_keys[0].on_delete,
+            ReferentialAction::Cascade
+        );
+
+        draft.rebase(&family.child, &halfway);
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.foreign_keys[0].name, family.key);
+        assert_eq!(after.foreign_keys[0].on_delete, ReferentialAction::Cascade);
+        assert_eq!(index_names(&after), index_names(&before));
+    })
+    .await;
+}
+
+/// The catalog lists the keys that the store takes a foreign key to, and no
+/// others, so the foreign key search offers only what can work.
+async fn the_catalog_lists_the_keys_a_foreign_key_can_point_at(store: Store) {
+    let suffix = unique("f14_keys");
+    let table = store.table(&format!("{suffix}_parent"));
+    let scratch = vec![table.clone()];
+    with_scratch(store, scratch, move |db| async move {
+        let dialect = db.dialect();
+        let t = dialect.quote_table(&table);
+        db.execute(&format!(
+            "CREATE TABLE {t} (id integer, region integer, code varchar(80) NOT NULL, \
+             note varchar(80), qty integer, PRIMARY KEY (id, region))"
+        ))
+        .await
+        .unwrap();
+        db.execute(&format!("CREATE UNIQUE INDEX {suffix}_code ON {t} (code)"))
+            .await
+            .unwrap();
+        db.execute(&format!("CREATE INDEX {suffix}_qty ON {t} (qty)"))
+            .await
+            .unwrap();
+        // Unique, but not over whole columns of every row.
+        let partly = match store {
+            Store::Postgres => {
+                format!("(lower(note)); CREATE UNIQUE INDEX {suffix}_p ON {t} (note) WHERE qty > 1")
+            }
+            Store::MariaDb => "(note(10))".to_owned(),
+        };
+        db.execute(&format!(
+            "CREATE UNIQUE INDEX {suffix}_note ON {t} {partly}"
+        ))
+        .await
+        .unwrap();
+        let tables = db
+            .catalog_tables(std::slice::from_ref(&table.schema))
+            .await
+            .unwrap();
+        let found = tables
+            .iter()
+            .find(|found| found.name == table.name)
+            .expect("the new table");
+        let keys: Vec<(Vec<&str>, bool)> = found
+            .keys
+            .iter()
+            .map(|key| {
+                let columns = key.columns.iter().map(String::as_str).collect();
+                (columns, key.primary)
+            })
+            .collect();
+        assert_eq!(keys, [(vec!["id", "region"], true), (vec!["code"], false)]);
+    })
+    .await;
+}
+
+/// A view says so, which keeps its Structure tab from offering edits.
+async fn describe_tells_a_view_from_a_table(store: Store) {
+    let suffix = unique("f14_view");
+    let table = store.table(&format!("{suffix}_t"));
+    let view = store.table(&format!("{suffix}_v"));
+    let scratch = vec![table.clone()];
+    with_scratch(store, scratch, move |db| async move {
+        let dialect = db.dialect();
+        let (t, v) = (dialect.quote_table(&table), dialect.quote_table(&view));
+        for sql in [
+            format!("CREATE TABLE {t} (id integer PRIMARY KEY)"),
+            format!("CREATE VIEW {v} AS SELECT id FROM {t}"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let described = db.describe(&view).await;
+        db.execute(&format!("DROP VIEW {v}")).await.unwrap();
+        assert_eq!(described.unwrap().kind, TableKind::View);
+        assert_eq!(db.describe(&table).await.unwrap().kind, TableKind::Table);
+    })
+    .await;
+}
+
+/// The enums and domains of the database, by the name a column's type reads.
+#[tokio::test]
+async fn postgres_lists_its_enums_and_domains() {
+    let suffix = unique("f14_type");
+    let table = Store::Postgres.table(&suffix);
+    with_scratch(Store::Postgres, vec![table.clone()], move |db| async move {
+        let t = db.dialect().quote_table(&table);
+        db.execute(&format!(
+            "CREATE TYPE {suffix}_tier AS ENUM ('gold', 'standard'); \
+             CREATE DOMAIN {suffix}_code AS varchar(8); \
+             CREATE TYPE {suffix}_pair AS (a integer, b integer)"
+        ))
+        .await
+        .unwrap();
+        db.execute(&format!("CREATE TABLE {t} (tier {suffix}_tier)"))
+            .await
+            .unwrap();
+        let types = db.named_types().await;
+        let column = db.describe(&table).await.unwrap().columns[0].column.clone();
+        db.execute(&format!(
+            "DROP TABLE {t}; DROP TYPE {suffix}_tier, {suffix}_pair; DROP DOMAIN {suffix}_code"
+        ))
+        .await
+        .unwrap();
+        let ours: Vec<(String, String)> = types
+            .unwrap()
+            .into_iter()
+            .filter(|found| found.sql.contains(&suffix))
+            .map(|found| (found.schema, found.sql))
+            .collect();
+        let public = |name: &str| ("public".to_owned(), format!("{suffix}_{name}"));
+        assert_eq!(ours, [public("code"), public("tier")]);
+        assert_eq!(column.db_type, format!("{suffix}_tier"));
+    })
+    .await;
+}
+
 /// Each foreign key rule the dialect offers is the rule the store keeps.
 async fn every_offered_rule_reads_back(store: Store) {
     let suffix = unique("p11a_rules");
@@ -548,6 +1228,7 @@ async fn every_offered_rule_reads_back(store: Store) {
                 referenced_table: parent.clone(),
                 on_delete: rule,
                 on_update: rule,
+                options: KeyOptions::default(),
             };
             change(&db, &child, SchemaChange::AddForeignKey(key.clone())).await;
             let details = db.describe(&child).await.unwrap();
@@ -706,6 +1387,168 @@ async fn mariadb_column_edits_keep_collation_and_on_update_and_move_columns() {
     .await;
 }
 
+/// An edit of a generated column leaves it generated, and the server goes on
+/// computing it. Another default makes it a plain column.
+async fn an_edit_keeps_a_generated_column(store: Store) {
+    let table = store.table(&unique("f14_generated"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        let stored: &[bool] = match store {
+            Store::Postgres => &[true],
+            Store::MariaDb => &[true, false],
+        };
+        for &stored in stored {
+            let kind = if stored { "STORED" } else { "VIRTUAL" };
+            for sql in [
+                format!(
+                    "CREATE TABLE {quoted} (a integer, s integer GENERATED ALWAYS AS (a + 1) {kind})"
+                ),
+                format!("INSERT INTO {quoted} (a) VALUES (1)"),
+            ] {
+                db.execute(&sql).await.unwrap();
+            }
+            let before = db.describe(&table).await.unwrap();
+            let read = find(&before.columns, "s").default.clone();
+            assert!(
+                matches!(&read, Some(ColumnDefault::Generated { stored: read, .. }) if *read == stored),
+                "{read:?}"
+            );
+            let mut draft = Draft::of(&table, &before);
+            draft.edit_column(&ours("s"), |column| {
+                column.name = "total".into();
+                column.comment = Some("one more".into());
+                column.data_type = "bigint".into();
+            });
+            if db.dialect().moves_columns() {
+                draft.move_column(&ours("s"), None);
+            }
+            apply(&db, &table, &draft).await.unwrap();
+            let after = db.describe(&table).await.unwrap();
+            let total = find(&after.columns, "total");
+            assert_eq!(total.default, read);
+            assert_eq!(total.comment.as_deref(), Some("one more"));
+            assert_eq!(total.column.db_type, store.type_name("bigint"));
+            db.execute(&format!("INSERT INTO {quoted} (a) VALUES (5)"))
+                .await
+                .unwrap();
+            assert_eq!(
+                rows(&db, &table, &["a", "total"]).await,
+                [some(&["1", "2"]), some(&["5", "6"])]
+            );
+
+            // MariaDB changes only a `STORED` one to a plain column.
+            if stored {
+                let mut plain = Draft::of(&table, &after);
+                plain.edit_column(&ours("total"), |column| {
+                    column.default = Some(ColumnDefault::Value("7".into()));
+                });
+                apply(&db, &table, &plain).await.unwrap();
+                insert_defaults(&db, &table).await;
+                let values = rows(&db, &table, &["total"]).await;
+                assert_eq!(values, [some(&["2"]), some(&["6"]), some(&["7"])]);
+            }
+            db.execute(&format!("DROP TABLE {quoted}")).await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// `extra` of a MariaDB column can hold two attributes, and an edit or a move
+/// keeps both.
+#[tokio::test]
+async fn mariadb_an_edit_keeps_an_invisible_column_and_what_else_it_has() {
+    let store = Store::MariaDb;
+    let table = store.table(&unique("f14_invisible"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        db.execute(&format!(
+            "CREATE TABLE {quoted} (
+                note varchar(20),
+                id int NOT NULL AUTO_INCREMENT INVISIBLE PRIMARY KEY,
+                touched timestamp NOT NULL DEFAULT current_timestamp()
+                    ON UPDATE current_timestamp() INVISIBLE,
+                twice int AS (id_of * 2) VIRTUAL INVISIBLE,
+                id_of int DEFAULT 3 INVISIBLE
+            )"
+        ))
+        .await
+        .unwrap();
+        let before = db.describe(&table).await.unwrap();
+        let id = find(&before.columns, "id");
+        assert_eq!(id.default, Some(ColumnDefault::AutoIncrement));
+        assert_eq!(id.attributes, ["INVISIBLE"]);
+        assert!(find(&before.columns, "note").attributes.is_empty());
+
+        let mut draft = Draft::of(&table, &before);
+        let mut expected = before.columns.clone();
+        for info in &mut expected[1..] {
+            draft.edit_column(&ours(&info.column.name), |column| {
+                column.comment = Some("hi".into());
+            });
+            info.comment = Some("hi".into());
+        }
+        draft.move_column(&ours("id"), None);
+        expected.swap(0, 1);
+        apply(&db, &table, &draft).await.unwrap();
+        assert_eq!(db.describe(&table).await.unwrap().columns, expected);
+    })
+    .await;
+}
+
+/// A MariaDB column keeps the `CHECK` that is part of it, which is all that
+/// makes `longtext` a `json` column. Another type goes without that one.
+#[tokio::test]
+async fn mariadb_an_edit_keeps_the_check_of_a_column() {
+    let store = Store::MariaDb;
+    let table = store.table(&unique("f14_check"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        for sql in [
+            format!(
+                "CREATE TABLE {quoted} (id int PRIMARY KEY, qty int CHECK (qty > 1), \
+                 doc json, was json, CONSTRAINT other CHECK (id < 100))"
+            ),
+            // The server goes on naming the check after `was`.
+            format!("ALTER TABLE {quoted} RENAME COLUMN was TO body"),
+            format!("INSERT INTO {quoted} VALUES (1, 5, '{{}}', '7')"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let before = db.describe(&table).await.unwrap();
+        let check = |details: &TableDetails, name: &str| find(&details.columns, name).check.clone();
+        assert_eq!(check(&before, "qty").as_deref(), Some("`qty` > 1"));
+        assert_eq!(
+            check(&before, "body").as_deref(),
+            Some("json_valid(`body`)")
+        );
+        assert_eq!(check(&before, "id"), None);
+
+        let mut draft = Draft::of(&table, &before);
+        draft.edit_column(&ours("qty"), |column| {
+            column.name = "amount".into();
+            column.data_type = "bigint".into();
+        });
+        draft.edit_column(&ours("doc"), |column| column.comment = Some("hi".into()));
+        draft.edit_column(&ours("body"), |column| column.data_type = "int".into());
+        draft.move_column(&ours("doc"), None);
+        apply(&db, &table, &draft).await.unwrap();
+        let after = db.describe(&table).await.unwrap();
+        assert_eq!(check(&after, "amount").as_deref(), Some("`amount` > 1"));
+        assert_eq!(check(&after, "doc").as_deref(), Some("json_valid(`doc`)"));
+        assert_eq!(check(&after, "body"), None);
+        let broken = format!("INSERT INTO {quoted} (id, doc) VALUES (2, 'not json')");
+        assert!(db.execute(&broken).await.is_err());
+
+        // The type as it was brings the check back, and leaves no change.
+        let mut draft = Draft::of(&table, &after);
+        for data_type in ["varchar(20)", "longtext"] {
+            draft.edit_column(&ours("doc"), |column| column.data_type = data_type.into());
+        }
+        assert!(draft.is_empty());
+    })
+    .await;
+}
+
 /// The check before Add foreign key counts the rows whose value has no
 /// match, leaves out rows with `NULL`, and agrees with the server: the key
 /// fails while the count is above zero and goes on once it is zero.
@@ -741,6 +1584,7 @@ async fn rows_without_a_match_are_counted_before_a_key_is_added(store: Store) {
             referenced_table: zones.clone(),
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
+            options: KeyOptions::default(),
         };
         let zone_key = key(&[("zone_id", "id")]);
         assert_eq!(db.count_unmatched(&orders, &zone_key).await.unwrap(), 2);
@@ -899,6 +1743,63 @@ async fn a_type_change_converts_every_value_or_none(store: Store) {
     .await;
 }
 
+/// A column keeps its default when its values need a cast to the new type,
+/// and one that does not fit the type stops the change.
+#[tokio::test]
+async fn postgres_a_type_change_converts_the_default() {
+    let store = Store::Postgres;
+    let table = store.table(&unique("f14_default"));
+    let mood = unique("f14_mood");
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let t = db.dialect().quote_table(&table);
+        for sql in [
+            format!("CREATE TYPE {mood} AS ENUM ('old', 'new')"),
+            format!(
+                "CREATE TABLE {t} (id integer, status text DEFAULT 'new', qty text DEFAULT '0', \
+                 flag integer DEFAULT 0, part text DEFAULT lower('NEW'), word text DEFAULT 'new')"
+            ),
+            format!("INSERT INTO {t} (id, word) VALUES (1, '5')"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let changed = async |column: &str, to: &str| retype(&db, &table, column, to).await;
+        for (column, to) in [
+            ("status", mood.as_str()),
+            ("qty", "integer"),
+            ("flag", "boolean"),
+            ("part", &mood),
+        ] {
+            changed(column, to).await.unwrap();
+        }
+        assert_eq!(server_code(changed("word", "integer").await), "22P02");
+        db.execute(&format!("INSERT INTO {t} (id) VALUES (2)"))
+            .await
+            .unwrap();
+        let after = rows(
+            &db,
+            &table,
+            &["id", "status", "qty", "flag", "part", "word"],
+        )
+        .await;
+        let details = db.describe(&table).await.unwrap();
+        db.execute(&format!("DROP TABLE {t}; DROP TYPE {mood}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            after,
+            [
+                some(&["1", "new", "0", "f", "new", "5"]),
+                some(&["2", "new", "0", "f", "new", "new"])
+            ]
+        );
+        assert_eq!(
+            find(&details.columns, "status").default,
+            Some(ColumnDefault::Expression(format!("'new'::{mood}")))
+        );
+    })
+    .await;
+}
+
 /// The text of the first value `sql` returns.
 async fn value(db: &Arc<dyn SqlDriver>, sql: &str) -> String {
     let outcomes = db.execute(sql).await.unwrap();
@@ -988,7 +1889,18 @@ for_each_store!(
     create_alter_and_drop_a_table,
     defaults_identity_and_type_change_together,
     foreign_keys_and_indexes_come_and_go,
+    a_refused_key_leaves_the_old_one,
+    a_changed_rule_keeps_the_name_of_the_key,
+    a_changed_key_gets_another_name,
+    a_key_moves_to_other_columns_or_stays,
+    a_changed_key_and_its_columns_type,
+    a_key_to_its_own_table_follows_a_rename,
+    a_new_key_waits_for_the_type_behind_a_changed_key,
+    a_refused_key_stops_the_deletes_behind_it,
+    the_catalog_lists_the_keys_a_foreign_key_can_point_at,
+    describe_tells_a_view_from_a_table,
     every_offered_rule_reads_back,
+    an_edit_keeps_a_generated_column,
     a_failed_change_set_undoes_what_it_can,
     one_statement_cannot_carry_another,
     rows_without_a_match_are_counted_before_a_key_is_added,
