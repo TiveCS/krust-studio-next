@@ -1753,7 +1753,7 @@ impl Shell {
             Closing::Connection(id) | Closing::Reconnect(id) | Closing::Delete(id) => {
                 let (doing, action) = match closing {
                     Closing::Reconnect(_) => ("Reconnecting", "Discard and reconnect"),
-                    Closing::Delete(_) => ("Deleting it", "Discard and delete"),
+                    Closing::Delete(_) => ("Deleting the connection", "Discard and delete"),
                     _ => ("Disconnecting", "Discard and disconnect"),
                 };
                 let name = self

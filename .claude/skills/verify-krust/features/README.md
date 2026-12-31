@@ -35,7 +35,7 @@ Each file has an H1, one paragraph on what the user sees, and four H2 sections i
 - [Foreign keys](./foreign-keys.md) covers peeking at a referenced row, picking another one by searching, typed keys and composite keys on Postgres.
 - [Run SQL](./run-sql.md) covers a query tab, its results and a server error.
 - [S3 objects](./s3-objects.md) covers a new bucket, upload by drop, a taken name, a presigned URL and delete.
-- [Panes and windows](./panes-and-windows.md) covers split panes, dragging tabs, a tab in its own window, closing and a restart on Postgres.
+- [Panes and windows](./panes-and-windows.md) covers split panes, dragging tabs, a tab in its own window, closing, reopening and a restart on Postgres, and two windows on one Redis connection.
 - [Redis keys](./redis-keys.md) covers opening a key, saving a new value and the command console.
 - [Value editor](./value-editor.md) covers reading and editing long text and JSON from a cell, a Redis value and a query result.
 
