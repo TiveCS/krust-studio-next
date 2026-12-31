@@ -486,6 +486,7 @@ Built on `wip/splits` from `main` at `101f3dc`, on a headless Linux VM with the 
   - The strip's "+" opens a query on a SQL connection and the console on Redis. S3 has none.
   - Quick open offers Split right, Split down and Move to new window.
 - **Fixed on the way**:
+  - After Structure was left for Data, no key reached krust until a click, also on `main`: the list that had the keyboard was gone. `TableBrowser::set_view` gives it to the rows of the view it shows, also for a jump to a column from quick open. `structure::the_keyboard_follows_the_data_and_structure_switch` fails without it.
   - Saving a connection's settings reconnected and dropped its pending edits without a word. It asks now.
   - Two connections that both had a `Query 1` drew two tabs with one element id, and the second was missing from the accessibility tree.
   - gpui-kit's own close button, drawn on Linux desktops without server-side title bars, closes the window without the question about pending edits. Read in its source and wired to the question; not run, because the test desktop draws the title bar.
@@ -511,7 +512,6 @@ Built on `wip/splits` from `main` at `101f3dc`, on a headless Linux VM with the 
   - By hand: "+" after a click on another connection in the rail, the question of Delete in the connection dialog, and a start with a damaged `connections.json`, which changed no file. With the file repaired, both windows came back.
   - `docs/screens/p3c-after-crash.png`: Window 3 after `kill -9`, with both panes and the SQL. A query that slept while its tab was dropped outside the window ended in the new one.
 - **Open**:
-  - Also on `main`: after Structure is left for Data, no key reaches krust until a click, because the list that had the keyboard is gone. A focus-lost fallback in the shell broke the foreign key peek, so it belongs in the table tab.
   - A Redis database switch closes keys that other windows show, and text typed into a value but not saved goes with them unasked, as on `main` in one window. Keys that stay open need a connection for each database.
   - A failed save shows no message, as on `main`.
   - From the code, not run: when another window takes away the tab that a dialog was opened from, the shortcuts are dead after the dialog closes, until a click.

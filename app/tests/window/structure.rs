@@ -559,6 +559,64 @@ fn column_drafts(cx: &mut TestAppContext, store: Store) {
     });
 }
 
+/// Opens quick open with its key, which works only while krust has the
+/// keyboard.
+fn quick_open(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    step(cx, window, |window, cx| window.press("ctrl-p", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("quick-open-input").is_some()
+    });
+}
+
+fn close_quick_open(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    step(cx, window, |window, cx| window.press("escape", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("quick-open").is_none()
+    });
+}
+
+#[gpui_kit::test]
+fn the_keyboard_follows_the_data_and_structure_switch(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let table = Scratch::create(
+        "switch",
+        "id integer PRIMARY KEY, switch_note text",
+        "INSERT INTO {table} VALUES (1, 'first')",
+    );
+    let window = open_structure(cx, dir.path(), Store::Postgres, &table.name, false).window;
+    let data = |window: &Window| common::cell(window, 0, 2).as_deref() == Some("first");
+
+    // Each switch takes the list that has the keyboard off the screen.
+    step(cx, window, |window, cx| {
+        window.within("structure-columns").click(cell_id(0, 0), cx)
+    });
+    step(cx, window, |window, cx| window.click("view-data", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| data(window));
+    quick_open(cx, window);
+    close_quick_open(cx, window);
+    step(cx, window, |window, cx| window.click(cell_id(0, 2), cx));
+    step(cx, window, |window, cx| window.click("view-structure", cx));
+    quick_open(cx, window);
+
+    // So does a jump from quick open to a column in Data.
+    let row = ElementId::from(SharedString::from(format!(
+        "quick-open-row:column:c-local-dev:public.{}:switch_note",
+        table.name
+    )));
+    step(cx, window, |window, cx| window.input("switch_note", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find(row.clone()).is_some()
+    });
+    step(cx, window, |window, cx| window.click(row.clone(), cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("quick-open").is_none() && data(window)
+    });
+    quick_open(cx, window);
+}
+
 #[gpui_kit::test]
 fn a_failed_postgres_apply_changes_nothing(cx: &mut TestAppContext) {
     failed_apply(cx, Store::Postgres);
