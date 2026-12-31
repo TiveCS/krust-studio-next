@@ -102,7 +102,8 @@ pub struct Grid {
     pub(super) pasted: Option<Pasted>,
     /// The selection follows the mouse.
     pub(super) drag: Option<Drag>,
-    /// Reads or copies the rows that an action works on.
+    /// Reads or copies the rows that an action works on. Dropping it cancels
+    /// the action.
     pub(super) reading: Option<Task<()>>,
     pub(super) notice: Option<Notice>,
     /// The foreign key cell under the mouse, by row and data column.
@@ -431,6 +432,7 @@ impl Grid {
         let grid = table.delegate_mut();
         if grid.selection != selection {
             grid.pasted = None;
+            grid.reading = None;
             grid.selection = selection;
         }
         match head {
@@ -438,10 +440,7 @@ impl Grid {
                 let (row, col) = head.to_table();
                 table.set_selected_cell(row, col, cx);
             }
-            None => {
-                table.delegate_mut().reading = None;
-                table.clear_selection(cx);
-            }
+            None => table.clear_selection(cx),
         }
     }
 

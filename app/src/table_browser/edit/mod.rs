@@ -471,7 +471,9 @@ impl Grid {
         let picks = grid.editor_for(row, column) == Some(EditorKind::Pick);
         // An editor open on another cell writes what it holds first.
         Self::commit(table, window, cx);
-        table.delegate_mut().peek = None;
+        let grid = table.delegate_mut();
+        grid.peek = None;
+        grid.reading = None;
 
         let placeholder = shown.placeholder();
         let text = match shown {
@@ -578,6 +580,7 @@ impl Grid {
             json: info.column.kind == ColumnKind::Json,
             access,
         };
+        table.delegate_mut().reading = None;
         Self::show_cell(table, row, column, cx);
         // The dialog gives the keyboard back to what had it.
         table.focus_handle(cx).focus(window, cx);
@@ -930,14 +933,13 @@ impl Grid {
         column: usize,
         cx: &mut Context<TableState<Self>>,
     ) {
-        let grid = table.delegate_mut();
+        let grid = table.delegate();
         let label = format!("revert {}", grid.columns()[column].column.name);
-        if let Some((_, Some(cells))) = grid.target(row)
-            && let Some(edits) = &mut grid.edits
-        {
-            edits.step(label, |edits| edits.revert(&cells, column));
+        if let Some((_, Some(cells))) = grid.target(row) {
+            Self::change(table, cx, |edits| {
+                edits.step(label, |edits| edits.revert(&cells, column))
+            });
         }
-        cx.notify();
     }
 
     /// Adds a new row above the table's rows, and opens the editor on its
@@ -948,11 +950,13 @@ impl Grid {
         cx: &mut Context<TableState<Self>>,
     ) {
         Self::commit(table, window, cx);
-        let grid = table.delegate_mut();
-        let Some(edits) = &mut grid.edits else {
+        let added = Self::change(table, cx, |edits| {
+            edits.step("add row", |edits| edits.add_draft())
+        });
+        if added.is_none() {
             return;
-        };
-        edits.step("add row", |edits| edits.add_draft());
+        }
+        let grid = table.delegate();
         let row = grid.drafts_at(Place::Top) - 1;
         let column = grid.first_to_fill();
         Self::continue_edit(table, row, column, window, cx);
@@ -1039,13 +1043,9 @@ impl Grid {
         target: &Target,
         cx: &mut Context<TableState<Self>>,
     ) {
-        if let Some(edits) = &mut table.delegate_mut().edits {
-            edits.step("revert change", |edits| edits.undo(target));
-        }
-        if matches!(target, Target::Draft(_)) {
-            Self::select(table, Selection::Nothing, cx);
-        }
-        cx.notify();
+        Self::change(table, cx, |edits| {
+            edits.step("revert change", |edits| edits.undo(target))
+        });
     }
 
     /// Takes back the last step (`back`), or does the last one taken back
@@ -1059,22 +1059,11 @@ impl Grid {
         if grid.editing.is_some() {
             return;
         }
-        let drafts = |grid: &Self| [Place::Top, Place::End].map(|place| grid.drafts_at(place));
-        let before = drafts(grid);
-        let Some(edits) = &mut grid.edits else {
-            return;
-        };
-        if back {
-            edits.undo_step();
-        } else {
-            edits.redo_step();
-        }
-        table.delegate_mut().pasted = None;
-        // The rows below a new row that came or went have moved.
-        if drafts(table.delegate()) != before {
-            Self::select(table, Selection::Nothing, cx);
-        }
-        cx.notify();
+        grid.pasted = None;
+        Self::change(table, cx, |edits| match back {
+            true => edits.undo_step(),
+            false => edits.redo_step(),
+        });
     }
 
     /// Drops every pending edit. Undo brings them back.
@@ -1082,17 +1071,10 @@ impl Grid {
         let grid = table.delegate_mut();
         grid.editing = None;
         grid.pasted = None;
-        let had_drafts = [Place::Top, Place::End]
-            .iter()
-            .any(|place| grid.drafts_at(*place) > 0);
-        if let Some(edits) = &mut grid.edits {
+        Self::change(table, cx, |edits| {
             let label = discard_label(edits.len());
-            edits.step(label, |edits| edits.clear());
-        }
-        if had_drafts {
-            Self::select(table, Selection::Nothing, cx);
-        }
-        cx.notify();
+            edits.step(label, |edits| edits.clear())
+        });
     }
 }
 

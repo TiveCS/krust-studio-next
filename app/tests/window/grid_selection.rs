@@ -1237,3 +1237,54 @@ fn rows_gone_above_do_not_cut_the_table_short(cx: &mut TestAppContext) {
     scroll_to(cx, window, 0, 600);
     assert_eq!(shown(cx, window, 602, ID), "606");
 }
+
+/// An action reads the rows that the grid does not hold. Moving on cancels
+/// it: another action, another selection, or an editor.
+#[gpui_kit::test]
+fn an_action_that_still_reads_ends_when_the_user_moves_on(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_stale", 2_300);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    let reads = |cx: &mut TestAppContext| {
+        let status = text(cx, window, "grid-status");
+        status.contains("Reading rows…")
+    };
+    // The lock holds every read back until the user has moved on.
+    let then_free = |cx: &mut TestAppContext| {
+        assert!(!reads(cx));
+        scratch.run("COMMIT");
+        let started = std::time::Instant::now();
+        common::settle(cx, window, LIVE_WAIT, |_, _| {
+            started.elapsed() > std::time::Duration::from_secs(1)
+        });
+    };
+
+    // A cut of a cell that is here, while a copy of all rows still reads.
+    scratch.run("BEGIN; LOCK TABLE {table}");
+    click(cx, window, 0, NOTE, PLAIN);
+    press(cx, window, &key("a"));
+    press(cx, window, &key("c"));
+    assert!(reads(cx));
+    click(cx, window, 2, NOTE, PLAIN);
+    press(cx, window, &key("x"));
+    then_free(cx);
+    assert_eq!(clipboard(cx), "note 3");
+    press(cx, window, &key("z"));
+
+    // An editor that opens on the selected cell, while a paste still reads.
+    let lines = vec!["pasted"; 1_500].join("\n");
+    cx.write_to_clipboard(ClipboardItem::new_string(lines));
+    scratch.run("BEGIN; LOCK TABLE {table}");
+    press(cx, window, &key("v"));
+    assert!(reads(cx));
+    press(cx, window, "enter");
+    then_free(cx);
+    assert_eq!(text(cx, window, "pending-count"), "");
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("cell-editor").is_some());
+    })
+    .unwrap();
+}

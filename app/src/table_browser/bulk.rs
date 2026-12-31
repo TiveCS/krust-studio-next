@@ -226,6 +226,9 @@ impl Grid {
     /// rows, or when the rows moved while it read. The binary values among
     /// `whole` are read whole too, unless they are more than [`MAX_BINARY`]
     /// or their row has no key to find it by; `act` sees which are not.
+    ///
+    /// One action waits at a time: the next one, another selection and an
+    /// editor that opens each cancel it.
     fn with_rows(
         table: &mut Table,
         picked: Picked,
@@ -242,6 +245,7 @@ impl Grid {
             };
             format!("{rows}. This works on up to {}.", thousands(limit as u64))
         };
+        table.delegate_mut().reading = None;
         if picked.asked > limit {
             return Self::say(table, refusal(Some(picked.asked)), true, cx);
         }
@@ -249,9 +253,6 @@ impl Grid {
             return act(table, picked, window, cx);
         }
         let grid = table.delegate();
-        if grid.reading.is_some() {
-            return Self::say(table, "Rows are still being read.".into(), true, cx);
-        }
         let place = grid.place();
         let (driver, query, name) = (grid.driver(), grid.query().clone(), grid.table().clone());
         let (columns, key) = (grid.read_columns.clone(), grid.primary_key().to_vec());
@@ -299,6 +300,25 @@ impl Grid {
         });
         table.delegate_mut().reading = Some(task);
         cx.notify();
+    }
+
+    /// Runs `act` on the pending edits, and cancels an action that still
+    /// waits for its rows. The rows below a new row that came or went have
+    /// moved, so nothing stays selected then.
+    pub(super) fn change<R>(
+        table: &mut Table,
+        cx: &mut Context<Table>,
+        act: impl FnOnce(&mut Edits) -> R,
+    ) -> Option<R> {
+        let grid = table.delegate_mut();
+        grid.reading = None;
+        let before = grid.place();
+        let result = act(grid.edits.as_mut()?);
+        if grid.place() != before {
+            Self::select(table, Selection::Nothing, cx);
+        }
+        cx.notify();
+        Some(result)
     }
 
     /// What a position means now: it stays the same row while this stays
@@ -462,32 +482,29 @@ impl Grid {
         label: String,
         cx: &mut Context<Table>,
     ) {
-        let grid = table.delegate_mut();
-        let nullable: Vec<usize> = grid.nullable(columns).collect();
-        let Some(edits) = &mut grid.edits else {
-            return;
-        };
-        edits.step(label, |edits| {
-            for (_, cells) in picked.rows.iter() {
-                if edits.row(cells).is_some_and(|edit| edit.deleted) {
-                    continue;
+        let nullable: Vec<usize> = table.delegate().nullable(columns).collect();
+        Self::change(table, cx, |edits| {
+            edits.step(label, |edits| {
+                for (_, cells) in picked.rows.iter() {
+                    if edits.row(cells).is_some_and(|edit| edit.deleted) {
+                        continue;
+                    }
+                    for &column in &nullable {
+                        edits.set(cells, column, Value::Null);
+                    }
                 }
-                for &column in &nullable {
-                    edits.set(cells, column, Value::Null);
+                for id in picked.draft_ids() {
+                    for &column in &nullable {
+                        edits.set_draft(id, column, Some(Value::Null));
+                    }
                 }
-            }
-            for id in picked.draft_ids() {
-                for &column in &nullable {
-                    edits.set_draft(id, column, Some(Value::Null));
-                }
-            }
+            })
         });
-        cx.notify();
     }
 
     /// Gives the selected cells of new rows back to their default.
     pub(super) fn use_default(table: &mut Table, cx: &mut Context<Table>) {
-        let grid = table.delegate_mut();
+        let grid = table.delegate();
         let ids: Vec<DraftId> = grid.picked().draft_ids().collect();
         let columns = grid.selection.columns(grid.columns().len());
         let label = match grid.selection.single_cell() {
@@ -497,16 +514,15 @@ impl Grid {
                 many(ids.len() * columns.len(), "cell")
             ),
         };
-        if let Some(edits) = &mut grid.edits {
+        Self::change(table, cx, |edits| {
             edits.step(label, |edits| {
                 for &id in &ids {
                     for column in columns.clone() {
                         edits.set_draft(id, column, None);
                     }
                 }
-            });
-        }
-        cx.notify();
+            })
+        });
     }
 
     /// Marks the selected rows for delete and removes the selected new rows.
@@ -572,31 +588,21 @@ impl Grid {
         label: String,
         cx: &mut Context<Table>,
     ) {
-        let Some(edits) = &mut table.delegate_mut().edits else {
-            return;
-        };
         let drafts: HashSet<DraftId> = match deleted {
             true => picked.draft_ids().collect(),
             false => HashSet::new(),
         };
-        let locked = edits.step(label, |edits| {
-            let mut locked = 0;
-            for (_, cells) in picked.rows.iter() {
-                if !edits.set_deleted(cells, deleted) {
-                    locked += 1;
-                }
-            }
-            edits.remove_drafts(&drafts);
-            locked
+        let locked = Self::change(table, cx, |edits| {
+            edits.step(label, |edits| {
+                edits.remove_drafts(&drafts);
+                let rows = picked.rows.iter();
+                rows.filter(|(_, cells)| !edits.set_deleted(cells, deleted))
+                    .count()
+            })
         });
-        if locked > 0 {
+        if let Some(locked) = locked.filter(|locked| *locked > 0) {
             Self::say(table, locked_text(locked), true, cx);
         }
-        // The rows below a new row that went have moved.
-        if !drafts.is_empty() {
-            Self::select(table, Selection::Nothing, cx);
-        }
-        cx.notify();
     }
 
     /// Adds a new row for each selected one, with its values. A key that the
