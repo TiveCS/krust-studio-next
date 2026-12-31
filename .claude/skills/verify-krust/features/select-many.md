@@ -8,6 +8,7 @@ A user selects a block of cells or a set of rows in the grid, then copies, cuts,
 - `select-rows` picks whole rows by their numbers, with Shift and Ctrl, and all rows with Ctrl+A.
 - `copy-block` copies tab-separated text, with or without the column names.
 - `paste-past-end` writes a spreadsheet's block over rows and adds new rows after the last one.
+- `move-rows` cuts whole rows into new ones, which keep their keys. Copied rows get new keys.
 - `bulk-delete` marks, restores and undoes many rows at once.
 - `bulk-duplicate` adds a copy of each picked row.
 
@@ -31,6 +32,7 @@ Preconditions: the baseline.
 - **Duplicate.** Two rows become two new ones, selected. `krustctl click 5 --role "table cell"` `krustctl click 6 --role "table cell" --hold shift` `krustctl key ctrl+d` `krustctl wait "2 changes"` `krustctl wait "Undo duplicate 2 rows"` `krustctl key ctrl+z` `krustctl wait "2 changes" --gone`
 - **Paste past the end.** Three rows from a spreadsheet, on the second last row. `krustctl clip --set "$(printf 'five\t5\r\nsix\t\r\nseven\t7')"` `krustctl click "name 5" --role "table cell"` `krustctl key ctrl+v` `krustctl wait "Pasted 3 rows × 2 columns" --part` `krustctl wait "3 changes"` `krustctl wait seven --role "table cell"` `krustctl shot select-pasted`
 - **Apply.** Two rows change and one is new. `krustctl key ctrl+s` `krustctl click "Apply 3 changes"` `krustctl wait "3 changes" --gone` `krustctl wait "7 rows"` `krustctl pg "select name, note, qty from verify_many where id > 4 order by id" --is "five|5|50\nsix||60\nseven|7|"`
+- **Move and copy a row.** Cut row 6 into a new row: it keeps its `id`. Copy row 5 into another: it gets a new one. `krustctl click 6 --role "table cell"` `krustctl key ctrl+x` `krustctl click "Add row"` `krustctl key Escape` `krustctl click new --role "table cell"` `krustctl key ctrl+v` `krustctl wait "Pasted 1 row × 4 columns" --part` `krustctl click 5 --role "table cell"` `krustctl key ctrl+c` `krustctl click "Add row"` `krustctl key Escape` `krustctl click new --role "table cell" --nth -1` `krustctl key ctrl+v` `krustctl wait "1 generated column skipped" --part` `krustctl wait "3 changes"` `krustctl shot select-moved` `krustctl key ctrl+s` `krustctl click "Apply 3 changes"` `krustctl wait "3 changes" --gone` `krustctl pg "select string_agg(case when id > 7 then 'new' else id::text end || name, ',' order by id) from verify_many where id > 4" --is "5five,6six,7seven,newfive"`
 - **Copy a NULL inside krust.** It stays `NULL`, and does not turn into empty text. `krustctl click "name 2" --role "table cell"` `krustctl key Right ctrl+c` `krustctl click "note 1" --role "table cell"` `krustctl key ctrl+v` `krustctl wait "1 change"` `krustctl key ctrl+s` `krustctl click "Apply 1 change"` `krustctl wait "1 change" --gone` `krustctl pg "select note is null from verify_many where id = 1" --is t`
 - **Clean up.** Drop the table. `krustctl pg "drop table verify_many"`
 

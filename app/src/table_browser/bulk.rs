@@ -927,44 +927,48 @@ impl Grid {
         };
         let cut = clip.cut.iter();
         pasted.skipped_bytes = cut.filter(|(_, column)| *column < columns.len()).count();
-        // The start of a longer value, which another app gave back.
-        let is_start = |value: &Value| matches!(value, Value::Text(text) if text.starts_with(r"\x") && text.ends_with('…'));
-        for row in &mut clip.rows {
-            for (value, info) in row.iter_mut().zip(columns) {
-                if info.column.kind == ColumnKind::Binary && value.as_ref().is_some_and(is_start) {
-                    *value = None;
-                    pasted.skipped_bytes += 1;
-                }
-            }
-        }
         // Whole rows bring a key that the database counts up. The table has
         // it already, so a new row gets its own, and a row that is there
         // keeps its own. A cut row frees its key when it goes, so the first
         // new row that it is pasted into takes it.
         let whole_rows = matches!(clip.origin, Origin::Rows | Origin::CutRows);
-        let own_key = |info: &ColumnInfo| whole_rows && is_generated_key(info, &grid.primary_key);
-        let skips = |info: &ColumnInfo| info.generated || own_key(info);
-        pasted.skipped.generated_columns = columns.iter().filter(|info| skips(info)).count();
-        let drafts = edits
-            .drafts()
-            .filter_map(|draft| edits.key_of(&draft.values));
-        let mut taken: HashSet<RowKey> = drafts.collect();
-        let mut takes_key = |edits: &Edits, row: &[Option<Value>]| {
-            clip.origin == Origin::CutRows
-                && start.column == 0
-                && edits
-                    .key_of(row)
-                    .is_some_and(|key| edits.is_deleted(&key) && taken.insert(key))
+        let is_own = |info: &ColumnInfo| whole_rows && is_generated_key(info, &grid.primary_key);
+        let drafts = edits.drafts();
+        let mut taken: HashSet<RowKey> = drafts
+            .filter_map(|draft| edits.key_of(&draft.values))
+            .collect();
+        let mut takes_key = |row: &[Option<Value>]| {
+            let key = edits.key_of(row).filter(|key| edits.is_deleted(key));
+            let cut = clip.origin == Origin::CutRows && start.column == 0;
+            cut && key.is_some_and(|key| taken.insert(key))
         };
+        // The start of a longer value, which another app gave back.
+        let is_start = |value: &Value| matches!(value, Value::Text(text) if text.starts_with(r"\x") && text.ends_with('…'));
+        let there = picked.top.len()..covered;
+        let mut left_key = false;
+        for (index, row) in clip.rows.iter_mut().enumerate() {
+            let keeps_key = !there.contains(&index) && takes_key(row);
+            left_key |= !keeps_key;
+            for (value, info) in row.iter_mut().zip(columns) {
+                if info.generated || (is_own(info) && !keeps_key) {
+                    *value = None;
+                } else if info.column.kind == ColumnKind::Binary
+                    && value.as_ref().is_some_and(is_start)
+                {
+                    *value = None;
+                    pasted.skipped_bytes += 1;
+                }
+            }
+        }
+        let skipped = columns
+            .iter()
+            .filter(|info| info.generated || (left_key && is_own(info)));
+        pasted.skipped.generated_columns = skipped.count();
         edits.step(label, |edits| {
             let mut rows = clip.rows.into_iter();
             let foreign = clip.origin == Origin::Foreign;
-            let mut write_draft = |edits: &mut Edits, id, row: Vec<Option<Value>>| {
-                let keeps_key = takes_key(edits, &row);
+            let write_draft = |edits: &mut Edits, id, row: Vec<Option<Value>>| {
                 for (index, (value, info)) in row.into_iter().zip(columns).enumerate() {
-                    if skips(info) && (info.generated || !keeps_key) {
-                        continue;
-                    }
                     let now = |draft: &Draft| draft.values[start.column + index].clone();
                     let null_now = edits.draft(id).and_then(now) == Some(Value::Null);
                     let value = fitted(value, info, foreign, null_now)
@@ -988,9 +992,6 @@ impl Grid {
                     continue;
                 }
                 for (index, (value, info)) in row.into_iter().zip(columns).enumerate() {
-                    if skips(info) {
-                        continue;
-                    }
                     let column = start.column + index;
                     let staged = edits.row(cells).and_then(|edit| edit.value(column));
                     let null_now = match staged {

@@ -487,6 +487,8 @@ fn pasted_rows(cx: &mut TestAppContext, store: Store) {
     click(cx, window, 0, 0, PLAIN);
     press(cx, window, &key("v"));
     assert_eq!(ids(cx, 0..3), ["3", "4", "1"]);
+    let status = text(cx, window, "grid-status");
+    assert!(status.ends_with("Pasted 2 rows × 4 columns"), "{status}");
     step(cx, window, |window, cx| window.click("add-row", cx));
     press(cx, window, "escape");
     click(cx, window, 2, 0, PLAIN);
