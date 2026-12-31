@@ -1380,7 +1380,7 @@ mod tests {
     use gpui_kit::{Hsla, SharedString, Styled as _, rgb};
     use krust_core::{
         model::{Column, ColumnKind},
-        sql::{ColumnInfo, ForeignKey, ForeignKeyColumn, ReferentialAction, TableRef},
+        sql::{ColumnInfo, ForeignKey, ForeignKeyColumn, KeyOptions, ReferentialAction, TableRef},
     };
 
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
@@ -1592,6 +1592,7 @@ mod tests {
             referenced_table: TableRef::new("shop", table),
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
+            options: KeyOptions::default(),
         };
         let fks = vec![
             fk(

@@ -18,7 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::sql::{
-    ForeignKey, ReferentialAction, SqlDriver, TableRef,
+    ForeignKey, KeyOptions, ReferentialAction, SqlDriver, TableRef,
     ddl::draft::{CardId, ColumnKey, KeyRef, NewForeignKey},
 };
 
@@ -323,6 +323,7 @@ impl Structure {
                     referenced_table,
                     on_delete: ReferentialAction::NoAction,
                     on_update: ReferentialAction::NoAction,
+                    options: KeyOptions::default(),
                 };
                 let id = self.step(format!("add foreign key {name}"), |draft| {
                     draft.add_foreign_key(key)

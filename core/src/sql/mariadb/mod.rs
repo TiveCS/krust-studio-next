@@ -18,9 +18,9 @@ use mysql_async::{
 use tokio::sync::Mutex;
 
 use super::{
-    Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome,
-    ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
-    TableDetails, TableInfo, TableKind, TableRef,
+    Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo,
+    KeyOptions, Outcome, ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver,
+    SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef,
     query::{CatalogKey, CatalogTable},
     tls::{connection_error, trusted_roots},
 };
@@ -190,6 +190,7 @@ impl MariaDbDriver {
                             ),
                             on_delete,
                             on_update,
+                            options: KeyOptions::default(),
                         },
                     });
                 }

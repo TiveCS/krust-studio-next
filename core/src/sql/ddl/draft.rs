@@ -10,7 +10,7 @@
 
 use super::{ColumnDef, SchemaChange, temporary_key_name};
 use crate::sql::{
-    ForeignKey, ForeignKeyColumn, IndexInfo, ReferentialAction, TableDetails, TableRef,
+    ForeignKey, ForeignKeyColumn, IndexInfo, KeyOptions, ReferentialAction, TableDetails, TableRef,
 };
 
 /// Names one card, for Undo.
@@ -52,6 +52,8 @@ pub struct NewForeignKey {
     pub referenced_table: TableRef,
     pub on_delete: ReferentialAction,
     pub on_update: ReferentialAction,
+    /// As the key was read. Its columns go by the names they were read with.
+    pub options: KeyOptions,
 }
 
 impl From<&ForeignKey> for NewForeignKey {
@@ -70,6 +72,7 @@ impl From<&ForeignKey> for NewForeignKey {
             referenced_table: read.referenced_table.clone(),
             on_delete: read.on_delete,
             on_update: read.on_update,
+            options: read.options.clone(),
         }
     }
 }
@@ -153,11 +156,14 @@ impl Pending {
     /// this change was read with, too.
     fn follow_renames(&mut self, renames: &[(ColumnKey, ColumnKey)]) {
         let names: Vec<&mut String> = match self {
-            Self::ChangeForeignKey { from: key, .. } => key
+            Self::ChangeForeignKey { from, to, .. } => from
                 .columns
                 .iter_mut()
                 .map(|pair| &mut pair.column)
+                .chain(&mut from.options.delete_columns)
+                .chain(&mut to.options.delete_columns)
                 .collect(),
+            Self::AddForeignKey(key) => key.options.delete_columns.iter_mut().collect(),
             Self::DropIndex(index) => index.columns.iter_mut().collect(),
             _ => Vec::new(),
         };
@@ -813,8 +819,9 @@ impl Draft {
 
     fn renamed_key(&self, read: &ForeignKey) -> ForeignKey {
         let mut key = read.clone();
-        for pair in &mut key.columns {
-            pair.column = self.renamed(&pair.column);
+        let columns = key.columns.iter_mut().map(|pair| &mut pair.column);
+        for name in columns.chain(&mut key.options.delete_columns) {
+            *name = self.renamed(name);
         }
         key
     }
@@ -1105,6 +1112,17 @@ impl Draft {
             referenced_table: key.referenced_table.clone(),
             on_delete: key.on_delete,
             on_update: key.on_update,
+            options: KeyOptions {
+                delete_columns: key
+                    .options
+                    .delete_columns
+                    .iter()
+                    .map(|name| ColumnKey::Read(name.clone()))
+                    .filter(|set| key.columns.iter().any(|(ours, _)| ours == set))
+                    .map(|set| self.name_of(&set))
+                    .collect::<Option<_>>()?,
+                ..key.options.clone()
+            },
         })
     }
 
@@ -1167,6 +1185,7 @@ fn edited_key(from: &NewForeignKey, to: &NewForeignKey, now: &NewForeignKey) -> 
         ),
         on_delete: edited(&from.on_delete, &to.on_delete, &now.on_delete),
         on_update: edited(&from.on_update, &to.on_update, &now.on_update),
+        options: edited(&from.options, &to.options, &now.options),
     }
 }
 
@@ -1214,6 +1233,7 @@ mod tests {
             referenced_table: TableRef::new("public", "customers"),
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
+            options: KeyOptions::default(),
         }
     }
 
@@ -1225,6 +1245,7 @@ mod tests {
             referenced_table: TableRef::new("public", "customers"),
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
+            options: KeyOptions::default(),
         }
     }
 

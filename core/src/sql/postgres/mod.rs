@@ -17,9 +17,9 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use self::text::TextParam;
 use super::{
-    Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, NamedType,
-    Outcome, ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError,
-    Statement, TableDetails, TableInfo, TableKind, TableRef,
+    Browse, ColumnDefault, ColumnInfo, Deferrable, Dialect, ForeignKey, ForeignKeyColumn,
+    IndexInfo, KeyOptions, NamedType, Outcome, ReferencingKey, ReferentialAction, Result,
+    ServerError, SqlDriver, SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef,
     query::{CatalogKey, CatalogTable},
 };
 use crate::model::{Column, ColumnKind, Filter, ResultSet, Secret, SqlConfig};
@@ -692,7 +692,15 @@ fn foreign_keys_sql(condition: &str) -> String {
                 ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY AS k(attnum, ord)
                       JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum
                       ORDER BY k.ord),
-                c.confdeltype, c.confupdtype
+                c.confdeltype, c.confupdtype, c.confmatchtype = 'f', c.condeferrable,
+                c.condeferred,
+                ARRAY(SELECT a.attname::text FROM jsonb_array_elements_text(
+                          -- Absent before Postgres 15.
+                          COALESCE(NULLIF(to_jsonb(c)->'confdelsetcols', 'null'), '[]')
+                      ) WITH ORDINALITY AS k(attnum, ord)
+                      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum::int
+                      ORDER BY k.ord),
+                obj_description(c.oid, 'pg_constraint')
          FROM pg_constraint c
          JOIN pg_class lc ON lc.oid = c.conrelid
          JOIN pg_namespace ln ON ln.oid = lc.relnamespace
@@ -723,6 +731,16 @@ fn pg_foreign_key(row: &Row, offset: usize) -> Result<ForeignKey> {
         ),
         on_delete: pg_action(get(row, offset + 5)?)?,
         on_update: pg_action(get(row, offset + 6)?)?,
+        options: KeyOptions {
+            match_full: get(row, offset + 7)?,
+            deferrable: match (get(row, offset + 8)?, get(row, offset + 9)?) {
+                (false, _) => Deferrable::No,
+                (true, false) => Deferrable::Immediate,
+                (true, true) => Deferrable::Deferred,
+            },
+            delete_columns: get(row, offset + 10)?,
+            comment: get(row, offset + 11)?,
+        },
     })
 }
 

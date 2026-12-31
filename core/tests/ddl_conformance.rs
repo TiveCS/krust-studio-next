@@ -17,8 +17,9 @@ use std::{
 use krust_core::{
     model::{Cell, RowChange, Secret, SqlConfig, TlsMode},
     sql::{
-        ColumnDefault, ColumnInfo, DDL_LOCK_TIMEOUT, ForeignKey, ForeignKeyColumn, Outcome,
-        ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableDetails, TableKind, TableRef,
+        ColumnDefault, ColumnInfo, DDL_LOCK_TIMEOUT, Deferrable, ForeignKey, ForeignKeyColumn,
+        KeyOptions, Outcome, ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableDetails,
+        TableKind, TableRef,
         ddl::{
             ColumnDef, SchemaChange,
             draft::{ColumnKey, Draft, KeyRef},
@@ -466,6 +467,7 @@ async fn foreign_keys_and_indexes_come_and_go(store: Store) {
             referenced_table: parent.clone(),
             on_delete: ReferentialAction::SetNull,
             on_update: ReferentialAction::Cascade,
+            options: KeyOptions::default(),
         };
         change(&db, &child, SchemaChange::AddForeignKey(key.clone())).await;
 
@@ -592,6 +594,91 @@ fn index_names(details: &TableDetails) -> Vec<&str> {
 
 fn ours(name: &str) -> ColumnKey {
     ColumnKey::Read(name.into())
+}
+
+/// A change of one part of a Postgres key leaves the parts that krust does
+/// not offer, and a new name alone leaves the constraint in place.
+#[tokio::test]
+async fn postgres_a_changed_key_keeps_what_krust_does_not_offer() {
+    let store = Store::Postgres;
+    let family = Family::new(store, "f14_options");
+    with_scratch(store, family.tables(), move |db| async move {
+        family.create(&db, "").await;
+        let t = |table: &TableRef| db.dialect().quote_table(table);
+        let (old, child) = (t(&family.old), t(&family.child));
+        let key = &family.key;
+        for sql in [
+            format!("ALTER TABLE {child} DROP CONSTRAINT {key}, ALTER COLUMN b SET NOT NULL"),
+            format!(
+                "ALTER TABLE {child} ADD CONSTRAINT {key} FOREIGN KEY (a, b) \
+                 REFERENCES {old} (id, region) ON DELETE SET NULL (a) \
+                 DEFERRABLE INITIALLY DEFERRED, \
+                 ADD CONSTRAINT {key}_full FOREIGN KEY (a, b) \
+                 REFERENCES {old} (id, region) MATCH FULL DEFERRABLE"
+            ),
+            format!("COMMENT ON CONSTRAINT {key} ON {child} IS 'it''s ours'"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let before = db.describe(&family.child).await.unwrap();
+        assert_eq!(
+            before.foreign_keys[0].options,
+            KeyOptions {
+                match_full: false,
+                deferrable: Deferrable::Deferred,
+                delete_columns: vec!["a".into()],
+                comment: Some("it's ours".into()),
+            }
+        );
+        assert_eq!(
+            before.foreign_keys[1].options,
+            KeyOptions {
+                match_full: true,
+                deferrable: Deferrable::Immediate,
+                ..KeyOptions::default()
+            }
+        );
+
+        let mut draft = Draft::of(&before);
+        for name in [key.clone(), format!("{key}_full")] {
+            draft.edit_foreign_key(&KeyRef::Read(name), |key| {
+                key.on_update = ReferentialAction::Cascade;
+            });
+        }
+        // `ON DELETE SET NULL (a)` follows the rename of `a`.
+        draft.edit_column(&ours("a"), |column| column.name = "parent".into());
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        let expected: Vec<ForeignKey> = before
+            .foreign_keys
+            .iter()
+            .map(|key| {
+                let mut key = key.clone();
+                key.columns[0].column = "parent".into();
+                key.on_update = ReferentialAction::Cascade;
+                for name in &mut key.options.delete_columns {
+                    *name = "parent".into();
+                }
+                key
+            })
+            .collect();
+        assert_eq!(after.foreign_keys, expected);
+
+        // The same constraint gets a new name.
+        let oid = format!(
+            "SELECT string_agg(oid::text, ',' ORDER BY conname) FROM pg_constraint \
+             WHERE conrelid = '{child}'::regclass AND contype = 'f'"
+        );
+        let was = value(&db, &oid).await;
+        let mut draft = Draft::of(&after);
+        draft.edit_foreign_key(&family.read_key(), |key| key.name += "_2");
+        apply(&db, &family.child, &draft).await.unwrap();
+        let renamed = db.describe(&family.child).await.unwrap();
+        assert_eq!(renamed.foreign_keys[0].name, format!("{key}_2"));
+        assert_eq!(renamed.foreign_keys[0].options, expected[0].options);
+        assert_eq!(value(&db, &oid).await, was);
+    })
+    .await;
 }
 
 /// The server refuses the changed key, as a row has no match in the table it
@@ -984,6 +1071,7 @@ async fn every_offered_rule_reads_back(store: Store) {
                 referenced_table: parent.clone(),
                 on_delete: rule,
                 on_update: rule,
+                options: KeyOptions::default(),
             };
             change(&db, &child, SchemaChange::AddForeignKey(key.clone())).await;
             let details = db.describe(&child).await.unwrap();
@@ -1243,6 +1331,7 @@ async fn rows_without_a_match_are_counted_before_a_key_is_added(store: Store) {
             referenced_table: zones.clone(),
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
+            options: KeyOptions::default(),
         };
         let zone_key = key(&[("zone_id", "id")]);
         assert_eq!(db.count_unmatched(&orders, &zone_key).await.unwrap(), 2);

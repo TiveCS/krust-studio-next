@@ -221,7 +221,7 @@ impl Typed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::{ForeignKeyColumn, ReferentialAction, TableKind};
+    use crate::sql::{ForeignKeyColumn, KeyOptions, ReferentialAction, TableKind};
 
     fn info(name: &str, db_type: &str, kind: ColumnKind, nullable: bool) -> ColumnInfo {
         ColumnInfo {
@@ -262,6 +262,7 @@ mod tests {
             referenced_table: TableRef::new("shop", "customers"),
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
+            options: KeyOptions::default(),
         }
     }
 

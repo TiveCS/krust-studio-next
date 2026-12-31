@@ -21,8 +21,8 @@ use krust_core::{
         Sort, SqlConfig, TlsMode, Value,
     },
     sql::{
-        Browse, ColumnDefault, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome, ReferencingKey,
-        ReferentialAction, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
+        Browse, ColumnDefault, ForeignKey, ForeignKeyColumn, IndexInfo, KeyOptions, Outcome,
+        ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
         browse::{Anchor, PAGE_ROWS, Query, REFERENCED_PAGE_ROWS, ReferencedRows, search_filter},
         mariadb::MariaDbDriver,
         postgres::PgDriver,
@@ -1553,6 +1553,7 @@ async fn referenced_rows_start_at_the_key(store: Store) {
         referenced_table: table.clone(),
         on_delete: ReferentialAction::NoAction,
         on_update: ReferentialAction::NoAction,
+        options: KeyOptions::default(),
     };
     let read_all = async |rows: &ReferencedRows, first: Browse| {
         let mut read = first;
@@ -1714,6 +1715,7 @@ async fn describe_reads_single_and_composite_foreign_keys(store: Store) {
         referenced_table: parent.clone(),
         on_delete: unnamed_rule,
         on_update: unnamed_rule,
+        options: KeyOptions::default(),
     };
     let composite_key = ForeignKey {
         name: composite,
@@ -1721,6 +1723,7 @@ async fn describe_reads_single_and_composite_foreign_keys(store: Store) {
         referenced_table: parent.clone(),
         on_delete: ReferentialAction::Cascade,
         on_update: ReferentialAction::NoAction,
+        options: KeyOptions::default(),
     };
     let self_key = ForeignKey {
         name: own,
@@ -1728,6 +1731,7 @@ async fn describe_reads_single_and_composite_foreign_keys(store: Store) {
         referenced_table: child.clone(),
         on_delete: ReferentialAction::Restrict,
         on_update: ReferentialAction::Cascade,
+        options: KeyOptions::default(),
     };
 
     assert!(parent_details.foreign_keys.is_empty());

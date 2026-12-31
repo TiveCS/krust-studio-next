@@ -256,6 +256,31 @@ pub struct ForeignKey {
     pub on_delete: ReferentialAction,
     /// What happens to the pointing rows when the key they point at changes.
     pub on_update: ReferentialAction,
+    pub options: KeyOptions,
+}
+
+/// What else a Postgres foreign key can have. krust offers none of it, and a
+/// change of the key keeps it. Always the default on MariaDB.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyOptions {
+    /// `MATCH FULL`: the columns are all `NULL`, or none is.
+    pub match_full: bool,
+    pub deferrable: Deferrable,
+    /// Our columns that `ON DELETE SET NULL` or `SET DEFAULT` sets. Empty
+    /// when it sets every column of the key.
+    pub delete_columns: Vec<String>,
+    pub comment: Option<String>,
+}
+
+/// Whether a transaction can put off the check of a foreign key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Deferrable {
+    #[default]
+    No,
+    /// `DEFERRABLE`, checked at once unless the transaction says otherwise.
+    Immediate,
+    /// `DEFERRABLE INITIALLY DEFERRED`: checked at the commit.
+    Deferred,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

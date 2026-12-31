@@ -22,7 +22,8 @@ use std::{
 };
 
 use super::{
-    ColumnDefault, ColumnInfo, Dialect, ForeignKey, IndexInfo, ReferentialAction, TableRef,
+    ColumnDefault, ColumnInfo, Deferrable, Dialect, ForeignKey, IndexInfo, ReferentialAction,
+    TableRef,
 };
 
 /// A column as a create or an alter writes it.
@@ -297,10 +298,28 @@ impl Dialect {
                 ));
                 out.warnings.push(DdlWarning::MayRewriteTable);
             }
-            SchemaChange::AddForeignKey(key) => statements.push(format!(
-                "ALTER TABLE {t} {}",
-                self.add_key_sql(&key.name, key)?
-            )),
+            SchemaChange::AddForeignKey(key) => {
+                statements.push(format!(
+                    "ALTER TABLE {t} {}",
+                    self.add_key_sql(&key.name, key)?
+                ));
+                statements.extend(self.key_comment(&t, key));
+            }
+            // A new constraint would check every row again.
+            SchemaChange::ChangeForeignKey { from, to, .. }
+                if self == Self::Postgres
+                    && *to
+                        == ForeignKey {
+                            name: to.name.clone(),
+                            ..from.clone()
+                        } =>
+            {
+                statements.push(format!(
+                    "ALTER TABLE {t} RENAME CONSTRAINT {} TO {}",
+                    self.quote_ident(&from.name),
+                    self.quote_ident(&to.name)
+                ));
+            }
             SchemaChange::ChangeForeignKey {
                 from,
                 to,
@@ -330,6 +349,7 @@ impl Dialect {
                     statements.push(swap(&temporary, "", &to.name, to)?);
                 } else {
                     statements.push(swap(&from.name, "", &to.name, to)?);
+                    statements.extend(self.key_comment(&t, to));
                 }
             }
             SchemaChange::DropForeignKey(key) => {
@@ -373,14 +393,43 @@ impl Dialect {
             .iter()
             .map(|pair| (pair.column.clone(), pair.referenced_column.clone()))
             .unzip();
+        let options = &key.options;
+        let full = if options.match_full {
+            " MATCH FULL"
+        } else {
+            ""
+        };
+        let sets = [ReferentialAction::SetNull, ReferentialAction::SetDefault];
+        let delete_columns = if sets.contains(&key.on_delete) && !options.delete_columns.is_empty()
+        {
+            format!(" ({})", self.idents(&options.delete_columns))
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {} ON UPDATE {}",
+            "ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){full} \
+             ON DELETE {}{delete_columns} ON UPDATE {}{}",
             self.quote_ident(name),
             self.idents(&columns),
             self.quote_table(&key.referenced_table),
             self.idents(&referenced),
             key.on_delete.sql(),
             key.on_update.sql(),
+            match options.deferrable {
+                Deferrable::No => "",
+                Deferrable::Immediate => " DEFERRABLE",
+                Deferrable::Deferred => " DEFERRABLE INITIALLY DEFERRED",
+            }
+        ))
+    }
+
+    /// The comment of a Postgres key, which goes with the constraint it is on.
+    fn key_comment(self, t: &str, key: &ForeignKey) -> Option<String> {
+        let text = key.options.comment.as_deref()?;
+        Some(format!(
+            "COMMENT ON CONSTRAINT {} ON {t} IS {}",
+            self.quote_ident(&key.name),
+            self.literal(text)
         ))
     }
 

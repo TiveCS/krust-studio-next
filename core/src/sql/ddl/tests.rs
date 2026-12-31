@@ -3,7 +3,8 @@ use super::{
     term::{self, Backslash},
 };
 use crate::sql::{
-    ColumnDefault, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, ReferentialAction, TableRef,
+    ColumnDefault, Deferrable, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, KeyOptions,
+    ReferentialAction, TableRef,
 };
 
 const PG: Dialect = Dialect::Postgres;
@@ -59,6 +60,7 @@ fn customer_key() -> ForeignKey {
         referenced_table: TableRef::new("crm", "customers"),
         on_delete: ReferentialAction::SetNull,
         on_update: ReferentialAction::Cascade,
+        options: KeyOptions::default(),
     }
 }
 
@@ -565,6 +567,7 @@ fn a_changed_key_is_never_dropped_on_its_own() {
         from: customer_key(),
         to: ForeignKey {
             name: name.into(),
+            on_delete: ReferentialAction::Cascade,
             ..customer_key()
         },
         takes_index: false,
@@ -605,6 +608,57 @@ fn a_changed_key_is_never_dropped_on_its_own() {
             assert!(statement.starts_with(&swap), "{statement}\n{swap}");
         }
     }
+}
+
+#[test]
+fn a_postgres_key_is_written_with_everything_it_has() {
+    let from = ForeignKey {
+        options: KeyOptions {
+            match_full: true,
+            deferrable: Deferrable::Deferred,
+            delete_columns: vec!["customer_id".into()],
+            comment: Some("it's ours".into()),
+        },
+        ..customer_key()
+    };
+    let change = |to: ForeignKey| {
+        let change = SchemaChange::ChangeForeignKey {
+            from: from.clone(),
+            to,
+            takes_index: false,
+        };
+        sql(PG, &change)
+    };
+    let restrict = ForeignKey {
+        on_update: ReferentialAction::Restrict,
+        ..from.clone()
+    };
+    assert_eq!(
+        change(restrict.clone()),
+        [
+            "ALTER TABLE \"shop\".\"orders\" DROP CONSTRAINT \"orders_customer_fkey\", \
+             ADD CONSTRAINT \"orders_customer_fkey\" FOREIGN KEY (\"tenant_id\", \"customer_id\") \
+             REFERENCES \"crm\".\"customers\" (\"tenant_id\", \"id\") MATCH FULL \
+             ON DELETE SET NULL (\"customer_id\") ON UPDATE RESTRICT \
+             DEFERRABLE INITIALLY DEFERRED",
+            "COMMENT ON CONSTRAINT \"orders_customer_fkey\" ON \"shop\".\"orders\" IS 'it''s ours'",
+        ]
+    );
+    // Only `SET NULL` and `SET DEFAULT` take a list of columns.
+    let cascade = ForeignKey {
+        on_delete: ReferentialAction::Cascade,
+        ..restrict
+    };
+    let sql = change(cascade);
+    assert!(sql[0].contains("ON DELETE CASCADE ON UPDATE"), "{sql:?}");
+    let renamed = ForeignKey {
+        name: "k2".into(),
+        ..from.clone()
+    };
+    assert_eq!(
+        change(renamed),
+        ["ALTER TABLE \"shop\".\"orders\" RENAME CONSTRAINT \"orders_customer_fkey\" TO \"k2\""]
+    );
 }
 
 #[test]
