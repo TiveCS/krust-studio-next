@@ -7,7 +7,7 @@ use bytes::BytesMut;
 use tokio_postgres::types::{Format, IsNull, Kind, ToSql, Type, to_sql_checked};
 
 use crate::{
-    model::{BYTES_PREVIEW_LEN, Cell, ColumnKind},
+    model::{BYTES_PREVIEW_LEN, Cell, ColumnKind, bytes_of_hex},
     sql::Param,
 };
 
@@ -61,26 +61,29 @@ pub(super) fn type_name(ty: &Type) -> String {
 /// A cell from a value in the server's text form. A `bytea` value prints as
 /// `\x` and hex digits.
 pub(super) fn cell(kind: ColumnKind, text: Option<&str>) -> Cell {
+    cell_keeping(kind, text, BYTES_PREVIEW_LEN)
+}
+
+/// [`cell`] with the first `keep_bytes` bytes of a binary value.
+pub(super) fn cell_keeping(kind: ColumnKind, text: Option<&str>, keep_bytes: usize) -> Cell {
     let Some(text) = text else {
         return Cell::Null;
     };
     if kind == ColumnKind::Binary
-        && let Some(bytes) = text.strip_prefix(r"\x").and_then(bytes_cell)
+        && let Some(bytes) = text
+            .strip_prefix(r"\x")
+            .and_then(|hex| bytes_cell(hex, keep_bytes))
     {
         return bytes;
     }
     Cell::Text(text.to_owned())
 }
 
-fn bytes_cell(hex: &str) -> Option<Cell> {
-    let shown = &hex.as_bytes()[..hex.len().min(BYTES_PREVIEW_LEN * 2)];
-    let preview = shown
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
+fn bytes_cell(hex: &str, keep_bytes: usize) -> Option<Cell> {
+    let kept = hex.get(..hex.len().min(keep_bytes.saturating_mul(2)))?;
     Some(Cell::Bytes {
         len: (hex.len() / 2) as u64,
-        preview,
+        preview: bytes_of_hex(kept)?,
     })
 }
 

@@ -457,7 +457,10 @@ impl SqlDriver for PgDriver {
                 .columns
                 .iter()
                 .enumerate()
-                .map(|(index, column)| Ok(text::cell(column.kind, get(&row, index)?)))
+                .map(|(index, column)| {
+                    let text = get(&row, index)?;
+                    Ok(text::cell_keeping(column.kind, text, browse.keep_bytes))
+                })
                 .collect::<Result<Vec<_>>>()?;
             set.push_row(cells);
         }

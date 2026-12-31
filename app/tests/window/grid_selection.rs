@@ -538,6 +538,108 @@ fn copied_bytes(cx: &mut TestAppContext, store: Store) {
 }
 
 #[gpui_kit::test]
+fn long_bytes_move_and_duplicate_whole(cx: &mut TestAppContext) {
+    long_bytes(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_long_bytes_move_and_duplicate_whole(cx: &mut TestAppContext) {
+    long_bytes(cx, Store::MariaDb);
+}
+
+/// The grid holds the first 64 bytes of a binary value.
+fn long_bytes(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let long = "00ff5c27".repeat(100);
+    let (scratch, hex) = binaries(
+        store,
+        "sel_long",
+        &format!(
+            "INSERT INTO {{table}} (data, tag) VALUES ({{hex}}('{long}'), {{hex}}('0001')), \
+             ({{hex}}('{long}aa'), {{hex}}('0002')), (NULL, {{hex}}('0003'))"
+        ),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = common::open_table_in(cx, dir.path(), store, &scratch.name, false);
+    const DATA: usize = 2;
+    let changes = |cx: &mut TestAppContext, count: &'static str| {
+        common::settle(cx, window, LIVE_WAIT, move |window, _| {
+            label(window, "pending-count") == count
+        });
+    };
+
+    // Cut a cell, and paste it below.
+    click(cx, window, 0, DATA, PLAIN);
+    press(cx, window, &key("x"));
+    changes(cx, "1 change");
+    assert_eq!(clipboard(cx), format!("\\x{long}"));
+    click(cx, window, 2, DATA, PLAIN);
+    press(cx, window, &key("v"));
+    // Duplicate the row under it.
+    click(cx, window, 1, 0, PLAIN);
+    press(cx, window, &key("d"));
+    changes(cx, "3 changes");
+    apply(cx, window);
+    let moved = format!("{long}aa");
+    let mut want = [
+        some(&["", "0001"]),
+        some(&[&moved, "0002"]),
+        some(&[&long, "0003"]),
+        some(&[&moved, "0002"]),
+    ];
+    want[0][0] = None;
+    assert_eq!(scratch.rows(hex, "id"), want);
+}
+
+#[gpui_kit::test]
+fn bytes_too_big_to_read_whole_are_not_cut(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = Scratch::create(
+        "sel_big",
+        "id serial PRIMARY KEY, note text, data bytea",
+        "INSERT INTO {table} (note, data) VALUES \
+         ('a', decode(repeat('ab', 17 * 1024 * 1024), 'hex')), ('b', NULL)",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = common::open_table(cx, dir.path(), &scratch.name);
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    for (keys, done) in [("x", "cut"), ("d", "duplicated")] {
+        click(cx, window, 0, 0, PLAIN);
+        press(cx, window, &key(keys));
+        assert_eq!(
+            text(cx, window, "grid-notice"),
+            format!("1 binary value could not be read whole. Nothing was {done}.")
+        );
+        assert_eq!(text(cx, window, "pending-count"), "");
+        press(cx, window, "escape");
+    }
+    assert_eq!(clipboard(cx), "before");
+
+    // A copy takes the start for other apps. A paste leaves it out and says
+    // so.
+    click(cx, window, 0, NOTE - 1, PLAIN);
+    click(cx, window, 0, NOTE, SHIFT);
+    press(cx, window, &key("c"));
+    assert_eq!(
+        text(cx, window, "grid-notice"),
+        "Copied 1 row × 2 columns · 1 binary value cut to 64 bytes"
+    );
+    click(cx, window, 1, NOTE - 1, PLAIN);
+    press(cx, window, &key("v"));
+    assert_eq!(shown(cx, window, 1, NOTE - 1), "a");
+    assert_eq!(shown(cx, window, 1, NOTE), "NULL");
+    let status = text(cx, window, "grid-status");
+    assert!(
+        status.ends_with("1 binary value skipped: only the first 64 bytes were copied"),
+        "{status}"
+    );
+}
+
+#[gpui_kit::test]
 fn cut_and_set_null_leave_not_null_columns(cx: &mut TestAppContext) {
     if !common::live() {
         return;

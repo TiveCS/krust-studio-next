@@ -2,12 +2,15 @@ use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use super::{Anchor, PAGE_ROWS, Query, pages::anchor};
 use crate::{
-    model::{Cell, Column, ResultSet},
-    sql::{SqlDriver, SqlError, TableRef},
+    model::{Cell, Column, ColumnKind, Filter, Op, ResultSet},
+    sql::{Browse, SqlDriver, SqlError, TableRef},
 };
 
 /// The most text one read of [`Rows`] may hold.
 const MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// How many rows one read of whole binary values asks for.
+const WHOLE_AT_ONCE: usize = 200;
 
 /// The rows at some positions of a query, for an action on all of them. It
 /// starts from the pages the grid holds, shares them, and [`read`] fetches
@@ -30,6 +33,8 @@ pub enum RowsError {
     TooMany,
     /// The rows hold more text than fits in memory comfortably.
     TooBig,
+    /// The server no longer has the rows that the grid shows.
+    Changed,
     Sql(SqlError),
 }
 
@@ -140,11 +145,126 @@ impl Rows {
         }
         Ok(self)
     }
+
+    /// How many bytes the binary values among `columns` have, of the rows
+    /// that hold only the start of one.
+    pub fn cut_bytes(&self, columns: Range<usize>) -> u64 {
+        self.iter()
+            .map(|(_, cells)| &cells[columns.clone()])
+            .filter(|cells| cells.iter().any(Cell::is_cut))
+            .flatten()
+            .map(|cell| match cell {
+                Cell::Bytes { len, .. } => *len,
+                Cell::Null | Cell::Text(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Reads the binary values among `wanted` that the rows hold only the
+    /// start of, and puts them in whole. Finds each row by its primary key; a
+    /// row whose key is binary itself keeps the start.
+    pub async fn read_whole(
+        mut self,
+        driver: &dyn SqlDriver,
+        table: &TableRef,
+        columns: &[Column],
+        primary_key: &[String],
+        wanted: Range<usize>,
+    ) -> Result<Self, RowsError> {
+        let keys: Vec<usize> = primary_key
+            .iter()
+            .filter_map(|key| columns.iter().position(|column| column.name == *key))
+            .collect();
+        let binaries: Vec<usize> = wanted
+            .filter(|&column| columns[column].kind == ColumnKind::Binary)
+            .collect();
+        let read_columns: Vec<Column> = keys
+            .iter()
+            .chain(&binaries)
+            .map(|&column| columns[column].clone())
+            .collect();
+        let places: Vec<(u64, Vec<String>)> = self
+            .iter()
+            .filter(|(_, cells)| binaries.iter().any(|&column| cells[column].is_cut()))
+            .filter_map(|(row, cells)| Some((row, texts(keys.iter().map(|&key| &cells[key]))?)))
+            .filter(|(_, key)| !key.is_empty())
+            .collect();
+        for places in places.chunks(WHOLE_AT_ONCE) {
+            let one = |key: &Vec<String>| {
+                let equal = primary_key
+                    .iter()
+                    .zip(key)
+                    .map(|(name, value)| Filter::Cond {
+                        column: name.clone(),
+                        op: Op::Eq(value.clone()),
+                    });
+                Filter::And(equal.collect())
+            };
+            let read = driver
+                .browse(&Browse {
+                    table: table.clone(),
+                    columns: read_columns.clone(),
+                    filter: Some(Filter::Or(places.iter().map(|(_, key)| one(key)).collect())),
+                    sort: Vec::new(),
+                    primary_key: primary_key.to_vec(),
+                    limit: u32::MAX,
+                    offset: 0,
+                    seek: None,
+                    keep_bytes: usize::MAX,
+                })
+                .await
+                .map_err(RowsError::Sql)?;
+            let whole: HashMap<Vec<String>, &[Cell]> = read
+                .rows()
+                .filter_map(|cells| {
+                    let (key, values) = cells.split_at(keys.len());
+                    Some((texts(key.iter())?, values))
+                })
+                .collect();
+            for (row, key) in places {
+                let values = whole.get(key).ok_or(RowsError::Changed)?;
+                let page = self.pages.get_mut(&(row / PAGE_ROWS));
+                let page = Arc::make_mut(page.expect("the row came from a held page"));
+                for (&column, value) in binaries.iter().zip(*values) {
+                    let cell = page.cell_mut((row % PAGE_ROWS) as usize, column);
+                    if !starts_as(value, cell) {
+                        return Err(RowsError::Changed);
+                    }
+                    *cell = value.clone();
+                }
+            }
+        }
+        Ok(self)
+    }
 }
 
 /// The pages that hold `range`, which is not empty.
 fn pages_of(range: &Range<u64>) -> Range<u64> {
     range.start / PAGE_ROWS..(range.end - 1) / PAGE_ROWS + 1
+}
+
+/// The text of each cell, or `None` when one is not text.
+fn texts<'a>(cells: impl Iterator<Item = &'a Cell>) -> Option<Vec<String>> {
+    cells
+        .map(|cell| match cell {
+            Cell::Text(text) => Some(text.clone()),
+            Cell::Null | Cell::Bytes { .. } => None,
+        })
+        .collect()
+}
+
+/// Whether `whole` is the value that `held` holds the start of.
+fn starts_as(whole: &Cell, held: &Cell) -> bool {
+    match (whole, held) {
+        (
+            Cell::Bytes { len, preview },
+            Cell::Bytes {
+                len: held,
+                preview: start,
+            },
+        ) => len == held && preview.starts_with(start),
+        (whole, held) => whole == held,
+    }
 }
 
 fn size(cell: &Cell) -> usize {
@@ -160,7 +280,7 @@ fn size(cell: &Cell) -> usize {
 #[allow(clippy::single_range_in_vec_init)] // One range is what most of these ask for.
 mod tests {
     use super::*;
-    use crate::{model::ColumnKind, sql::browse::PageCache};
+    use crate::sql::browse::PageCache;
 
     fn column() -> Column {
         Column {

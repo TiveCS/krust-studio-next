@@ -573,6 +573,7 @@ fn escape_like(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::BYTES_PREVIEW_LEN;
 
     use Dialect::{MariaDb, Postgres};
 
@@ -771,6 +772,7 @@ mod tests {
             limit: 500,
             offset: 1000,
             seek: None,
+            keep_bytes: BYTES_PREVIEW_LEN,
         };
         assert_eq!(
             Postgres.browse(&browse),
@@ -819,6 +821,7 @@ mod tests {
             limit: 500,
             offset: 900_000,
             seek: None,
+            keep_bytes: BYTES_PREVIEW_LEN,
         };
         assert_eq!(
             MariaDb.browse(&browse),
@@ -880,6 +883,7 @@ mod tests {
                 backward,
                 inclusive: false,
             }),
+            keep_bytes: BYTES_PREVIEW_LEN,
         }
     }
 
@@ -1085,6 +1089,7 @@ mod tests {
             limit: 1,
             offset: 0,
             seek: None,
+            keep_bytes: BYTES_PREVIEW_LEN,
         };
         assert_eq!(
             Postgres.browse(&browse),

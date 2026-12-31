@@ -344,6 +344,9 @@ pub struct Browse {
     /// Read from a known row instead of counting `offset` rows past the
     /// start, so the server need not walk the rows before the page.
     pub seek: Option<Seek>,
+    /// How many leading bytes of a binary value to keep: usually
+    /// [`BYTES_PREVIEW_LEN`](crate::model::BYTES_PREVIEW_LEN).
+    pub keep_bytes: usize,
 }
 
 /// A keyset read: the `limit` rows right after an anchor row in `sort`

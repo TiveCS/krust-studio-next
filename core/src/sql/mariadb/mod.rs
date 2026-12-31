@@ -24,7 +24,7 @@ use super::{
     query::CatalogTable,
     tls::{connection_error, trusted_roots},
 };
-use crate::model::{Column, Filter, ResultSet, Secret, SqlConfig, TlsMode};
+use crate::model::{BYTES_PREVIEW_LEN, Column, Filter, ResultSet, Secret, SqlConfig, TlsMode};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -509,7 +509,7 @@ impl SqlDriver for MariaDbDriver {
             }
             let columns: Vec<Column> = meta.iter().map(text::statement_column).collect();
             let rows: Vec<Row> = result.collect().await.map_err(sql_error)?;
-            outcomes.push(Outcome::Rows(result_set(columns, rows)));
+            outcomes.push(Outcome::Rows(result_set(columns, rows, BYTES_PREVIEW_LEN)));
         }
         // A later statement that failed left its error behind.
         result.drop_result().await.map_err(sql_error)?;
@@ -520,7 +520,7 @@ impl SqlDriver for MariaDbDriver {
         let rows = self
             .statement_rows(&Dialect::MariaDb.browse(browse))
             .await?;
-        Ok(result_set(browse.columns.clone(), rows))
+        Ok(result_set(browse.columns.clone(), rows, browse.keep_bytes))
     }
 
     async fn count(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64> {
@@ -649,7 +649,7 @@ impl SqlDriver for MariaDbDriver {
     }
 }
 
-fn result_set(columns: Vec<Column>, rows: Vec<Row>) -> ResultSet {
+fn result_set(columns: Vec<Column>, rows: Vec<Row>, keep_bytes: usize) -> ResultSet {
     let kinds: Vec<_> = columns.iter().map(|column| column.kind).collect();
     let mut set = ResultSet::new(columns);
     for row in rows {
@@ -657,7 +657,7 @@ fn result_set(columns: Vec<Column>, rows: Vec<Row>) -> ResultSet {
             kinds
                 .iter()
                 .zip(row.unwrap())
-                .map(|(kind, value)| text::cell(*kind, value)),
+                .map(|(kind, value)| text::cell(*kind, value, keep_bytes)),
         );
     }
     set

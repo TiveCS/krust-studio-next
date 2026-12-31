@@ -17,15 +17,15 @@ use std::{
 
 use krust_core::{
     model::{
-        Cell, Column, ColumnKind, Direction, Filter, Op, ResultSet, RowChange, RowKey, Secret,
-        Sort, SqlConfig, TlsMode, Value,
+        BYTES_PREVIEW_LEN, Cell, Column, ColumnKind, Direction, Filter, Op, ResultSet, RowChange,
+        RowKey, Secret, Sort, SqlConfig, TlsMode, Value,
     },
     sql::{
         Browse, ColumnDefault, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome, ReferencingKey,
         ReferentialAction, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
         browse::{
-            Anchor, PAGE_ROWS, PageCache, Query, REFERENCED_PAGE_ROWS, ReferencedRows, RowsError,
-            search_filter,
+            Anchor, PAGE_ROWS, PageCache, Query, REFERENCED_PAGE_ROWS, ReferencedRows, Rows,
+            RowsError, search_filter,
         },
         mariadb::MariaDbDriver,
         postgres::PgDriver,
@@ -368,6 +368,7 @@ async fn type_matrix_reads_back_as_server_text(store: Store) {
                 limit: 10,
                 offset: 0,
                 seek: None,
+                keep_bytes: BYTES_PREVIEW_LEN,
             })
             .await
             .unwrap();
@@ -405,6 +406,7 @@ async fn browse_filters_sorts_and_pages(store: Store) {
                 limit,
                 offset,
                 seek: None,
+                keep_bytes: BYTES_PREVIEW_LEN,
             })
             .await?;
         Ok::<_, SqlError>(firsts(&page))
@@ -886,6 +888,7 @@ async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
                 limit: 100,
                 offset: 0,
                 seek: None,
+                keep_bytes: BYTES_PREVIEW_LEN,
             })
             .await
             .unwrap();
@@ -1215,6 +1218,7 @@ async fn first_page_of_big_table(store: Store) {
                     limit: 500,
                     offset,
                     seek: None,
+                    keep_bytes: BYTES_PREVIEW_LEN,
                 })
                 .await
                 .unwrap();
@@ -1587,6 +1591,79 @@ async fn bytes_are_written_as_they_are(store: Store) {
     drop_table(&*db, &table).await;
 }
 
+/// The grid holds the start of a long binary value; an action that keeps the
+/// value reads the rest by the row's key, which may have several columns.
+async fn long_bytes_are_read_whole_by_key(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let kind = match store {
+        Store::Postgres => "bytea",
+        Store::MariaDb => "blob",
+    };
+    let columns = format!("a int, b varchar(20), data {kind}, more {kind}, PRIMARY KEY (a, b)");
+    let table = scratch(&*db, store, "whole", &columns).await;
+    let long = |seed: u8| (0..300).map(|n| n as u8 ^ seed).collect::<Vec<u8>>();
+    let insert = |a: &str, b: &str, data: Vec<u8>| RowChange::Insert {
+        values: vec![
+            ("a".into(), Value::Text(a.into())),
+            ("b".into(), Value::Text(b.into())),
+            ("data".into(), Value::Bytes(data)),
+        ],
+    };
+    let changes = [
+        insert("1", "x", long(1)),
+        insert("1", "y", long(2)),
+        insert("2", "x", vec![7]),
+    ];
+    db.apply(&db.dialect().changes(&table, &changes))
+        .await
+        .unwrap();
+    let details = db.describe(&table).await.unwrap();
+    let columns: Vec<_> = details.columns.iter().map(|c| c.column.clone()).collect();
+    let rows = PageCache::new(1)
+        .rows([0..1, 1..3])
+        .read(
+            &*db,
+            &Query::default(),
+            &table,
+            &columns,
+            &details.primary_key,
+            10,
+        )
+        .await
+        .unwrap();
+    let data = |rows: &Rows| -> Vec<Cell> { rows.iter().map(|(_, row)| row[2].clone()).collect() };
+    assert!(data(&rows)[..2].iter().all(Cell::is_cut));
+    assert_eq!(rows.cut_bytes(0..4), 600);
+    assert_eq!(rows.cut_bytes(3..4), 0);
+    let whole = |rows: Rows| rows.read_whole(&*db, &table, &columns, &details.primary_key, 0..4);
+    let read = whole(rows.clone()).await.unwrap();
+    let want = [long(1), long(2), vec![7]].map(|bytes| Cell::Bytes {
+        len: bytes.len() as u64,
+        preview: bytes,
+    });
+    assert_eq!(data(&read), want);
+    assert_eq!(read.cut_bytes(0..4), 0);
+
+    // Another client wrote a value of the same length, then took the row.
+    let quoted = db.dialect().quote_table(&table);
+    for change in [
+        format!(
+            "UPDATE {quoted} SET data = repeat('z', 300){} WHERE b = 'y'",
+            match store {
+                Store::Postgres => "::bytea",
+                Store::MariaDb => "",
+            }
+        ),
+        format!("DELETE FROM {quoted} WHERE b = 'y'"),
+    ] {
+        db.execute(&change).await.unwrap();
+        assert!(matches!(whole(rows.clone()).await, Err(RowsError::Changed)));
+    }
+    drop_table(&*db, &table).await;
+}
+
 /// An action on rows that the grid does not hold reads them, up to a limit.
 #[allow(clippy::single_range_in_vec_init)] // `0..MAX` is one range, not many rows.
 async fn rows_at_positions_are_read_up_to_a_limit(store: Store) {
@@ -1907,6 +1984,7 @@ for_each_store!(
     keyset_pages_match_offset_pages,
     referenced_rows_start_at_the_key,
     bytes_are_written_as_they_are,
+    long_bytes_are_read_whole_by_key,
     rows_at_positions_are_read_up_to_a_limit,
     describe_reads_single_and_composite_foreign_keys,
 );

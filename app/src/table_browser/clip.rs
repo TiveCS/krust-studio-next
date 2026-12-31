@@ -32,6 +32,9 @@ pub enum CopiedValue {
 pub struct Clip {
     /// `None` leaves the target cell as it is.
     pub rows: Vec<Vec<Option<Value>>>,
+    /// The cells, by row and column, that hold only the start of a binary
+    /// value. They have no value in `rows`.
+    pub cut: Vec<(usize, usize)>,
     /// The text comes from another app, so an empty cell may stand for a
     /// value that is not there.
     pub foreign: bool,
@@ -64,7 +67,8 @@ pub fn copy(names: Option<&[String]>, rows: &[Vec<Copied>]) -> ClipboardItem {
                     CopiedValue::Text => 't',
                     CopiedValue::Null => 'n',
                     CopiedValue::Bytes => 'b',
-                    CopiedValue::Default | CopiedValue::Cut => '-',
+                    CopiedValue::Default => '-',
+                    CopiedValue::Cut => 'c',
                 })
                 .collect()
         })
@@ -76,11 +80,8 @@ pub fn copy(names: Option<&[String]>, rows: &[Vec<Copied>]) -> ClipboardItem {
 /// The cells on the clipboard. `None` when it holds no text.
 pub fn paste(item: &ClipboardItem) -> Option<Clip> {
     let text = item.text().unwrap_or_default();
-    if let Some(rows) = item.metadata().and_then(|note| own(&text, note)) {
-        return Some(Clip {
-            rows,
-            foreign: false,
-        });
+    if let Some(clip) = item.metadata().and_then(|note| own(&text, note)) {
+        return Some(clip);
     }
     if text.is_empty() {
         return None;
@@ -99,13 +100,14 @@ pub fn paste(item: &ClipboardItem) -> Option<Clip> {
     }
     Some(Clip {
         rows,
+        cut: Vec::new(),
         foreign: true,
     })
 }
 
 /// The cells that krust copied, or `None` when `note` is not krust's or does
 /// not fit `text`.
-fn own(text: &str, note: &str) -> Option<Vec<Vec<Option<Value>>>> {
+fn own(text: &str, note: &str) -> Option<Clip> {
     let note: Json = serde_json::from_str(note).ok()?;
     let note = note.get("krust")?;
     let marks: Vec<&str> = note
@@ -125,7 +127,14 @@ fn own(text: &str, note: &str) -> Option<Vec<Vec<Option<Value>>>> {
     if cells.len() != marks.len() {
         return None;
     }
-    cells
+    let cut = marks.iter().enumerate().flat_map(|(row, marks)| {
+        let marks = marks.chars().enumerate();
+        marks
+            .filter(|(_, mark)| *mark == 'c')
+            .map(move |(column, _)| (row, column))
+    });
+    let cut = cut.collect();
+    let rows = cells
         .into_iter()
         .zip(marks)
         .map(|(row, marks)| {
@@ -141,12 +150,17 @@ fn own(text: &str, note: &str) -> Option<Vec<Vec<Option<Value>>>> {
                         let bytes = text.strip_prefix(r"\x").and_then(bytes_of_hex)?;
                         Some(Some(Value::Bytes(bytes)))
                     }
-                    '-' => Some(None),
+                    '-' | 'c' => Some(None),
                     _ => None,
                 })
                 .collect()
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    Some(Clip {
+        rows,
+        cut,
+        foreign: false,
+    })
 }
 
 /// Tab-separated text, quoted as Excel and Google Sheets do: a cell with a
@@ -368,10 +382,9 @@ mod tests {
             text: r"\xde…".into(),
             value: CopiedValue::Cut,
         };
-        assert_eq!(
-            paste(&copy(None, &[vec![cut, text("a")]])).unwrap().rows,
-            [[None, value("a")]]
-        );
+        let clip = paste(&copy(None, &[vec![cut, text("a")]])).unwrap();
+        assert_eq!(clip.rows, [[None, value("a")]]);
+        assert_eq!(clip.cut, [(0, 0)]);
     }
 
     #[test]

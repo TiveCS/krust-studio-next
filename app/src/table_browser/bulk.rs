@@ -31,6 +31,9 @@ const MAX_COPIED: usize = 100_000;
 /// The most rows one action changes. Each is a change that Review & apply
 /// lists.
 const MAX_CHANGED: usize = 10_000;
+/// The most bytes of binary values one action reads whole. The grid holds
+/// only the start of a longer value.
+const MAX_BINARY: u64 = 16 * 1024 * 1024;
 /// A copy of more rows than this builds its text off the UI thread.
 const COPIED_AT_ONCE: usize = 2_000;
 
@@ -57,6 +60,8 @@ pub(super) struct Pasted {
     pub skipped_rows: usize,
     /// `NULL` for a `NOT NULL` column of a row that the table holds.
     pub skipped_nulls: usize,
+    /// Binary values that the clipboard holds only the start of.
+    pub skipped_bytes: usize,
 }
 
 impl Pasted {
@@ -80,6 +85,12 @@ impl Pasted {
             parts.push(format!(
                 "{} skipped in NOT NULL columns",
                 many(self.skipped_nulls, "NULL")
+            ));
+        }
+        if self.skipped_bytes > 0 {
+            parts.push(format!(
+                "{} skipped: only the first {BYTES_PREVIEW_LEN} bytes were copied",
+                many(self.skipped_bytes, "binary value")
             ));
         }
         parts
@@ -115,6 +126,19 @@ impl Picked {
         drafts(&self.top)
             .chain(self.rows.iter().map(|(_, cells)| Source::Row(cells)))
             .chain(drafts(&self.end))
+    }
+
+    /// How many of the values in `columns` are binary and here only in part.
+    /// A pending edit takes the place of the value it changes.
+    fn cut_values(&self, columns: Range<usize>, edits: Option<&Edits>) -> usize {
+        let rows = self.rows.iter();
+        rows.map(|(_, cells)| {
+            let edit = edits.and_then(|edits| edits.row(cells));
+            let shown = |column: &usize| edit.is_none_or(|edit| edit.value(*column).is_none());
+            let columns = columns.clone().filter(|column| cells[*column].is_cut());
+            columns.filter(shown).count()
+        })
+        .sum()
     }
 
     fn draft_ids(&self) -> impl Iterator<Item = DraftId> {
@@ -199,10 +223,13 @@ impl Grid {
 
     /// Runs `act` on `picked` once every row is here: at once when the grid
     /// holds them, else after reading the others. Does nothing past `limit`
-    /// rows, or when the rows moved while it read.
+    /// rows, or when the rows moved while it read. The binary values among
+    /// `whole` are read whole too, unless they are more than [`MAX_BINARY`]
+    /// or their row has no key to find it by; `act` sees which are not.
     fn with_rows(
         table: &mut Table,
         picked: Picked,
+        whole: Range<usize>,
         limit: usize,
         window: &mut Window,
         cx: &mut Context<Table>,
@@ -218,7 +245,7 @@ impl Grid {
         if picked.asked > limit {
             return Self::say(table, refusal(Some(picked.asked)), true, cx);
         }
-        if picked.rows.is_complete() {
+        if picked.rows.is_complete() && picked.rows.cut_bytes(whole.clone()) == 0 {
             return act(table, picked, window, cx);
         }
         let grid = table.delegate();
@@ -230,8 +257,16 @@ impl Grid {
         let (columns, key) = (grid.read_columns.clone(), grid.primary_key().to_vec());
         let rows = picked.rows.clone();
         let reading = krust_core::spawn(async move {
-            rows.read(&*driver, &query, &name, &columns, &key, limit)
-                .await
+            let rows = rows
+                .read(&*driver, &query, &name, &columns, &key, limit)
+                .await?;
+            match rows.cut_bytes(whole.clone()) {
+                1..=MAX_BINARY => {
+                    rows.read_whole(&*driver, &name, &columns, &key, whole)
+                        .await
+                }
+                _ => Ok(rows),
+            }
         });
         let task = cx.spawn_in(window, async move |table, cx| {
             let outcome = reading.await;
@@ -249,6 +284,9 @@ impl Grid {
                         Ok(Err(RowsError::TooMany)) => refusal(None),
                         Ok(Err(RowsError::TooBig)) => {
                             "The selected rows hold too much text. Select fewer rows.".into()
+                        }
+                        Ok(Err(RowsError::Changed)) => {
+                            "The rows changed on the server. Reload them and select again.".into()
                         }
                         Ok(Err(RowsError::Sql(error))) => {
                             format!("The rows could not be read: {error}")
@@ -310,9 +348,11 @@ impl Grid {
             whole_rows,
         };
         let picked = grid.picked();
+        let whole = copying.columns.clone();
         Self::with_rows(
             table,
             picked,
+            whole,
             MAX_COPIED,
             window,
             cx,
@@ -363,11 +403,15 @@ impl Grid {
         Self::with_rows(
             table,
             picked,
+            columns.clone(),
             MAX_CHANGED,
             window,
             cx,
             move |table, picked, _, cx| {
                 let copy = copying.run(&picked, table.delegate().edits());
+                if copy.cut > 0 {
+                    return Self::say(table, not_whole(copy.cut, "cut"), true, cx);
+                }
                 Self::copied(table, copy, cx);
                 if rows {
                     let label = format!("cut {}", many(picked.len(), "row"));
@@ -403,6 +447,7 @@ impl Grid {
         Self::with_rows(
             table,
             picked,
+            0..0,
             MAX_CHANGED,
             window,
             cx,
@@ -490,6 +535,7 @@ impl Grid {
         Self::with_rows(
             table,
             picked,
+            0..0,
             MAX_CHANGED,
             window,
             cx,
@@ -562,13 +608,21 @@ impl Grid {
             return;
         }
         let picked = table.delegate().picked();
+        let every = 0..table.delegate().columns.len();
         Self::with_rows(
             table,
             picked,
+            every,
             MAX_CHANGED,
             window,
             cx,
             |table, picked, window, cx| {
+                let grid = table.delegate();
+                let every = 0..grid.columns.len();
+                let cut = picked.cut_values(every, grid.edits());
+                if cut > 0 {
+                    return Self::say(table, not_whole(cut, "duplicated"), true, cx);
+                }
                 let grid = table.delegate_mut();
                 let first = grid.drafts_at(Place::Top);
                 let Some(edits) = &grid.edits else {
@@ -660,6 +714,7 @@ impl Grid {
         Self::with_rows(
             table,
             picked,
+            0..0,
             MAX_CHANGED,
             window,
             cx,
@@ -725,6 +780,8 @@ impl Grid {
         edits.step(label, |edits| {
             let mut rows = clip.rows.into_iter();
             let foreign = clip.foreign;
+            let cut = clip.cut.iter();
+            pasted.skipped_bytes = cut.filter(|(_, column)| *column < columns.len()).count();
             let write_draft = |edits: &mut Edits, id, row: Vec<Option<Value>>| {
                 for (index, (value, info)) in row.into_iter().zip(columns).enumerate() {
                     let value = fitted(value, info, foreign)
@@ -826,6 +883,8 @@ struct Copying {
 
 struct Copy {
     item: ClipboardItem,
+    /// Binary values that it holds only the start of.
+    cut: usize,
     /// What was copied, for the user.
     text: String,
 }
@@ -881,6 +940,7 @@ impl Copying {
         }
         Copy {
             item: clip::copy(names, &rows),
+            cut,
             text,
         }
     }
@@ -978,6 +1038,14 @@ fn duplicate(
             }
         })
         .collect()
+}
+
+/// Why an action on binary values did nothing: it would lose their ends.
+fn not_whole(values: usize, done: &str) -> String {
+    format!(
+        "{} could not be read whole. Nothing was {done}.",
+        many(values, "binary value")
+    )
 }
 
 fn locked_text(rows: usize) -> String {

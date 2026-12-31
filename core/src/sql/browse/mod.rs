@@ -15,7 +15,7 @@ pub use referenced::{REFERENCED_PAGE_ROWS, ReferencedRows, Typed};
 pub use rows::{Rows, RowsError};
 
 use super::{Browse, Seek, TableRef};
-use crate::model::{Cell, Column, ColumnKind, Direction, Filter, Sort};
+use crate::model::{BYTES_PREVIEW_LEN, Cell, Column, ColumnKind, Direction, Filter, Sort};
 
 /// Rows per page read.
 pub const PAGE_ROWS: u64 = 500;
@@ -74,6 +74,7 @@ impl Query {
             limit: PAGE_ROWS as u32,
             offset: if seek.is_some() { 0 } else { page * PAGE_ROWS },
             seek,
+            keep_bytes: BYTES_PREVIEW_LEN,
         }
     }
 }

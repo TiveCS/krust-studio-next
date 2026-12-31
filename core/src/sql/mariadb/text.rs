@@ -6,7 +6,7 @@ use mysql_async::{
     consts::{ColumnFlags, ColumnType},
 };
 
-use crate::model::{BYTES_PREVIEW_LEN, Cell, Column, ColumnKind};
+use crate::model::{Cell, Column, ColumnKind};
 
 /// The kind of a catalog column, from `information_schema.columns.data_type`.
 /// MariaDB's `json` is an alias for `longtext`, so its catalog type is
@@ -93,14 +93,19 @@ pub(super) fn statement_column(meta: &Meta) -> Column {
 
 /// A cell from a value as the server sent it. The text protocol, and every
 /// column that a browse casts to `CHAR`, send strings; a binary column sends
-/// its bytes.
-pub(super) fn cell(kind: ColumnKind, value: Value) -> Cell {
+/// its bytes, of which the cell keeps the first `keep_bytes`.
+pub(super) fn cell(kind: ColumnKind, value: Value, keep_bytes: usize) -> Cell {
     match value {
         Value::NULL => Cell::Null,
-        Value::Bytes(bytes) if kind == ColumnKind::Binary => Cell::Bytes {
-            len: bytes.len() as u64,
-            preview: bytes[..bytes.len().min(BYTES_PREVIEW_LEN)].to_vec(),
-        },
+        Value::Bytes(mut bytes) if kind == ColumnKind::Binary => {
+            let len = bytes.len() as u64;
+            bytes.truncate(keep_bytes);
+            bytes.shrink_to_fit();
+            Cell::Bytes {
+                len,
+                preview: bytes,
+            }
+        }
         Value::Bytes(bytes) => Cell::Text(
             String::from_utf8(bytes)
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
@@ -115,7 +120,12 @@ pub(super) fn cell(kind: ColumnKind, value: Value) -> Cell {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{cell as cell_keeping, *};
+    use crate::model::BYTES_PREVIEW_LEN;
+
+    fn cell(kind: ColumnKind, value: Value) -> Cell {
+        cell_keeping(kind, value, BYTES_PREVIEW_LEN)
+    }
 
     #[test]
     fn bytes_of_a_binary_column_become_a_bytes_cell() {
