@@ -1323,7 +1323,7 @@ Built on Linux, not checked on Windows or macOS. The Windows box above stays ope
 - The last row is the real one. A row count is often an estimate, so a paste or `Ctrl A` reads the rows it needs (`core/src/sql/browse/rows.rs`) and takes the end from the read.
 - `NULL` travels in the clipboard item's metadata. Another app sees only the tab-separated text, with `NULL` as empty text. One cell copies as its bare text, without quotes.
 - Limits: a copy takes up to 100,000 rows or about 256 MB, a change up to 10,000 rows, and one action reads up to 16 MB of binary values. Past them nothing happens and a message says so. The limits are choices, not measured walls. For all rows of a table whose count is an estimate, only the read finds out, so `Ctrl A`, `Ctrl C` on a huge table reads 100,000 rows before it refuses.
-- Measured on Linux, release build, 10,000 rows of 4 columns: copy 62 ms, delete 59 ms, Review opens in 58 ms. A frame of `big_table` takes a median of 4.3 to 4.4 ms, against 4.1 to 4.2 ms on `main`. The test window was used, without a GPU.
+- Measured on Linux, release build, 10,000 rows of 4 columns: copy 62 ms, delete 59 ms, Review opens in 58 ms. A frame of `big_table` takes a median of 4.3 to 4.4 ms, against 4.1 to 4.2 ms on `main`. The test window was used, without a GPU. Not measured again after the fixes of 2026-12-31.
 - Review drew every change on every frame: 3.2 s per frame for 10,000 deletes in a debug build. Past 200 changes it now draws only the ones on screen (30 ms), and compiles the SQL again only when the changes do.
 - Pending edits are found by a hash of their key. Before, each painted cell and each changed row walked all of them.
 - Choices where the design was silent:
@@ -1352,9 +1352,11 @@ Built on Linux, not checked on Windows or macOS. The Windows box above stays ope
   - Generated columns, and `GENERATED ALWAYS AS IDENTITY`, made the whole apply fail. `ColumnInfo` has a new field `generated`; paste, cut, Set NULL and duplicate skip those columns.
   - MariaDB prints a `FLOAT` with six digits, so 123456.789 was copied as 123457. The grid now reads and shows every digit it holds (measured on 11.8.10). `FLOAT(M,D)` is as before. The SQL editor still shows the server's text.
   - A blank cell that comes back from a spreadsheet over a `NULL` changes nothing. `Ctrl A` on no rows selects nothing, and rows that are gone do not empty the clipboard.
+- In the real app, 2026-12-31: `select-many` (with moving and copying rows), `copy-cells` and `edit-rows` pass. On MariaDB two rows with binary values of 4 and 240 bytes and a `FLOAT`, copied into new rows, have the same `md5` and number on the server, and a cut row with 200 bytes kept its `id` and its bytes.
+- After a paste the keyboard's own box is at the far corner of the block, so `Shift` grows it from there. `f7-pasted-past-end.png` still shows it at the first cell.
 - Apply order: changes run in the order the user made them. The one exception is a new row that takes the key of a row marked for delete: it runs right after that delete. Tested on both stores.
 - Open after the reviews: a row selected while its page still showed `…` is taken by its position. A primary key that is not generated (such as a `uuid` without a default) is copied, and the server refuses the double. Typing into a generated column is still allowed, and the server refuses it. A row whose key is a `FLOAT` cannot be found by it on MariaDB, as before.
-- Negative checks: 13 rules were removed one at a time, and a window test failed for each: clearing on sort or reload, the footer giving the keyboard back, the real end, the `NULL` note, `NOT NULL` in cut and set NULL, blank spreadsheet cells, the limit, the right-click inside a selection, new rows after the last one, scrolling on a drag, Delete against Restore, rows past the held pages, and the long Review list. For the fixes after the reviews, 31 more were removed one at a time and each was caught.
+- Negative checks: 13 rules were removed one at a time, and a window test failed for each: clearing on sort or reload, the footer giving the keyboard back, the real end, the `NULL` note, `NOT NULL` in cut and set NULL, blank spreadsheet cells, the limit, the right-click inside a selection, new rows after the last one, scrolling on a drag, Delete against Restore, rows past the held pages, and the long Review list. For the fixes after the reviews, 34 more were removed one at a time, and a test failed for each.
 - In the real app: recipe `select-many`, and `copy-cells` and `edit-rows` again. A drag past the bottom and right edges scrolls, and 50,000 rows copied to another X11 app.
 - Screenshots: `docs/screens/f7-block-menu.png`, `f7-pasted-past-end.png`, `f17-rows-picked.png`, `f17-rows-deleted.png`.
 - Not built, for a later round: filling a whole selection from one copied cell, selecting a whole column, `Ctrl Shift` with an arrow to jump to the edge, blocks picked apart, and "Copy as" CSV, JSON or SQL.
@@ -1826,7 +1828,7 @@ The list below is an audit, not the operator's list: every key binding in `app/s
   - Screenshot: `docs/screens/f17-undo.png`.
 - Items 2 to 4 (selection and bulk actions) are built, 2026-12-30. The findings are under `F7`. Two notes for this section:
   - Each bulk action is one step, named with its size (`Undo delete 6 rows`). `Ctrl D` duplicates; `Ctrl Shift D` still does too.
-  - After Delete the rows stay selected, tinted red, so Delete again restores them. The frame `Grid actions / 2` shows them without a selection.
+  - After Delete the rows stay selected, tinted red, so Delete again restores them, as the footer says then. When the grid does not hold every selected row it cannot tell that all are marked, so the footer keeps saying Delete and "Restore rows" is in the menu. The frame `Grid actions / 2` shows them without a selection.
 - Suggested order: 1 (undo), then 2 to 4 (selection and bulk actions), then 5 to 9 (small bindings, one commit each).
 - Tests: each binding gets a window test, and undo gets one per kind of step (edit, delete, add) plus redo. Negative checks as usual.
 
