@@ -546,6 +546,13 @@ impl Dialect {
         let column = self.quote_ident(&from.name);
         let retype = from.data_type != to.data_type;
         let redefault = from.default != to.default;
+        // The server computes a generated column again, and takes no cast.
+        let computed = matches!(to.default, Some(ColumnDefault::Generated { .. }));
+        let cast = cast.filter(|_| retype && !computed);
+        let recast = match cast {
+            Some(cast) if !redefault => self.recast_default(to, cast)?,
+            _ => None,
+        };
         let mut actions = Vec::new();
         if redefault {
             match (&from.default, &to.default) {
@@ -561,11 +568,12 @@ impl Dialect {
                 (None, _) => {}
             }
         }
+        if recast.is_some() {
+            actions.push("DROP DEFAULT".to_owned());
+        }
         if retype {
             let mut action = format!("TYPE {}", self.term(to, &to.data_type)?);
-            // The server computes a generated column again, and takes no cast.
-            let computed = matches!(to.default, Some(ColumnDefault::Generated { .. }));
-            if let Some(cast) = cast.filter(|_| !computed) {
+            if let Some(cast) = cast {
                 action += &format!(" USING {column}::{}", self.term(to, cast)?);
             }
             actions.push(action);
@@ -592,6 +600,9 @@ impl Dialect {
                 }
                 None => {}
             }
+        }
+        if let Some(value) = recast {
+            actions.push(format!("SET DEFAULT {value}"));
         }
         if !actions.is_empty() {
             let actions: Vec<String> = actions
@@ -625,6 +636,24 @@ impl Dialect {
             ));
         }
         Ok(())
+    }
+
+    /// The default of `column` for its new type, when existing values need
+    /// `cast`: the server refuses to convert the default itself then ("default
+    /// for column … cannot be cast automatically"). Text goes in as a plain
+    /// literal, which the server reads as the new type at once, so one that
+    /// does not fit is refused now and not at the next insert.
+    fn recast_default(self, column: &ColumnDef, cast: &str) -> Result<Option<String>, DdlError> {
+        let Some(default) = &column.default else {
+            return Ok(None);
+        };
+        let Some(sql) = self.default_sql(column, default)? else {
+            return Ok(None);
+        };
+        Ok(Some(match text_literal(&sql) {
+            Some(literal) => literal.to_owned(),
+            None => format!("({sql})::{}", self.term(column, cast)?),
+        }))
     }
 
     /// Postgres's `COMMENT ON COLUMN` for a new column that has a comment.
@@ -683,6 +712,19 @@ impl Dialect {
             })
         }
     }
+}
+
+/// `'new'` of a Postgres default such as `'new'::text`, or of `'new'` alone.
+fn text_literal(sql: &str) -> Option<&str> {
+    let literal = ["::text", "::character varying", "::bpchar"]
+        .iter()
+        .find_map(|name| sql.strip_suffix(name))
+        .unwrap_or(sql);
+    let chars: Vec<char> = literal.chars().collect();
+    let whole = chars.first() == Some(&'\'')
+        && !chars.contains(&'\\')
+        && term::close(&chars, 0, '\'', false) == Some(chars.len() - 1);
+    whole.then_some(literal)
 }
 
 /// The column's comment; an empty one is none.

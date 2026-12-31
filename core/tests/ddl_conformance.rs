@@ -1689,6 +1689,63 @@ async fn a_type_change_converts_every_value_or_none(store: Store) {
     .await;
 }
 
+/// A column keeps its default when its values need a cast to the new type,
+/// and one that does not fit the type stops the change.
+#[tokio::test]
+async fn postgres_a_type_change_converts_the_default() {
+    let store = Store::Postgres;
+    let table = store.table(&unique("f14_default"));
+    let mood = unique("f14_mood");
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let t = db.dialect().quote_table(&table);
+        for sql in [
+            format!("CREATE TYPE {mood} AS ENUM ('old', 'new')"),
+            format!(
+                "CREATE TABLE {t} (id integer, status text DEFAULT 'new', qty text DEFAULT '0', \
+                 flag integer DEFAULT 0, part text DEFAULT lower('NEW'), word text DEFAULT 'new')"
+            ),
+            format!("INSERT INTO {t} (id, word) VALUES (1, '5')"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let changed = async |column: &str, to: &str| retype(&db, &table, column, to).await;
+        for (column, to) in [
+            ("status", mood.as_str()),
+            ("qty", "integer"),
+            ("flag", "boolean"),
+            ("part", &mood),
+        ] {
+            changed(column, to).await.unwrap();
+        }
+        assert_eq!(server_code(changed("word", "integer").await), "22P02");
+        db.execute(&format!("INSERT INTO {t} (id) VALUES (2)"))
+            .await
+            .unwrap();
+        let after = rows(
+            &db,
+            &table,
+            &["id", "status", "qty", "flag", "part", "word"],
+        )
+        .await;
+        let details = db.describe(&table).await.unwrap();
+        db.execute(&format!("DROP TABLE {t}; DROP TYPE {mood}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            after,
+            [
+                some(&["1", "new", "0", "f", "new", "5"]),
+                some(&["2", "new", "0", "f", "new", "new"])
+            ]
+        );
+        assert_eq!(
+            find(&details.columns, "status").default,
+            Some(ColumnDefault::Expression(format!("'new'::{mood}")))
+        );
+    })
+    .await;
+}
+
 /// The text of the first value `sql` returns.
 async fn value(db: &Arc<dyn SqlDriver>, sql: &str) -> String {
     let outcomes = db.execute(sql).await.unwrap();

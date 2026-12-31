@@ -342,6 +342,42 @@ fn a_type_change_casts_values_only_when_told_to() {
 }
 
 #[test]
+fn a_cast_converts_the_default_too() {
+    let retype = |default: &str, cast: Option<&str>| {
+        let from = ColumnDef {
+            default: Some(ColumnDefault::Expression(default.into())),
+            ..ColumnDef::new("status", "text")
+        };
+        let to = ColumnDef {
+            data_type: "mood".into(),
+            ..from.clone()
+        };
+        let cast = cast.map(Into::into);
+        sql(PG, &SchemaChange::AlterColumn { from, to, cast })
+    };
+    let t = "ALTER TABLE \"shop\".\"orders\"";
+    let c = "ALTER COLUMN \"status\"";
+    for (default, now) in [
+        ("'new'::text", "'new'"),
+        ("'it''s'::character varying", "'it''s'"),
+        // Not one literal, or not read as it is written.
+        ("'a'::text || 'b'::text", "('a'::text || 'b'::text)::mood"),
+        ("E'a\\\\b'::text", "(E'a\\\\b'::text)::mood"),
+        ("'1'::\"char\"", "('1'::\"char\")::mood"),
+        ("0", "(0)::mood"),
+    ] {
+        assert_eq!(
+            retype(default, Some("mood")),
+            [format!(
+                "{t} {c} DROP DEFAULT, {c} TYPE mood USING \"status\"::mood, {c} SET DEFAULT {now}"
+            )]
+        );
+    }
+    // The server converts the default where it converts the values.
+    assert_eq!(retype("'new'::text", None), [format!("{t} {c} TYPE mood")]);
+}
+
+#[test]
 fn a_postgres_column_edit_orders_its_actions() {
     let t = "ALTER TABLE \"shop\".\"orders\"";
     let s = "ALTER COLUMN \"status\"";
