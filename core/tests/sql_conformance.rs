@@ -1510,6 +1510,83 @@ async fn keyset_pages_match_offset_pages(store: Store) {
     }
 }
 
+/// A scratch table that this run alone uses, dropped and created anew.
+async fn scratch(db: &dyn SqlDriver, store: Store, name: &str, columns: &str) -> TableRef {
+    let table = store.table(&format!("{name}_{}", std::process::id()));
+    let quoted = db.dialect().quote_table(&table);
+    db.execute(&format!("DROP TABLE IF EXISTS {quoted}"))
+        .await
+        .unwrap();
+    db.execute(&format!("CREATE TABLE {quoted} ({columns})"))
+        .await
+        .unwrap();
+    table
+}
+
+async fn drop_table(db: &dyn SqlDriver, table: &TableRef) {
+    let quoted = db.dialect().quote_table(table);
+    db.execute(&format!("DROP TABLE {quoted}")).await.unwrap();
+}
+
+async fn bytes_are_written_as_they_are(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    // The last column is as narrow as its value.
+    let (columns, hex) = match store {
+        Store::Postgres => (
+            "id int PRIMARY KEY, a bytea, b bytea",
+            "encode(a, 'hex'), encode(b, 'hex')",
+        ),
+        Store::MariaDb => (
+            "id int PRIMARY KEY, a blob, b binary(2), c bit(10)",
+            "hex(a), hex(b), hex(c)",
+        ),
+    };
+    let table = scratch(&*db, store, "bytes", columns).await;
+    let quoted = db.dialect().quote_table(&table);
+    let every_byte: Vec<u8> = (0..=255).collect();
+    let bytes = |bytes: &[u8]| Value::Bytes(bytes.into());
+    let mut values = vec![
+        ("id".to_string(), Value::Text("1".into())),
+        ("a".into(), bytes(&every_byte)),
+        ("b".into(), bytes(&[0xde, 0xad])),
+    ];
+    let mut want = vec![
+        every_byte
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        "dead".to_string(),
+    ];
+    if store == Store::MariaDb {
+        values.push(("c".into(), bytes(&[2, 0xff])));
+        want.push("2ff".into());
+    }
+    let changes = [
+        RowChange::Insert { values },
+        RowChange::Update {
+            key: RowKey::new(vec![("id".into(), "1".into())]).unwrap(),
+            changes: vec![("b".into(), bytes(&[0, 0x5c]))],
+        },
+    ];
+    want[1] = "005c".into();
+    db.apply(&db.dialect().changes(&table, &changes))
+        .await
+        .unwrap();
+    let read = single_rows(
+        db.execute(&format!("SELECT {hex} FROM {quoted}"))
+            .await
+            .unwrap(),
+    );
+    let read: Vec<_> = texts(read.row(0))
+        .into_iter()
+        .map(|text| text.unwrap().to_lowercase())
+        .collect();
+    assert_eq!(read, want);
+    drop_table(&*db, &table).await;
+}
+
 /// An action on rows that the grid does not hold reads them, up to a limit.
 #[allow(clippy::single_range_in_vec_init)] // `0..MAX` is one range, not many rows.
 async fn rows_at_positions_are_read_up_to_a_limit(store: Store) {
@@ -1829,6 +1906,7 @@ for_each_store!(
     table_browser_reads_of_big_table,
     keyset_pages_match_offset_pages,
     referenced_rows_start_at_the_key,
+    bytes_are_written_as_they_are,
     rows_at_positions_are_read_up_to_a_limit,
     describe_reads_single_and_composite_foreign_keys,
 );

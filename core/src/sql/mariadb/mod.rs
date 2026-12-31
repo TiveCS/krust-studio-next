@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 
 use super::{
     Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome,
-    ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
+    Param, ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
     TableDetails, TableInfo, TableKind, TableRef,
     query::CatalogTable,
     tls::{connection_error, trusted_roots},
@@ -663,8 +663,7 @@ fn result_set(columns: Vec<Column>, rows: Vec<Row>) -> ResultSet {
     set
 }
 
-/// The parameters of a built statement, each one text that the server
-/// converts to the type the statement needs.
+/// The parameters of a built statement.
 fn params(statement: &Statement) -> Params {
     if statement.params.is_empty() {
         return Params::Empty;
@@ -673,7 +672,10 @@ fn params(statement: &Statement) -> Params {
         statement
             .params
             .iter()
-            .map(|param| Value::from(param.as_str()))
+            .map(|param| match param {
+                Param::Text(text) => Value::from(text.as_str()),
+                Param::Bytes(bytes) => Value::Bytes(bytes.clone()),
+            })
             .collect(),
     )
 }

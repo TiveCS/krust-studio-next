@@ -3,7 +3,7 @@
 //! pastes it back. Pure, apart from the clipboard item itself.
 
 use gpui_kit::ClipboardItem;
-use krust_core::model::Value;
+use krust_core::model::{Value, bytes_of_hex};
 use serde_json::{Value as Json, json};
 
 /// One cell as it is copied.
@@ -17,6 +17,8 @@ pub struct Copied {
 pub enum CopiedValue {
     Text,
     Null,
+    /// A whole binary value. The text is its hex form.
+    Bytes,
     /// A column of a new row left to its default. A paste leaves its target
     /// alone.
     Default,
@@ -61,6 +63,7 @@ pub fn copy(names: Option<&[String]>, rows: &[Vec<Copied>]) -> ClipboardItem {
                 .map(|cell| match cell.value {
                     CopiedValue::Text => 't',
                     CopiedValue::Null => 'n',
+                    CopiedValue::Bytes => 'b',
                     CopiedValue::Default | CopiedValue::Cut => '-',
                 })
                 .collect()
@@ -134,6 +137,10 @@ fn own(text: &str, note: &str) -> Option<Vec<Vec<Option<Value>>>> {
                 .map(|(text, mark)| match mark {
                     't' => Some(Some(Value::Text(text))),
                     'n' => Some(Some(Value::Null)),
+                    'b' => {
+                        let bytes = text.strip_prefix(r"\x").and_then(bytes_of_hex)?;
+                        Some(Some(Value::Bytes(bytes)))
+                    }
                     '-' => Some(None),
                     _ => None,
                 })
@@ -338,6 +345,20 @@ mod tests {
         assert_eq!(
             paste(&item).unwrap().rows,
             [[value("1"), Some(Value::Null)]]
+        );
+    }
+
+    #[test]
+    fn bytes_come_back_as_bytes_and_their_hex_as_text() {
+        let bytes = Copied {
+            text: r"\xdead".into(),
+            value: CopiedValue::Bytes,
+        };
+        let item = copy(None, &[vec![bytes, text(r"\xdead")]]);
+        assert_eq!(item.text().as_deref(), Some("\\xdead\t\\xdead"));
+        assert_eq!(
+            paste(&item).unwrap().rows,
+            [[Some(Value::Bytes(vec![0xde, 0xad])), value(r"\xdead")]]
         );
     }
 

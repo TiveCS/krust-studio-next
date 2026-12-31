@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use super::{Browse, Seek, Statement, TableRef};
+use super::{Browse, Param, Seek, Statement, TableRef};
 use crate::model::{Column, ColumnKind, Direction, Filter, Op, RowChange, RowKey, Sort, Value};
 
 /// The SQL flavor of a store. Every builder here is a pure function, and
@@ -190,7 +190,7 @@ impl Dialect {
 struct Builder {
     dialect: Dialect,
     sql: String,
-    params: Vec<String>,
+    params: Vec<Param>,
 }
 
 impl Builder {
@@ -221,8 +221,8 @@ impl Builder {
         self.sql.push_str(&self.dialect.quote_table(table));
     }
 
-    fn bind(&mut self, value: &str) {
-        self.params.push(value.to_owned());
+    fn bind(&mut self, value: impl Into<Param>) {
+        self.params.push(value.into());
         match self.dialect {
             Dialect::Postgres => write!(self.sql, "${}", self.params.len()).unwrap(),
             Dialect::MariaDb => self.sql.push('?'),
@@ -232,7 +232,8 @@ impl Builder {
     fn value(&mut self, value: &Value) {
         match value {
             Value::Null => self.push("NULL"),
-            Value::Text(text) => self.bind(text),
+            Value::Text(text) => self.bind(text.as_str()),
+            Value::Bytes(bytes) => self.bind(Param::Bytes(bytes.clone())),
         }
     }
 
@@ -425,7 +426,7 @@ impl Builder {
             self.push(if index == 0 { " WHERE " } else { " AND " });
             self.ident(column);
             self.push(" = ");
-            self.bind(value);
+            self.bind(value.as_str());
         }
     }
 
@@ -481,7 +482,7 @@ impl Builder {
                     if index > 0 {
                         self.push(", ");
                     }
-                    self.bind(value);
+                    self.bind(value.as_str());
                 }
                 self.push(")");
             }
@@ -599,7 +600,7 @@ mod tests {
     fn statement(sql: &str, params: &[&str]) -> Statement {
         Statement {
             sql: sql.into(),
-            params: params.iter().map(|param| param.to_string()).collect(),
+            params: params.iter().map(|param| Param::from(*param)).collect(),
         }
     }
 
@@ -1001,7 +1002,7 @@ mod tests {
             "{}",
             postgres.sql
         );
-        assert_eq!(postgres.params, ["1000", "1000", "1000"]);
+        assert_eq!(postgres.params, ["1000", "1000", "1000"].map(Param::from));
         let mariadb = MariaDb.browse(&browse);
         assert!(
             mariadb.sql.contains(concat!(
@@ -1012,7 +1013,7 @@ mod tests {
             "{}",
             mariadb.sql
         );
-        assert_eq!(mariadb.params, ["1000", "1000", "1000"]);
+        assert_eq!(mariadb.params, ["1000", "1000", "1000"].map(Param::from));
     }
 
     #[test]
@@ -1042,7 +1043,10 @@ mod tests {
             "{}",
             statement.sql
         );
-        assert_eq!(statement.params, ["7", "7", "7", "b", "7", "b"]);
+        assert_eq!(
+            statement.params,
+            ["7", "7", "7", "b", "7", "b"].map(Param::from)
+        );
 
         // From a NULL at the end of the order, only the anchor is left.
         browse.sort.truncate(1);

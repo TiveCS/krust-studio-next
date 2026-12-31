@@ -896,6 +896,10 @@ fn written(value: Value) -> Copied {
             text,
             value: CopiedValue::Text,
         },
+        Value::Bytes(bytes) => Copied {
+            text: hex(&bytes, bytes.len() as u64),
+            value: CopiedValue::Bytes,
+        },
     }
 }
 
@@ -904,7 +908,7 @@ fn held(cell: &Cell) -> Copied {
         Cell::Null => written(Value::Null),
         Cell::Text(text) => written(Value::Text(text.clone())),
         Cell::Bytes { len, preview } if preview.len() as u64 == *len => {
-            written(Value::Text(hex(preview, *len)))
+            written(Value::Bytes(preview.clone()))
         }
         Cell::Bytes { len, preview } => Copied {
             text: hex(preview, *len),
@@ -931,6 +935,11 @@ fn fitted(value: Option<Value>, info: &ColumnInfo, foreign: bool) -> Option<Valu
     match value {
         Some(Value::Text(text)) if text.is_empty() && foreign && !has_empty_text => {
             Some(Value::Null)
+        }
+        Some(Value::Text(text)) => Some(Value::written(text, info.column.kind)),
+        // A column of text takes the hex form.
+        Some(Value::Bytes(bytes)) if info.column.kind != ColumnKind::Binary => {
+            Some(Value::Text(hex(&bytes, bytes.len() as u64)))
         }
         value => value,
     }
@@ -961,6 +970,9 @@ fn duplicate(
                 Source::Row(cells) => match &cells[column] {
                     Cell::Null => Some(Value::Null),
                     Cell::Text(text) => Some(Value::Text(text.clone())),
+                    Cell::Bytes { len, preview } if preview.len() as u64 == *len => {
+                        Some(Value::Bytes(preview.clone()))
+                    }
                     Cell::Bytes { .. } => None,
                 },
             }

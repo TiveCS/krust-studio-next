@@ -1,12 +1,15 @@
 //! The text cell model on Postgres: column kinds from type OIDs, cells from
-//! the server's text form, and parameters sent as text.
+//! the server's text form, and the parameters of a statement.
 
 use std::error::Error;
 
 use bytes::BytesMut;
 use tokio_postgres::types::{Format, IsNull, Kind, ToSql, Type, to_sql_checked};
 
-use crate::model::{BYTES_PREVIEW_LEN, Cell, ColumnKind};
+use crate::{
+    model::{BYTES_PREVIEW_LEN, Cell, ColumnKind},
+    sql::Param,
+};
 
 /// The kind of a built-in type, by its OID in `pg_type.dat`.
 fn builtin_kind(oid: u32) -> Option<ColumnKind> {
@@ -81,15 +84,19 @@ fn bytes_cell(hex: &str) -> Option<Cell> {
     })
 }
 
-/// A parameter sent in text format. The server parses it with the input
-/// function of the type it inferred for the placeholder, as it would parse a
-/// literal.
+/// A parameter of a built statement. Text goes in text format: the server
+/// parses it with the input function of the type it inferred for the
+/// placeholder, as it would parse a literal. Bytes go in binary format, which
+/// for `bytea` is the bytes themselves.
 #[derive(Debug)]
-pub(super) struct TextParam<'a>(pub &'a str);
+pub(super) struct BoundParam<'a>(pub &'a Param);
 
-impl ToSql for TextParam<'_> {
+impl ToSql for BoundParam<'_> {
     fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        out.extend_from_slice(self.0.as_bytes());
+        out.extend_from_slice(match self.0 {
+            Param::Text(text) => text.as_bytes(),
+            Param::Bytes(bytes) => bytes,
+        });
         Ok(IsNull::No)
     }
 
@@ -98,7 +105,10 @@ impl ToSql for TextParam<'_> {
     }
 
     fn encode_format(&self, _: &Type) -> Format {
-        Format::Text
+        match self.0 {
+            Param::Text(_) => Format::Text,
+            Param::Bytes(_) => Format::Binary,
+        }
     }
 
     to_sql_checked!();

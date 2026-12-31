@@ -439,6 +439,104 @@ fn null_and_empty_text_survive_a_copy_inside_krust(cx: &mut TestAppContext) {
     );
 }
 
+/// `id`, `data` and `tag`, two binary columns, with the server's hex function.
+fn binaries(store: Store, prefix: &str, setup: &str) -> (Scratch, &'static str) {
+    let (columns, hex) = match store {
+        Store::Postgres => (
+            "id serial PRIMARY KEY, data bytea, tag bytea",
+            "encode(data, 'hex'), encode(tag, 'hex')",
+        ),
+        Store::MariaDb => (
+            "id int AUTO_INCREMENT PRIMARY KEY, data blob, tag binary(2)",
+            "lower(hex(data)), lower(hex(tag))",
+        ),
+    };
+    let setup = setup.replace(
+        "{hex}",
+        match store {
+            Store::Postgres => "decode",
+            Store::MariaDb => "unhex",
+        },
+    );
+    let setup = match store {
+        Store::Postgres => setup.replace("')", "', 'hex')"),
+        Store::MariaDb => setup,
+    };
+    (Scratch::create_in(store, prefix, columns, &setup), hex)
+}
+
+/// Opens Review and applies every pending change.
+fn apply(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    step(cx, window, |window, cx| window.click("review-open", cx));
+    step(cx, window, |window, cx| window.click("review-apply", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        assert_eq!(label(window, "review-error"), "");
+        window.try_find("review-dialog").is_none() && window.try_find("pending-count").is_none()
+    });
+}
+
+fn some(values: &[&str]) -> Vec<Option<String>> {
+    values.iter().map(|value| Some(value.to_string())).collect()
+}
+
+#[gpui_kit::test]
+fn copied_bytes_paste_as_the_same_bytes(cx: &mut TestAppContext) {
+    copied_bytes(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_copied_bytes_paste_as_the_same_bytes(cx: &mut TestAppContext) {
+    copied_bytes(cx, Store::MariaDb);
+}
+
+fn copied_bytes(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let (scratch, hex) = binaries(
+        store,
+        "sel_bytes",
+        "INSERT INTO {table} (data, tag) VALUES ({hex}('dead00ff'), {hex}('5c78')), \
+         (NULL, NULL), (NULL, NULL)",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = common::open_table_in(cx, dir.path(), store, &scratch.name, false);
+    const DATA: usize = 2;
+    const TAG: usize = 3;
+
+    click(cx, window, 0, DATA, PLAIN);
+    click(cx, window, 0, TAG, SHIFT);
+    press(cx, window, &key("c"));
+    assert_eq!(clipboard(cx), "\\xdead00ff\t\\x5c78");
+    // Over itself, nothing changes.
+    press(cx, window, &key("v"));
+    assert_eq!(text(cx, window, "pending-count"), "");
+    click(cx, window, 1, DATA, PLAIN);
+    press(cx, window, &key("v"));
+    assert_eq!(shown(cx, window, 1, DATA), r"\xdead00ff · 4 bytes");
+
+    // The hex text that another app gives back, and what a user types.
+    cx.write_to_clipboard(ClipboardItem::new_string(r"\xdead00FF".into()));
+    click(cx, window, 2, DATA, PLAIN);
+    press(cx, window, &key("v"));
+    click(cx, window, 2, TAG, PLAIN);
+    step(cx, window, |window, cx| {
+        window.press("enter", cx);
+        window.input(r"\x0041", cx);
+        window.press("enter", cx);
+    });
+
+    apply(cx, window);
+    assert_eq!(
+        scratch.rows(hex, "id"),
+        [
+            some(&["dead00ff", "5c78"]),
+            some(&["dead00ff", "5c78"]),
+            some(&["dead00ff", "0041"]),
+        ]
+    );
+}
+
 #[gpui_kit::test]
 fn cut_and_set_null_leave_not_null_columns(cx: &mut TestAppContext) {
     if !common::live() {

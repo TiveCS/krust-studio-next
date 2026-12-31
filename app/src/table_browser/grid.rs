@@ -23,7 +23,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
-    model::{Cell, Column, ColumnKind, Direction, ResultSet, Sort, Value},
+    model::{BYTES_PREVIEW_LEN, Cell, Column, ColumnKind, Direction, ResultSet, Sort, Value},
     sql::{
         ColumnDefault, ColumnInfo, Dialect, ForeignKey, SqlDriver, SqlError, TableDetails,
         TableRef,
@@ -1177,6 +1177,10 @@ fn shown_value(value: &Value) -> Shown<'_> {
     match value {
         Value::Null => Shown::Null,
         Value::Text(text) => Shown::Text(text),
+        Value::Bytes(bytes) => Shown::Bytes {
+            len: bytes.len() as u64,
+            preview: &bytes[..bytes.len().min(BYTES_PREVIEW_LEN)],
+        },
     }
 }
 

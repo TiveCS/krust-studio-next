@@ -19,14 +19,14 @@ use gpui_kit::*;
 use krust_core::{
     model::{Cell, ColumnKind, Value},
     sql::{
-        ColumnInfo, SqlDriver, SqlError, Statement,
+        ColumnInfo, Param, SqlDriver, SqlError, Statement,
         edit::{Entry, Target},
     },
 };
 
 use super::super::{
-    grid::Grid, new_sql_preview_editor, review_dialog_max_height, review_dialog_width,
-    review_sql_height,
+    grid::{Grid, hex},
+    new_sql_preview_editor, review_dialog_max_height, review_dialog_width, review_sql_height,
 };
 use super::ApplyReview;
 use crate::{
@@ -985,6 +985,7 @@ fn entry_matches(
     let value_matches = |value: &Value| match value {
         Value::Null => contains("null"),
         Value::Text(text) => contains(text),
+        Value::Bytes(bytes) => contains(&format!("{} bytes", bytes.len())),
     };
     match entry {
         Entry::Row(edit) if edit.deleted => {
@@ -1085,6 +1086,7 @@ fn shown_value(value: &Value, palette: &Palette, mono: SharedString) -> AnyEleme
         Value::Null => token("NULL", palette, mono),
         Value::Text(text) if text.is_empty() => token("''", palette, mono),
         Value::Text(text) => div().truncate().child(short(text, 120)).into_any_element(),
+        Value::Bytes(bytes) => token(&format!("{} bytes", bytes.len()), palette, mono),
     }
 }
 
@@ -1115,7 +1117,12 @@ fn sql_preview<'a>(
             let values: Vec<String> = statement
                 .params
                 .iter()
-                .map(|value| literal(value))
+                .map(|param| match param {
+                    Param::Text(text) => literal(text),
+                    Param::Bytes(bytes) => {
+                        literal(&hex(&bytes[..bytes.len().min(32)], bytes.len() as u64))
+                    }
+                })
                 .collect();
             line.push_str("  -- values: ");
             line.push_str(&values.join(", "));
@@ -1161,7 +1168,7 @@ fn changes(n: usize) -> &'static str {
 mod tests {
     use krust_core::{
         model::{Cell, Column, ColumnKind, Value},
-        sql::{ColumnInfo, edit::Edits},
+        sql::{ColumnInfo, Param, edit::Edits},
     };
 
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
@@ -1170,7 +1177,7 @@ mod tests {
     fn statement(sql: &str, params: &[&str]) -> Statement {
         Statement {
             sql: sql.into(),
-            params: params.iter().map(|param| param.to_string()).collect(),
+            params: params.iter().map(|param| Param::from(*param)).collect(),
         }
     }
 

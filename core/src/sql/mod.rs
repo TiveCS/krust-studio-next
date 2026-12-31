@@ -362,12 +362,25 @@ pub struct Seek {
     pub inclusive: bool,
 }
 
-/// SQL with its bound parameters. Each parameter is text that the database
-/// casts to the type the statement expects.
+/// SQL with its bound parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
     pub sql: String,
-    pub params: Vec<String>,
+    pub params: Vec<Param>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Param {
+    /// Text that the database casts to the type the statement expects.
+    Text(String),
+    /// A binary value, sent as it is.
+    Bytes(Vec<u8>),
+}
+
+impl From<&str> for Param {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
 }
 
 /// What one statement of a script returned.

@@ -884,7 +884,7 @@ impl Grid {
             .collect();
         let names = names.join(", ");
         let label = match values.first() {
-            Some((_, Some(Value::Text(_)))) => format!("edit {names}"),
+            Some((_, Some(Value::Text(_) | Value::Bytes(_)))) => format!("edit {names}"),
             Some((_, Some(Value::Null))) => format!("set {names} to NULL"),
             Some((_, None)) => format!("use default for {names}"),
             None => return,
@@ -892,8 +892,13 @@ impl Grid {
         let Some(edits) = &mut self.edits else {
             return;
         };
+        let columns = &self.columns;
         edits.step(label, |edits| {
             for (column, value) in values {
+                let value = value.map(|value| match value {
+                    Value::Text(text) => Value::written(text, columns[column].column.kind),
+                    value => value,
+                });
                 match (target, row, value) {
                     (Target::Draft(id), _, value) => edits.set_draft(*id, column, value),
                     (Target::Row(_), Some(cells), Some(value)) => {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::Param;
 
 /// `items (id, name, note)` with primary key `id`.
 fn edits() -> Edits {
@@ -26,7 +27,7 @@ fn table() -> TableRef {
 }
 
 /// The SQL and parameters of each statement, for Postgres.
-fn sql(edits: &Edits) -> Vec<(String, Vec<String>)> {
+fn sql(edits: &Edits) -> Vec<(String, Vec<Param>)> {
     edits
         .statements(Dialect::Postgres, &table())
         .into_iter()
@@ -34,10 +35,10 @@ fn sql(edits: &Edits) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-fn statement(sql: &str, params: &[&str]) -> (String, Vec<String>) {
+fn statement(sql: &str, params: &[&str]) -> (String, Vec<Param>) {
     (
         sql.to_string(),
-        params.iter().map(|param| param.to_string()).collect(),
+        params.iter().map(|param| Param::from(*param)).collect(),
     )
 }
 

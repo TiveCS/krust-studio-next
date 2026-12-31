@@ -494,6 +494,9 @@ fn same(cell: &Cell, value: &Value) -> bool {
     match (cell, value) {
         (Cell::Null, Value::Null) => true,
         (Cell::Text(text), Value::Text(new)) => text == new,
+        (Cell::Bytes { len, preview }, Value::Bytes(new)) => {
+            *len == new.len() as u64 && preview == new
+        }
         _ => false,
     }
 }
