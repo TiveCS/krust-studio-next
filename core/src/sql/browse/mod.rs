@@ -5,12 +5,14 @@
 mod count;
 mod ops;
 mod pages;
+mod read;
 mod referenced;
 mod rows;
 
 pub use count::RowCount;
 pub use ops::{OpKind, search_filter};
 pub use pages::{PageCache, Ticket};
+pub use read::PageRead;
 pub use referenced::{REFERENCED_PAGE_ROWS, ReferencedRows, Typed};
 pub use rows::{Rows, RowsError};
 

@@ -5,7 +5,7 @@
 //! Table column 0 is the row number. Data column `i` is table column `i + 1`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Display,
     ops::Range,
     sync::Arc,
@@ -27,7 +27,7 @@ use krust_core::{
     sql::{
         ColumnDefault, ColumnInfo, Dialect, ForeignKey, SqlDriver, SqlError, TableDetails,
         TableRef,
-        browse::{PageCache, Query, RowCount, Ticket},
+        browse::{PAGE_ROWS, PageCache, Query, RowCount, Ticket},
         edit::{Draft, Edits, Place},
     },
 };
@@ -559,6 +559,17 @@ impl Grid {
         Self::changed(table, before, cx);
     }
 
+    /// Reads the rows again after other clients moved them.
+    fn reload_moved(table: &mut TableState<Self>, cx: &mut Context<TableState<Self>>) {
+        let selected = !table.delegate().selection.is_empty();
+        Self::reload(table, cx);
+        if selected {
+            let text =
+                "The rows changed on the server. They were read again, and nothing is selected.";
+            Self::say(table, text.into(), true, cx);
+        }
+    }
+
     /// Asks the server for the exact number of rows.
     pub fn count_rows(&mut self, cx: &mut Context<TableState<Self>>) {
         if self.counting {
@@ -645,20 +656,18 @@ impl Grid {
         let Some(ticket) = self.pages.next(self.viewport_rows(), self.count.rows()) else {
             return;
         };
-        // Next to a held page, the read seeks from that page's edge row
-        // instead of making the server skip every row before it.
-        let browse = self.query.page(
+        let read = self.pages.read(
+            ticket.page,
+            &self.query,
             &self.table,
             &self.read_columns,
             &self.primary_key,
-            ticket.page,
-            self.pages.anchor(ticket.page),
         );
         let driver = self.driver.clone();
         let reading = krust_core::spawn(async move {
             let started = Instant::now();
-            let rows = driver.browse(&browse).await;
-            rows.map(|rows| (rows, started.elapsed()))
+            let rows = driver.browse(&read.browse).await;
+            rows.map(|rows| (read.page(rows), started.elapsed()))
         });
         cx.spawn(async move |table, cx| {
             let outcome = joined(reading.await);
@@ -669,10 +678,12 @@ impl Grid {
         .detach();
     }
 
+    /// Takes in a page. `None` for its rows means that they no longer fit
+    /// beside the rows on screen, so all of them are read again.
     fn page_read(
         table: &mut TableState<Self>,
         ticket: Ticket,
-        outcome: Result<(ResultSet, Duration), SharedString>,
+        outcome: Result<(Option<ResultSet>, Duration), SharedString>,
         cx: &mut Context<TableState<Self>>,
     ) {
         let grid = table.delegate_mut();
@@ -681,13 +692,24 @@ impl Grid {
         let (rows, error) = match outcome {
             Ok((rows, took)) => {
                 grid.last_read = Some(took);
-                (Some(rows), None)
+                (rows, None)
             }
             Err(error) => (None, Some(error)),
         };
+        let moved = rows.is_none() && error.is_none();
         let len = rows.as_ref().map(|rows| rows.len() as u64);
-        if !grid.pages.finish(ticket, rows, viewport) {
+        // An action on the selection must find the rows that the user picked,
+        // however far the grid scrolls and whatever other clients do.
+        let top = grid.drafts_at(Place::Top);
+        let edges = grid.selection.edges().into_iter();
+        let picked: HashSet<u64> = edges
+            .filter_map(|row| Some(row.checked_sub(top)? as u64 / PAGE_ROWS))
+            .collect();
+        if !(grid.pages).finish(ticket, rows, viewport, |page| picked.contains(&page)) {
             return;
+        }
+        if moved {
+            return Self::reload_moved(table, cx);
         }
         if let Some(len) = len
             && grid.count.page_read(ticket.page, len)

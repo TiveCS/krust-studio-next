@@ -1,6 +1,6 @@
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
-use super::{Anchor, PAGE_ROWS, Query, pages::anchor};
+use super::{PAGE_ROWS, PageRead, Query};
 use crate::{
     model::{Cell, Column, ColumnKind, Filter, Op, ResultSet},
     sql::{Browse, SqlDriver, SqlError, TableRef},
@@ -98,7 +98,8 @@ impl Rows {
         for (page, held) in self.walk() {
             match held {
                 None => return Some(page),
-                // A short page is the last one, so nothing follows it.
+                // A short page is the last one: no page before a held one
+                // is ever short. See [`PageRead::page`].
                 Some(held) if (held.len() as u64) < PAGE_ROWS => return None,
                 Some(_) => {}
             }
@@ -134,9 +135,9 @@ impl Rows {
             if bytes > MAX_BYTES {
                 return Err(RowsError::TooBig);
             }
-            let anchor: Option<Anchor<'_>> = anchor(&self.pages, page);
-            let browse = query.page(table, columns, primary_key, page, anchor);
-            let read = driver.browse(&browse).await.map_err(RowsError::Sql)?;
+            let read = PageRead::new(&self.pages, query, table, columns, primary_key, page);
+            let rows = driver.browse(&read.browse).await.map_err(RowsError::Sql)?;
+            let read = read.page(rows).ok_or(RowsError::Changed)?;
             bytes += read.rows().flatten().map(size).sum::<usize>();
             self.pages.insert(page, Arc::new(read));
         }
@@ -302,7 +303,7 @@ mod tests {
             let viewport = page * PAGE_ROWS..page * PAGE_ROWS + 1;
             let ticket = cache.next(viewport.clone(), u64::MAX).unwrap();
             assert_eq!(ticket.page, page);
-            cache.finish(ticket, Some(set), viewport);
+            cache.finish(ticket, Some(set), viewport, |_| false);
         }
         cache
     }

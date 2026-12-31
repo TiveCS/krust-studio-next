@@ -151,7 +151,7 @@ type Table = TableState<Grid>;
 
 impl Grid {
     /// Shows a short message over the grid.
-    fn say(table: &mut Table, text: String, refused: bool, cx: &mut Context<Table>) {
+    pub(super) fn say(table: &mut Table, text: String, refused: bool, cx: &mut Context<Table>) {
         let time = if refused { REFUSAL_TIME } else { NOTICE_TIME };
         let gone = cx.spawn(async move |table, cx| {
             cx.background_executor().timer(time).await;

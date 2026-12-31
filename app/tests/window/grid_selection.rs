@@ -6,8 +6,8 @@ use std::path::Path;
 
 use crate::common::{self, LIVE_WAIT, Scratch, Store, cell, cell_id, label};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ClipboardItem, Modifiers, MouseButton, TestAppContext,
-    Window, point, px,
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, Modifiers, MouseButton, ScrollDelta,
+    TestAppContext, Window, point, px,
     test::{TestEventExt as _, TestWindowExt as _},
 };
 
@@ -1085,4 +1085,155 @@ fn review_lists_thousands_of_changes(cx: &mut TestAppContext) {
         scratch.rows("name", "id"),
         [[Some("name 1101".to_string())]]
     );
+}
+
+/// [`items`] whose row count the planner knows, so the grid shows them all.
+fn many_items(store: Store, prefix: &str) -> Scratch {
+    let scratch = items(store, prefix, 12_000);
+    scratch.run(match store {
+        Store::Postgres => "ANALYZE {table}",
+        Store::MariaDb => "ANALYZE TABLE {table}",
+    });
+    scratch
+}
+
+/// Scrolls the grid by whole rows, and waits until the row at the top is
+/// there.
+fn scroll_to(cx: &mut TestAppContext, window: AnyWindowHandle, from: usize, to: usize) {
+    let rows = to as f32 - from as f32;
+    step(cx, window, |window, cx| {
+        let by = ScrollDelta::Pixels(point(px(0.), px(-28. * rows)));
+        window.scroll("table", by, cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, to + 2, ID).is_some()
+    });
+}
+
+/// Scrolls down through 23 pages, so the first ones leave the grid's cache.
+fn scroll_far(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    for page in 0..23 {
+        scroll_to(cx, window, page * 500, (page + 1) * 500);
+    }
+}
+
+#[gpui_kit::test]
+fn a_picked_row_is_the_one_acted_on_after_a_long_scroll(cx: &mut TestAppContext) {
+    picked_after_scroll(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_a_picked_row_is_the_one_acted_on_after_a_long_scroll(cx: &mut TestAppContext) {
+    picked_after_scroll(cx, Store::MariaDb);
+}
+
+fn picked_after_scroll(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = many_items(store, "sel_far");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), store, &scratch);
+    click(cx, window, 2, 0, PLAIN);
+    scroll_far(cx, window);
+    scratch.run("INSERT INTO {table} (id, name) VALUES (-3, 'x'), (-2, 'x'), (-1, 'x')");
+    click(cx, window, 11_505, 0, ctrl());
+    assert_eq!(shown(cx, window, 11_505, ID), "11506");
+    press(cx, window, "delete");
+    assert_eq!(text(cx, window, "pending-count"), "2 changes");
+    apply(cx, window);
+    let left = scratch.rows("id", "id");
+    let ids: Vec<i64> = left
+        .iter()
+        .map(|row| row[0].as_ref().unwrap().parse().unwrap())
+        .collect();
+    let gone: Vec<i64> = (1..=12_000)
+        .filter(|id| ids.binary_search(id).is_err())
+        .collect();
+    assert_eq!(gone, [3, 11_506]);
+}
+
+#[gpui_kit::test]
+fn a_range_reads_the_rows_between_its_ends_or_says_that_they_changed(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = many_items(Store::Postgres, "sel_between");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+
+    // All rows but the third, copied after its page would have left and new
+    // rows came in above it.
+    click(cx, window, 2, 0, PLAIN);
+    press(cx, window, &key("a"));
+    click(cx, window, 2, 0, ctrl());
+    scroll_far(cx, window);
+    scratch.run("INSERT INTO {table} (id, name) VALUES (-3, 'x'), (-2, 'x'), (-1, 'x')");
+    press(cx, window, &key("c"));
+    wait_for_notice(cx, window, "Copied 11,999 rows");
+    let ids = |text: &str| -> Vec<i64> {
+        let ids = text.lines().map(|line| line.split('\t').next().unwrap());
+        ids.map(|id| id.parse().unwrap()).collect()
+    };
+    let want: Vec<i64> = (1..=12_000).filter(|id| *id != 3).collect();
+    assert_eq!(ids(&clipboard(cx)), want);
+
+    // A range from the third row on. The rows between leave the cache.
+    press(cx, window, "escape");
+    scroll_to(cx, window, 11_500, 0);
+    let first = if shown(cx, window, 0, ID) == "1" {
+        2
+    } else {
+        5
+    };
+    click(cx, window, first, 0, PLAIN);
+    assert_eq!(shown(cx, window, first, ID), "3");
+    scroll_far(cx, window);
+    let last = shown(cx, window, 11_505, ID);
+    click(cx, window, 11_505, 0, SHIFT);
+    press(cx, window, &key("c"));
+    let rows = last.parse::<usize>().unwrap() - 2;
+    wait_for_notice(cx, window, &format!("Copied {} rows", with_comma(rows)));
+    let want: Vec<i64> = (3..=last.parse().unwrap()).collect();
+    assert_eq!(ids(&clipboard(cx)), want);
+
+    // Another client deletes a row between them.
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    scratch.run("DELETE FROM {table} WHERE id = 700");
+    press(cx, window, &key("c"));
+    wait_for_notice(
+        cx,
+        window,
+        "The rows changed on the server. Reload them and select again.",
+    );
+    assert_eq!(clipboard(cx), "before");
+}
+
+fn with_comma(n: usize) -> String {
+    format!("{},{:03}", n / 1_000, n % 1_000)
+}
+
+/// The first page, read again from the page after it, is short when another
+/// client deleted rows from it. That is not the end of the table.
+#[gpui_kit::test]
+fn rows_gone_above_do_not_cut_the_table_short(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = many_items(Store::Postgres, "sel_above");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    scroll_far(cx, window);
+    scratch.run("DELETE FROM {table} WHERE id <= 3");
+    for page in (0..23).rev() {
+        scroll_to(cx, window, (page + 1) * 500, page * 500);
+    }
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, 0, ID).as_deref() == Some("4")
+    });
+    let status = text(cx, window, "grid-status");
+    assert!(status.starts_with("Rows 1–"), "{status}");
+    assert!(!status.contains("of 497"), "{status}");
+    scroll_to(cx, window, 0, 600);
+    assert_eq!(shown(cx, window, 602, ID), "606");
 }

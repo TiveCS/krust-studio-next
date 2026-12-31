@@ -313,6 +313,18 @@ impl Selection {
         }
     }
 
+    /// The first and last row of each selected range. What lies between two
+    /// of them is selected or not whatever happens to its rows, so these are
+    /// the rows that tell what the user picked.
+    pub fn edges(&self) -> Vec<usize> {
+        let ranges = match self {
+            Self::Rows(rows) => rows.kept.iter().cloned().chain([rows.active()]).collect(),
+            _ => self.rows(),
+        };
+        let edges = ranges.iter().flat_map(|range| [range.start, range.end - 1]);
+        edges.filter(|row| *row < usize::MAX - 1).collect()
+    }
+
     /// How many rows are selected in a grid of `rows` rows.
     pub fn row_count(&self, rows: usize) -> usize {
         self.rows()
