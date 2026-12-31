@@ -181,26 +181,6 @@ impl Pending {
             }
         }
     }
-
-    /// Whether a server refuses this change while the table has key `from`:
-    /// another type of a column in it, `NOT NULL` against its `SET NULL`, or
-    /// a delete of a column in it or of an index that serves it.
-    fn waits_for_the_end_of(&self, from: &ForeignKey) -> bool {
-        let holds = |name: &str| from.columns.iter().any(|pair| pair.column == name);
-        match self {
-            Self::AlterColumn { from: was, to: now } => {
-                let sets_null = [from.on_delete, from.on_update];
-                holds(&was.name)
-                    && (was.data_type != now.data_type
-                        || was.nullable
-                            && !now.nullable
-                            && sets_null.contains(&ReferentialAction::SetNull))
-            }
-            Self::DropColumn(column) => holds(&column.name),
-            Self::DropIndex(index) => serves(index, from),
-            _ => false,
-        }
-    }
 }
 
 /// The names of columns of `table` that `key` holds: our columns, and the ones
@@ -797,6 +777,40 @@ impl Draft {
         }
     }
 
+    /// Whether a server refuses `pending` while the table has key `from`:
+    /// another type of a column in it, `NOT NULL` against its `SET NULL`, or
+    /// a delete of a column in it or of an index that serves it. A column
+    /// takes the indexes over it along, so its delete waits with theirs.
+    fn waits_for_the_end_of(&self, pending: &Pending, from: &ForeignKey) -> bool {
+        let ours = |name: &str| from.columns.iter().any(|pair| pair.column == name);
+        let own = self.table.as_ref() == Some(&from.referenced_table);
+        let theirs = |name: &str| {
+            from.columns
+                .iter()
+                .any(|pair| pair.referenced_column == name)
+        };
+        let holds = |name: &str| ours(name) || own && theirs(name);
+        match pending {
+            Pending::AlterColumn { from: was, to: now } => {
+                let sets_null = [from.on_delete, from.on_update];
+                holds(&was.name) && was.data_type != now.data_type
+                    || ours(&was.name)
+                        && was.nullable
+                        && !now.nullable
+                        && sets_null.contains(&ReferentialAction::SetNull)
+            }
+            Pending::DropColumn(column) => {
+                holds(&column.name)
+                    || self.cards.iter().any(|card| {
+                        matches!(&card.pending, Pending::DropIndex(index)
+                            if serves(index, from) && index.columns.contains(&column.name))
+                    })
+            }
+            Pending::DropIndex(index) => serves(index, from),
+            _ => false,
+        }
+    }
+
     /// Whether the change of a foreign key on `card` has to run as a delete
     /// and an add with other changes between them. The old key must be gone
     /// before one of them can run, and the new key needs that one done: a
@@ -818,13 +832,17 @@ impl Draft {
         self.cards
             .iter()
             .map(|card| &card.pending)
-            .filter(|pending| pending.waits_for_the_end_of(from))
+            .filter(|pending| self.waits_for_the_end_of(pending, from))
             .any(|pending| match pending {
                 Pending::AlterColumn { from: was, to: now } => {
                     let key = ColumnKey::Read(was.name.clone());
+                    let own = self.table.as_ref() == Some(&to.referenced_table);
                     was.name != now.name
                         || was.data_type != now.data_type
-                            && to.columns.iter().any(|(ours, _)| *ours == key)
+                            && to
+                                .columns
+                                .iter()
+                                .any(|(ours, theirs)| *ours == key || own && *theirs == was.name)
                 }
                 Pending::DropColumn(column) => column_named(&column.name),
                 Pending::DropIndex(index) => {
@@ -911,11 +929,22 @@ impl Draft {
             };
             whole.iter().any(|key| {
                 matches!(&key.pending, Pending::ChangeForeignKey { from, .. }
-                    if waiting.pending.waits_for_the_end_of(from))
+                    if self.waits_for_the_end_of(&waiting.pending, from))
             })
         };
+        // An added key may need what waited: another type of its column.
+        let last = |card: &Card| {
+            matches!(&card.pending, Pending::AddForeignKey(_))
+                || apart.iter().any(|apart| apart.id == card.id)
+        };
         let mut cards: Vec<&Card> = whole.iter().chain(&apart).copied().collect();
-        cards.sort_by_key(|card| (after_a_key(card), card.pending.rank(), card.id));
+        cards.sort_by_key(|card| {
+            (
+                after_a_key(card) || last(card),
+                card.pending.rank(),
+                card.id,
+            )
+        });
         changes.extend(cards.into_iter().filter_map(|card| {
             let change = match &card.pending {
                 Pending::AddColumn(column) => SchemaChange::AddColumn(column.clone()),
@@ -1576,6 +1605,50 @@ mod tests {
         draft.edit_column(&read("customer_id"), |c| c.nullable = false);
         draft.move_column(&read("customer_id"), None);
         assert_eq!(kinds(&draft), ["change key", "alter", "move"]);
+    }
+
+    #[test]
+    fn a_column_goes_with_the_index_that_serves_the_old_key() {
+        let mut details = orders();
+        details.indexes[0].columns.push("note".into());
+        let mut draft = Draft::of(&table(), &details);
+        let key = KeyRef::Read("orders_customer_fk".into());
+        draft.edit_foreign_key(&key, |key| key.on_delete = ReferentialAction::Cascade);
+        draft.delete_column(&read("note"));
+        draft.drop_index("orders_customer_idx");
+        assert_eq!(kinds(&draft), ["change key", "drop index", "drop"]);
+        // A new column of that name needs the old one gone first.
+        draft.add_column(ColumnDef::new("note", "integer"));
+        assert_eq!(
+            kinds(&draft),
+            ["drop key", "drop index", "drop", "add", "add key"]
+        );
+    }
+
+    #[test]
+    fn an_added_key_runs_after_what_waits_for_a_changed_one() {
+        let mut draft = Draft::of(&table(), &orders());
+        let key = KeyRef::Read("orders_customer_fk".into());
+        draft.edit_foreign_key(&key, |key| key.columns[0].0 = read("id"));
+        draft.edit_column(&read("customer_id"), |c| c.data_type = "integer".into());
+        draft.add_foreign_key(new_key("second_fk", read("customer_id")));
+        assert_eq!(kinds(&draft), ["change key", "alter", "add key"]);
+    }
+
+    #[test]
+    fn a_type_change_waits_for_a_key_to_its_own_table() {
+        let at = KeyRef::Read("orders_parent_fk".into());
+        let mut draft = Draft::of(&table(), &tree());
+        draft.edit_column(&read("id"), |c| c.data_type = "integer".into());
+        let away = draft.edit_foreign_key(&at, |key| {
+            key.referenced_table = TableRef::new("public", "customers");
+        });
+        assert_eq!(kinds(&draft), ["change key", "alter"]);
+        draft.edit_foreign_key(&away, |key| {
+            key.referenced_table = table();
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        assert_eq!(kinds(&draft), ["drop key", "alter", "add key"]);
     }
 
     #[test]

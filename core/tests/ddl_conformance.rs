@@ -969,6 +969,80 @@ async fn a_refused_key_stops_the_deletes_behind_it(store: Store) {
     .await;
 }
 
+/// The index that a changed key had goes with a column of it, which would
+/// take the index along if it went first.
+#[tokio::test]
+async fn postgres_an_index_goes_before_its_column_behind_a_changed_key() {
+    let store = Store::Postgres;
+    let family = Family::new(store, "f14_order");
+    with_scratch(store, family.tables(), move |db| async move {
+        family.create(&db, "").await;
+        let index = format!("{}_i", family.key);
+        db.execute(&format!(
+            "CREATE INDEX {index} ON {} (a, b)",
+            db.dialect().quote_table(&family.child)
+        ))
+        .await
+        .unwrap();
+        let before = db.describe(&family.child).await.unwrap();
+        let mut draft = Draft::of(&family.child, &before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        draft.delete_column(&ours("b"));
+        draft.drop_index(&index);
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.foreign_keys[0].on_delete, ReferentialAction::Cascade);
+        assert_eq!(after.columns.len(), 2);
+        assert_eq!(after.indexes.len(), 1, "the primary key");
+    })
+    .await;
+}
+
+/// A key moves away from a column, which gets another type for a new key.
+async fn a_new_key_waits_for_the_type_behind_a_changed_key(store: Store) {
+    let family = Family::new(store, "f14_second");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "").await;
+        let t = |table: &TableRef| db.dialect().quote_table(table);
+        for sql in [
+            format!(
+                "ALTER TABLE {} ADD COLUMN big bigint UNIQUE",
+                t(&family.new)
+            ),
+            format!("UPDATE {} SET big = 1", t(&family.new)),
+            format!("UPDATE {} SET a = 1, b = 1", t(&family.child)),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let mut draft = Draft::of(&family.child, &before);
+        let moved = draft.edit_foreign_key(&family.read_key(), |key| {
+            key.name = format!("{}_b", family.key);
+            key.columns[0].0 = ours("b");
+        });
+        let mut second = draft.foreign_key(&moved).unwrap();
+        second.name = format!("{}_c", family.key);
+        second.referenced_table = family.new.clone();
+        second.columns = vec![(ours("a"), "big".into())];
+        draft.add_foreign_key(second);
+        draft.edit_column(&ours("a"), |column| column.data_type = "bigint".into());
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        let keys: Vec<(&str, &str)> = after
+            .foreign_keys
+            .iter()
+            .map(|key| {
+                let pair = &key.columns[0];
+                (pair.column.as_str(), pair.referenced_column.as_str())
+            })
+            .collect();
+        assert_eq!(keys, [("b", "id"), ("a", "big")]);
+        assert_eq!(after.columns[1].column.db_type, store.type_name("bigint"));
+    })
+    .await;
+}
+
 /// MariaDB keeps its name for a key in two statements. When the second one
 /// does not run, the new key is there under its temporary name, and what is
 /// left of the draft names it.
@@ -1710,6 +1784,7 @@ for_each_store!(
     a_key_moves_to_other_columns_or_stays,
     a_changed_key_and_its_columns_type,
     a_key_to_its_own_table_follows_a_rename,
+    a_new_key_waits_for_the_type_behind_a_changed_key,
     a_refused_key_stops_the_deletes_behind_it,
     the_catalog_lists_the_keys_a_foreign_key_can_point_at,
     describe_tells_a_view_from_a_table,
