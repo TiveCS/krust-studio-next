@@ -1359,7 +1359,7 @@ fn default_or_none(column: &ColumnDef, dialect: Dialect) -> String {
 /// One line per part of a column that changes: `Default  'standard'  →  'gold'`.
 fn alter_lines(from: &ColumnDef, to: &ColumnDef, dialect: Dialect) -> Vec<String> {
     let yes_no = |nullable: bool| if nullable { "Yes" } else { "No" }.to_string();
-    let comment = |column: &ColumnDef| column.comment.clone().unwrap_or_else(|| "none".into());
+    let or_none = |text: &Option<String>| text.clone().unwrap_or_else(|| "none".into());
     diff_lines([
         ("Name", from.name.clone(), to.name.clone()),
         ("Type", from.data_type.clone(), to.data_type.clone()),
@@ -1369,7 +1369,8 @@ fn alter_lines(from: &ColumnDef, to: &ColumnDef, dialect: Dialect) -> Vec<String
             default_or_none(from, dialect),
             default_or_none(to, dialect),
         ),
-        ("Comment", comment(from), comment(to)),
+        ("Comment", or_none(&from.comment), or_none(&to.comment)),
+        ("CHECK", or_none(&from.check), or_none(&to.check)),
     ])
 }
 

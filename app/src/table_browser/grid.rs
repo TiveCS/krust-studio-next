@@ -1634,6 +1634,7 @@ mod tests {
             collation: None,
             on_update: None,
             attributes: Vec::new(),
+            check: None,
         };
         assert_eq!(
             column_hint(&info, true, Some("References shop.customers(id)")).as_ref(),

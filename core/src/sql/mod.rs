@@ -346,6 +346,11 @@ pub struct ColumnInfo {
     /// `INVISIBLE`. Kept through a column edit like `collation`. Always empty
     /// on Postgres.
     pub attributes: Vec<String>,
+    /// MariaDB: the condition of the `CHECK` that is part of the column, such
+    /// as the ``json_valid(`doc`)`` of a `json` column. Kept through a column
+    /// edit like `collation`. A constraint of the table is not listed. Always
+    /// `None` on Postgres, where an edit leaves every constraint in place.
+    pub check: Option<String>,
 }
 
 /// A column default.

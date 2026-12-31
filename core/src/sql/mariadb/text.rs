@@ -6,7 +6,10 @@ use mysql_async::{
     consts::{ColumnFlags, ColumnType},
 };
 
-use crate::model::{BYTES_PREVIEW_LEN, Cell, Column, ColumnKind};
+use crate::{
+    model::{BYTES_PREVIEW_LEN, Cell, Column, ColumnKind},
+    sql::ddl::term::close,
+};
 
 /// The kind of a catalog column, from `information_schema.columns.data_type`.
 /// MariaDB's `json` is an alias for `longtext`, so its catalog type is
@@ -113,9 +116,68 @@ pub(super) fn cell(kind: ColumnKind, value: Value) -> Cell {
     }
 }
 
+/// The condition of each `CHECK` that is part of a column, after the column's
+/// name, from what `SHOW CREATE TABLE` returns: one column per line, with its
+/// check at the end.
+pub(super) fn column_checks(create: &str) -> Vec<(String, String)> {
+    let checks = create.lines().filter_map(|line| {
+        let chars: Vec<char> = line.trim_start().chars().collect();
+        let quote = *chars.first().filter(|ch| matches!(ch, '`' | '"'))?;
+        let end = close(&chars, 0, quote, false)?;
+        let name: String = chars[1..end].iter().collect();
+        let name = name.replace(&format!("{quote}{quote}"), &quote.to_string());
+        let clause: Vec<char> = "CHECK (".chars().collect();
+        let (mut at, mut depth, mut start) = (end + 1, 0, None);
+        while at < chars.len() {
+            if depth == 0 && chars[at..].starts_with(&clause) {
+                start = Some(at + clause.len());
+            }
+            match chars[at] {
+                '\'' => at = close(&chars, at, '\'', true)?,
+                quote @ ('`' | '"') => at = close(&chars, at, quote, false)?,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if let (0, Some(start)) = (depth, start) {
+                        return Some((name, chars[start..at].iter().collect()));
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        None
+    });
+    checks.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_belongs_to_the_column_on_its_line() {
+        let create = r"CREATE TABLE `t` (
+  `id` int(11) NOT NULL,
+  `CHECK (1)` int(11) DEFAULT NULL COMMENT 'it''s \' CHECK (`a` > 1)',
+  `kind` enum('CHECK (2)','b') DEFAULT 'b' CHECK (`kind` <> ')' and (`id` > 1)),
+  `do``c` longtext CHARACTER SET utf8mb4 DEFAULT NULL COMMENT 'c' CHECK (json_valid(`do``c`)),
+  PRIMARY KEY (`id`),
+  CONSTRAINT `named` CHECK (`id` < 9)
+) ENGINE=InnoDB";
+        let checks = column_checks(create);
+        let checks: Vec<(&str, &str)> = checks
+            .iter()
+            .map(|(name, check)| (name.as_str(), check.as_str()))
+            .collect();
+        assert_eq!(
+            checks,
+            [
+                ("kind", "`kind` <> ')' and (`id` > 1)"),
+                ("do`c", "json_valid(`do``c`)")
+            ]
+        );
+    }
 
     #[test]
     fn bytes_of_a_binary_column_become_a_bytes_cell() {

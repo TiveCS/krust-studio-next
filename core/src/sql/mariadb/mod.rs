@@ -125,6 +125,24 @@ impl MariaDbDriver {
         conn.exec(sql, params).await.map_err(sql_error)
     }
 
+    /// The checks that are part of a column of `table`, by the column's name.
+    /// `information_schema.check_constraints` names such a check after its
+    /// column, but keeps the old name when the column is renamed. A user who
+    /// may not see the definition cannot change it either.
+    async fn column_checks(&self, table: &TableRef) -> Result<Vec<(String, String)>> {
+        let sql = format!("SHOW CREATE TABLE {}", Dialect::MariaDb.quote_table(table));
+        let mut conn = self.conn.lock().await;
+        let row: Option<Row> = match conn.query_first(sql).await {
+            Err(mysql_async::Error::Server(_)) => None,
+            row => row.map_err(sql_error)?,
+        };
+        let create: Option<String> = row.map(|row| get(&row, 1)).transpose()?;
+        Ok(create
+            .as_deref()
+            .map(text::column_checks)
+            .unwrap_or_default())
+    }
+
     /// The foreign keys whose key columns `columns` picks in
     /// `information_schema.key_column_usage` and whose rules `rules` picks in
     /// `referential_constraints`, by table and constraint name. Each filter
@@ -450,7 +468,9 @@ impl SqlDriver for MariaDbDriver {
         let estimated_rows = get(relation, 0)?;
         let table_collation: Option<String> = get(relation, 1)?;
 
-        let columns = self
+        let is_view: bool = get(relation, 2)?;
+
+        let mut columns: Vec<ColumnInfo> = self
             .catalog(
                 &format!(
                     "SELECT {COLUMNS} FROM information_schema.columns
@@ -463,6 +483,13 @@ impl SqlDriver for MariaDbDriver {
             .iter()
             .map(|row| mariadb_column_info(row, 0, table_collation.as_deref()))
             .collect::<Result<_>>()?;
+        if !is_view {
+            for (name, check) in self.column_checks(table).await? {
+                if let Some(info) = columns.iter_mut().find(|info| info.column.name == name) {
+                    info.check = Some(check);
+                }
+            }
+        }
 
         let mut indexes: Vec<IndexInfo> = Vec::new();
         let keys = self
@@ -516,7 +543,7 @@ impl SqlDriver for MariaDbDriver {
             foreign_keys,
             indexes,
             estimated_rows,
-            kind: if get(relation, 2)? {
+            kind: if is_view {
                 TableKind::View
             } else {
                 TableKind::Table
@@ -778,6 +805,7 @@ fn mariadb_column_info(
         collation: collation.filter(|collation| Some(collation.as_str()) != table_collation),
         on_update,
         attributes,
+        check: None,
     })
 }
 

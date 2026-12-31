@@ -1495,6 +1495,60 @@ async fn mariadb_an_edit_keeps_an_invisible_column_and_what_else_it_has() {
     .await;
 }
 
+/// A MariaDB column keeps the `CHECK` that is part of it, which is all that
+/// makes `longtext` a `json` column. Another type goes without that one.
+#[tokio::test]
+async fn mariadb_an_edit_keeps_the_check_of_a_column() {
+    let store = Store::MariaDb;
+    let table = store.table(&unique("f14_check"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        for sql in [
+            format!(
+                "CREATE TABLE {quoted} (id int PRIMARY KEY, qty int CHECK (qty > 1), \
+                 doc json, was json, CONSTRAINT other CHECK (id < 100))"
+            ),
+            // The server goes on naming the check after `was`.
+            format!("ALTER TABLE {quoted} RENAME COLUMN was TO body"),
+            format!("INSERT INTO {quoted} VALUES (1, 5, '{{}}', '7')"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let before = db.describe(&table).await.unwrap();
+        let check = |details: &TableDetails, name: &str| find(&details.columns, name).check.clone();
+        assert_eq!(check(&before, "qty").as_deref(), Some("`qty` > 1"));
+        assert_eq!(
+            check(&before, "body").as_deref(),
+            Some("json_valid(`body`)")
+        );
+        assert_eq!(check(&before, "id"), None);
+
+        let mut draft = Draft::of(&table, &before);
+        draft.edit_column(&ours("qty"), |column| {
+            column.name = "amount".into();
+            column.data_type = "bigint".into();
+        });
+        draft.edit_column(&ours("doc"), |column| column.comment = Some("hi".into()));
+        draft.edit_column(&ours("body"), |column| column.data_type = "int".into());
+        draft.move_column(&ours("doc"), None);
+        apply(&db, &table, &draft).await.unwrap();
+        let after = db.describe(&table).await.unwrap();
+        assert_eq!(check(&after, "amount").as_deref(), Some("`amount` > 1"));
+        assert_eq!(check(&after, "doc").as_deref(), Some("json_valid(`doc`)"));
+        assert_eq!(check(&after, "body"), None);
+        let broken = format!("INSERT INTO {quoted} (id, doc) VALUES (2, 'not json')");
+        assert!(db.execute(&broken).await.is_err());
+
+        // The type as it was brings the check back, and leaves no change.
+        let mut draft = Draft::of(&table, &after);
+        for data_type in ["varchar(20)", "longtext"] {
+            draft.edit_column(&ours("doc"), |column| column.data_type = data_type.into());
+        }
+        assert!(draft.is_empty());
+    })
+    .await;
+}
+
 /// The check before Add foreign key counts the rows whose value has no
 /// match, leaves out rows with `NULL`, and agrees with the server: the key
 /// fails while the count is above zero and goes on once it is zero.

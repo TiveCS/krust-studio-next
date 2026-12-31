@@ -1602,6 +1602,7 @@ mod tests {
             collation: None,
             on_update: None,
             attributes: Vec::new(),
+            check: None,
         }
     }
 

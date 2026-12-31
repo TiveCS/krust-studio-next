@@ -8,9 +8,10 @@
 //! index, key or move names its columns by key too, so a rename carries into
 //! it, and the names it runs with are read when [`Draft::changes`] runs.
 
-use super::{ColumnDef, SchemaChange, temporary_key_name};
+use super::{ColumnDef, SchemaChange, temporary_key_name, term::close};
 use crate::sql::{
-    ForeignKey, ForeignKeyColumn, IndexInfo, KeyOptions, ReferentialAction, TableDetails, TableRef,
+    Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, KeyOptions, ReferentialAction, TableDetails,
+    TableRef,
 };
 
 /// Names one card, for Undo.
@@ -434,6 +435,7 @@ impl Draft {
                 };
                 let mut to = self.altered(name).cloned().unwrap_or_else(|| read.clone());
                 edit(&mut to);
+                to.check = check_after(&read, &to);
                 let index = self.cards.iter().position(
                     |card| matches!(&card.pending, Pending::AlterColumn { from, .. } if &from.name == name),
                 );
@@ -1224,7 +1226,7 @@ fn edited<T: Clone + PartialEq>(from: &T, to: &T, now: &T) -> T {
 }
 
 fn edited_column(from: &ColumnDef, to: &ColumnDef, now: &ColumnDef) -> ColumnDef {
-    ColumnDef {
+    let mut column = ColumnDef {
         name: edited(&from.name, &to.name, &now.name),
         data_type: edited(&from.data_type, &to.data_type, &now.data_type),
         nullable: edited(&from.nullable, &to.nullable, &now.nullable),
@@ -1233,7 +1235,39 @@ fn edited_column(from: &ColumnDef, to: &ColumnDef, now: &ColumnDef) -> ColumnDef
         collation: edited(&from.collation, &to.collation, &now.collation),
         on_update: edited(&from.on_update, &to.on_update, &now.on_update),
         attributes: edited(&from.attributes, &to.attributes, &now.attributes),
+        check: None,
+    };
+    column.check = check_after(now, &column);
+    column
+}
+
+/// The check of column `read` once it is edited to `to`: it names the column
+/// as it is then. `json` is `longtext` with a check of its own on MariaDB,
+/// which goes with the type.
+fn check_after(read: &ColumnDef, to: &ColumnDef) -> Option<String> {
+    let check = read.check.as_ref()?;
+    let quoted = |name: &str| Dialect::MariaDb.quote_ident(name);
+    let (was, now) = (quoted(&read.name), quoted(&to.name));
+    let json = format!("json_valid({was})");
+    (to.data_type == read.data_type || *check != json).then(|| rename_ident(check, &was, &now))
+}
+
+/// `sql` with the quoted identifier `was` as `now`. Text in a string stays.
+fn rename_ident(sql: &str, was: &str, now: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let end = match chars[at] {
+            quote @ ('\'' | '`') => close(&chars, at, quote, quote == '\''),
+            _ => None,
+        };
+        let end = end.unwrap_or(at) + 1;
+        let piece: String = chars[at..end].iter().collect();
+        out += if piece == was { now } else { &piece };
+        at = end;
     }
+    out
 }
 
 fn edited_key(from: &NewForeignKey, to: &NewForeignKey, now: &NewForeignKey) -> NewForeignKey {
@@ -1283,6 +1317,7 @@ mod tests {
             collation: None,
             on_update: None,
             attributes: Vec::new(),
+            check: None,
         }
     }
 
@@ -1399,6 +1434,32 @@ mod tests {
         });
         assert!(draft.is_empty());
         assert_eq!(draft.columns()[2].state, ColumnState::Unchanged);
+    }
+
+    #[test]
+    fn the_check_of_a_column_follows_its_name_and_goes_with_json() {
+        let mut details = orders();
+        details.columns[1].check = Some("`customer_id` > 1".into());
+        details.columns[2].check = Some("json_valid(`note`)".into());
+        let mut draft = Draft::of(&table(), &details);
+        let check = |draft: &Draft, name: &str| draft.column(&read(name)).unwrap().check;
+        draft.edit_column(&read("customer_id"), |c| {
+            c.name = "it`s".into();
+            c.data_type = "integer".into();
+        });
+        assert_eq!(check(&draft, "customer_id").as_deref(), Some("`it``s` > 1"));
+        draft.edit_column(&read("note"), |c| c.data_type = "integer".into());
+        assert_eq!(check(&draft, "note"), None);
+        draft.edit_column(&read("note"), |c| c.data_type = "text".into());
+        assert_eq!(kinds(&draft), ["alter"], "the type is as it was");
+
+        // Someone changes the check: the edit has the new one.
+        details.columns[1].check = Some("`customer_id` <> '`customer_id`'".into());
+        draft.rebase(&table(), &details);
+        assert_eq!(
+            check(&draft, "customer_id").as_deref(),
+            Some("`it``s` <> '`customer_id`'")
+        );
     }
 
     #[test]

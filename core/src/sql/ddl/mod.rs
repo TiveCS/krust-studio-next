@@ -11,7 +11,7 @@
 //! [`SqlDriver::apply_ddl`]: super::SqlDriver::apply_ddl
 
 pub mod draft;
-mod term;
+pub(super) mod term;
 #[cfg(test)]
 mod tests;
 mod unmatched;
@@ -41,6 +41,8 @@ pub struct ColumnDef {
     pub on_update: Option<String>,
     /// See [`ColumnInfo::attributes`].
     pub attributes: Vec<String>,
+    /// See [`ColumnInfo::check`].
+    pub check: Option<String>,
 }
 
 impl ColumnDef {
@@ -56,6 +58,7 @@ impl ColumnDef {
             collation: None,
             on_update: None,
             attributes: Vec::new(),
+            check: None,
         }
     }
 }
@@ -71,6 +74,7 @@ impl From<&ColumnInfo> for ColumnDef {
             collation: info.collation.clone(),
             on_update: info.on_update.clone(),
             attributes: info.attributes.clone(),
+            check: info.check.clone(),
         }
     }
 }
@@ -494,6 +498,9 @@ impl Dialect {
             }
             if let Some(text) = comment(column) {
                 sql += &format!(" COMMENT {}", self.literal(text));
+            }
+            if let Some(check) = &column.check {
+                sql += &format!(" CHECK ({})", self.term(column, check)?);
             }
         }
         Ok(sql)

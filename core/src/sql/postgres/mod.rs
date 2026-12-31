@@ -677,6 +677,7 @@ fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
         collation: None,
         on_update: None,
         attributes: Vec::new(),
+        check: None,
     })
 }
 
