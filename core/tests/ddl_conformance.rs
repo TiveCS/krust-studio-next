@@ -18,8 +18,12 @@ use krust_core::{
     model::{Cell, RowChange, Secret, SqlConfig, TlsMode},
     sql::{
         ColumnDefault, ColumnInfo, DDL_LOCK_TIMEOUT, ForeignKey, ForeignKeyColumn, Outcome,
-        ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableKind, TableRef,
-        ddl::{ColumnDef, SchemaChange},
+        ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableDetails, TableKind, TableRef,
+        ddl::{
+            ColumnDef, SchemaChange,
+            draft::{ColumnKey, Draft, KeyRef},
+            temporary_key_name,
+        },
         mariadb::MariaDbDriver,
         postgres::PgDriver,
     },
@@ -513,6 +517,324 @@ async fn foreign_keys_and_indexes_come_and_go(store: Store) {
                 .any(|index| index.name == unique_name)
         );
         assert_eq!(db.referenced_by(&parent).await.unwrap(), []);
+    })
+    .await;
+}
+
+/// Applies `draft` as Review SQL does without a transaction: one change at a
+/// time, until one fails.
+async fn apply(db: &Arc<dyn SqlDriver>, table: &TableRef, draft: &Draft) -> Result<(), SqlError> {
+    for (_, change) in draft.changes() {
+        let sql = db.dialect().schema_change(table, &change).unwrap();
+        db.apply_ddl(&sql.statements).await?;
+    }
+    Ok(())
+}
+
+/// The tables of a test that changes a foreign key: `old` holds the ids 1 and
+/// 2, `new` holds 1 only, and each row of `child` points at one of `old`.
+#[derive(Clone)]
+struct Family {
+    old: TableRef,
+    new: TableRef,
+    child: TableRef,
+    /// The name of the key from `child` . `a` to `old` . `id`.
+    key: String,
+}
+
+impl Family {
+    fn new(store: Store, prefix: &str) -> Self {
+        let name = unique(prefix);
+        Self {
+            old: store.table(&format!("{name}_old")),
+            new: store.table(&format!("{name}_new")),
+            child: store.table(&format!("{name}_child")),
+            key: format!("{name}_fk"),
+        }
+    }
+
+    fn tables(&self) -> Vec<TableRef> {
+        vec![self.child.clone(), self.old.clone(), self.new.clone()]
+    }
+
+    /// Creates the tables. `rule` follows the key, such as `ON DELETE CASCADE`.
+    async fn create(&self, db: &Arc<dyn SqlDriver>, rule: &str) -> TableDetails {
+        let t = |table: &TableRef| db.dialect().quote_table(table);
+        let (old, new, child) = (t(&self.old), t(&self.new), t(&self.child));
+        let parent = "(id integer PRIMARY KEY, region integer, UNIQUE (id, region))";
+        for sql in [
+            format!("CREATE TABLE {old} {parent}"),
+            format!("CREATE TABLE {new} {parent}"),
+            format!("INSERT INTO {old} VALUES (1, 10), (2, 20)"),
+            format!("INSERT INTO {new} VALUES (1, 10)"),
+            format!(
+                "CREATE TABLE {child} (id integer PRIMARY KEY, a integer, b integer, \
+                 CONSTRAINT {} FOREIGN KEY (a) REFERENCES {old} (id) {rule})",
+                self.key
+            ),
+            format!("INSERT INTO {child} VALUES (1, 1, 10), (2, 2, 20)"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        db.describe(&self.child).await.unwrap()
+    }
+
+    fn read_key(&self) -> KeyRef {
+        KeyRef::Read(self.key.clone())
+    }
+}
+
+fn index_names(details: &TableDetails) -> Vec<&str> {
+    let mut names: Vec<&str> = details.indexes.iter().map(|i| i.name.as_str()).collect();
+    names.sort_unstable();
+    names
+}
+
+fn ours(name: &str) -> ColumnKey {
+    ColumnKey::Read(name.into())
+}
+
+/// The server refuses the changed key, as a row has no match in the table it
+/// points at now: the old key is still there, whether or not the name changes.
+async fn a_refused_key_leaves_the_old_one(store: Store) {
+    let family = Family::new(store, "f14_refused");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "ON DELETE CASCADE").await;
+        for name in [family.key.clone(), format!("{}_2", family.key)] {
+            let mut draft = Draft::of(&before);
+            draft.edit_foreign_key(&family.read_key(), |key| {
+                key.name = name.clone();
+                key.referenced_table = family.new.clone();
+            });
+            let refused = apply(&db, &family.child, &draft).await;
+            assert!(refused.is_err(), "row 2 has no match");
+            let after = db.describe(&family.child).await.unwrap();
+            assert_eq!(after.foreign_keys, before.foreign_keys, "renamed to {name}");
+            assert_eq!(index_names(&after), index_names(&before));
+        }
+    })
+    .await;
+}
+
+/// A new rule leaves the name of the key and every index as they were.
+async fn a_changed_rule_keeps_the_name_of_the_key(store: Store) {
+    let family = Family::new(store, "f14_rule");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "ON DELETE CASCADE").await;
+        let mut draft = Draft::of(&before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.on_delete = ReferentialAction::SetNull;
+        });
+        assert_eq!(draft.len(), 1);
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        let expected = ForeignKey {
+            on_delete: ReferentialAction::SetNull,
+            ..before.foreign_keys[0].clone()
+        };
+        assert_eq!(after.foreign_keys, [expected]);
+        assert_eq!(after.indexes, before.indexes);
+    })
+    .await;
+}
+
+/// A key gets another name and rule. The index that MariaDB made for the key
+/// goes by the new name, too.
+async fn a_changed_key_gets_another_name(store: Store) {
+    let family = Family::new(store, "f14_renamed");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "").await;
+        let name = format!("{}_2", family.key);
+        let mut draft = Draft::of(&before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.name = name.clone();
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        let expected = ForeignKey {
+            name: name.clone(),
+            on_delete: ReferentialAction::Cascade,
+            ..before.foreign_keys[0].clone()
+        };
+        assert_eq!(after.foreign_keys, [expected]);
+        let indexes = index_names(&before)
+            .into_iter()
+            .map(|index| if index == family.key { &name } else { index });
+        assert_eq!(index_names(&after), indexes.collect::<Vec<&str>>());
+    })
+    .await;
+}
+
+/// A key keeps its name and gets other columns. MariaDB has an index with
+/// that name on the old column: it goes when the new key covers it, and else
+/// the server refuses the change before the old key is gone.
+async fn a_key_moves_to_other_columns_or_stays(store: Store) {
+    let family = Family::new(store, "f14_moved");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "").await;
+        let mut draft = Draft::of(&before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.columns.push((ours("b"), "region".into()));
+        });
+        apply(&db, &family.child, &draft).await.unwrap();
+        let wide = db.describe(&family.child).await.unwrap();
+        assert_eq!(wide.foreign_keys[0].name, family.key);
+        assert_eq!(wide.foreign_keys[0].columns.len(), 2);
+        assert_eq!(index_names(&wide), index_names(&before));
+
+        // `b` is a region, so point it at an id first.
+        db.execute(&format!(
+            "UPDATE {} SET a = NULL, b = 1",
+            db.dialect().quote_table(&family.child)
+        ))
+        .await
+        .unwrap();
+        let mut draft = Draft::of(&wide);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.columns = vec![(ours("b"), "id".into())];
+        });
+        let moved = apply(&db, &family.child, &draft).await;
+        let after = db.describe(&family.child).await.unwrap();
+        if store == Store::Postgres {
+            moved.unwrap();
+            assert_eq!(after.foreign_keys[0].columns[0].column, "b");
+            assert_eq!(after.foreign_keys[0].name, family.key);
+        } else {
+            let error = moved.unwrap_err().to_string();
+            assert!(error.contains(&family.key), "{error}");
+            assert_eq!(after.foreign_keys, wide.foreign_keys);
+        }
+        assert_eq!(index_names(&after), index_names(&wide));
+
+        // Under another name both stores take it.
+        let mut draft = Draft::of(&after);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.name = format!("{}_b", family.key);
+            key.columns = vec![(ours("b"), "id".into())];
+        });
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.foreign_keys[0].columns[0].column, "b");
+    })
+    .await;
+}
+
+/// A column of the key gets another type, which MariaDB refuses while the key
+/// is there: the key is deleted, the type changes, and the key is added.
+async fn a_changed_key_and_its_columns_type(store: Store) {
+    let family = Family::new(store, "f14_type");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "").await;
+        let new = db.dialect().quote_table(&family.new);
+        for sql in [
+            format!("ALTER TABLE {new} ADD COLUMN big bigint UNIQUE"),
+            format!("UPDATE {new} SET big = 1"),
+            format!("INSERT INTO {new} VALUES (2, 20, 2)"),
+        ] {
+            db.execute(&sql).await.unwrap();
+        }
+        let mut draft = Draft::of(&before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.referenced_table = family.new.clone();
+            key.columns[0].1 = "big".into();
+        });
+        draft.edit_column(&ours("a"), |column| column.data_type = "bigint".into());
+        assert_eq!(draft.len(), 3);
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.columns[1].column.db_type, store.type_name("bigint"));
+        let expected = ForeignKey {
+            columns: vec![ForeignKeyColumn {
+                column: "a".into(),
+                referenced_column: "big".into(),
+            }],
+            referenced_table: family.new.clone(),
+            ..before.foreign_keys[0].clone()
+        };
+        assert_eq!(after.foreign_keys, [expected]);
+        assert_eq!(index_names(&after), index_names(&before));
+    })
+    .await;
+}
+
+/// The old column of a key is deleted only once the new key is in, and
+/// `NOT NULL` waits for the end of `SET NULL`.
+async fn a_refused_key_stops_the_deletes_behind_it(store: Store) {
+    let family = Family::new(store, "f14_behind");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "ON DELETE SET NULL").await;
+        let mut draft = Draft::of(&before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.name = format!("{}_b", family.key);
+            key.columns = vec![(ours("b"), "id".into())];
+        });
+        draft.delete_column(&ours("a"));
+        assert!(apply(&db, &family.child, &draft).await.is_err());
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.foreign_keys, before.foreign_keys);
+        assert_eq!(after.columns, before.columns, "`a` is still there");
+
+        let mut not_null = Draft::of(&before);
+        not_null.edit_foreign_key(&family.read_key(), |key| {
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        not_null.edit_column(&ours("a"), |column| column.nullable = false);
+        apply(&db, &family.child, &not_null).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert!(!after.columns[1].nullable);
+        assert_eq!(after.foreign_keys[0].on_delete, ReferentialAction::Cascade);
+
+        db.execute(&format!(
+            "UPDATE {} SET b = 1",
+            db.dialect().quote_table(&family.child)
+        ))
+        .await
+        .unwrap();
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.foreign_keys[0].columns[0].column, "b");
+        assert!(!after.columns.iter().any(|info| info.column.name == "a"));
+    })
+    .await;
+}
+
+/// MariaDB keeps its name for a key in two statements. When the second one
+/// does not run, the new key is there under its temporary name, and what is
+/// left of the draft names it.
+#[tokio::test]
+async fn a_key_left_with_a_temporary_name_gets_its_own_back() {
+    let store = Store::MariaDb;
+    let family = Family::new(store, "f14_halfway");
+    with_scratch(store, family.tables(), move |db| async move {
+        let before = family.create(&db, "").await;
+        let mut draft = Draft::of(&before);
+        draft.edit_foreign_key(&family.read_key(), |key| {
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        let changes = draft.changes();
+        let sql = db
+            .dialect()
+            .schema_change(&family.child, &changes[0].1)
+            .unwrap();
+        assert_eq!(sql.statements.len(), 2);
+        db.apply_ddl(&sql.statements[..1]).await.unwrap();
+        let halfway = db.describe(&family.child).await.unwrap();
+        assert_eq!(
+            halfway.foreign_keys[0].name,
+            temporary_key_name(&family.key)
+        );
+        assert_eq!(
+            halfway.foreign_keys[0].on_delete,
+            ReferentialAction::Cascade
+        );
+
+        draft.rebase(&halfway);
+        apply(&db, &family.child, &draft).await.unwrap();
+        let after = db.describe(&family.child).await.unwrap();
+        assert_eq!(after.foreign_keys[0].name, family.key);
+        assert_eq!(after.foreign_keys[0].on_delete, ReferentialAction::Cascade);
+        assert_eq!(index_names(&after), index_names(&before));
     })
     .await;
 }
@@ -1102,6 +1424,12 @@ for_each_store!(
     create_alter_and_drop_a_table,
     defaults_identity_and_type_change_together,
     foreign_keys_and_indexes_come_and_go,
+    a_refused_key_leaves_the_old_one,
+    a_changed_rule_keeps_the_name_of_the_key,
+    a_changed_key_gets_another_name,
+    a_key_moves_to_other_columns_or_stays,
+    a_changed_key_and_its_columns_type,
+    a_refused_key_stops_the_deletes_behind_it,
     the_catalog_lists_the_keys_a_foreign_key_can_point_at,
     describe_tells_a_view_from_a_table,
     every_offered_rule_reads_back,

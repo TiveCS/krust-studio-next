@@ -33,7 +33,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::history::History;
 use krust_core::sql::{
-    ColumnDefault, ReferencingKey, SqlDriver, TableDetails, TableKind, TableRef,
+    ColumnDefault, ForeignKey, ReferencingKey, SqlDriver, TableDetails, TableKind, TableRef,
     ddl::{
         ColumnDef,
         draft::{CardId, ColumnKey, ColumnState, Draft, DraftColumn, KeyRef, NewForeignKey},
@@ -857,11 +857,9 @@ impl Structure {
         ));
     }
 
-    /// Takes in the changes that ran, then reads the structure again.
+    /// Takes in the changes that ran, then reads the structure again. A
+    /// change of which only a part ran is not in `ran`.
     pub(super) fn applied(&mut self, ran: &[CardId], window: &mut Window, cx: &mut Context<Self>) {
-        if ran.is_empty() {
-            return;
-        }
         self.draft.applied(ran);
         // Undo must not bring back a change that the table already has.
         self.history.clear();
@@ -1134,33 +1132,40 @@ impl Structure {
 
     fn key_lines(&self, needle: &str) -> Vec<Line> {
         let schema = &self.table.schema;
+        let mut drafted = self.draft.added_keys();
         let read = self.draft.foreign_keys().iter().map(|key| {
-            let mark = if self.draft.dropped_key(&key.name).is_some() {
-                Mark::Deleted
-            } else {
-                Mark::None
-            };
-            (key.clone(), mark)
+            if self.draft.dropped_key(&key.name).is_some() {
+                return (key.clone(), Mark::Deleted, None);
+            }
+            let changed = self.draft.changed_key(&key.name);
+            match drafted.iter().position(|(id, _)| Some(*id) == changed) {
+                Some(at) => (drafted.remove(at).1, Mark::Changed, Some(key)),
+                None => (key.clone(), Mark::None, None),
+            }
         });
-        let added = self
-            .draft
-            .added_keys()
-            .into_iter()
-            .map(|(_, key)| (key, Mark::New));
-        read.chain(added)
-            .filter_map(|(key, mark)| {
+        let read: Vec<_> = read.collect();
+        let added = drafted.into_iter().map(|(_, key)| (key, Mark::New, None));
+        read.into_iter()
+            .chain(added)
+            .filter_map(|(key, mark, read)| {
                 let columns = key_columns(&key);
                 let target = key_target(&key, schema);
+                let was = |text: fn(&ForeignKey, &str) -> String| {
+                    read.map(|read| text(read, schema))
+                        .filter(|was| *was != text(&key, schema))
+                };
                 if !self.shown(mark, needle, &[&columns, &target, &key.name]) {
                     return None;
                 }
                 Some(Line {
                     cells: vec![
-                        Text::new(columns, Style::Plain),
+                        Text::new(columns, Style::Plain).was(was(|key, _| key_columns(key))),
                         Text::new("→", Style::Muted),
-                        Text::new(target, Style::Plain),
-                        Text::new(key.on_delete.sql(), Style::Code),
-                        Text::new(key.on_update.sql(), Style::Code),
+                        Text::new(target, Style::Plain).was(was(key_target)),
+                        Text::new(key.on_delete.sql(), Style::Code)
+                            .was(was(|key, _| key.on_delete.sql().to_owned())),
+                        Text::new(key.on_update.sql(), Style::Code)
+                            .was(was(|key, _| key.on_update.sql().to_owned())),
                         Text::new("", Style::Open),
                     ],
                     mark,
@@ -1420,7 +1425,13 @@ impl Structure {
         Some(match section {
             Section::Columns => self.draft.columns().len(),
             Section::Indexes => self.draft.indexes().len() + self.draft.added_indexes().len(),
-            Section::ForeignKeys => self.draft.foreign_keys().len() + self.draft.added_keys().len(),
+            Section::ForeignKeys => {
+                let drafted = self.draft.added_keys();
+                let new = drafted
+                    .iter()
+                    .filter(|(id, _)| self.draft.key_as_read(*id).is_none());
+                self.draft.foreign_keys().len() + new.count()
+            }
             Section::UsedBy => match &self.used_by {
                 Load::Ready(keys) => keys.len(),
                 Load::Loading | Load::Failed(_) => return None,

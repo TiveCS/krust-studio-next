@@ -16,7 +16,10 @@ mod term;
 mod tests;
 mod unmatched;
 
-use std::fmt;
+use std::{
+    fmt,
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+};
 
 use super::{
     ColumnDefault, ColumnInfo, Dialect, ForeignKey, IndexInfo, ReferentialAction, TableRef,
@@ -104,6 +107,17 @@ pub enum SchemaChange {
         after: Option<String>,
     },
     AddForeignKey(ForeignKey),
+    /// Puts key `to` in the place of `from`, or leaves `from` when the
+    /// server refuses `to`. `from` names our columns as they are when the
+    /// change runs.
+    ChangeForeignKey {
+        from: ForeignKey,
+        to: ForeignKey,
+        /// Whether the table has an index with the name of `to` that cannot
+        /// serve it. MariaDB makes an index with a key's name and refuses
+        /// the key when the name is taken, unless it made that index itself.
+        takes_index: bool,
+    },
     DropForeignKey(ForeignKey),
     AddIndex {
         name: String,
@@ -277,36 +291,44 @@ impl Dialect {
                 ));
                 out.warnings.push(DdlWarning::MayRewriteTable);
             }
-            SchemaChange::AddForeignKey(key) => {
-                for rule in [key.on_delete, key.on_update] {
-                    if !self.referential_actions().contains(&rule) {
-                        return Err(DdlError::UnsupportedRule(rule));
-                    }
-                }
-                let (columns, referenced): (Vec<_>, Vec<_>) = key
-                    .columns
-                    .iter()
-                    .map(|pair| (pair.column.clone(), pair.referenced_column.clone()))
-                    .unzip();
-                statements.push(format!(
-                    "ALTER TABLE {t} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) \
-                     ON DELETE {} ON UPDATE {}",
-                    self.quote_ident(&key.name),
-                    self.idents(&columns),
-                    self.quote_table(&key.referenced_table),
-                    self.idents(&referenced),
-                    key.on_delete.sql(),
-                    key.on_update.sql(),
-                ));
-            }
-            SchemaChange::DropForeignKey(key) => statements.push(format!(
-                "ALTER TABLE {t} DROP {} {}",
-                match self {
-                    Self::Postgres => "CONSTRAINT",
-                    Self::MariaDb => "FOREIGN KEY",
-                },
-                self.quote_ident(&key.name)
+            SchemaChange::AddForeignKey(key) => statements.push(format!(
+                "ALTER TABLE {t} {}",
+                self.add_key_sql(&key.name, key)?
             )),
+            SchemaChange::ChangeForeignKey {
+                from,
+                to,
+                takes_index,
+            } => {
+                let swap = |from: &str, more: &str, to: &str, key: &ForeignKey| {
+                    let (drop, add) = (self.drop_key_sql(from), self.add_key_sql(to, key)?);
+                    Ok(format!("ALTER TABLE {t} {drop}, {more}{add}"))
+                };
+                // MariaDB commits each statement, so the old key goes in the
+                // same one that adds the new key. It refuses the name that
+                // the statement drops (errno 121), so a key that keeps its
+                // name has a temporary one for the time of one statement.
+                if self == Self::MariaDb && draft::same_name(&from.name, &to.name) {
+                    let temporary = temporary_key_name(&from.name);
+                    // The index is refused here, while the old key is there,
+                    // and not in the second statement.
+                    let index = if *takes_index {
+                        let columns: Vec<String> =
+                            to.columns.iter().map(|pair| pair.column.clone()).collect();
+                        let name = self.quote_ident(&to.name);
+                        format!("ADD INDEX {name} ({}), ", self.idents(&columns))
+                    } else {
+                        String::new()
+                    };
+                    statements.push(swap(&from.name, &index, &temporary, to)?);
+                    statements.push(swap(&temporary, "", &to.name, to)?);
+                } else {
+                    statements.push(swap(&from.name, "", &to.name, to)?);
+                }
+            }
+            SchemaChange::DropForeignKey(key) => {
+                statements.push(format!("ALTER TABLE {t} {}", self.drop_key_sql(&key.name)));
+            }
             SchemaChange::AddIndex {
                 name,
                 columns,
@@ -331,6 +353,38 @@ impl Dialect {
             }),
         }
         Ok(out)
+    }
+
+    /// The part of an `ALTER TABLE` that adds `key` under the name `name`.
+    fn add_key_sql(self, name: &str, key: &ForeignKey) -> Result<String, DdlError> {
+        for rule in [key.on_delete, key.on_update] {
+            if !self.referential_actions().contains(&rule) {
+                return Err(DdlError::UnsupportedRule(rule));
+            }
+        }
+        let (columns, referenced): (Vec<_>, Vec<_>) = key
+            .columns
+            .iter()
+            .map(|pair| (pair.column.clone(), pair.referenced_column.clone()))
+            .unzip();
+        Ok(format!(
+            "ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}) ON DELETE {} ON UPDATE {}",
+            self.quote_ident(name),
+            self.idents(&columns),
+            self.quote_table(&key.referenced_table),
+            self.idents(&referenced),
+            key.on_delete.sql(),
+            key.on_update.sql(),
+        ))
+    }
+
+    /// The part of an `ALTER TABLE` that drops the foreign key `name`.
+    fn drop_key_sql(self, name: &str) -> String {
+        let kind = match self {
+            Self::Postgres => "CONSTRAINT",
+            Self::MariaDb => "FOREIGN KEY",
+        };
+        format!("DROP {kind} {}", self.quote_ident(name))
     }
 
     /// The column as `CREATE TABLE` and `ADD COLUMN` write it. On Postgres the
@@ -534,4 +588,14 @@ impl Dialect {
 /// The column's comment; an empty one is none.
 fn comment(column: &ColumnDef) -> Option<&str> {
     column.comment.as_deref().filter(|text| !text.is_empty())
+}
+
+/// The name that the MariaDB key `name` has while it is changed and keeps its
+/// name. A key's name is unique in its database, and so is one made from it.
+/// It fits the 64 characters that MariaDB gives a name.
+pub fn temporary_key_name(name: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    let start: String = name.chars().take(48).collect();
+    format!("{start}_krust_{:08x}", hasher.finish() as u32)
 }

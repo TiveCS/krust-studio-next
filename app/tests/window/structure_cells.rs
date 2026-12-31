@@ -50,6 +50,7 @@ on_both_stores!(
     type_and_default_are_picked_or_typed => type_and_default,
     the_key_cell_adds_an_index => key_cell,
     an_existing_key_changes_and_goes => change_a_key,
+    a_refused_change_leaves_the_key => refuse_a_key,
     a_new_table_takes_keys_and_indexes_from_its_rows => new_table,
     a_view_offers_no_edits => view,
 );
@@ -481,9 +482,9 @@ fn family(store: Store) -> (Scratch, Scratch, Scratch) {
         store,
         "f14_child",
         &format!(
-            "id integer PRIMARY KEY, parent_id integer, CONSTRAINT f14_{}_fk FOREIGN KEY \
+            "id integer PRIMARY KEY, parent_id integer, CONSTRAINT {}_fk FOREIGN KEY \
              (parent_id) REFERENCES {} (id) ON DELETE CASCADE",
-            std::process::id(),
+            old.name,
             quoted(store, &old.name)
         ),
         "INSERT INTO {table} (id, parent_id) VALUES (1, 1)",
@@ -493,7 +494,7 @@ fn family(store: Store) -> (Scratch, Scratch, Scratch) {
 
 fn change_a_key(cx: &mut TestAppContext, store: Store) {
     let (old, new, child) = family(store);
-    let name = format!("f14_{}_fk", std::process::id());
+    let name = format!("{}_fk", old.name);
     let dir = tempfile::tempdir().unwrap();
     let window = open_structure(cx, dir.path(), store, &child.name, false).window;
     let row = row_of(cx, window, "parent_id");
@@ -544,16 +545,26 @@ fn change_a_key(cx: &mut TestAppContext, store: Store) {
     })
     .unwrap();
 
-    // It is a delete and an add, in that order, and Undo on one takes both.
-    let cards = [
-        format!("Delete foreign key {name}"),
-        format!("Add foreign key parent_id  →  {} . id", new.name),
-    ];
+    // It is one line in the Foreign keys section, and one change.
+    step(cx, window, |window, cx| window.press("escape", cx));
     step(cx, window, |window, cx| {
+        window.click("section-foreign-keys", cx)
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(label(window, "section-foreign-keys"), "Foreign keys 1");
+        assert_eq!(
+            column_in(window, "structure-points-to", 2),
+            [format!("{} . id", new.name)]
+        );
+        assert_eq!(column_in(window, "structure-points-to", 3), ["SET NULL"]);
+        window.click("section-columns", cx);
+    });
+    step(cx, window, |window, cx| {
+        assert_eq!(label(window, "structure-pending"), "1 change");
         window.click("structure-review-open", cx)
     });
     step(cx, window, |window, cx| {
-        assert_eq!(review_cards(window), cards);
+        assert_eq!(review_cards(window), [format!("Change foreign key {name}")]);
         window.click(ElementId::from(("structure-review-undo", 0usize)), cx);
     });
     step(cx, window, |window, cx| {
@@ -594,7 +605,7 @@ fn change_a_key(cx: &mut TestAppContext, store: Store) {
     open_cell(cx, window, row, FOREIGN_KEY);
     rename(cx, "f14_other_name");
     cx.update_window(window, |_, window, _| {
-        assert_eq!(label(window, "structure-pending"), "2 changes");
+        assert_eq!(label(window, "structure-pending"), "1 change");
     })
     .unwrap();
     rename(cx, &name);
@@ -619,6 +630,166 @@ fn change_a_key(cx: &mut TestAppContext, store: Store) {
         window.try_find("structure-review").is_none()
     });
     assert!(describe(store, &child.name).foreign_keys.is_empty());
+}
+
+/// Points the key in `row` at `table`, from its popover.
+fn retarget(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    store: Store,
+    row: usize,
+    table: &Scratch,
+) {
+    open_cell(cx, window, row, FOREIGN_KEY);
+    step(cx, window, |window, cx| {
+        window.click("structure-key-target", cx)
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-fk:search").is_some()
+    });
+    let option = format!("structure-fk:{}.{}.id", store.schema(), table.name);
+    step(cx, window, |window, cx| window.input(&table.name, cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        highlighted(window, &option)
+    });
+    step(cx, window, |window, cx| window.press("enter", cx));
+    step(cx, window, |window, cx| window.press("escape", cx));
+    closed(cx, window);
+}
+
+/// The server refuses the changed key without a transaction around it. The
+/// table keeps the key it had, and the change waits for another Apply.
+fn refuse_a_key(cx: &mut TestAppContext, store: Store) {
+    let (old, new, child) = family(store);
+    old.run("INSERT INTO {table} (id) VALUES (2)");
+    child.run("INSERT INTO {table} (id, parent_id) VALUES (2, 2)");
+    let before = describe(store, &child.name);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_structure(cx, dir.path(), store, &child.name, false).window;
+    let row = row_of(cx, window, "parent_id");
+    retarget(cx, window, store, row, &new);
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    if store == Store::Postgres {
+        step(cx, window, |window, cx| {
+            window.click("structure-review-transaction", cx)
+        });
+    }
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review-error").is_some()
+    });
+    let cards = [format!(
+        "Change foreign key {}",
+        before.foreign_keys[0].name
+    )];
+    cx.update_window(window, |_, window, _| {
+        let error = label(window, "structure-review-error");
+        assert!(error.starts_with("Nothing was changed. "), "{error}");
+        assert_eq!(review_cards(window), cards);
+    })
+    .unwrap();
+    assert_eq!(
+        describe(store, &child.name).foreign_keys,
+        before.foreign_keys
+    );
+
+    new.run("INSERT INTO {table} (id) VALUES (2)");
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    let [key] = describe(store, &child.name)
+        .foreign_keys
+        .try_into()
+        .unwrap();
+    assert_eq!(key.name, before.foreign_keys[0].name);
+    assert_eq!(key.referenced_table.name, new.name);
+}
+
+/// MariaDB takes the new key and then cannot give it its name back: someone
+/// made an index with that name after the structure was read. Review SQL says
+/// what the key is called, and one more Apply names it.
+#[gpui_kit::test]
+fn a_key_without_its_name_gets_it_on_the_next_apply(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let store = Store::MariaDb;
+    let parent = Scratch::create_in(
+        store,
+        "f14_up",
+        "id integer PRIMARY KEY",
+        "INSERT INTO {table} VALUES (1)",
+    );
+    // The server names this key after the table and its index after the
+    // column.
+    let child = Scratch::create_in(
+        store,
+        "f14_ibfk",
+        &format!(
+            "id integer PRIMARY KEY, parent_id integer, note integer, \
+             FOREIGN KEY (parent_id) REFERENCES {} (id)",
+            quoted(store, &parent.name)
+        ),
+        "INSERT INTO {table} VALUES (1, 1, 1)",
+    );
+    let [read] = describe(store, &child.name)
+        .foreign_keys
+        .try_into()
+        .unwrap();
+    let temporary = krust_core::sql::ddl::temporary_key_name(&read.name);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_structure(cx, dir.path(), store, &child.name, false).window;
+    let row = row_of(cx, window, "parent_id");
+    open_cell(cx, window, row, FOREIGN_KEY);
+    pick(
+        cx,
+        window,
+        "structure-key-on-delete",
+        "structure-key-rule",
+        "SET NULL",
+    );
+    let index = quoted(store, &read.name);
+    let index = index.rsplit_once('.').unwrap().1;
+    child.run(&format!("CREATE INDEX {index} ON {{table}} (note)"));
+    step(cx, window, |window, cx| window.press("escape", cx));
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        review_cards(window) == [format!("Change foreign key {temporary}")]
+    });
+    cx.update_window(window, |_, window, _| {
+        let error = label(window, "structure-review-error");
+        let says = format!(
+            "Foreign key {} is changed, but its name is {temporary} now. Apply again to rename it. ",
+            read.name
+        );
+        assert!(error.starts_with(&says), "{error}");
+    })
+    .unwrap();
+    let key = |name: &str| krust_core::sql::ForeignKey {
+        name: name.to_owned(),
+        on_delete: ReferentialAction::SetNull,
+        ..read.clone()
+    };
+    assert_eq!(
+        describe(store, &child.name).foreign_keys,
+        [key(&temporary)],
+        "the table still has a key"
+    );
+
+    child.run(&format!("DROP INDEX {index} ON {{table}}"));
+    apply_review(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+    assert_eq!(describe(store, &child.name).foreign_keys, [key(&read.name)]);
 }
 
 /// A key of several columns is not drafted while no column of ours fits one

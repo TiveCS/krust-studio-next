@@ -1,5 +1,5 @@
 use super::{
-    ChangeSql, ColumnDef, DdlError, DdlWarning, SchemaChange, draft,
+    ChangeSql, ColumnDef, DdlError, DdlWarning, SchemaChange, draft, temporary_key_name,
     term::{self, Backslash},
 };
 use crate::sql::{
@@ -500,6 +500,69 @@ fn only_mariadb_moves_a_column_and_warns_about_a_rewrite() {
         PG.schema_change(&orders(), &after),
         Err(DdlError::CannotMoveColumns)
     );
+}
+
+/// A changed key drops the old one in the statement that adds the new one.
+/// MariaDB needs a temporary name for a key that keeps its name, whatever
+/// its case.
+#[test]
+fn a_changed_key_is_never_dropped_on_its_own() {
+    let change = |name: &str| SchemaChange::ChangeForeignKey {
+        from: customer_key(),
+        to: ForeignKey {
+            name: name.into(),
+            ..customer_key()
+        },
+        takes_index: false,
+    };
+    let kept = "orders_customer_fkey";
+    let temporary = temporary_key_name(kept);
+    for (dialect, to, names) in [
+        (PG, kept, vec![(kept, kept)]),
+        (PG, "k2", vec![(kept, "k2")]),
+        (MARIADB, "k2", vec![(kept, "k2")]),
+        (
+            MARIADB,
+            kept,
+            vec![(kept, temporary.as_str()), (&temporary, kept)],
+        ),
+        (
+            MARIADB,
+            "ORDERS_customer_fkey",
+            vec![
+                (kept, temporary.as_str()),
+                (&temporary, "ORDERS_customer_fkey"),
+            ],
+        ),
+    ] {
+        let statements = sql(dialect, &change(to));
+        assert_eq!(statements.len(), names.len(), "{statements:#?}");
+        for (statement, (dropped, added)) in statements.iter().zip(names) {
+            let kind = match dialect {
+                PG => "CONSTRAINT",
+                _ => "FOREIGN KEY",
+            };
+            let swap = format!(
+                "ALTER TABLE {} DROP {kind} {}, ADD CONSTRAINT {} FOREIGN KEY (",
+                dialect.quote_table(&orders()),
+                dialect.quote_ident(dropped),
+                dialect.quote_ident(added)
+            );
+            assert!(statement.starts_with(&swap), "{statement}\n{swap}");
+        }
+    }
+}
+
+#[test]
+fn a_temporary_key_name_fits_and_is_its_own() {
+    let long = |last: char| format!("{}{last}", "é".repeat(63));
+    let (a, b) = (
+        temporary_key_name(&long('a')),
+        temporary_key_name(&long('b')),
+    );
+    assert!(a.chars().count() <= 64, "{a}");
+    assert_ne!(a, b);
+    assert_eq!(a, temporary_key_name(&long('a')));
 }
 
 #[test]
