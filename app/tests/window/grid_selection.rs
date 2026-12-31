@@ -912,12 +912,84 @@ fn all_rows_reach_past_the_rows_the_grid_holds(cx: &mut TestAppContext) {
     assert_eq!(copied.lines().count(), 2_300);
     assert_eq!(copied.lines().last(), Some("2300\tname 2300\t\t23000"));
 
+    // Only a read tells how many of these rows are marked, so the footer and
+    // the menu name no number, and each does what it says.
+    let changes = |cx: &mut TestAppContext, count: &'static str| {
+        common::settle(cx, window, LIVE_WAIT, move |window, _| {
+            label(window, "pending-count") == count
+                && !label(window, "grid-status").contains("Reading")
+        });
+    };
+    press(cx, window, "delete");
+    changes(cx, "2300 changes");
+    assert_eq!(text(cx, window, "undo-step"), "Undo delete 2,300 rows");
+    assert_eq!(text(cx, window, "selection-delete"), "Delete");
+    step(cx, window, |window, cx| {
+        window.click("selection-delete", cx)
+    });
+    wait_for_notice(
+        cx,
+        window,
+        "The selected rows are marked for delete already.",
+    );
+    assert_eq!(text(cx, window, "pending-count"), "2300 changes");
+
+    let open_menu = |cx: &mut TestAppContext| {
+        step(cx, window, |window, cx| {
+            window.right_click(cell_id(1, NAME), cx)
+        });
+    };
+    open_menu(cx);
+    let items = [
+        "Set cells to NULL",
+        "Restore rows",
+        "Restore 500 rows",
+        "Delete rows",
+        "Delete 1,800 rows",
+    ];
+    assert_eq!(
+        menu_labels(cx, window, &items),
+        ["Set cells to NULL", "Restore rows", "Delete rows"]
+    );
+    menu_click(cx, window, "Delete rows");
+    wait_for_notice(
+        cx,
+        window,
+        "The selected rows are marked for delete already.",
+    );
+    assert_eq!(text(cx, window, "pending-count"), "2300 changes");
+    open_menu(cx);
+    menu_click(cx, window, "Restore rows");
+    changes(cx, "");
+    assert_eq!(text(cx, window, "undo-step"), "Undo restore 2,300 rows");
+}
+
+/// MariaDB plans a filter without an index as a read of every row.
+#[gpui_kit::test]
+fn all_rows_of_a_filter_are_as_many_as_match(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = many_items(Store::MariaDb, "sel_filter");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::MariaDb, &scratch);
+    step(cx, window, |window, cx| {
+        window.click("grid-search", cx);
+        window.input("name 1", cx);
+        window.press("enter", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, 1, NAME).as_deref() == Some("name 10")
+    });
+    click(cx, window, 0, 0, PLAIN);
+    press(cx, window, &key("a"));
+    let status = text(cx, window, "grid-status");
+    assert!(status.starts_with("about 1"), "{status}");
     press(cx, window, "delete");
     common::settle(cx, window, LIVE_WAIT, |window, _| {
-        label(window, "pending-count") == "2300 changes"
+        assert_eq!(label(window, "grid-notice"), "");
+        label(window, "pending-count") == "3112 changes"
     });
-    press(cx, window, &key("z"));
-    assert_eq!(text(cx, window, "pending-count"), "");
 }
 
 #[gpui_kit::test]
@@ -934,16 +1006,19 @@ fn too_many_rows_do_nothing_and_say_so(cx: &mut TestAppContext) {
         text(cx, window, "grid-status"),
         "about 1,000,000 rows selected"
     );
+    // The count is an estimate, so only the read finds out.
     press(cx, window, &key("c"));
-    assert_eq!(
-        text(cx, window, "grid-notice"),
-        "1,000,000 rows are selected. This works on up to 100,000."
+    wait_for_notice(
+        cx,
+        window,
+        "More than 100,000 rows are selected. This works on up to 100,000.",
     );
     assert_eq!(clipboard(cx), "before");
     press(cx, window, "delete");
-    assert_eq!(
-        text(cx, window, "grid-notice"),
-        "1,000,000 rows are selected. This works on up to 10,000."
+    wait_for_notice(
+        cx,
+        window,
+        "More than 10,000 rows are selected. This works on up to 10,000.",
     );
     assert_eq!(text(cx, window, "pending-count"), "");
 }

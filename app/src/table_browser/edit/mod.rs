@@ -1199,36 +1199,44 @@ fn bulk_menu(
     for item in clipboard_items(&state, read_only) {
         menu = menu.item(item);
     }
-    let count = grid.selected_rows();
-    let marked = grid.selected_marks();
-    let columns = grid.selection.columns(grid.columns().len());
-    let cells = (count - marked) * grid.nullable(columns).count();
+    // Rows that the grid does not hold are read when the user picks an item,
+    // so until then the items name no number.
+    let marks = grid.selected_marks();
+    let name = |count: Option<usize>, noun: &str| match count {
+        Some(count) => many(count, noun),
+        None => format!("{noun}s"),
+    };
+    let marked = marks.map(|(_, marked)| marked);
+    let unmarked = marks.map(|(rows, marked)| rows - marked);
+    let nullable = (grid.nullable(grid.selection.columns(grid.columns().len()))).count();
+    let cells = unmarked.map(|rows| rows * nullable);
     if !read_only {
         menu = menu.separator().item(
             selection_item(
                 &state,
-                format!("Set {} to NULL", many(cells, "cell")),
+                format!("Set {} to NULL", name(cells, "cell")),
                 Grid::set_null,
             )
-            .disabled(cells == 0),
+            .disabled(nullable == 0 || cells == Some(0)),
         );
     }
     if !(rows && read_only) {
         menu = menu.separator();
     }
     if !rows {
-        let label = format!("Copy {}", many(count, "whole row"));
+        let rows = marks.map(|(rows, _)| rows);
+        let label = format!("Copy {}", name(rows, "whole row"));
         menu = menu.item(selection_item(&state, label, Grid::copy_rows));
     }
     if read_only {
         return menu;
     }
-    if marked > 0 {
-        let label = format!("Restore {}", many(marked, "row"));
+    if marked != Some(0) && grid.edits().is_some_and(|edits| edits.deletes() > 0) {
+        let label = format!("Restore {}", name(marked, "row"));
         menu = menu.item(selection_item(&state, label, Grid::restore));
     }
-    if marked < count {
-        let label = format!("Delete {}", many(count - marked, "row"));
+    if unmarked != Some(0) {
+        let label = format!("Delete {}", name(unmarked, "row"));
         menu = menu.item(selection_item(&state, label, Grid::delete).danger());
     }
     menu
@@ -1360,7 +1368,7 @@ fn append_cell_actions(
             if table.delegate().editing.is_some() {
                 Grid::close_editor(table, window, cx);
             }
-            Grid::delete(table, window, cx);
+            Grid::delete_or_restore(table, window, cx);
         };
     match grid.line(row) {
         Line::Draft(draft) => {

@@ -90,13 +90,6 @@ impl PageCache {
         Rows::new(ranges, self.pages.clone())
     }
 
-    /// Every held row with its position, in no order.
-    pub fn held(&self) -> impl Iterator<Item = (u64, &[Cell])> {
-        self.pages
-            .iter()
-            .flat_map(|(page, rows)| (page * PAGE_ROWS..).zip(rows.rows()))
-    }
-
     /// The next page to read for the rows in `viewport` of a grid that shows
     /// `total` rows. `None` while a read is in flight, or when every page
     /// near the viewport is held.

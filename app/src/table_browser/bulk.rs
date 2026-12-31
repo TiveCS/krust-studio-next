@@ -103,8 +103,9 @@ struct Picked {
     top: Vec<DraftId>,
     rows: Rows,
     end: Vec<DraftId>,
-    /// How many rows were asked for, as far as the grid knows.
-    asked: usize,
+    /// How many rows were asked for. `None` for all rows of a table whose
+    /// size is an estimate: only reading them tells.
+    asked: Option<usize>,
 }
 
 enum Source<'a> {
@@ -139,6 +140,13 @@ impl Picked {
             columns.filter(shown).count()
         })
         .sum()
+    }
+
+    /// How many of the rows are marked for delete.
+    fn marked(&self, edits: &Edits) -> usize {
+        let marked = |cells| edits.row(cells).is_some_and(|edit| edit.deleted);
+        let rows = self.rows.iter();
+        rows.filter(|(_, cells)| marked(cells)).count()
     }
 
     fn draft_ids(&self) -> impl Iterator<Item = DraftId> {
@@ -193,7 +201,10 @@ impl Grid {
             top: Vec::new(),
             rows: self.pages.rows([]),
             end: Vec::new(),
-            asked: self.selection.row_count(top + count + end),
+            asked: match self.count() {
+                RowCount::Estimate(_) if self.selection.is_open() => None,
+                _ => Some(self.selection.row_count(top + count + end)),
+            },
         };
         let mut rows = Vec::new();
         for range in self.selection.rows() {
@@ -246,8 +257,8 @@ impl Grid {
             format!("{rows}. This works on up to {}.", thousands(limit as u64))
         };
         table.delegate_mut().reading = None;
-        if picked.asked > limit {
-            return Self::say(table, refusal(Some(picked.asked)), true, cx);
+        if let Some(asked) = picked.asked.filter(|asked| *asked > limit) {
+            return Self::say(table, refusal(Some(asked)), true, cx);
         }
         if picked.rows.is_complete() && picked.rows.cut_bytes(whole.clone()) == 0 {
             return act(table, picked, window, cx);
@@ -456,13 +467,8 @@ impl Grid {
         if nullable == 0 {
             return;
         }
-        let label = match grid.selection.single_cell() {
-            Some(at) => format!("set {} to NULL", grid.columns()[at.column].column.name),
-            None => format!(
-                "set {} to NULL",
-                many(grid.selected_rows() * nullable, "cell")
-            ),
-        };
+        let single = grid.selection.single_cell();
+        let single = single.map(|at| grid.columns()[at.column].column.name.clone());
         let picked = grid.picked();
         Self::with_rows(
             table,
@@ -471,7 +477,13 @@ impl Grid {
             MAX_CHANGED,
             window,
             cx,
-            move |table, picked, _, cx| Self::write_null(table, &picked, columns, label, cx),
+            move |table, picked, _, cx| {
+                let label = match single {
+                    Some(name) => format!("set {name} to NULL"),
+                    None => format!("set {} to NULL", many(picked.len() * nullable, "cell")),
+                };
+                Self::write_null(table, &picked, columns, label, cx)
+            },
         );
     }
 
@@ -526,24 +538,30 @@ impl Grid {
     }
 
     /// Marks the selected rows for delete and removes the selected new rows.
-    /// When every one is marked already, takes the marks back.
+    /// When every one is marked already, takes the marks back: the footer
+    /// says which of the two it is.
+    pub(super) fn delete_or_restore(
+        table: &mut Table,
+        window: &mut Window,
+        cx: &mut Context<Table>,
+    ) {
+        let deleted = !table.delegate().all_marked();
+        Self::mark(table, deleted, window, cx);
+    }
+
+    /// Marks the selected rows for delete and removes the selected new rows.
     pub(super) fn delete(table: &mut Table, window: &mut Window, cx: &mut Context<Table>) {
-        Self::mark(table, None, window, cx);
+        Self::mark(table, true, window, cx);
     }
 
     /// Takes back the delete marks of the selected rows.
     pub(super) fn restore(table: &mut Table, window: &mut Window, cx: &mut Context<Table>) {
-        Self::mark(table, Some(false), window, cx);
+        Self::mark(table, false, window, cx);
     }
 
-    /// Marks the selected rows for delete (`Some(true)`) or takes the marks
-    /// back (`Some(false)`). `None` decides by what the rows are now.
-    fn mark(
-        table: &mut Table,
-        deleted: Option<bool>,
-        window: &mut Window,
-        cx: &mut Context<Table>,
-    ) {
+    /// Marks the selected rows for delete (`deleted`), or takes the marks
+    /// back.
+    fn mark(table: &mut Table, deleted: bool, window: &mut Window, cx: &mut Context<Table>) {
         if table.delegate().selection.is_empty() || !Self::can_change(table, cx) {
             return;
         }
@@ -559,16 +577,20 @@ impl Grid {
                 let Some(edits) = table.delegate().edits() else {
                     return;
                 };
-                let marked = |cells: &[Cell]| edits.row(cells).is_some_and(|edit| edit.deleted);
-                let all_marked = picked.draft_ids().next().is_none()
-                    && picked.rows.iter().all(|(_, cells)| marked(cells));
-                let deleted = deleted.unwrap_or(!all_marked);
-                let changing = picked
-                    .rows
-                    .iter()
-                    .filter(|(_, cells)| marked(cells) != deleted)
-                    .count();
+                let marked = picked.marked(edits);
+                let changing = match deleted {
+                    true => picked.rows.len() - marked,
+                    false => marked,
+                };
                 let label = match (deleted, changing, picked.draft_ids().count()) {
+                    (false, 0, _) => {
+                        let text = "No selected row is marked for delete.";
+                        return Self::say(table, text.into(), true, cx);
+                    }
+                    (true, 0, 0) => {
+                        let text = "The selected rows are marked for delete already.";
+                        return Self::say(table, text.into(), true, cx);
+                    }
                     (false, 1, _) => "restore row".into(),
                     (false, rows, _) => format!("restore {}", many(rows, "row")),
                     (true, 0, 1) => "remove new row".into(),
@@ -715,7 +737,7 @@ impl Grid {
                 .collect(),
             rows: grid.pages.rows(rows),
             end: Vec::new(),
-            asked: count,
+            asked: Some(count),
         };
         Self::with_rows(
             table,
@@ -857,26 +879,22 @@ impl Grid {
             .row_count(drafts + self.count().rows() as usize)
     }
 
-    /// How many selected rows are marked for delete, among the rows the grid
-    /// holds.
-    pub(super) fn selected_marks(&self) -> usize {
-        let Some(edits) = self.edits().filter(|edits| edits.deletes() > 0) else {
-            return 0;
+    /// How many rows are selected, and how many of them are marked for
+    /// delete. `None` when the grid does not hold every one: then only
+    /// reading them tells.
+    pub(super) fn selected_marks(&self) -> Option<(usize, usize)> {
+        let picked = self.picked();
+        let marks = || match self.edits() {
+            Some(edits) if edits.deletes() > 0 => picked.marked(edits),
+            _ => 0,
         };
-        let top = self.drafts_at(Place::Top);
-        self.pages
-            .held()
-            .filter(|(row, _)| self.selection.contains_row(top + *row as usize))
-            .filter(|(_, cells)| edits.row(cells).is_some_and(|edit| edit.deleted))
-            .count()
+        (picked.rows.is_complete()).then(|| (picked.len(), marks()))
     }
 
-    /// Whether Delete takes marks back: every selected row has one.
+    /// Whether every selected row is known to be marked for delete.
     pub(super) fn all_marked(&self) -> bool {
-        let rows = self.selected_rows();
-        rows > 0
-            && self.edits().is_some_and(|edits| edits.deletes() >= rows)
-            && self.selected_marks() == rows
+        self.edits().is_some_and(|edits| edits.deletes() > 0)
+            && (self.selected_marks()).is_some_and(|(rows, marked)| rows > 0 && marked == rows)
     }
 }
 

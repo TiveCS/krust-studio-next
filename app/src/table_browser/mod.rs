@@ -785,7 +785,7 @@ impl Render for Browser {
                     .on_action(cx.listener(Self::edit_cell))
                     .on_action(cx.listener(Self::open_value_editor))
                     .on_action(cx.listener(Self::peek_reference))
-                    .on_action(self.on_selection::<DeleteRow>(cx, Grid::delete))
+                    .on_action(self.on_selection::<DeleteRow>(cx, Grid::delete_or_restore))
                     .on_action(cx.listener(|this, _: &DuplicateRow, window, cx| {
                         this.act(Grid::duplicate, window, cx)
                     }))
@@ -951,7 +951,7 @@ impl Browser {
                         delete,
                         "Del".into(),
                         text,
-                        Grid::delete,
+                        Grid::delete_or_restore,
                     ))
             })
             .child(action(
@@ -1099,7 +1099,7 @@ impl Browser {
                     .tooltip("Mark the selected rows for delete (Delete)")
                     .accessibility_label("Delete row")
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.act_by_click(Grid::delete, window, cx)
+                        this.act_by_click(Grid::delete_or_restore, window, cx)
                     })),
             )
             .children(steps)
