@@ -25,7 +25,7 @@ use gpui_kit::component::{
     h_flex,
     input::{EditorState, Input, InputEvent, InputState},
     label::Label,
-    table::{DataTable, TableEvent, TableState},
+    table::{DataTable, TableDelegate as _, TableEvent, TableState},
     tooltip::Tooltip,
     v_flex,
 };
@@ -782,7 +782,8 @@ impl Render for Browser {
                     .on_action(self.on_selection::<CutCells>(cx, Grid::cut))
                     .on_action(self.on_selection::<PasteCells>(cx, Grid::paste))
                     .on_action(self.on_selection::<SelectAllRows>(cx, |grid, _, cx| {
-                        let all = grid.delegate().selection.all();
+                        let rows = grid.delegate().rows_count(cx);
+                        let all = grid.delegate().selection.all(rows);
                         Grid::select(grid, all, cx);
                     }))
                     .map(|rows| self.step_actions(rows, cx))

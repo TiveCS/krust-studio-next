@@ -19,7 +19,7 @@ use krust_core::{
 };
 
 use super::{
-    clip::{self, Clip, Copied, CopiedValue, Origin},
+    clip::{self, Clip, Copied, CopiedValue, Origin, Unpasted},
     edit::is_generated_key,
     grid::{Grid, hex},
     selection::{At, Selection, Spot},
@@ -362,6 +362,33 @@ impl Grid {
         Some(result)
     }
 
+    /// [`with_rows`](Self::with_rows) on the selected rows. They may be gone,
+    /// when the table has fewer rows than the grid shows.
+    fn with_selected(
+        table: &mut Table,
+        whole: Range<usize>,
+        limit: usize,
+        window: &mut Window,
+        cx: &mut Context<Table>,
+        act: impl FnOnce(&mut Table, Picked, &mut Window, &mut Context<Table>) + 'static,
+    ) {
+        let picked = table.delegate().picked();
+        Self::with_rows(
+            table,
+            picked,
+            whole,
+            limit,
+            window,
+            cx,
+            |table, picked, window, cx| {
+                if picked.len() == 0 {
+                    return Self::say(table, "The selected rows no longer exist.".into(), true, cx);
+                }
+                act(table, picked, window, cx)
+            },
+        )
+    }
+
     /// What a position means now: it stays the same row while this stays
     /// equal.
     fn place(&self) -> (u64, usize, usize) {
@@ -411,11 +438,9 @@ impl Grid {
             },
             names: names.then(|| grid.column_names()),
         };
-        let picked = grid.picked();
         let whole = copying.columns.clone();
-        Self::with_rows(
+        Self::with_selected(
             table,
-            picked,
             whole,
             MAX_COPIED,
             window,
@@ -466,10 +491,8 @@ impl Grid {
                 false => Origin::Cells,
             },
         };
-        let picked = grid.picked();
-        Self::with_rows(
+        Self::with_selected(
             table,
-            picked,
             columns.clone(),
             MAX_CHANGED,
             window,
@@ -506,10 +529,8 @@ impl Grid {
         let columns = grid.selection.columns(grid.columns().len());
         let single = grid.selection.single_cell();
         let single = single.map(|at| grid.columns()[at.column].column.name.clone());
-        let picked = grid.picked();
-        Self::with_rows(
+        Self::with_selected(
             table,
-            picked,
             0..0,
             MAX_CHANGED,
             window,
@@ -629,10 +650,8 @@ impl Grid {
         if table.delegate().selection.is_empty() || !Self::can_change(table, cx) {
             return;
         }
-        let picked = table.delegate().picked();
-        Self::with_rows(
+        Self::with_selected(
             table,
-            picked,
             0..0,
             MAX_CHANGED,
             window,
@@ -701,11 +720,9 @@ impl Grid {
         if table.delegate().selection.is_empty() || !Self::can_change(table, cx) {
             return;
         }
-        let picked = table.delegate().picked();
         let every = 0..table.delegate().columns.len();
-        Self::with_rows(
+        Self::with_selected(
             table,
-            picked,
             every,
             MAX_CHANGED,
             window,
@@ -765,8 +782,22 @@ impl Grid {
         if !Self::can_change(table, cx) {
             return;
         }
-        let Some(clip) = cx.read_from_clipboard().and_then(|item| clip::paste(&item)) else {
-            return Self::say(table, "The clipboard holds no text.".into(), true, cx);
+        let read = match cx.read_from_clipboard() {
+            Some(item) => clip::paste(&item, MAX_CHANGED),
+            None => Err(Unpasted::NoText),
+        };
+        let clip = match read {
+            Ok(clip) => clip,
+            Err(Unpasted::NoText) => {
+                return Self::say(table, "The clipboard holds no text.".into(), true, cx);
+            }
+            Err(Unpasted::TooMany) => {
+                let most = thousands(MAX_CHANGED as u64);
+                let text = format!(
+                    "The clipboard holds more than {most} rows. A paste takes up to {most}."
+                );
+                return Self::say(table, text, true, cx);
+            }
         };
         let grid = table.delegate();
         let start = match grid.selection.top_left() {
@@ -780,14 +811,6 @@ impl Grid {
             }
         };
         let count = clip.rows.len();
-        if count > MAX_CHANGED {
-            let text = format!(
-                "The clipboard holds {}. A paste takes up to {}.",
-                many(count, "row"),
-                thousands(MAX_CHANGED as u64)
-            );
-            return Self::say(table, text, true, cx);
-        }
         // The rows of the table that the block may cover. Only reading tells
         // where the table ends while its count is an estimate.
         let top = grid.drafts_at(Place::Top);
@@ -822,7 +845,7 @@ impl Grid {
 
     fn write_clip(
         table: &mut Table,
-        clip: Clip,
+        mut clip: Clip,
         start: At,
         mut picked: Picked,
         cx: &mut Context<Table>,
@@ -880,6 +903,18 @@ impl Grid {
                 format!("paste {} × {}", many(rows, "row"), many(columns, "column"))
             }
         };
+        let cut = clip.cut.iter();
+        pasted.skipped_bytes = cut.filter(|(_, column)| *column < columns.len()).count();
+        // The start of a longer value, which another app gave back.
+        let is_start = |value: &Value| matches!(value, Value::Text(text) if text.starts_with(r"\x") && text.ends_with('…'));
+        for row in &mut clip.rows {
+            for (value, info) in row.iter_mut().zip(columns) {
+                if info.column.kind == ColumnKind::Binary && value.as_ref().is_some_and(is_start) {
+                    *value = None;
+                    pasted.skipped_bytes += 1;
+                }
+            }
+        }
         // Whole rows bring a key that the database counts up. The table has
         // it already, so a new row gets its own, and a row that is there
         // keeps its own. A cut row frees its key when it goes, so the first
@@ -902,15 +937,15 @@ impl Grid {
         edits.step(label, |edits| {
             let mut rows = clip.rows.into_iter();
             let foreign = clip.origin == Origin::Foreign;
-            let cut = clip.cut.iter();
-            pasted.skipped_bytes = cut.filter(|(_, column)| *column < columns.len()).count();
             let mut write_draft = |edits: &mut Edits, id, row: Vec<Option<Value>>| {
                 let keeps_key = takes_key(edits, &row);
                 for (index, (value, info)) in row.into_iter().zip(columns).enumerate() {
                     if skips(info) && (info.generated || !keeps_key) {
                         continue;
                     }
-                    let value = fitted(value, info, foreign)
+                    let now = |draft: &Draft| draft.values[start.column + index].clone();
+                    let null_now = edits.draft(id).and_then(now) == Some(Value::Null);
+                    let value = fitted(value, info, foreign, null_now)
                         // A new row leaves such a column to its default.
                         .filter(|value| info.nullable || *value != Value::Null);
                     if value.is_some() {
@@ -934,10 +969,16 @@ impl Grid {
                     if skips(info) {
                         continue;
                     }
-                    match fitted(value, info, foreign) {
+                    let column = start.column + index;
+                    let staged = edits.row(cells).and_then(|edit| edit.value(column));
+                    let null_now = match staged {
+                        Some(staged) => *staged == Value::Null,
+                        None => cells[column] == Cell::Null,
+                    };
+                    match fitted(value, info, foreign, null_now) {
                         Some(Value::Null) if !info.nullable => pasted.skipped_nulls += 1,
                         Some(value) => {
-                            edits.set(cells, start.column + index, value);
+                            edits.set(cells, column, value);
                         }
                         None => {}
                     }
@@ -1137,12 +1178,16 @@ fn left_to_default() -> Copied {
 /// A pasted value as the column takes it. An empty cell of a spreadsheet
 /// stands for no value in a column that has no empty text, such as a number
 /// or a date.
-fn fitted(value: Option<Value>, info: &ColumnInfo, foreign: bool) -> Option<Value> {
+///
+/// `null_now` tells that the target holds `NULL`. Another app shows it as an
+/// empty cell and gives it back as empty text, which is then no change.
+fn fitted(value: Option<Value>, info: &ColumnInfo, foreign: bool, null_now: bool) -> Option<Value> {
     let has_empty_text = matches!(
         info.column.kind,
         ColumnKind::Text | ColumnKind::Binary | ColumnKind::Other
     );
     match value {
+        Some(Value::Text(text)) if text.is_empty() && foreign && null_now => None,
         Some(Value::Text(text)) if text.is_empty() && foreign && !has_empty_text => {
             Some(Value::Null)
         }

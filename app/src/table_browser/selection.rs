@@ -144,10 +144,13 @@ impl Selection {
         Self::at(Spot::Row(first)).extend(Spot::Row(first + rows.max(1) - 1))
     }
 
-    /// Every row, also those that the grid does not know of yet. The head
-    /// stays in its row.
+    /// Every row of a grid of `rows` rows, also those that it does not know
+    /// of yet. The head stays in its row.
     #[allow(clippy::single_range_in_vec_init)] // One range, not every number in it.
-    pub fn all(&self) -> Self {
+    pub fn all(&self, rows: usize) -> Self {
+        if rows == 0 {
+            return Self::Nothing;
+        }
         let row = self.head().map_or(0, Spot::row);
         Self::Rows(RowSet {
             kept: vec![0..usize::MAX],
@@ -466,7 +469,8 @@ mod tests {
 
     #[test]
     fn all_rows_take_in_rows_the_count_does_not_know() {
-        let all = click(cell(3, 1)).all();
+        assert!(Selection::Nothing.all(0).is_empty());
+        let all = click(cell(3, 1)).all(100);
         assert!(all.is_open());
         assert_eq!(all.head(), Some(Spot::Row(3)));
         assert_eq!((all.row_count(100), all.row_count(250)), (100, 250));
@@ -475,7 +479,7 @@ mod tests {
         assert_eq!(but_one.row_count(100), 99);
         assert!(but_one.is_open(), "rows after it are still picked");
         // The only row of a table, taken out, leaves nothing.
-        assert!(click(Spot::Row(0)).all().toggle_row(0, 1).is_empty());
+        assert!(click(Spot::Row(0)).all(1).toggle_row(0, 1).is_empty());
         assert!(!click(Spot::Row(0)).is_open());
     }
 
@@ -555,7 +559,7 @@ mod tests {
         assert_eq!(rows.groups_in(&(10..30), 100), [8..11, 13..14]);
         assert!(rows.groups_in(&(11..13), 100).is_empty());
         // All rows end at the last one.
-        assert_eq!(Selection::Nothing.all().groups_in(&(5..30), 20), [0..20]);
+        assert_eq!(Selection::Nothing.all(20).groups_in(&(5..30), 20), [0..20]);
     }
 
     #[test]

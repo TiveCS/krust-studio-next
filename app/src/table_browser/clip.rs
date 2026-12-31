@@ -95,16 +95,33 @@ pub fn copy(names: Option<&[String]>, rows: &[Vec<Copied>], origin: Origin) -> C
     ClipboardItem::new_string_with_metadata(text, note.to_string())
 }
 
-/// The cells on the clipboard. `None` when it holds no text.
-pub fn paste(item: &ClipboardItem) -> Option<Clip> {
+/// Why the clipboard cannot be pasted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unpasted {
+    NoText,
+    /// It holds more rows than the limit.
+    TooMany,
+}
+
+/// The cells on the clipboard, up to `most` rows. It reads no further than
+/// that, so a huge clipboard costs no more than a small one.
+pub fn paste(item: &ClipboardItem, most: usize) -> Result<Clip, Unpasted> {
     let text = item.text().unwrap_or_default();
-    if let Some(clip) = item.metadata().and_then(|note| own(&text, note)) {
-        return Some(clip);
+    let own = item.metadata().and_then(|note| own(&text, note, most));
+    let clip = match own {
+        Some(clip) => clip?,
+        None if text.is_empty() => return Err(Unpasted::NoText),
+        None => foreign(parse(&text, most + 1)),
+    };
+    match clip.rows.len() {
+        0 => Err(Unpasted::NoText),
+        rows if rows > most => Err(Unpasted::TooMany),
+        _ => Ok(clip),
     }
-    if text.is_empty() {
-        return None;
-    }
-    let mut rows: Vec<Vec<Option<Value>>> = parse(&text)
+}
+
+fn foreign(lines: Vec<Vec<String>>) -> Clip {
+    let mut rows: Vec<Vec<Option<Value>>> = lines
         .into_iter()
         .map(|row| {
             row.into_iter()
@@ -116,16 +133,16 @@ pub fn paste(item: &ClipboardItem) -> Option<Clip> {
     for row in &mut rows {
         row.resize(columns, None);
     }
-    Some(Clip {
+    Clip {
         rows,
         cut: Vec::new(),
         origin: Origin::Foreign,
-    })
+    }
 }
 
 /// The cells that krust copied, or `None` when `note` is not krust's or does
 /// not fit `text`.
-fn own(text: &str, note: &str) -> Option<Clip> {
+fn own(text: &str, note: &str, most: usize) -> Option<Result<Clip, Unpasted>> {
     let note: Json = serde_json::from_str(note).ok()?;
     let note = note.get("krust")?;
     let marks: Vec<&str> = note
@@ -139,14 +156,15 @@ fn own(text: &str, note: &str) -> Option<Clip> {
         "cut rows" => Origin::CutRows,
         _ => Origin::Cells,
     };
-    let mut cells = if note.get("bare")?.as_bool()? {
-        vec![vec![text.to_owned()]]
-    } else {
-        parse(text)
-    };
-    if note.get("names")?.as_bool()? && !cells.is_empty() {
-        cells.remove(0);
+    if marks.len() > most {
+        return Some(Err(Unpasted::TooMany));
     }
+    let names = usize::from(note.get("names")?.as_bool()?);
+    let mut cells = match note.get("bare")?.as_bool()? {
+        true => vec![vec![text.to_owned()]],
+        false => parse(text, names + most + 1),
+    };
+    cells.drain(..names.min(cells.len()));
     if cells.len() != marks.len() {
         return None;
     }
@@ -179,7 +197,7 @@ fn own(text: &str, note: &str) -> Option<Clip> {
                 .collect()
         })
         .collect::<Option<_>>()?;
-    Some(Clip { rows, cut, origin })
+    Some(Ok(Clip { rows, cut, origin }))
 }
 
 /// Tab-separated text, quoted as Excel and Google Sheets do: a cell with a
@@ -217,7 +235,8 @@ fn write(rows: &[Vec<&str>]) -> String {
 /// break, and one break at the end closes the last row. A quote only counts
 /// at the start of a cell, and only when its closing quote ends the cell:
 /// `"a" b` is plain text.
-fn parse(text: &str) -> Vec<Vec<String>> {
+/// `most` is the most rows it reads.
+fn parse(text: &str, most: usize) -> Vec<Vec<String>> {
     let mut rows = vec![Vec::new()];
     let mut rest = text;
     loop {
@@ -238,6 +257,7 @@ fn parse(text: &str) -> Vec<Vec<String>> {
             .or_else(|| after.strip_prefix(['\n', '\r']));
         match next {
             Some("") | None => return rows,
+            Some(_) if rows.len() == most => return rows,
             Some(next) => {
                 rows.push(Vec::new());
                 rest = next;
@@ -270,10 +290,18 @@ mod tests {
     use gpui_kit::ClipboardItem;
     use krust_core::model::Value;
 
-    use super::{Copied, CopiedValue, Origin, parse, paste, write};
+    use super::{Clip, Copied, CopiedValue, Origin, Unpasted, write};
 
     fn copy(names: Option<&[String]>, rows: &[Vec<Copied>]) -> ClipboardItem {
         super::copy(names, rows, Origin::Cells)
+    }
+
+    fn paste(item: &ClipboardItem) -> Result<Clip, Unpasted> {
+        super::paste(item, 100)
+    }
+
+    fn parse(text: &str) -> Vec<Vec<String>> {
+        super::parse(text, usize::MAX)
     }
 
     fn text(text: &str) -> Copied {
@@ -411,6 +439,30 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_reads_no_more_rows_than_its_limit() {
+        let lines = |count: usize| ["a"].repeat(count).join("\n");
+        let foreign = |count| ClipboardItem::new_string(lines(count));
+        assert_eq!(paste(&foreign(100)).unwrap().rows.len(), 100);
+        assert_eq!(paste(&foreign(101)), Err(Unpasted::TooMany));
+        assert_eq!(super::parse(&lines(1_000), 101).len(), 101);
+
+        let names = ["n".to_string()];
+        let own = |count| copy(Some(&names), &vec![vec![text("a")]; count]);
+        assert_eq!(paste(&own(100)).unwrap().rows.len(), 100);
+        assert_eq!(paste(&own(101)), Err(Unpasted::TooMany));
+        // One cell of many lines is one row.
+        assert_eq!(
+            paste(&copy(None, &[vec![text(&lines(500))]]))
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        // Column names over no rows are nothing to paste.
+        assert_eq!(paste(&own(0)), Err(Unpasted::NoText));
+    }
+
+    #[test]
     fn text_from_another_app_is_read_without_the_note() {
         let clip = paste(&ClipboardItem::new_string("a\n\tb\n".into())).unwrap();
         assert_eq!(clip.origin, Origin::Foreign);
@@ -423,6 +475,7 @@ mod tests {
             r#"{"krust":{"bare":false,"names":false,"from":"cells","cells":["n"]}}"#.into(),
         );
         assert_eq!(paste(&item).unwrap().origin, Origin::Foreign);
-        assert!(paste(&ClipboardItem::new_string(String::new())).is_none());
+        let nothing = paste(&ClipboardItem::new_string(String::new()));
+        assert_eq!(nothing, Err(Unpasted::NoText));
     }
 }

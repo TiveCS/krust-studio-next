@@ -1660,3 +1660,96 @@ fn plain_keys_stay_on_the_cells(cx: &mut TestAppContext) {
     assert_eq!(at(cx, &["down"]), whole(&[2]));
     assert_eq!(at(cx, &["right"]), [(2, ID)]);
 }
+
+#[gpui_kit::test]
+fn a_filter_without_rows_leaves_nothing_to_select_or_copy(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_empty", 4);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    step(cx, window, |window, cx| {
+        window.click("grid-search", cx);
+        window.input("nobody", cx);
+        window.press("enter", cx);
+    });
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "grid-status").starts_with("No rows")
+    });
+    step(cx, window, |window, cx| window.click("reload-rows", cx));
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "grid-status").starts_with("No rows")
+    });
+    // The keyboard goes back to the rows.
+    let tab = gpui_kit::SharedString::from(format!("tab:public.{}", scratch.name));
+    step(cx, window, |window, cx| {
+        window.click(gpui_kit::ElementId::from(tab), cx)
+    });
+    press(cx, window, &key("a"));
+    assert!(text(cx, window, "grid-status").starts_with("No rows"));
+    press(cx, window, &key("c"));
+    assert_eq!(clipboard(cx), "before");
+    assert!(text(cx, window, "grid-status").starts_with("No rows"));
+}
+
+/// The grid shows a row too many until it reads on.
+#[gpui_kit::test]
+fn a_row_that_is_not_there_does_not_empty_the_clipboard(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = many_items(Store::Postgres, "sel_past");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    // The rows go after the grid has counted them, and the lock holds back
+    // the read of the last page.
+    scratch.run("DELETE FROM {table} WHERE id > 1000");
+    scratch.run("BEGIN; LOCK TABLE {table}");
+    step(cx, window, |window, cx| {
+        let by = ScrollDelta::Pixels(point(px(0.), px(-28. * 6_000.)));
+        window.scroll("table", by, cx)
+    });
+    click(cx, window, 6_002, 0, PLAIN);
+    press(cx, window, &key("c"));
+    scratch.run("COMMIT");
+    wait_for_notice(cx, window, "The selected rows no longer exist.");
+    assert_eq!(clipboard(cx), "before");
+}
+
+#[gpui_kit::test]
+fn a_round_trip_through_a_spreadsheet_changes_only_what_changed_there(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let (scratch, _) = binaries(
+        Store::Postgres,
+        "sel_sheet",
+        "INSERT INTO {table} (data, tag) VALUES ({hex}('ab'), NULL), (NULL, {hex}('cd'))",
+    );
+    scratch.run("ALTER TABLE {table} ADD COLUMN note text");
+    scratch.run("UPDATE {table} SET note = 'b' WHERE id = 2");
+    let dir = tempfile::tempdir().unwrap();
+    let window = common::open_table(cx, dir.path(), &scratch.name);
+    click(cx, window, 0, 2, PLAIN);
+    click(cx, window, 1, 4, SHIFT);
+    press(cx, window, &key("c"));
+    // The same text without krust's note, with one cell written over.
+    let sheet = clipboard(cx).replace("\\xcd", "\\xce");
+    cx.write_to_clipboard(ClipboardItem::new_string(sheet));
+    press(cx, window, &key("v"));
+    assert_eq!(text(cx, window, "pending-count"), "1 change");
+    assert_eq!(shown(cx, window, 0, 3), "NULL");
+    assert_eq!(shown(cx, window, 0, 4), "NULL");
+    assert_eq!(shown(cx, window, 1, 3), r"\xce · 1 byte");
+
+    // The start of a longer value is not that value.
+    cx.write_to_clipboard(ClipboardItem::new_string("\\xabab…".into()));
+    click(cx, window, 0, 2, PLAIN);
+    press(cx, window, &key("v"));
+    assert_eq!(shown(cx, window, 0, 2), r"\xab · 1 byte");
+    let status = text(cx, window, "grid-status");
+    assert!(status.contains("1 binary value skipped"), "{status}");
+}
