@@ -21,6 +21,7 @@ use super::{
     Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome,
     Param, ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
     TableDetails, TableInfo, TableKind, TableRef,
+    dialect::is_mariadb_float,
     query::CatalogTable,
     tls::{connection_error, trusted_roots},
 };
@@ -520,7 +521,15 @@ impl SqlDriver for MariaDbDriver {
         let rows = self
             .statement_rows(&Dialect::MariaDb.browse(browse))
             .await?;
-        Ok(result_set(browse.columns.clone(), rows, browse.keep_bytes))
+        let mut set = result_set(browse.columns.clone(), rows, browse.keep_bytes);
+        for (index, column) in browse.columns.iter().enumerate() {
+            if is_mariadb_float(column) {
+                for row in 0..set.len() {
+                    text::shorten_float(set.cell_mut(row, index));
+                }
+            }
+        }
+        Ok(set)
     }
 
     async fn count(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64> {

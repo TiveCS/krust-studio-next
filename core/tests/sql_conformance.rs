@@ -1592,6 +1592,48 @@ async fn bytes_are_written_as_they_are(store: Store) {
     drop_table(&*db, &table).await;
 }
 
+/// The text of a float writes the same float again.
+async fn floats_read_back_as_they_are(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let float = match store {
+        Store::Postgres => "real",
+        Store::MariaDb => "float",
+    };
+    let columns = format!("id int PRIMARY KEY, f {float}, copy {float}");
+    let table = scratch(&*db, store, "floats", &columns).await;
+    let quoted = db.dialect().quote_table(&table);
+    db.execute(&format!(
+        "INSERT INTO {quoted} (id, f) VALUES (1, 123456.789), (2, 0.1), (3, 16777216), \
+         (4, 33333334), (5, 1e-10), (6, 3.40282e38), (7, -0.33333334), (8, 1e15)"
+    ))
+    .await
+    .unwrap();
+    let details = db.describe(&table).await.unwrap();
+    let columns: Vec<_> = details.columns.iter().map(|c| c.column.clone()).collect();
+    let page = Query::default().page(&table, &columns, &details.primary_key, 0, None);
+    let read = db.browse(&page).await.unwrap();
+    assert_eq!(read.row(1)[1], Cell::Text("0.1".into()));
+    let changes: Vec<_> = read
+        .rows()
+        .map(|row| {
+            let [id, f] = [0, 1].map(|at| texts(row)[at].clone().unwrap());
+            RowChange::Update {
+                key: RowKey::new(vec![("id".into(), id)]).unwrap(),
+                changes: vec![("copy".into(), Value::Text(f))],
+            }
+        })
+        .collect();
+    db.apply(&db.dialect().changes(&table, &changes))
+        .await
+        .unwrap();
+    let count = format!("SELECT count(*) FROM {quoted} WHERE f = copy");
+    let same = single_rows(db.execute(&count).await.unwrap());
+    assert_eq!(firsts(&same), ["8"]);
+    drop_table(&*db, &table).await;
+}
+
 async fn describe_tells_the_columns_that_the_server_computes(store: Store) {
     let Some(db) = store.connect().await else {
         return;
@@ -2053,6 +2095,7 @@ for_each_store!(
     table_browser_reads_of_big_table,
     keyset_pages_match_offset_pages,
     referenced_rows_start_at_the_key,
+    floats_read_back_as_they_are,
     describe_tells_the_columns_that_the_server_computes,
     a_new_row_takes_the_key_of_a_deleted_one,
     bytes_are_written_as_they_are,

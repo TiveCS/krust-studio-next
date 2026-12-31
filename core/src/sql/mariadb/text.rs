@@ -118,6 +118,18 @@ pub(super) fn cell(kind: ColumnKind, value: Value, keep_bytes: usize) -> Cell {
     }
 }
 
+/// Turns a `FLOAT` that the server printed as a `DOUBLE`, such as
+/// `0.10000000149011612`, into the shortest text that reads back as the same
+/// `FLOAT`: `0.1`.
+pub(super) fn shorten_float(cell: &mut Cell) {
+    if let Cell::Text(text) = cell
+        && let Ok(double) = text.parse::<f64>()
+    {
+        let short = format!("{:?}", double as f32);
+        *text = short.strip_suffix(".0").unwrap_or(&short).to_owned();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{cell as cell_keeping, *};
@@ -158,6 +170,24 @@ mod tests {
             cell(ColumnKind::Text, Value::Bytes(vec![b'a', 0xff])),
             Cell::Text("a\u{fffd}".into())
         );
+    }
+
+    #[test]
+    fn a_float_reads_back_from_its_shortest_text() {
+        for (double, short) in [
+            ("0.10000000149011612", "0.1"),
+            ("123456.7890625", "123456.79"),
+            ("16777216", "16777216"),
+            ("-1.5000000047566153e-30", "-1.5e-30"),
+            ("3.402820018375656e38", "3.40282e38"),
+            ("0", "0"),
+        ] {
+            let mut cell = Cell::Text(double.into());
+            shorten_float(&mut cell);
+            assert_eq!(cell, Cell::Text(short.into()));
+            let same = short.parse::<f32>().unwrap() == double.parse::<f64>().unwrap() as f32;
+            assert!(same, "{double}");
+        }
     }
 
     #[test]

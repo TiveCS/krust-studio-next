@@ -256,6 +256,11 @@ impl Builder {
             // bytes. Without an alias, `ORDER BY` still sorts by the column,
             // not by its text.
             Dialect::MariaDb if column.kind == ColumnKind::Binary => self.sql.push_str(&name),
+            // A `FLOAT` prints with six digits, which name another number. As
+            // a `DOUBLE` it prints whole; the driver shortens it again.
+            Dialect::MariaDb if is_mariadb_float(column) => {
+                write!(self.sql, "CAST(CAST({name} AS DOUBLE) AS CHAR)").unwrap()
+            }
             Dialect::MariaDb => write!(self.sql, "CAST({name} AS CHAR)").unwrap(),
         }
     }
@@ -544,6 +549,12 @@ impl Dialect {
             },
         }
     }
+}
+
+/// Whether a MariaDB column is a plain `FLOAT`. One with a scale, such as
+/// `float(7,2)`, prints all of its digits.
+pub(super) fn is_mariadb_float(column: &Column) -> bool {
+    column.kind == ColumnKind::Float && column.db_type.split_whitespace().next() == Some("float")
 }
 
 /// The scale of a MariaDB `decimal(p,s)` column type; `decimal` alone has
