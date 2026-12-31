@@ -593,6 +593,20 @@ impl Dialect {
                 .collect();
             statements.push(format!("ALTER TABLE {t} {}", actions.join(", ")));
         }
+        if redefault && to.default == Some(ColumnDefault::AutoIncrement) {
+            // The new sequence starts at 1, whatever numbers the rows have.
+            // A `serial` column owns its old sequence too, and
+            // `pg_get_serial_sequence` answers with that one.
+            statements.push(format!(
+                "SELECT setval(objid::regclass, (SELECT GREATEST(max({column}), 0) + 1 FROM {t}), \
+                 false) FROM pg_depend WHERE deptype = 'i' AND classid = 'pg_class'::regclass \
+                 AND refclassid = 'pg_class'::regclass AND refobjid = {table}::regclass \
+                 AND refobjsubid = (SELECT attnum FROM pg_attribute \
+                 WHERE attrelid = refobjid AND attname = {name})",
+                table = self.literal(t),
+                name = self.literal(&from.name),
+            ));
+        }
         if comment(from) != comment(to) {
             let text = comment(to).map_or_else(|| "NULL".to_owned(), |text| self.literal(text));
             statements.push(format!("COMMENT ON COLUMN {t}.{column} IS {text}"));

@@ -596,6 +596,44 @@ fn ours(name: &str) -> ColumnKey {
     ColumnKey::Read(name.into())
 }
 
+/// A column that becomes an identity numbers new rows past the ones it has,
+/// also when it was a `serial`, which keeps the sequence it had.
+#[tokio::test]
+async fn postgres_an_identity_starts_past_the_rows() {
+    let store = Store::Postgres;
+    let table = store.table(&unique("f14 \"Ident"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        for (data_type, values, next) in [
+            ("serial", "(1), (2)", "3"),
+            ("integer", "(7), (40), (12)", "41"),
+            ("smallint", "(-5)", "1"),
+            ("bigint", "", "1"),
+        ] {
+            db.execute(&format!(
+                "CREATE TABLE {quoted} (\"it's Id\" {data_type} PRIMARY KEY)"
+            ))
+            .await
+            .unwrap();
+            if !values.is_empty() {
+                db.execute(&format!("INSERT INTO {quoted} VALUES {values}"))
+                    .await
+                    .unwrap();
+            }
+            let mut draft = Draft::of(&db.describe(&table).await.unwrap());
+            draft.edit_column(&ours("it's Id"), |column| {
+                column.default = Some(ColumnDefault::AutoIncrement);
+            });
+            apply(&db, &table, &draft).await.unwrap();
+            insert_defaults(&db, &table).await;
+            let last = format!("SELECT max(\"it's Id\")::text FROM {quoted}");
+            assert_eq!(value(&db, &last).await, next, "{data_type}");
+            db.execute(&format!("DROP TABLE {quoted}")).await.unwrap();
+        }
+    })
+    .await;
+}
+
 /// A change of one part of a Postgres key leaves the parts that krust does
 /// not offer, and a new name alone leaves the constraint in place.
 #[tokio::test]
