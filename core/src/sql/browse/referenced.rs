@@ -1,6 +1,6 @@
 use super::{seek, seekable};
 use crate::{
-    model::{Cell, Column, ColumnKind, Direction, Filter, Op, Sort},
+    model::{BYTES_PREVIEW_LEN, Cell, Column, ColumnKind, Direction, Filter, Op, Sort},
     sql::{Browse, ColumnInfo, ForeignKey, Seek, TableDetails, TableRef},
 };
 
@@ -178,6 +178,7 @@ impl ReferencedRows {
             limit: REFERENCED_PAGE_ROWS,
             offset: 0,
             seek,
+            keep_bytes: BYTES_PREVIEW_LEN,
         }
     }
 }
@@ -235,6 +236,7 @@ mod tests {
             comment: None,
             collation: None,
             on_update: None,
+            generated: false,
         }
     }
 

@@ -31,6 +31,7 @@ Each file has an H1, one paragraph on what the user sees, and four H2 sections i
 
 - [Edit rows](./edit-rows.md) covers inline edits, deletes, undo and redo, and Review & apply on Postgres.
 - [Copy cells](./copy-cells.md) covers copying a cell and a row, also after clicks outside the grid.
+- [Select many cells and rows](./select-many.md) covers blocks and picked rows, bulk copy, paste past the end, moving rows, delete, restore and duplicate on Postgres.
 - [Filter bar](./filter-bar.md) covers mixed `AND` and `OR` conditions, groups, editing a chip and a bad value on Postgres.
 - [Foreign keys](./foreign-keys.md) covers peeking at a referenced row, picking another one by searching, typed keys and composite keys on Postgres.
 - [Run SQL](./run-sql.md) covers a query tab, its results and a server error.

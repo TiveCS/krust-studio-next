@@ -6,7 +6,7 @@ mod connection;
 mod filter;
 mod result;
 
-pub use change::{RowChange, RowKey, Value};
+pub use change::{RowChange, RowKey, Value, bytes_of_hex};
 pub use connection::{
     ColorPreset, Connection, ConnectionConfig, ConnectionId, RedisConfig, S3Config, Secret,
     SqlConfig, SshAuth, SshTunnel, StoreKind, TlsMode,

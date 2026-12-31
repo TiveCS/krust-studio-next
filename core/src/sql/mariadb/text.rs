@@ -6,7 +6,7 @@ use mysql_async::{
     consts::{ColumnFlags, ColumnType},
 };
 
-use crate::model::{BYTES_PREVIEW_LEN, Cell, Column, ColumnKind};
+use crate::model::{Cell, Column, ColumnKind};
 
 /// The kind of a catalog column, from `information_schema.columns.data_type`.
 /// MariaDB's `json` is an alias for `longtext`, so its catalog type is
@@ -93,14 +93,19 @@ pub(super) fn statement_column(meta: &Meta) -> Column {
 
 /// A cell from a value as the server sent it. The text protocol, and every
 /// column that a browse casts to `CHAR`, send strings; a binary column sends
-/// its bytes.
-pub(super) fn cell(kind: ColumnKind, value: Value) -> Cell {
+/// its bytes, of which the cell keeps the first `keep_bytes`.
+pub(super) fn cell(kind: ColumnKind, value: Value, keep_bytes: usize) -> Cell {
     match value {
         Value::NULL => Cell::Null,
-        Value::Bytes(bytes) if kind == ColumnKind::Binary => Cell::Bytes {
-            len: bytes.len() as u64,
-            preview: bytes[..bytes.len().min(BYTES_PREVIEW_LEN)].to_vec(),
-        },
+        Value::Bytes(mut bytes) if kind == ColumnKind::Binary => {
+            let len = bytes.len() as u64;
+            bytes.truncate(keep_bytes);
+            bytes.shrink_to_fit();
+            Cell::Bytes {
+                len,
+                preview: bytes,
+            }
+        }
         Value::Bytes(bytes) => Cell::Text(
             String::from_utf8(bytes)
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
@@ -113,9 +118,26 @@ pub(super) fn cell(kind: ColumnKind, value: Value) -> Cell {
     }
 }
 
+/// Turns a `FLOAT` that the server printed as a `DOUBLE`, such as
+/// `0.10000000149011612`, into the shortest text that reads back as the same
+/// `FLOAT`: `0.1`.
+pub(super) fn shorten_float(cell: &mut Cell) {
+    if let Cell::Text(text) = cell
+        && let Ok(double) = text.parse::<f64>()
+    {
+        let short = format!("{:?}", double as f32);
+        *text = short.strip_suffix(".0").unwrap_or(&short).to_owned();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{cell as cell_keeping, *};
+    use crate::model::BYTES_PREVIEW_LEN;
+
+    fn cell(kind: ColumnKind, value: Value) -> Cell {
+        cell_keeping(kind, value, BYTES_PREVIEW_LEN)
+    }
 
     #[test]
     fn bytes_of_a_binary_column_become_a_bytes_cell() {
@@ -148,6 +170,24 @@ mod tests {
             cell(ColumnKind::Text, Value::Bytes(vec![b'a', 0xff])),
             Cell::Text("a\u{fffd}".into())
         );
+    }
+
+    #[test]
+    fn a_float_reads_back_from_its_shortest_text() {
+        for (double, short) in [
+            ("0.10000000149011612", "0.1"),
+            ("123456.7890625", "123456.79"),
+            ("16777216", "16777216"),
+            ("-1.5000000047566153e-30", "-1.5e-30"),
+            ("3.402820018375656e38", "3.40282e38"),
+            ("0", "0"),
+        ] {
+            let mut cell = Cell::Text(double.into());
+            shorten_float(&mut cell);
+            assert_eq!(cell, Cell::Text(short.into()));
+            let same = short.parse::<f32>().unwrap() == double.parse::<f64>().unwrap() as f32;
+            assert!(same, "{double}");
+        }
     }
 
     #[test]

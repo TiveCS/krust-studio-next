@@ -297,6 +297,9 @@ pub struct ColumnInfo {
     /// `current_timestamp()`. Kept through a column edit like `collation`.
     /// Always `None` on Postgres.
     pub on_update: Option<String>,
+    /// The server computes every value and refuses a written one: a
+    /// generated column, or `GENERATED ALWAYS AS IDENTITY` on Postgres.
+    pub generated: bool,
 }
 
 /// A column default.
@@ -344,6 +347,9 @@ pub struct Browse {
     /// Read from a known row instead of counting `offset` rows past the
     /// start, so the server need not walk the rows before the page.
     pub seek: Option<Seek>,
+    /// How many leading bytes of a binary value to keep: usually
+    /// [`BYTES_PREVIEW_LEN`](crate::model::BYTES_PREVIEW_LEN).
+    pub keep_bytes: usize,
 }
 
 /// A keyset read: the `limit` rows right after an anchor row in `sort`
@@ -362,12 +368,25 @@ pub struct Seek {
     pub inclusive: bool,
 }
 
-/// SQL with its bound parameters. Each parameter is text that the database
-/// casts to the type the statement expects.
+/// SQL with its bound parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
     pub sql: String,
-    pub params: Vec<String>,
+    pub params: Vec<Param>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Param {
+    /// Text that the database casts to the type the statement expects.
+    Text(String),
+    /// A binary value, sent as it is.
+    Bytes(Vec<u8>),
+}
+
+impl From<&str> for Param {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
 }
 
 /// What one statement of a script returned.

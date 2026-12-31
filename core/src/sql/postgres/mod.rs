@@ -15,7 +15,7 @@ use tokio_postgres::{
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use self::text::TextParam;
+use self::text::BoundParam;
 use super::{
     Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome,
     ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
@@ -86,11 +86,11 @@ impl PgDriver {
         client.query(sql, params).await.map_err(sql_error)
     }
 
-    /// Runs a built statement, its parameters sent as text.
+    /// Runs a built statement.
     async fn query_statement(&self, statement: &Statement) -> Result<Vec<Row>> {
         let client = self.client.lock().await;
         client
-            .query_raw(&statement.sql, text_params(statement))
+            .query_raw(&statement.sql, params(statement))
             .await
             .map_err(sql_error)?
             .try_collect()
@@ -222,12 +222,13 @@ impl SqlDriver for PgDriver {
 
         let column_rows = self
             .query(
-                "SELECT n.nspname::text, c.relname::text,
+                &format!(
+                    "SELECT n.nspname::text, c.relname::text,
                         a.attname, format_type(a.atttypid, a.atttypmod),
                         CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
                         t.typcategory, NOT a.attnotnull,
                         pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
-                        a.attidentity <> ''
+                        a.attidentity <> '', {PG_GENERATED}
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid
@@ -237,7 +238,8 @@ impl SqlDriver for PgDriver {
                    AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
                    AND NOT c.relispartition
                    AND a.attnum > 0 AND NOT a.attisdropped
-                 ORDER BY n.nspname, c.relname, a.attnum",
+                 ORDER BY n.nspname, c.relname, a.attnum"
+                ),
                 &[&schemas],
             )
             .await?;
@@ -276,16 +278,18 @@ impl SqlDriver for PgDriver {
 
         let columns = self
             .query(
-                "SELECT a.attname, format_type(a.atttypid, a.atttypmod),
+                &format!(
+                    "SELECT a.attname, format_type(a.atttypid, a.atttypmod),
                         CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
                         t.typcategory, NOT a.attnotnull,
                         pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
-                        a.attidentity <> ''
+                        a.attidentity <> '', {PG_GENERATED}
                  FROM pg_attribute a
                  JOIN pg_type t ON t.oid = a.atttypid
                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
                  WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
-                 ORDER BY a.attnum",
+                 ORDER BY a.attnum"
+                ),
                 &[&oid],
             )
             .await?
@@ -447,7 +451,7 @@ impl SqlDriver for PgDriver {
         let client = self.client.lock().await;
         let mut stream = pin!(
             client
-                .query_raw(&statement.sql, text_params(&statement))
+                .query_raw(&statement.sql, params(&statement))
                 .await
                 .map_err(sql_error)?
         );
@@ -457,7 +461,10 @@ impl SqlDriver for PgDriver {
                 .columns
                 .iter()
                 .enumerate()
-                .map(|(index, column)| Ok(text::cell(column.kind, get(&row, index)?)))
+                .map(|(index, column)| {
+                    let text = get(&row, index)?;
+                    Ok(text::cell_keeping(column.kind, text, browse.keep_bytes))
+                })
                 .collect::<Result<Vec<_>>>()?;
             set.push_row(cells);
         }
@@ -487,7 +494,7 @@ impl SqlDriver for PgDriver {
         let mut counts = Vec::with_capacity(statements.len());
         for (index, statement) in statements.iter().enumerate() {
             let count = transaction
-                .execute_raw(&statement.sql, text_params(statement))
+                .execute_raw(&statement.sql, params(statement))
                 .await
                 .map_err(sql_error)?;
             if count == 0 {
@@ -583,8 +590,8 @@ fn no_rows(what: &str) -> SqlError {
     SqlError::Connection(format!("the server returned no row for {what}"))
 }
 
-fn text_params(statement: &Statement) -> impl ExactSizeIterator<Item = TextParam<'_>> {
-    statement.params.iter().map(|param| TextParam(param))
+fn params(statement: &Statement) -> impl ExactSizeIterator<Item = BoundParam<'_>> {
+    statement.params.iter().map(BoundParam)
 }
 
 fn pg_table_kind(relkind: i8) -> TableKind {
@@ -595,6 +602,13 @@ fn pg_table_kind(relkind: i8) -> TableKind {
         _ => TableKind::Table,
     }
 }
+
+/// Whether a column `a` with the default `d` is computed by the server
+/// ([`ColumnInfo::generated`]). Postgres 11 and older have no
+/// `attgenerated`, so it goes through `to_jsonb`, only for a column with a
+/// default expression, which is how the catalog stores a generated column.
+const PG_GENERATED: &str = "a.attidentity = 'a' OR (d.adbin IS NOT NULL
+                         AND COALESCE(to_jsonb(a) ->> 'attgenerated', '') <> '')";
 
 fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
     let default = if get(row, offset + 7)? {
@@ -613,6 +627,7 @@ fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
         comment: get(row, offset + 6)?,
         collation: None,
         on_update: None,
+        generated: get(row, offset + 8)?,
     })
 }
 

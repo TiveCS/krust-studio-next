@@ -1374,15 +1374,61 @@ F6 findings, 2026-12-15 (`f6-table-ux-refresh` branch, headless Linux VM, Postgr
   - Copying a selected row number emptied the clipboard; it now copies the row.
   - Negative check: without the fix `ctrl_c_copies_after_clicks_outside_the_grid` fails.
   - If it still fails on Windows: gpui's Windows backend opens the clipboard once and only logs when another app holds it (`gpui-pre-windows/src/clipboard.rs`, `ClipboardGuard::open`). Read in the code, not seen happen.
-- [ ] Change: row copy & context menu. Selecting or clicking the `#` row-number column currently selects `Cell(row, 0)` where `cell_text` returns `""`; support selecting and copying whole rows, and add `Copy`, `Copy row`, and `Paste` items to the cell right-click menu.
-- [ ] Change: multi-cell and multi-row ("block") selection. Support drag, `Shift+click`, and `Shift+arrow` rectangular cell ranges and multi-row selection (beyond gpui-kit's single-cell `TableSelection`), copying as TSV.
-- [ ] Change: grid paste (`Ctrl+V`). Paste a single value or multi-cell/multi-row TSV block into existing cells or new rows. Operator decision: when pasted rows overflow past the bottom of the table, auto-create draft rows (`Add row`) for the extra rows.
-- [ ] Live: window tests covering single-cell copy, row copy, multi-cell block copy, and multi-row paste with auto-created draft rows.
+- [x] Change: row copy & context menu. Selecting or clicking the `#` row-number column currently selects `Cell(row, 0)` where `cell_text` returns `""`; support selecting and copying whole rows, and add `Copy`, `Copy row`, and `Paste` items to the cell right-click menu.
+- [x] Change: multi-cell and multi-row ("block") selection. Support drag, `Shift+click`, and `Shift+arrow` rectangular cell ranges and multi-row selection (beyond gpui-kit's single-cell `TableSelection`), copying as TSV.
+- [x] Change: grid paste (`Ctrl+V`). Paste a single value or multi-cell/multi-row TSV block into existing cells or new rows. Operator decision: when pasted rows overflow past the bottom of the table, auto-create draft rows (`Add row`) for the extra rows.
+- [x] Live: window tests covering single-cell copy, row copy, multi-cell block copy, and multi-row paste with auto-created draft rows.
 - [x] Design approved by the operator, 2026-12-16 (canvas row "Grid: select, copy, paste", frames `Grid / 1 Block selected, right-click`, `Grid / 2 Rows selected`, `Grid / 3 Pasted past the last row`).
   - Block selection: an orange outlined box with a light orange fill; the selected columns' headers and the selected rows' numbers get a light orange tint. Clicking row numbers (with Shift or drag for a range) selects whole rows across all columns. The grid footer starts with "4 rows × 2 columns selected" or "3 rows selected".
   - Ctrl C copies tab-separated text without column names (pastes straight into Excel or Sheets) and shows a short "Copied N rows" message.
   - Cell right-click menu with a selection: Cut (Ctrl X), Copy (Ctrl C), Copy with column names, Paste (Ctrl V); separator; "Set N cells to NULL"; separator; "Copy N whole rows", "Delete N rows" (red). No "Copy as" submenu now; CSV, JSON and SQL INSERT copies are a later, separate PR.
   - Paste starts at the top-left selected cell and takes the clipboard's shape (like Excel), whatever the selection's shape. Columns that run past the last column are dropped and the footer says "N columns didn't fit". Pasted cells on existing rows become edited cells (orange), keyed by primary key; rows past the end of the table become new draft rows (green) whose other columns show `auto`, DEFAULT or NULL. A dashed orange outline marks the pasted block until the next selection, the footer says "Pasted 5 rows × 2 columns", and the change count includes every pasted row.
+
+#### F7 findings, 2026-12-30 (with `F17` items 2 to 4)
+
+Built on Linux, not checked on Windows or macOS. The Windows box above stays open.
+
+- Shape: `selection.rs` holds one `Selection` (nothing, a block with its two corners, or a set of rows) and is pure. The table's own selected cell follows its head, so the editor, the foreign key peek and `Tab` act from there. `clip.rs` reads and writes the clipboard, `bulk.rs` holds the actions, `drag.rs` the mouse and the outline.
+- The last row is the real one. A row count is often an estimate, so a paste or `Ctrl A` reads the rows it needs (`core/src/sql/browse/rows.rs`) and takes the end from the read.
+- `NULL` travels in the clipboard item's metadata. Another app sees only the tab-separated text, with `NULL` as empty text. One cell copies as its bare text, without quotes.
+- Limits: a copy takes up to 100,000 rows or about 256 MB, a change up to 10,000 rows, and one action reads up to 16 MB of binary values. Past them nothing happens and a message says so. The limits are choices, not measured walls. For all rows of a table whose count is an estimate, only the read finds out, so `Ctrl A`, `Ctrl C` on a huge table reads 100,000 rows before it refuses.
+- Measured on Linux, release build, 10,000 rows of 4 columns: copy 62 ms, delete 59 ms, Review opens in 58 ms. A frame of `big_table` takes a median of 4.3 to 4.4 ms, against 4.1 to 4.2 ms on `main`. The test window was used, without a GPU. Not measured again after the fixes of 2026-12-31.
+- Review drew every change on every frame: 3.2 s per frame for 10,000 deletes in a debug build. Past 200 changes it now draws only the ones on screen (30 ms), and compiles the SQL again only when the changes do.
+- Pending edits are found by a hash of their key. Before, each painted cell and each changed row walked all of them.
+- Choices where the design was silent:
+  - New rows from a paste sit after the last row, as drawn. Add row and Duplicate still put theirs on top.
+  - The cell the keyboard acts from keeps its own thin box inside a block. gpui-kit draws it and has no switch for it.
+  - Cut on whole rows marks them for delete. Cut on cells writes `NULL` and leaves `NOT NULL` columns as they are.
+  - An empty cell from a spreadsheet becomes `NULL` in a column that has no empty text (number, date, boolean, UUID, JSON, array). In a new row a `NOT NULL` one keeps its default.
+  - A paste skips rows marked for delete and `NULL` for a `NOT NULL` column, and the footer counts both. Cut and Set NULL say what they left as it was.
+  - The operator can change these two. A paste that starts on a new row at the top puts its other lines into more new rows there, never over the table's rows. Whole rows paste without their generated key, into new rows and over existing ones. A cut row keeps its key in the first new row it goes into, because its delete runs before that insert; over an existing row, after the cut was applied, and in a second paste it does not.
+  - While whole rows are picked, `Ctrl` click on a cell takes its row. Plain keys stay on the cells and stop at the edges; before, `Home` and `Left` reached the row number, where a cut marks the whole row.
+  - The menu and the footer name a number only when the grid holds every selected row. Otherwise they say "Delete rows" and "Restore rows", and each does what it says.
+  - A block copied with column names pastes back into krust without them.
+  - One cell keeps its longer menu (Edit cell, Revert cell, Add row and so on) with the clipboard items added. The plan's menu shows for a block or rows; Restore joins it when marked rows are selected.
+  - A second click on the selected cell no longer selects its row; the row number does.
+  - Reload clears the selection, because another row can take a selected one's place.
+- Gotchas:
+  - The grid ends the left press itself (`Grid::press`). gpui-kit's own click runs on release and would select one cell again.
+  - The grid holds the first 64 bytes of a binary value. Copy, cut and duplicate read the rest by the row's primary key. When that is not possible (past 16 MB, or a row without a text key), cut and duplicate refuse, and a copy takes the start and says so; a paste skips it and the footer counts it.
+  - Without a primary key the server gives no order, so rows read from two pages can repeat or miss one, as in the grid itself.
+- Fixed after two code reviews, 2026-12-31. Each was reproduced by its test, which fails without the fix:
+  - MariaDB stored a pasted binary value as the text of its hex form. Statements now carry bytes to both drivers (`Param::Bytes`). Hex typed or pasted after `\x` into a binary column is bytes on MariaDB too, so the open item of `P2` about typed `BLOB` edits holds only for other text.
+  - A cut of a binary value over 64 bytes deleted the source and kept its start. A duplicate dropped every binary value.
+  - An action could hit other rows than the picked ones: a page left the cache, and another client's insert moved the rows before it was read again. The selection still holds positions, but the pages with the ends of each picked range stay in the cache, and a page read beside a held one must meet it by primary key (`core/src/sql/browse/read.rs`). If it does not, the grid reads its rows again and clears the selection, and an action refuses. What lies between the ends of a range, or in "all rows", is what the server has there at that time.
+  - A slow copy replaced the clipboard after a later cut. A waiting read ends with the next action, another selection or an editor.
+  - Delete restored the rows when more were selected than the grid held. `Ctrl A` refused small results because MariaDB estimates a filter as a full scan.
+  - Generated columns, and `GENERATED ALWAYS AS IDENTITY`, made the whole apply fail. `ColumnInfo` has a new field `generated`; paste, cut, Set NULL and duplicate skip those columns.
+  - MariaDB prints a `FLOAT` with six digits, so 123456.789 was copied as 123457. The grid now reads and shows every digit it holds (measured on 11.8.10). `FLOAT(M,D)` is as before. The SQL editor still shows the server's text.
+  - A blank cell that comes back from a spreadsheet over a `NULL` changes nothing. `Ctrl A` on no rows selects nothing, and rows that are gone do not empty the clipboard.
+- In the real app, 2026-12-31: `select-many` (with moving and copying rows), `copy-cells` and `edit-rows` pass. On MariaDB two rows with binary values of 4 and 240 bytes and a `FLOAT`, copied into new rows, have the same `md5` and number on the server, and a cut row with 200 bytes kept its `id` and its bytes.
+- After a paste the keyboard's own box is at the far corner of the block, so `Shift` grows it from there. `f7-pasted-past-end.png` still shows it at the first cell.
+- Apply order: changes run in the order the user made them. The one exception is a new row that takes the key of a row marked for delete: it runs right after that delete. Tested on both stores.
+- Open after the reviews: a row selected while its page still showed `…` is taken by its position. A primary key that is not generated (such as a `uuid` without a default) is copied, and the server refuses the double. Typing into a generated column is still allowed, and the server refuses it. A row whose key is a `FLOAT` cannot be found by it on MariaDB, as before.
+- Negative checks: 13 rules were removed one at a time, and a window test failed for each: clearing on sort or reload, the footer giving the keyboard back, the real end, the `NULL` note, `NOT NULL` in cut and set NULL, blank spreadsheet cells, the limit, the right-click inside a selection, new rows after the last one, scrolling on a drag, Delete against Restore, rows past the held pages, and the long Review list. For the fixes after the reviews, 34 more were removed one at a time, and a test failed for each.
+- In the real app: recipe `select-many`, and `copy-cells` and `edit-rows` again. A drag past the bottom and right edges scrolls, and 50,000 rows copied to another X11 app.
+- Screenshots: `docs/screens/f7-block-menu.png`, `f7-pasted-past-end.png`, `f17-rows-picked.png`, `f17-rows-deleted.png`.
+- Not built, for a later round: filling a whole selection from one copied cell, selecting a whole column, `Ctrl Shift` with an arrow to jump to the edge, blocks picked apart, and "Copy as" CSV, JSON or SQL.
 
 ### F8: SQL editor focused database/schema and catalog filtering
 
@@ -1849,6 +1895,9 @@ The list below is an audit, not the operator's list: every key binding in `app/s
   - An apply clears the steps, also a partial one, so undo never brings back a change the table has. An open cell editor keeps its own text undo.
   - Negative checks: without the clear on apply, or with card ids reused after an undo, a test fails.
   - Screenshot: `docs/screens/f17-undo.png`.
+- Items 2 to 4 (selection and bulk actions) are built, 2026-12-30. The findings are under `F7`. Two notes for this section:
+  - Each bulk action is one step, named with its size (`Undo delete 6 rows`). `Ctrl D` duplicates; `Ctrl Shift D` still does too.
+  - After Delete the rows stay selected, tinted red, so Delete again restores them, as the footer says then. When the grid does not hold every selected row it cannot tell that all are marked, so the footer keeps saying Delete and "Restore rows" is in the menu. The frame `Grid actions / 2` shows them without a selection.
 - Suggested order: 1 (undo), then 2 to 4 (selection and bulk actions), then 5 to 9 (small bindings, one commit each).
 - Tests: each binding gets a window test, and undo gets one per kind of step (edit, delete, add) plus redo. Negative checks as usual.
 

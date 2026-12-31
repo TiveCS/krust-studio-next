@@ -6,6 +6,7 @@ mod context_menus;
 mod database_filter;
 mod filter_bar;
 mod foreign_keys;
+mod grid_selection;
 mod key_columns;
 mod main_window;
 mod palette_actions;

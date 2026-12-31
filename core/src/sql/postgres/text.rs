@@ -1,12 +1,15 @@
 //! The text cell model on Postgres: column kinds from type OIDs, cells from
-//! the server's text form, and parameters sent as text.
+//! the server's text form, and the parameters of a statement.
 
 use std::error::Error;
 
 use bytes::BytesMut;
 use tokio_postgres::types::{Format, IsNull, Kind, ToSql, Type, to_sql_checked};
 
-use crate::model::{BYTES_PREVIEW_LEN, Cell, ColumnKind};
+use crate::{
+    model::{BYTES_PREVIEW_LEN, Cell, ColumnKind, bytes_of_hex},
+    sql::Param,
+};
 
 /// The kind of a built-in type, by its OID in `pg_type.dat`.
 fn builtin_kind(oid: u32) -> Option<ColumnKind> {
@@ -58,38 +61,45 @@ pub(super) fn type_name(ty: &Type) -> String {
 /// A cell from a value in the server's text form. A `bytea` value prints as
 /// `\x` and hex digits.
 pub(super) fn cell(kind: ColumnKind, text: Option<&str>) -> Cell {
+    cell_keeping(kind, text, BYTES_PREVIEW_LEN)
+}
+
+/// [`cell`] with the first `keep_bytes` bytes of a binary value.
+pub(super) fn cell_keeping(kind: ColumnKind, text: Option<&str>, keep_bytes: usize) -> Cell {
     let Some(text) = text else {
         return Cell::Null;
     };
     if kind == ColumnKind::Binary
-        && let Some(bytes) = text.strip_prefix(r"\x").and_then(bytes_cell)
+        && let Some(bytes) = text
+            .strip_prefix(r"\x")
+            .and_then(|hex| bytes_cell(hex, keep_bytes))
     {
         return bytes;
     }
     Cell::Text(text.to_owned())
 }
 
-fn bytes_cell(hex: &str) -> Option<Cell> {
-    let shown = &hex.as_bytes()[..hex.len().min(BYTES_PREVIEW_LEN * 2)];
-    let preview = shown
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
+fn bytes_cell(hex: &str, keep_bytes: usize) -> Option<Cell> {
+    let kept = hex.get(..hex.len().min(keep_bytes.saturating_mul(2)))?;
     Some(Cell::Bytes {
         len: (hex.len() / 2) as u64,
-        preview,
+        preview: bytes_of_hex(kept)?,
     })
 }
 
-/// A parameter sent in text format. The server parses it with the input
-/// function of the type it inferred for the placeholder, as it would parse a
-/// literal.
+/// A parameter of a built statement. Text goes in text format: the server
+/// parses it with the input function of the type it inferred for the
+/// placeholder, as it would parse a literal. Bytes go in binary format, which
+/// for `bytea` is the bytes themselves.
 #[derive(Debug)]
-pub(super) struct TextParam<'a>(pub &'a str);
+pub(super) struct BoundParam<'a>(pub &'a Param);
 
-impl ToSql for TextParam<'_> {
+impl ToSql for BoundParam<'_> {
     fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
-        out.extend_from_slice(self.0.as_bytes());
+        out.extend_from_slice(match self.0 {
+            Param::Text(text) => text.as_bytes(),
+            Param::Bytes(bytes) => bytes,
+        });
         Ok(IsNull::No)
     }
 
@@ -98,7 +108,10 @@ impl ToSql for TextParam<'_> {
     }
 
     fn encode_format(&self, _: &Type) -> Format {
-        Format::Text
+        match self.0 {
+            Param::Text(_) => Format::Text,
+            Param::Bytes(_) => Format::Binary,
+        }
     }
 
     to_sql_checked!();
