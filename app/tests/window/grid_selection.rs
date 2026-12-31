@@ -1274,6 +1274,15 @@ fn an_action_that_still_reads_ends_when_the_user_moves_on(cx: &mut TestAppContex
     assert_eq!(clipboard(cx), "note 3");
     press(cx, window, &key("z"));
 
+    // Another cell alone.
+    scratch.run("BEGIN; LOCK TABLE {table}");
+    press(cx, window, &key("a"));
+    press(cx, window, &key("c"));
+    assert!(reads(cx));
+    click(cx, window, 2, NOTE, PLAIN);
+    then_free(cx);
+    assert_eq!(clipboard(cx), "note 3");
+
     // An editor that opens on the selected cell, while a paste still reads.
     let lines = vec!["pasted"; 1_500].join("\n");
     cx.write_to_clipboard(ClipboardItem::new_string(lines));
@@ -1287,4 +1296,35 @@ fn an_action_that_still_reads_ends_when_the_user_moves_on(cx: &mut TestAppContex
         assert!(window.try_find("cell-editor").is_some());
     })
     .unwrap();
+}
+
+/// A cut of a long binary value reads the rest of it first.
+#[gpui_kit::test]
+fn a_paste_ends_a_cut_that_still_reads(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let (scratch, _) = binaries(
+        Store::Postgres,
+        "sel_cut_paste",
+        &format!(
+            "INSERT INTO {{table}} (data) VALUES ({{hex}}('{}'))",
+            "ab".repeat(100)
+        ),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = common::open_table(cx, dir.path(), &scratch.name);
+    cx.write_to_clipboard(ClipboardItem::new_string(r"\x01".into()));
+    scratch.run("BEGIN; LOCK TABLE {table}");
+    click(cx, window, 0, 2, PLAIN);
+    press(cx, window, &key("x"));
+    assert!(text(cx, window, "grid-status").contains("Reading rows…"));
+    press(cx, window, &key("v"));
+    scratch.run("COMMIT");
+    let started = std::time::Instant::now();
+    common::settle(cx, window, LIVE_WAIT, |_, _| {
+        started.elapsed() > std::time::Duration::from_secs(1)
+    });
+    assert_eq!(shown(cx, window, 0, 2), r"\x01 · 1 byte");
+    assert_eq!(clipboard(cx), r"\x01");
 }
