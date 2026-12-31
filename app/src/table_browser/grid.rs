@@ -1045,17 +1045,6 @@ impl TableDelegate for Grid {
         })
     }
 
-    fn cell_text(&self, row: usize, col: usize, _: &App) -> String {
-        let Some(column) = col.checked_sub(1) else {
-            return String::new();
-        };
-        match self.shown(row, column).0 {
-            Shown::Loading | Shown::Null | Shown::Default(_) => String::new(),
-            Shown::Text(text) => text.to_owned(),
-            Shown::Bytes { len, preview } => hex(preview, len),
-        }
-    }
-
     fn loading(&self, _: &App) -> bool {
         self.count == RowCount::Unknown && self.error.is_none()
     }

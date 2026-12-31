@@ -14,7 +14,7 @@ use krust_core::{
     sql::{
         ColumnInfo,
         browse::{PAGE_ROWS, RowCount, Rows, RowsError},
-        edit::{Draft, DraftId, Edits, Place},
+        edit::{Draft, DraftId, Edits, Place, RowEdit},
     },
 };
 
@@ -138,9 +138,31 @@ struct Picked {
     asked: Option<usize>,
 }
 
+/// A picked row with its pending edit.
 enum Source<'a> {
     Draft(&'a Draft),
-    Row(&'a [Cell]),
+    Row(&'a [Cell], Option<&'a RowEdit>),
+}
+
+impl Source<'_> {
+    /// What the row shows in `column`. `None` for a column of a new row left
+    /// to its default.
+    fn value(&self, column: usize) -> Option<Cell> {
+        let staged = match self {
+            Self::Draft(draft) => Some(draft.values[column].as_ref()?),
+            Self::Row(_, edit) => edit.and_then(|edit| edit.value(column)),
+        };
+        Some(match (staged, self) {
+            (Some(Value::Null), _) => Cell::Null,
+            (Some(Value::Text(text)), _) => Cell::Text(text.clone()),
+            (Some(Value::Bytes(bytes)), _) => Cell::Bytes {
+                len: bytes.len() as u64,
+                preview: bytes.clone(),
+            },
+            (None, Self::Row(cells, _)) => cells[column].clone(),
+            (None, Self::Draft(_)) => return None,
+        })
+    }
 }
 
 impl Picked {
@@ -155,21 +177,21 @@ impl Picked {
                 .map(Source::Draft)
         };
         drafts(&self.top)
-            .chain(self.rows.iter().map(|(_, cells)| Source::Row(cells)))
+            .chain(self.rows.iter().map(move |(_, cells)| {
+                Source::Row(cells, edits.and_then(|edits| edits.row(cells)))
+            }))
             .chain(drafts(&self.end))
     }
 
     /// How many of the values in `columns` are binary and here only in part.
-    /// A pending edit takes the place of the value it changes.
     fn cut_values(&self, columns: Range<usize>, edits: Option<&Edits>) -> usize {
-        let rows = self.rows.iter();
-        rows.map(|(_, cells)| {
-            let edit = edits.and_then(|edits| edits.row(cells));
-            let shown = |column: &usize| edit.is_none_or(|edit| edit.value(*column).is_none());
-            let columns = columns.clone().filter(|column| cells[*column].is_cut());
-            columns.filter(shown).count()
-        })
-        .sum()
+        let is_cut = |source: &Source<'_>, column: usize| match source {
+            Source::Row(cells, None) => cells[column].is_cut(),
+            source => source.value(column).is_some_and(|cell| cell.is_cut()),
+        };
+        self.sources(edits)
+            .map(|source| columns.clone().filter(|&at| is_cut(&source, at)).count())
+            .sum()
     }
 
     /// How many of the rows are marked for delete.
@@ -741,7 +763,7 @@ impl Grid {
                 };
                 let rows: Vec<_> = picked
                     .sources(Some(edits))
-                    .map(|source| duplicate(source, edits, &grid.columns, &grid.primary_key))
+                    .map(|source| duplicate(&source, &grid.columns, &grid.primary_key))
                     .collect();
                 let added = rows.len();
                 let label = match added {
@@ -1085,28 +1107,10 @@ impl Copying {
         let rows: Vec<Vec<Copied>> = picked
             .sources(edits)
             .map(|source| {
-                let edit = match source {
-                    Source::Row(cells) => edits.and_then(|edits| edits.row(cells)),
-                    Source::Draft(_) => None,
-                };
-                self.columns
-                    .clone()
-                    .map(|column| {
-                        let staged = match source {
-                            Source::Draft(draft) => match &draft.values[column] {
-                                None => return left_to_default(),
-                                staged => staged.as_ref(),
-                            },
-                            Source::Row(_) => edit.and_then(|edit| edit.value(column)),
-                        };
-                        let copied = match (staged, &source) {
-                            (Some(value), _) => written(value.clone()),
-                            (None, Source::Row(cells)) => held(&cells[column]),
-                            (None, Source::Draft(_)) => left_to_default(),
-                        };
-                        cut += usize::from(copied.value == CopiedValue::Cut);
-                        copied
-                    })
+                let columns = self.columns.clone();
+                let copied = columns.map(|column| copied(source.value(column)));
+                copied
+                    .inspect(|cell| cut += usize::from(cell.value == CopiedValue::Cut))
                     .collect()
             })
             .collect();
@@ -1137,42 +1141,18 @@ impl Copying {
     }
 }
 
-fn written(value: Value) -> Copied {
-    match value {
-        Value::Null => Copied {
-            text: String::new(),
-            value: CopiedValue::Null,
+/// How a value copies. `None` is a column of a new row left to its default.
+fn copied(cell: Option<Cell>) -> Copied {
+    let (text, value) = match cell {
+        None => (String::new(), CopiedValue::Default),
+        Some(Cell::Null) => (String::new(), CopiedValue::Null),
+        Some(Cell::Text(text)) => (text, CopiedValue::Text),
+        Some(Cell::Bytes { len, preview }) => match preview.len() as u64 == len {
+            true => (hex(&preview, len), CopiedValue::Bytes),
+            false => (hex(&preview, len), CopiedValue::Cut),
         },
-        Value::Text(text) => Copied {
-            text,
-            value: CopiedValue::Text,
-        },
-        Value::Bytes(bytes) => Copied {
-            text: hex(&bytes, bytes.len() as u64),
-            value: CopiedValue::Bytes,
-        },
-    }
-}
-
-fn held(cell: &Cell) -> Copied {
-    match cell {
-        Cell::Null => written(Value::Null),
-        Cell::Text(text) => written(Value::Text(text.clone())),
-        Cell::Bytes { len, preview } if preview.len() as u64 == *len => {
-            written(Value::Bytes(preview.clone()))
-        }
-        Cell::Bytes { len, preview } => Copied {
-            text: hex(preview, *len),
-            value: CopiedValue::Cut,
-        },
-    }
-}
-
-fn left_to_default() -> Copied {
-    Copied {
-        text: String::new(),
-        value: CopiedValue::Default,
-    }
+    };
+    Copied { text, value }
 }
 
 /// A pasted value as the column takes it. An empty cell of a spreadsheet
@@ -1200,39 +1180,24 @@ fn fitted(value: Option<Value>, info: &ColumnInfo, foreign: bool, null_now: bool
     }
 }
 
-/// The values of a duplicate of `source`, with `None` for a default.
+/// The values of a duplicate of `source`, whose binary values are whole.
+/// `None` for a default.
 fn duplicate(
-    source: Source<'_>,
-    edits: &Edits,
+    source: &Source<'_>,
     columns: &[ColumnInfo],
     primary_key: &[String],
 ) -> Vec<Option<Value>> {
-    let edit = match source {
-        Source::Row(cells) => edits.row(cells),
-        Source::Draft(_) => None,
-    };
-    let columns = columns.iter().enumerate();
-    columns
-        .map(|(column, info)| {
-            if info.generated || is_generated_key(info, primary_key) {
-                return None;
-            }
-            if let Some(value) = edit.and_then(|edit| edit.value(column)) {
-                return Some(value.clone());
-            }
-            match source {
-                Source::Draft(draft) => draft.values[column].clone(),
-                Source::Row(cells) => match &cells[column] {
-                    Cell::Null => Some(Value::Null),
-                    Cell::Text(text) => Some(Value::Text(text.clone())),
-                    Cell::Bytes { len, preview } if preview.len() as u64 == *len => {
-                        Some(Value::Bytes(preview.clone()))
-                    }
-                    Cell::Bytes { .. } => None,
-                },
-            }
+    let value = |(column, info): (usize, &ColumnInfo)| {
+        if info.generated || is_generated_key(info, primary_key) {
+            return None;
+        }
+        Some(match source.value(column)? {
+            Cell::Null => Value::Null,
+            Cell::Text(text) => Value::Text(text),
+            Cell::Bytes { preview, .. } => Value::Bytes(preview),
         })
-        .collect()
+    };
+    columns.iter().enumerate().map(value).collect()
 }
 
 /// Why an action on binary values did nothing: it would lose their ends.

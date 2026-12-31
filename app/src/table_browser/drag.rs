@@ -351,12 +351,7 @@ impl Grid {
 
     /// Scrolls as far as it takes to show table row `row`.
     pub(super) fn reveal_row(table: &TableState<Self>, row: usize) {
-        let above = row < table.visible_range().rows().start;
-        let edge = if above {
-            ScrollStrategy::Top
-        } else {
-            ScrollStrategy::Bottom
-        };
-        table.vertical_scroll_handle.scroll_to_item(row, edge);
+        let nearest = ScrollStrategy::Nearest;
+        table.vertical_scroll_handle.scroll_to_item(row, nearest);
     }
 }

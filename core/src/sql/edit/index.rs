@@ -20,8 +20,10 @@ impl Index {
     pub fn push(&mut self, at: usize, entry: &Entry) {
         match entry {
             Entry::Row(edit) => {
-                let key = edit.key.columns().iter().map(|(_, text)| text.as_str());
-                self.rows.entry(hash(key)).or_default().push(at);
+                let key = edit.key.columns().iter();
+                let hash = hash(key.map(|(_, text)| Some(text.as_str())));
+                let hash = hash.expect("each part of a stored key is text");
+                self.rows.entry(hash).or_default().push(at);
             }
             Entry::Draft(draft) => {
                 self.drafts.insert(draft.id, at);
@@ -36,11 +38,7 @@ impl Index {
     /// The entries whose key may be `key`. `None` when a part of the key is
     /// not text, or when no entry has it.
     pub fn rows<'a>(&self, key: impl Iterator<Item = Option<&'a str>>) -> Option<&[usize]> {
-        let mut hasher = DefaultHasher::new();
-        for text in key {
-            text?.hash(&mut hasher);
-        }
-        self.rows.get(&hasher.finish()).map(Vec::as_slice)
+        self.rows.get(&hash(key)?).map(Vec::as_slice)
     }
 
     pub fn draft(&self, id: DraftId) -> Option<usize> {
@@ -55,10 +53,11 @@ impl Index {
     }
 }
 
-fn hash<'a>(key: impl Iterator<Item = &'a str>) -> u64 {
+/// `None` when a part of the key is not text.
+fn hash<'a>(key: impl Iterator<Item = Option<&'a str>>) -> Option<u64> {
     let mut hasher = DefaultHasher::new();
     for text in key {
-        text.hash(&mut hasher);
+        text?.hash(&mut hasher);
     }
-    hasher.finish()
+    Some(hasher.finish())
 }

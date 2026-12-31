@@ -241,13 +241,6 @@ impl Edits {
         self.drop_idle();
     }
 
-    /// Marks `row` for delete, or takes the mark back. Returns `false` when
-    /// `row` has no key.
-    pub fn toggle_delete(&mut self, row: &[Cell]) -> bool {
-        let deleted = self.row(row).is_some_and(|edit| edit.deleted);
-        self.set_deleted(row, !deleted)
-    }
-
     /// Marks `row` for delete (`deleted`), or takes the mark back. Returns
     /// `false` when `row` has no key.
     pub fn set_deleted(&mut self, row: &[Cell], deleted: bool) -> bool {

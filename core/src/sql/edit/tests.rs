@@ -110,7 +110,7 @@ fn a_row_without_a_text_key_cannot_be_edited() {
     let mut edits = edits();
     let keyless = vec![Cell::Null, text("x"), Cell::Null];
     assert!(!edits.set(&keyless, 1, Value::Text("y".into())));
-    assert!(!edits.toggle_delete(&keyless));
+    assert!(!edits.set_deleted(&keyless, true));
     assert!(edits.is_empty());
 }
 
@@ -119,7 +119,7 @@ fn a_delete_wins_over_edits_and_undo_brings_them_back() {
     let mut edits = edits();
     let alpha = row("1", "alpha", None);
     edits.set(&alpha, 1, Value::Text("renamed".into()));
-    edits.toggle_delete(&alpha);
+    edits.set_deleted(&alpha, true);
     assert_eq!(edits.len(), 1);
     assert_eq!(edits.deletes(), 1);
     assert_eq!(
@@ -143,8 +143,8 @@ fn a_delete_wins_over_edits_and_undo_brings_them_back() {
     assert!(edits.is_empty());
 
     // A delete mark taken back on a row without edits leaves nothing.
-    edits.toggle_delete(&alpha);
-    edits.toggle_delete(&alpha);
+    edits.set_deleted(&alpha, true);
+    edits.set_deleted(&alpha, false);
     assert!(edits.is_empty());
 }
 
@@ -198,7 +198,7 @@ fn changes_run_in_the_order_the_user_first_made_them() {
     let beta = row("2", "beta", None);
     edits.set(&alpha, 1, Value::Text("a".into()));
     let draft = edits.add_draft();
-    edits.toggle_delete(&beta);
+    edits.set_deleted(&beta, true);
     // A later edit to the first row keeps its place.
     edits.set(&alpha, 2, Value::Text("note".into()));
     let targets: Vec<_> = edits
@@ -228,7 +228,7 @@ fn an_applied_change_leaves_the_rest_pending() {
     let mut edits = edits();
     let alpha = row("1", "alpha", None);
     edits.set(&alpha, 1, Value::Text("a".into()));
-    edits.toggle_delete(&alpha);
+    edits.set_deleted(&alpha, true);
     let draft = edits.add_draft();
     edits.applied(&[Target::Row(key("1"))]);
     assert!(
@@ -274,8 +274,8 @@ fn each_action_is_one_step_that_undo_and_redo_cross() {
         edits.set(&ada, 1, Value::Text("Ada".into()))
     });
     edits.step("delete 2 rows", |edits| {
-        edits.toggle_delete(&ada);
-        edits.toggle_delete(&bob);
+        edits.set_deleted(&ada, true);
+        edits.set_deleted(&bob, true);
     });
     let both = sql(&edits);
     assert_eq!(edits.history().undo_label(), Some("delete 2 rows"));
@@ -310,7 +310,7 @@ fn an_action_that_changes_nothing_is_no_step() {
 fn undo_does_not_bring_back_an_applied_change() {
     let mut edits = edits();
     let ada = row("1", "ada", None);
-    edits.step("delete row", |edits| edits.toggle_delete(&ada));
+    edits.step("delete row", |edits| edits.set_deleted(&ada, true));
     edits.applied(&[Target::Row(key("1"))]);
     assert!(!edits.undo_step());
     assert!(edits.is_empty());

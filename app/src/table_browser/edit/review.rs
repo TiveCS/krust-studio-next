@@ -1247,7 +1247,7 @@ mod tests {
             Cell::Text("to remove".into()),
         ];
         edits.set(&row1, 2, Value::Text("updated note".into()));
-        edits.toggle_delete(&row2);
+        edits.set_deleted(&row2, true);
         let draft = edits.add_draft();
         edits.set_draft(draft, 1, Some(Value::Text("Gamma".into())));
         edits.set_draft(draft, 2, Some(Value::Null));
