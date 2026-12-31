@@ -168,6 +168,13 @@ pub fn open_connection_dialog(
             .w(px(780.))
             .p_0()
             .close_button(false)
+            .on_ok({
+                let content = content.clone();
+                move |_, window, cx| {
+                    content.update(cx, |dialog, cx| dialog.enter(window, cx));
+                    false
+                }
+            })
             .child(content.clone())
     });
     dialog
@@ -626,6 +633,24 @@ impl ConnectionDialog {
         match known_hosts.trust(&key) {
             Ok(()) => self.test(window, cx),
             Err(error) => self.problem(error.to_string(), cx),
+        }
+    }
+
+    /// Enter in a field presses the primary button, "Save" or "Save and
+    /// connect". In the search of Databases to show it does nothing, nor
+    /// while the footer asks about something else. Elsewhere it goes on to
+    /// what has the keyboard, such as a button.
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused =
+            |input: &Entity<InputState>| input.read(cx).focus_handle(cx).is_focused(window);
+        let asks = matches!(self.footer, Footer::ConfirmDelete | Footer::TrustHostKey(_));
+        let mut fields = self.fields.values().chain(self.ssh_fields.values());
+        if focused(&self.name) || fields.any(focused) {
+            if !asks {
+                self.save(window, cx);
+            }
+        } else if !focused(&self.schema_search) {
+            cx.propagate();
         }
     }
 

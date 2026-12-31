@@ -515,20 +515,64 @@ async fn the_databases_to_show_are_searched_and_picked_together(cx: &mut TestApp
         window.within("dialog").click("shown-schema:app_audit", cx);
         window.within("dialog").click("shown-schemas-search", cx);
         window.input("nothing", cx);
+        // Enter in the search leaves the dialog and its picks as they are.
+        window.press("enter", cx);
     })
     .unwrap();
     common::settle(cx, window, WAIT, |window, _| listed(window).is_empty());
     cx.update_window(window, |_, window, cx| {
-        window.within("dialog").click("save", cx)
+        assert_eq!(dialog_label(window, "shown-schemas-count"), "4 of 5 shown");
+        // In a field it saves, as "Save" does.
+        let up = ScrollDelta::Pixels(point(px(0.), px(900.)));
+        window.within("dialog").scroll("connection-form", up, cx);
+        window.render_frame(cx);
+        fill(window, "field-name", "several", cx);
+        window.press("enter", cx);
     })
     .unwrap();
     common::settle(cx, window, WAIT, |window, _| {
         window.try_find("dialog").is_none()
     });
     let saved = cx.update(|cx| fixture.state.connections.read(cx).get(&id).cloned());
-    let ConnectionConfig::MariaDb(sql) = saved.unwrap().config else {
+    let saved = saved.unwrap();
+    assert_eq!(saved.name, "several");
+    let ConnectionConfig::MariaDb(sql) = saved.config else {
         panic!("a MariaDB connection");
     };
     let kept = ["Audit_archive", "app_dev", "billing", "shop"].map(String::from);
     assert_eq!(sql.shown_schemas, Some(kept.into()));
+}
+
+/// Enter on a button of the dialog presses that button, and in a form that
+/// cannot be saved it shows what is missing.
+#[gpui_kit::test]
+async fn enter_in_the_connection_dialog_loses_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open(cx, dir.path());
+    let window = fixture.window;
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("welcome-add", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        window.try_find("dialog").is_some()
+    });
+    cx.update_window(window, |_, window, cx| {
+        fill(window, "field-host", "db.example.com", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let dialog = window.within("dialog");
+        assert_eq!(dialog.find("field-host").value(), Some("db.example.com"));
+        // The name is missing, and has the keyboard now. The button before
+        // it is Close.
+        window.press("shift-tab", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    common::settle(cx, window, WAIT, |window, _| {
+        window.try_find("dialog").is_none()
+    });
+    let saved = cx.update(|cx| fixture.state.connections.read(cx).list().len());
+    assert_eq!(saved, 0);
 }
