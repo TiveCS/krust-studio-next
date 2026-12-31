@@ -693,7 +693,8 @@ impl Grid {
     /// Writes the clipboard's cells over the grid from the top-left selected
     /// cell, in the shape they were copied. Rows past the end of the table
     /// become new rows after its last one; columns past the last are
-    /// dropped.
+    /// dropped. A paste that starts on a new row above the table goes on in
+    /// more new rows, never over the table's rows.
     pub(super) fn paste(table: &mut Table, window: &mut Window, cx: &mut Context<Table>) {
         if !Self::can_change(table, cx) {
             return;
@@ -729,6 +730,9 @@ impl Grid {
         let mut last = first + (count - above) as u64;
         if let RowCount::Exact(rows) = grid.count() {
             last = last.min(rows);
+        }
+        if above > 0 {
+            last = first;
         }
         let rows = (first < last).then_some(first..last);
         let picked = Picked {
@@ -777,8 +781,13 @@ impl Grid {
         {
             grid.count = RowCount::Estimate(last + 1);
         }
-        let end = grid.drafts_at(Place::Top) + grid.count().rows() as usize;
-        if covered < count {
+        let top = grid.drafts_at(Place::Top);
+        let end = top + grid.count().rows() as usize;
+        let place = match start.row < top {
+            true => Place::Top,
+            false => Place::End,
+        };
+        if covered < count && place == Place::End {
             if start.row > end + grid.drafts_at(Place::End) {
                 return Self::say(table, "That row no longer exists.".into(), true, cx);
             }
@@ -842,7 +851,7 @@ impl Grid {
                 write_draft(edits, *id, row);
             }
             for row in rows {
-                let id = edits.add_draft_at(Place::End);
+                let id = edits.add_draft_at(place);
                 write_draft(edits, id, row);
             }
         });
@@ -851,8 +860,7 @@ impl Grid {
             row: start.row + count - 1,
             column: start.column + pasted.columns - 1,
         });
-        // The head at the top left keeps the table where the paste began.
-        let block = Selection::at(corner).extend(Spot::Cell(start));
+        let block = Selection::at(Spot::Cell(start)).extend(corner);
         Self::select(table, block, cx);
         table.delegate_mut().pasted = Some(pasted);
         // Show the rows it added, when its first row can stay on screen.

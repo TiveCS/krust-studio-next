@@ -407,6 +407,36 @@ fn paste_past_the_end(cx: &mut TestAppContext, store: Store) {
 }
 
 #[gpui_kit::test]
+fn a_paste_on_a_new_row_adds_more_new_rows(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_new_rows", 4);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    for _ in 0..2 {
+        step(cx, window, |window, cx| window.click("add-row", cx));
+        press(cx, window, "escape");
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string("a\nb\nc".into()));
+    click(cx, window, 1, NAME, PLAIN);
+    press(cx, window, &key("v"));
+    let drafts = [(0, 0), (1, 0), (2, 0), (3, 0)];
+    assert_eq!(marked(cx, window, 8, "draft"), drafts);
+    let names: Vec<_> = (0..5).map(|row| shown(cx, window, row, NAME)).collect();
+    assert_eq!(names, ["DEFAULT", "a", "b", "c", "name 1"]);
+    assert_eq!(marked(cx, window, 8, "changed"), []);
+    let block = [(1, NAME), (2, NAME), (3, NAME)];
+    assert_eq!(marked(cx, window, 8, "pasted"), block);
+
+    // Shift goes on from the end of the pasted block.
+    press(cx, window, "shift-right");
+    press(cx, window, "shift-down");
+    let block: Vec<_> = (1..5).flat_map(|row| [(row, NAME), (row, NOTE)]).collect();
+    assert_eq!(marked(cx, window, 8, "selected"), block);
+}
+
+#[gpui_kit::test]
 fn null_and_empty_text_survive_a_copy_inside_krust(cx: &mut TestAppContext) {
     if !common::live() {
         return;
