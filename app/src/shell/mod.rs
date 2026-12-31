@@ -197,6 +197,8 @@ enum Closing {
     Connection(ConnectionId),
     /// So does a connect with changed settings.
     Reconnect(ConnectionId),
+    /// And a delete from the open connection dialog.
+    Delete(ConnectionId),
     Window,
 }
 
@@ -204,7 +206,7 @@ impl Closing {
     fn closes(&self, tab: &TabTarget) -> bool {
         match self {
             Self::Tabs(targets) => targets.contains(tab),
-            Self::Connection(id) | Self::Reconnect(id) => tab.connection() == id,
+            Self::Connection(id) | Self::Reconnect(id) | Self::Delete(id) => tab.connection() == id,
             Self::Window => true,
         }
     }
@@ -410,7 +412,7 @@ impl Shell {
                         cx,
                     ),
                     RedisTreeEvent::DatabaseChanged(db) => {
-                        this.on_redis_db_changed(&connection, *db, cx);
+                        this.redis_db_changed(&connection, *db, window, cx);
                     }
                     RedisTreeEvent::DeleteKey { database, key } => {
                         this.review_key_delete(&connection, *database, key, window, cx)
@@ -556,6 +558,7 @@ impl Shell {
             // A saved change takes effect on the next connect, which waits
             // when it would drop pending edits.
             DialogEvent::Saved(id) => this.close(Closing::Reconnect(id.clone()), window, cx),
+            DialogEvent::Delete(id) => this.close(Closing::Delete(id.clone()), window, cx),
             DialogEvent::Deleted(id) => {
                 this.close_tabs_of(id, window, cx);
                 cx.notify();
@@ -1213,7 +1216,22 @@ impl Shell {
         self.new_key_dialog = Some((dialog, events));
     }
 
-    fn on_redis_db_changed(&mut self, id: &ConnectionId, new_db: u16, cx: &mut Context<Self>) {
+    /// Connection `id` selected database `new_db`. Every window works on its
+    /// one session, so all of them go along.
+    fn redis_db_changed(
+        &mut self,
+        id: &ConnectionId,
+        new_db: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = id.clone();
+        self.in_every_window(window, cx, move |this, window, cx| {
+            this.keep_keyboard(window, cx, |this, cx| this.follow_redis_db(&id, new_db, cx))
+        });
+    }
+
+    fn follow_redis_db(&mut self, id: &ConnectionId, new_db: u16, cx: &mut Context<Self>) {
         if let Some(SidebarTree::Redis(tree)) = self.trees.get(id)
             && tree.read(cx).database() != new_db
         {
@@ -1510,9 +1528,9 @@ impl Shell {
                 },
             ),
             TabBody::RedisConsole(console) => {
-                cx.subscribe(console, move |this, _, event: &ConsoleEvent, cx| {
+                cx.subscribe_in(console, window, move |this, _, event, window, cx| {
                     let ConsoleEvent::DatabaseChanged(new_db) = event;
-                    this.on_redis_db_changed(&connection, *new_db, cx);
+                    this.redis_db_changed(&connection, *new_db, window, cx);
                 })
             }
             TabBody::S3Folder(browser) => cx.subscribe_in(
@@ -1675,7 +1693,7 @@ impl Shell {
         };
         // A disconnect and closing the main window reach every window.
         let pending = match closing {
-            Closing::Connection(_) | Closing::Reconnect(_) => {
+            Closing::Connection(_) | Closing::Reconnect(_) | Closing::Delete(_) => {
                 self.in_all_windows(cx, edits).concat()
             }
             Closing::Window if self.is_main() => self.in_all_windows(cx, edits).concat(),
@@ -1683,7 +1701,7 @@ impl Shell {
         };
         // Transfers belong to the connection, not to a tab or a window.
         let moving = match closing {
-            Closing::Connection(id) | Closing::Reconnect(id) => {
+            Closing::Connection(id) | Closing::Reconnect(id) | Closing::Delete(id) => {
                 self.state.activity.read(cx).active(Some(id))
             }
             Closing::Window if self.is_main() => self.state.activity.read(cx).active(None),
@@ -1704,6 +1722,7 @@ impl Shell {
                     Closing::Tabs(_) | Closing::Window => "Stop and close",
                     Closing::Connection(_) => "Stop and disconnect",
                     Closing::Reconnect(_) => "Stop and reconnect",
+                    Closing::Delete(_) => "Stop and delete",
                 },
             };
             self.ask_to_close(text, closing, window, cx);
@@ -1731,9 +1750,10 @@ impl Shell {
                 .into(),
                 action: "Discard and close",
             },
-            Closing::Connection(id) | Closing::Reconnect(id) => {
+            Closing::Connection(id) | Closing::Reconnect(id) | Closing::Delete(id) => {
                 let (doing, action) = match closing {
                     Closing::Reconnect(_) => ("Reconnecting", "Discard and reconnect"),
+                    Closing::Delete(_) => ("Deleting it", "Discard and delete"),
                     _ => ("Disconnecting", "Discard and disconnect"),
                 };
                 let name = self
@@ -1793,6 +1813,11 @@ impl Shell {
             Closing::Reconnect(id) => {
                 self.disconnect(&id, cx);
                 self.activate(id, cx);
+            }
+            Closing::Delete(_) => {
+                if let Some((dialog, _)) = &self.dialog {
+                    dialog.update(cx, |dialog, cx| dialog.delete(window, cx));
+                }
             }
             Closing::Window => {
                 self.leave(cx);

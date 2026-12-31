@@ -39,10 +39,8 @@ pub(super) struct Dragging {
     drop: Option<Target>,
 }
 
-/// What a tab drag carries.
-struct DraggedTab {
-    target: TabTarget,
-}
+/// Marks a drag of a tab. [`Shell::dragging`] says which one.
+struct DraggedTab;
 
 /// The dragged tab under the pointer.
 struct Ghost {
@@ -502,8 +500,8 @@ impl Shell {
                                     })),
                             )
                         })
-                        .on_drop(cx.listener(move |this, drag: &DraggedTab, window, cx| {
-                            this.drop_on_strip(&drag.target, id, None, window, cx)
+                        .on_drop(cx.listener(move |this, _: &DraggedTab, window, cx| {
+                            this.drop_on_strip(id, None, window, cx)
                         })),
                 ),
             )
@@ -545,13 +543,14 @@ impl Shell {
 
     fn drop_on_strip(
         &mut self,
-        target: &TabTarget,
         pane: PaneId,
         index: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(from) = self.open_position(target) {
+        if let Some(dragging) = self.dragging.take()
+            && let Some(from) = self.open_position(&dragging.target)
+        {
             self.move_tab(from, Target::Strip { pane, index }, window, cx);
         }
     }
@@ -659,24 +658,19 @@ impl Shell {
                 window.focus(&this.focus_handle, cx);
                 this.show_at(at, window, cx);
             }))
-            .on_drag(
-                DraggedTab {
-                    target: target.clone(),
-                },
-                {
-                    let shell = cx.entity().downgrade();
-                    move |drag, _, _, cx| {
-                        cx.stop_propagation();
-                        shell
-                            .update(cx, |shell, cx| shell.start_drag(&drag.target, cx))
-                            .ok();
-                        cx.new(|_| Ghost {
-                            icon: drag.target.icon(),
-                            title: drag.target.title(),
-                        })
-                    }
-                },
-            )
+            .on_drag(DraggedTab, {
+                let (shell, target) = (cx.entity().downgrade(), target.clone());
+                move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    shell
+                        .update(cx, |shell, cx| shell.start_drag(&target, cx))
+                        .ok();
+                    cx.new(|_| Ghost {
+                        icon: target.icon(),
+                        title: target.title(),
+                    })
+                }
+            })
             .drag_over::<DraggedTab>(move |tab, _, _, _| {
                 if lands_after {
                     tab.border_r_2().border_color(accent)
@@ -684,8 +678,8 @@ impl Shell {
                     tab.border_l_2().border_color(accent)
                 }
             })
-            .on_drop(cx.listener(move |this, drag: &DraggedTab, window, cx| {
-                this.drop_on_strip(&drag.target, at.pane, Some(at.index), window, cx)
+            .on_drop(cx.listener(move |this, _: &DraggedTab, window, cx| {
+                this.drop_on_strip(at.pane, Some(at.index), window, cx)
             }))
             .context_menu({
                 let shell = cx.entity().downgrade();

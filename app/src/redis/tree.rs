@@ -208,15 +208,16 @@ impl RedisKeyTree {
         self.next_cursor = 0;
         cx.notify();
 
-        let driver = self.driver.clone();
+        let (driver, database) = (self.driver.clone(), self.database);
         let pattern = if self.applied_pattern.is_empty() {
             "*".to_owned()
         } else {
             self.applied_pattern.clone()
         };
         let scanning = krust_core::spawn(async move {
-            let page = driver.scan_page(&pattern, 0, PAGE_SIZE).await?;
-            let dbsize = driver.dbsize().await.ok();
+            let db = driver.on_db(database);
+            let page = db.scan_page(&pattern, 0, PAGE_SIZE).await?;
+            let dbsize = db.dbsize().await.ok();
             Ok::<_, krust_core::redis::RedisError>((page, dbsize))
         });
 
@@ -268,8 +269,11 @@ impl RedisKeyTree {
         } else {
             self.applied_pattern.clone()
         };
-        let scanning =
-            krust_core::spawn(async move { driver.scan_page(&pattern, cursor, PAGE_SIZE).await });
+        let database = self.database;
+        let scanning = krust_core::spawn(async move {
+            let db = driver.on_db(database);
+            db.scan_page(&pattern, cursor, PAGE_SIZE).await
+        });
 
         cx.spawn(async move |this, cx| {
             let result = scanning.await;
@@ -304,7 +308,7 @@ impl RedisKeyTree {
 
     fn select_db(&mut self, db: u16, cx: &mut Context<Self>) {
         self.db_picker_open = false;
-        if db == self.database {
+        if db == self.database && db == self.driver.current_db() {
             cx.notify();
             return;
         }

@@ -6,6 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
     time::Duration,
 };
 
@@ -17,14 +18,16 @@ use gpui_kit::{
 };
 use krust_core::{
     model::{ConnectionConfig, ConnectionId, SqlConfig, SshAuth, SshTunnel},
-    redis::RedisValue,
+    redis::{RedisDriver, RedisKey, RedisValue},
     workspace::{SavedTab, Workspace, window_dir},
 };
 
 use crate::{
     common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell, cell_id, label, live, settle},
     panes::{click_below, drag, menu, open_queries, release, step, strips, tab_id},
-    redis::{RedisKeyGuard, dev_redis_config, dev_redis_driver, unique_prefix},
+    redis::{
+        RedisKeyGuard, dev_redis_config, dev_redis_driver, open_redis_connection, unique_prefix,
+    },
     sql_editor::{open_connected_query_tab, set_editor_sql, type_into_editor},
 };
 
@@ -1101,4 +1104,233 @@ fn a_dialog_keeps_the_keyboard_when_tabs_arrive_behind_it(cx: &mut TestAppContex
     });
     type_keys(cx, main, "cache");
     assert_eq!(name(cx), "cache");
+}
+
+#[gpui_kit::test]
+fn delete_in_the_connection_dialog_asks_for_the_edits_of_every_window(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let scratch = notes("p3c_del");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let main = fixture.window;
+    let table = format!("public.{}", scratch.name);
+    edit_first_note(cx, main, "pending");
+    menu(cx, main, tab_id(&table), "Move to new window");
+    let second = popped_one(cx, &fixture);
+
+    step(cx, main, |window, cx| window.click("edit-connection", cx));
+    step(cx, main, |window, cx| {
+        window.within("dialog").click("delete", cx)
+    });
+    let confirm = |cx: &mut TestAppContext| {
+        step(cx, main, |window, cx| {
+            window.within("dialog").click("delete-confirm", cx)
+        });
+        cx.update_window(main, |_, window, _| {
+            assert_eq!(
+                label(window, "discard-dialog"),
+                "Discard 1 change on local-dev?"
+            );
+        })
+        .unwrap();
+    };
+    confirm(cx);
+    step(cx, main, |window, cx| window.click("discard-cancel", cx));
+    cx.update_window(second.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(cell(window, 0, 2).as_deref(), Some("pending"));
+    })
+    .unwrap();
+
+    // Cancel went back to the connection dialog.
+    confirm(cx);
+    step(cx, main, |window, cx| window.click("discard-confirm", cx));
+    assert!(strips(cx, second.window).is_empty());
+    for window in [main, second.window] {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("rail:c-local-dev").is_none());
+            assert!(window.try_find("dialog").is_none());
+        })
+        .unwrap();
+    }
+}
+
+struct TwoRedisWindows {
+    main: AnyWindowHandle,
+    /// Has the console.
+    second: AnyWindowHandle,
+    driver: Arc<RedisDriver>,
+    /// A key in DB 0 and one in DB 1, with names of the same length.
+    keys: [RedisKey; 2],
+    _fixture: Fixture,
+    _guard: RedisKeyGuard,
+}
+
+/// The main window lists the keys of this test. Window 2 has the console.
+fn two_redis_windows(cx: &mut TestAppContext, dir: &Path) -> TwoRedisWindows {
+    let prefix = unique_prefix("p3c_db").replace(':', "_");
+    let mut guard = RedisKeyGuard::new();
+    let keys = [0, 1].map(|db| {
+        let key = guard.track(db, format!("{prefix}in{db}"));
+        guard.track(db, format!("{prefix}new"));
+        let (driver, scratch) = (dev_redis_driver(db.into()), key.clone());
+        common::block(async move { driver.set_string(&scratch, "x", false).await.unwrap() });
+        key
+    });
+    let (fixture, main) = open_redis_connection(cx, dir, false);
+    step(cx, main, |window, cx| {
+        window.click("redis-pattern", cx);
+        window.input(&format!("{prefix}*"), cx);
+        window.press("enter", cx);
+    });
+    step(cx, main, |window, cx| window.click("redis-console", cx));
+    menu(cx, main, tab_id("Console"), "Move to new window");
+    let second = popped_one(cx, &fixture).window;
+    let id = ConnectionId::new("c-local-redis");
+    let driver = cx.read(|cx| fixture.state.sessions.read(cx).redis(&id).unwrap());
+    TwoRedisWindows {
+        main,
+        second,
+        driver,
+        keys,
+        _fixture: fixture,
+        _guard: guard,
+    }
+}
+
+fn key_row(key: &RedisKey) -> ElementId {
+    ElementId::from(SharedString::from(format!("redis-key:{key}")))
+}
+
+fn wait_for_keys(cx: &mut TestAppContext, window: AnyWindowHandle, listed: &[&RedisKey]) {
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        listed
+            .iter()
+            .all(|key| window.try_find(key_row(key)).is_some())
+    });
+}
+
+fn database(cx: &mut TestAppContext, window: AnyWindowHandle) -> String {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        label(window, "redis-db-select")
+    })
+    .unwrap()
+}
+
+fn run_in_console(cx: &mut TestAppContext, window: AnyWindowHandle, command: &str, reply: &str) {
+    step(cx, window, |window, cx| {
+        window.click("redis-console-input", cx);
+        window.input(command, cx);
+        window.press("enter", cx);
+    });
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "redis-console-output").ends_with(&format!("> {command}\n{reply}"))
+    });
+}
+
+fn pick_database(cx: &mut TestAppContext, window: AnyWindowHandle, database: u16) {
+    step(cx, window, |window, cx| window.click("redis-db-select", cx));
+    let row = ElementId::from(SharedString::from(format!("redis-db:{database}")));
+    step(cx, window, |window, cx| window.click(row, cx));
+}
+
+#[gpui_kit::test]
+fn every_window_follows_the_redis_database(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let redis = two_redis_windows(cx, dir.path());
+    let (main, second) = (redis.main, redis.second);
+    let [in0, in1] = &redis.keys;
+    wait_for_keys(cx, main, &[in0]);
+    step(cx, main, |window, cx| window.click(key_row(in0), cx));
+    assert_eq!(strips(cx, main), [format!("{in0}*!")]);
+
+    // The console of window 2 switches. The main window lists that database
+    // and closes the key of the old one, as it does for its own switch.
+    run_in_console(cx, second, "SELECT 1", "OK");
+    wait_for_keys(cx, main, &[in1]);
+    assert_eq!(database(cx, main), "DB 1");
+    assert_eq!(database(cx, second), "DB 1");
+    assert!(strips(cx, main).is_empty());
+    step(cx, main, |window, cx| window.click("redis-new-key", cx));
+    let created = RedisKey::from(in1.to_string().replace("in1", "new"));
+    step(cx, main, |window, cx| {
+        let mut dialog = window.within("dialog");
+        dialog.click("redis-new-key-name", cx);
+        dialog.input(created.as_text().unwrap(), cx);
+        dialog.click("redis-new-key-create", cx);
+    });
+    let tab = tab_id(&format!("db1:{created}"));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find(tab.clone()).is_some()
+    });
+
+    // The picker of the main window switches the console along.
+    pick_database(cx, main, 0);
+    wait_for_keys(cx, main, &[in0]);
+    assert_eq!(database(cx, second), "DB 0");
+    run_in_console(cx, second, &format!("EXISTS {in0} {in1}"), "(integer) 1");
+
+    // No window shows a database that it is not on.
+    pick_database(cx, main, 1);
+    wait_for_keys(cx, main, &[in1, &created]);
+    run_in_console(cx, second, &format!("DEL {created}"), "(integer) 1");
+}
+
+#[gpui_kit::test]
+fn a_new_key_goes_to_the_database_that_the_dialog_opened_on(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let redis = two_redis_windows(cx, dir.path());
+    let (main, second) = (redis.main, redis.second);
+    let created = redis.keys[0].to_string().replace("in0", "new");
+    step(cx, main, |window, cx| window.click("redis-new-key", cx));
+    step(cx, main, |window, cx| {
+        let mut dialog = window.within("dialog");
+        dialog.click("redis-new-key-name", cx);
+        dialog.input(&created, cx);
+    });
+    run_in_console(cx, second, "SELECT 1", "OK");
+    step(cx, main, |window, cx| {
+        window.within("dialog").click("redis-new-key-create", cx)
+    });
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        label(window, "redis-new-key-error").contains("active database changed to DB 1")
+    });
+    run_in_console(cx, second, &format!("EXISTS {created}"), "(integer) 0");
+}
+
+#[gpui_kit::test]
+fn the_key_list_never_shows_another_database_under_its_label(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let redis = two_redis_windows(cx, dir.path());
+    let main = redis.main;
+    let [in0, in1] = &redis.keys;
+    wait_for_keys(cx, main, &[in0]);
+    // A switch that no window heard of, as when the window that asked closed.
+    let driver = redis.driver.clone();
+    common::block(async move { driver.select_db(1).await.unwrap() });
+    step(cx, main, |window, cx| window.click("redis-reload-keys", cx));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find(key_row(in0)).is_none()
+    });
+    thread::sleep(Duration::from_millis(300));
+    step(cx, main, |window, _| {
+        assert!(window.try_find(key_row(in1)).is_none());
+    });
+    assert_eq!(database(cx, main), "DB 0");
+    // Picking the shown database again puts the connection right.
+    pick_database(cx, main, 0);
+    wait_for_keys(cx, main, &[in0]);
 }
