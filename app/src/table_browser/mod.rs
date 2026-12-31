@@ -200,8 +200,8 @@ impl TableBrowser {
 
     /// Switches to Data view and scrolls/selects `column`, deferring if the
     /// table metadata is still loading.
-    pub fn focus_column(&mut self, column: String, cx: &mut Context<Self>) {
-        self.view = View::Data;
+    pub fn focus_column(&mut self, column: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_view(View::Data, window, cx);
         if let Load::Ready(views) = &self.state
             && let Some(data) = &views.data
         {
@@ -210,7 +210,6 @@ impl TableBrowser {
         } else {
             self.pending_column = Some(column);
         }
-        cx.notify();
     }
 
     /// Gives the keyboard to the rows on screen, so the selected cell
@@ -417,9 +416,11 @@ impl TableBrowser {
         self.view
     }
 
-    /// Shows `view`.
-    pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+    /// Shows `view` and gives its rows the keyboard. The rows that had it
+    /// may leave the screen, and then no shortcut would reach krust.
+    pub fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.view = view;
+        self.focus_rows(window, cx);
         cx.notify();
     }
 
@@ -473,9 +474,9 @@ fn view_switch(
             .ghost()
             .label(label)
             .selected(active == view)
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
                 parent
-                    .update(cx, |parent, cx| parent.set_view(view, cx))
+                    .update(cx, |parent, cx| parent.set_view(view, window, cx))
                     .ok();
             })
     };

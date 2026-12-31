@@ -647,9 +647,9 @@ impl Shell {
             connection: connection.clone(),
             table,
         };
-        self.open_tab_then(target, window, cx, |body, _, cx| {
+        self.open_tab_then(target, window, cx, |body, window, cx| {
             if let TabBody::Table(browser) = body {
-                browser.update(cx, |browser, cx| browser.focus_column(column, cx));
+                browser.update(cx, |browser, cx| browser.focus_column(column, window, cx));
             }
         });
     }
@@ -1088,9 +1088,11 @@ impl Shell {
             connection: id.clone(),
             table: table.clone(),
         };
-        self.open_tab_then(target, window, cx, |body, _, cx| {
+        self.open_tab_then(target, window, cx, |body, window, cx| {
             if let TabBody::Table(browser) = body {
-                browser.update(cx, |browser, cx| browser.set_view(View::Structure, cx));
+                browser.update(cx, |browser, cx| {
+                    browser.set_view(View::Structure, window, cx)
+                });
             }
         });
     }
