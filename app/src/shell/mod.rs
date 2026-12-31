@@ -231,28 +231,32 @@ impl Shell {
         }
         let focus_handle = cx.focus_handle();
         let subscriptions = vec![
-            cx.observe(&state.connections, |this, connections, cx| {
-                // Keep the active connection when it still exists.
-                let list = connections.read(cx).list();
-                let exists = |id: &ConnectionId| list.iter().any(|c| &c.id == id);
-                let active = this
-                    .active
-                    .clone()
-                    .filter(exists)
-                    .or_else(|| list.first().map(|c| c.id.clone()));
-                let mut gone: Vec<ConnectionId> = Vec::new();
-                for tab in this.layout.tabs() {
-                    let id = tab.target.connection();
-                    if !exists(id) && !gone.contains(id) {
-                        gone.push(id.clone());
+            cx.observe_in(
+                &state.connections,
+                window,
+                |this, connections, window, cx| {
+                    // Keep the active connection when it still exists.
+                    let list = connections.read(cx).list();
+                    let exists = |id: &ConnectionId| list.iter().any(|c| &c.id == id);
+                    let active = this
+                        .active
+                        .clone()
+                        .filter(exists)
+                        .or_else(|| list.first().map(|c| c.id.clone()));
+                    let mut gone: Vec<ConnectionId> = Vec::new();
+                    for tab in this.layout.tabs() {
+                        let id = tab.target.connection();
+                        if !exists(id) && !gone.contains(id) {
+                            gone.push(id.clone());
+                        }
                     }
-                }
-                this.active = active;
-                for id in gone {
-                    this.close_tabs_of(&id, cx);
-                }
-                cx.notify();
-            }),
+                    this.active = active;
+                    for id in gone {
+                        this.close_tabs_of(&id, window, cx);
+                    }
+                    cx.notify();
+                },
+            ),
             cx.observe(&state.sessions, |_, _, cx| cx.notify()),
             cx.subscribe_in(&state.sessions, window, Self::on_session_event),
             cx.observe(&state.update, |_, _, cx| cx.notify()),
@@ -310,7 +314,7 @@ impl Shell {
         shell.load_layout(cx);
         for id in shell.state.sessions.read(cx).open() {
             shell.open_tree(&id, window, cx);
-            shell.wake_tabs(&id, window, cx);
+            shell.wake_tabs(&id, false, window, cx);
         }
         shell
     }
@@ -325,7 +329,8 @@ impl Shell {
         match event {
             SessionEvent::Opened(id) => {
                 self.open_tree(id, window, cx);
-                self.wake_tabs(id, window, cx);
+                let in_dialog = window.has_active_dialog(cx);
+                self.wake_tabs(id, in_dialog, window, cx);
             }
             SessionEvent::UnknownHostKey(id, key) => {
                 // Every window hears of it; one of them asks.
@@ -337,8 +342,7 @@ impl Shell {
                 self.state
                     .activity
                     .update(cx, |activity, cx| activity.cancel_all(Some(id), cx));
-                self.trees.remove(id);
-                self.close_tabs_of(id, cx);
+                self.close_tabs_of(id, window, cx);
             }
         }
         cx.notify();
@@ -553,8 +557,7 @@ impl Shell {
             // when it would drop pending edits.
             DialogEvent::Saved(id) => this.close(Closing::Reconnect(id.clone()), window, cx),
             DialogEvent::Deleted(id) => {
-                this.trees.remove(id);
-                this.close_tabs_of(id, cx);
+                this.close_tabs_of(id, window, cx);
                 cx.notify();
             }
         });
@@ -1059,7 +1062,7 @@ impl Shell {
                         }
                     }
                 }
-                SchemaChange::DropTable => self.remove_tab(&old, cx),
+                SchemaChange::DropTable => self.remove_tabs(std::slice::from_ref(&old), window, cx),
                 _ => {}
             }
         }
@@ -1142,15 +1145,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let (id, key) = (id.clone(), key.clone());
-        self.in_every_window(window, cx, move |this, _, cx| {
-            this.remove_tab(
-                &TabTarget::RedisKey {
-                    connection: id.clone(),
-                    database,
-                    key: key.clone(),
-                },
-                cx,
-            );
+        self.in_every_window(window, cx, move |this, window, cx| {
+            let tab = TabTarget::RedisKey {
+                connection: id.clone(),
+                database,
+                key: key.clone(),
+            };
+            this.remove_tabs(&[tab], window, cx);
             if let Some(SidebarTree::Redis(tree)) = this.trees.get(&id) {
                 tree.update(cx, |tree, cx| tree.remove_key(database, &key, cx));
             }
@@ -1629,18 +1630,23 @@ impl Shell {
         self.follow_active();
     }
 
-    /// Notes that the active tab is on screen, after it changed.
+    /// Notes that the active tab is on screen, after it changed, and scrolls
+    /// its strip to it.
     fn follow_active(&mut self) {
-        let Some(at) = self.layout.active() else {
-            return;
-        };
+        if let Some(at) = self.follow() {
+            self.scroll_to(at);
+        }
+    }
+
+    fn follow(&mut self) -> Option<TabAt> {
+        let at = self.layout.active()?;
         self.shown += 1;
         let shown = self.shown;
         if let Some(tab) = self.layout.get_mut(at) {
             tab.shown = shown;
             self.active = Some(tab.target.connection().clone());
         }
-        self.scroll_to(at);
+        Some(at)
     }
 
     /// Closes `closing` unless it would drop pending edits; then asks first.
@@ -1781,18 +1787,8 @@ impl Shell {
     }
 
     fn close_now(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
-        // Removing the tab on screen while it has the keyboard leaves
-        // nothing focused, and the shell's keys (Ctrl P, Ctrl N) stop
-        // working until a click. The shell takes the keyboard first.
-        if self.closes_shown_tab(&closing) && self.focus_handle.contains_focused(window, cx) {
-            window.focus(&self.focus_handle, cx);
-        }
         match closing {
-            Closing::Tabs(targets) => {
-                for target in &targets {
-                    self.remove_tab(target, cx);
-                }
-            }
+            Closing::Tabs(targets) => self.remove_tabs(&targets, window, cx),
             Closing::Connection(id) => self.disconnect(&id, cx),
             Closing::Reconnect(id) => {
                 self.disconnect(&id, cx);
@@ -1813,18 +1809,6 @@ impl Shell {
                 })
                 .detach();
             }
-        }
-    }
-
-    /// Whether `closing` removes the tab on screen.
-    fn closes_shown_tab(&self, closing: &Closing) -> bool {
-        let Some(shown) = self.active_tab() else {
-            return false;
-        };
-        match closing {
-            Closing::Tabs(targets) => targets.contains(&shown.target),
-            Closing::Connection(id) | Closing::Reconnect(id) => shown.target.connection() == id,
-            Closing::Window => false,
         }
     }
 
@@ -1849,6 +1833,14 @@ impl Shell {
         for (_, body) in self.open_tabs() {
             body.cancel_running(cx);
         }
+    }
+
+    fn remove_tabs(&mut self, targets: &[TabTarget], window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_keyboard(window, cx, |shell, cx| {
+            for target in targets {
+                shell.remove_tab(target, cx);
+            }
+        });
     }
 
     fn remove_tab(&mut self, target: &TabTarget, cx: &mut Context<Self>) {
@@ -1927,10 +1919,17 @@ impl Shell {
         self.save_workspace(&connection, cx);
     }
 
-    /// Closes the tabs of connection `id` as it disconnects or is deleted.
-    /// Each keeps its place and waits there for the next connect. A deleted
-    /// connection's tabs go, and what was saved of them.
-    fn close_tabs_of(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+    /// Closes the tree and the tabs of connection `id` as it disconnects or
+    /// is deleted. Each tab keeps its place and waits there for the next
+    /// connect. A deleted connection's tabs go, and what was saved of them.
+    fn close_tabs_of(&mut self, id: &ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_keyboard(window, cx, |shell, cx| {
+            shell.trees.remove(id);
+            shell.drop_tabs_of(id, cx);
+        });
+    }
+
+    fn drop_tabs_of(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
         let deleted = self.state.connections.read(cx).get(id).is_none();
         if deleted {
             self.state
@@ -2069,23 +2068,27 @@ impl Shell {
             },
             window,
             cx,
-            move |_, cx| {
+            move |window, cx| {
                 shell
-                    .update(cx, |shell, cx| shell.delete_connection(&id, cx))
+                    .update(cx, |shell, cx| shell.delete_connection(&id, window, cx))
                     .ok();
             },
         );
     }
 
-    fn delete_connection(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+    fn delete_connection(
+        &mut self,
+        id: &ConnectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let deleted = self
             .state
             .connections
             .update(cx, |connections, cx| connections.delete(id, cx));
         if deleted.is_ok() {
             self.disconnect(id, cx);
-            self.trees.remove(id);
-            self.close_tabs_of(id, cx);
+            self.close_tabs_of(id, window, cx);
             cx.notify();
         }
     }

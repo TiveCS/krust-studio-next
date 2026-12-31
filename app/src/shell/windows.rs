@@ -440,7 +440,7 @@ impl Shell {
                 else {
                     return;
                 };
-                shell.adopt(vec![tab], window, cx);
+                shell.adopt(vec![tab], None, false, window, cx);
                 window.activate_window();
                 cx.defer(move |cx| {
                     from_window
@@ -488,10 +488,8 @@ impl Shell {
                 }
                 tabs
             });
-            main.adopt(tabs, window, cx);
-            if let Some(at) = shown.and_then(|target| main.open_position(&target)) {
-                main.show_at(at, window, cx);
-            }
+            let in_dialog = window.has_active_dialog(cx);
+            main.adopt(tabs, shown, in_dialog, window, cx);
             window.activate_window();
             let main_window = window.window_handle();
             cx.defer(move |cx| {
@@ -534,8 +532,18 @@ impl Shell {
     }
 
     /// Adds tabs that another window gave up, each with whether it was
-    /// pinned, and shows the last one that is open.
-    fn adopt(&mut self, tabs: Vec<(Tab, bool)>, window: &mut Window, cx: &mut Context<Self>) {
+    /// pinned, and shows the one of `show`, or the last one that is open.
+    /// Behind a dialog (`in_dialog`) the tab on screen stays: the dialog
+    /// keeps the keyboard and gives it back to that tab.
+    fn adopt(
+        &mut self,
+        tabs: Vec<(Tab, bool)>,
+        show: Option<TabTarget>,
+        in_dialog: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on_screen = self.active_tab().map(|tab| tab.target.clone());
         let mut ids: Vec<ConnectionId> = Vec::new();
         let mut shown: Option<TabAt> = None;
         for (mut tab, pinned) in tabs {
@@ -552,8 +560,12 @@ impl Shell {
                 ids.push(id);
             }
         }
-        if let Some(at) = shown {
-            self.show_at(at, window, cx);
+        let show = on_screen.filter(|_| in_dialog).or(show);
+        let show = show.and_then(|target| self.open_position(&target));
+        match show.or(shown) {
+            Some(at) if in_dialog => self.focus_tab(at),
+            Some(at) => self.show_at(at, window, cx),
+            None => {}
         }
         self.save_workspaces(&ids, cx);
         cx.notify();
@@ -584,7 +596,10 @@ impl Shell {
             .windows
             .update(cx, |windows, _| windows.push_closed(closed));
         if let Some(main) = main.filter(|_| !waiting.is_empty()) {
-            main.update_later(cx, |main, window, cx| main.adopt(waiting, window, cx));
+            main.update_later(cx, |main, window, cx| {
+                let in_dialog = window.has_active_dialog(cx);
+                main.adopt(waiting, None, in_dialog, window, cx)
+            });
         }
         self.forget(cx);
     }

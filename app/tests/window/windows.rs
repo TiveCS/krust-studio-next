@@ -23,7 +23,7 @@ use krust_core::{
 
 use crate::{
     common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell, cell_id, label, live, settle},
-    panes::{drag, menu, open_queries, release, step, strips, tab_id},
+    panes::{click_below, drag, menu, open_queries, release, step, strips, tab_id},
     redis::{RedisKeyGuard, dev_redis_config, dev_redis_driver, unique_prefix},
     sql_editor::{open_connected_query_tab, set_editor_sql, type_into_editor},
 };
@@ -911,4 +911,194 @@ fn every_tab_of_a_closed_window_reopens(cx: &mut TestAppContext) {
     // Then what was closed before the window.
     step(cx, main, |window, cx| window.press("ctrl-shift-t", cx));
     assert!(strips(cx, main)[0].ends_with("Query 1*!"));
+}
+
+/// Window 2 with a query of local-dev, then one of maria, in two panes or on
+/// one strip. The query of local-dev has the focus.
+fn window_on_two_connections(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    split: bool,
+) -> (Fixture, Popped) {
+    let fixture = open_queries(cx, dir, 1);
+    let main = fixture.window;
+    common::save_connection(cx, &fixture, "c-maria", "maria", Store::MariaDb.config());
+    step(cx, main, |window, cx| window.press("ctrl-n", cx));
+    menu(cx, main, tab_id("Query 2"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    let window = second.window;
+    step(cx, window, |window, cx| window.click("rail:c-maria", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("new-query").is_some()
+    });
+    step(cx, window, |window, cx| window.press("ctrl-n", cx));
+    if split {
+        step(cx, window, |window, cx| window.press("ctrl-\\", cx));
+    }
+    step(cx, window, |window, cx| window.click(tab_id("Query 2"), cx));
+    let both = if split {
+        vec!["Query 2*!", "Query 1*"]
+    } else {
+        vec!["Query 2*! Query 1"]
+    };
+    assert_eq!(strips(cx, window), both);
+    (fixture, second)
+}
+
+fn type_keys(cx: &mut TestAppContext, window: AnyWindowHandle, text: &str) {
+    step(cx, window, |window, cx| window.input(text, cx));
+}
+
+#[gpui_kit::test]
+fn a_reconnect_elsewhere_leaves_the_keyboard_where_the_user_types(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    for (split, clicks) in [(true, true), (true, false), (false, true), (false, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (fixture, second) = window_on_two_connections(cx, dir.path(), split);
+        let (main, window) = (fixture.window, second.window);
+        step(cx, main, |window, cx| window.click("disconnect", cx));
+        assert_eq!(strips(cx, window), ["Query 1*!"]);
+        // Without a click, the tab left on screen has the keyboard.
+        if clicks {
+            click_below(cx, window, "Query 1");
+        }
+        type_keys(cx, window, "SELECT 1");
+
+        step(cx, main, |window, cx| window.click("connect", cx));
+        settle(cx, window, LIVE_WAIT, |window, _| {
+            window.try_find(tab_id("Query 2")).is_some()
+        });
+        let both = if split {
+            vec!["Query 2*", "Query 1*!"]
+        } else {
+            vec!["Query 2 Query 1*!"]
+        };
+        assert_eq!(strips(cx, window), both, "{split} {clicks}");
+        type_keys(cx, window, " + 1");
+        assert_eq!(sql_of(cx, &second.shell), "SELECT 1 + 1");
+        step(cx, window, |window, cx| window.press("ctrl-w", cx));
+        assert_eq!(strips(cx, window), ["Query 2*!"], "Ctrl W closed Query 1");
+        for window in [window, main] {
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn shortcuts_work_on_after_another_window_took_the_tab_away(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let scratch = notes("p3c_keys");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = common::open_table_fixture(cx, dir.path(), Store::Postgres, &scratch.name, false);
+    let main = fixture.window;
+    let table = format!("public.{}", scratch.name);
+    step(cx, main, |window, cx| window.press("ctrl-n", cx));
+    menu(cx, main, tab_id(&table), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    step(cx, second.window, |window, cx| window.press("ctrl-n", cx));
+    step(cx, second.window, |window, cx| {
+        window.click(tab_id(&table), cx)
+    });
+    let quick_open = |cx: &mut TestAppContext| {
+        step(cx, second.window, |window, cx| window.press("ctrl-p", cx));
+        cx.update_window(second.window, |_, window, _| {
+            assert!(window.try_find("quick-open-input").is_some());
+        })
+        .unwrap();
+        step(cx, second.window, |window, cx| window.press("escape", cx));
+    };
+    quick_open(cx);
+
+    // The main window deletes the table that window 2 shows.
+    let row = ElementId::from(SharedString::from(format!("table:{table}")));
+    menu(cx, main, row, "Delete table");
+    step(cx, main, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    settle(cx, second.window, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id(&table)).is_none()
+    });
+    assert_eq!(strips(cx, second.window), ["Query 2*!"]);
+    type_keys(cx, second.window, "SELECT 2");
+    assert_eq!(sql_of(cx, &second.shell), "SELECT 2");
+
+    // Then it disconnects, with the keyboard in a tab and in the sidebar.
+    for in_sidebar in [false, true] {
+        if in_sidebar {
+            step(cx, main, |window, cx| window.click("connect", cx));
+            settle(cx, second.window, LIVE_WAIT, |window, _| {
+                window.try_find("tree-filter").is_some()
+            });
+            step(cx, second.window, |window, cx| {
+                window.click("tree-filter", cx)
+            });
+        }
+        step(cx, main, |window, cx| window.click("disconnect", cx));
+        assert!(strips(cx, second.window).is_empty());
+        quick_open(cx);
+    }
+}
+
+#[gpui_kit::test]
+fn a_dialog_keeps_the_keyboard_when_tabs_arrive_behind_it(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 2);
+    let main = fixture.window;
+    let open_dialog = |cx: &mut TestAppContext| {
+        step(cx, main, |window, cx| {
+            fixture
+                .shell
+                .update(cx, |shell, cx| shell.open_dialog(None, window, cx));
+        });
+        step(cx, main, |window, cx| {
+            window.within("dialog").click("field-name", cx)
+        });
+    };
+    let name = |cx: &mut TestAppContext| {
+        cx.update_window(main, |_, window, cx| {
+            window.render_frame(cx);
+            let name = window.within("dialog").find("field-name");
+            name.value().unwrap_or_default().to_owned()
+        })
+        .unwrap()
+    };
+    menu(cx, main, tab_id("Query 2"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    click_below(cx, main, "Query 1");
+    open_dialog(cx);
+    cx.update_window(second.window, |_, window, cx| {
+        window.click("back-to-main", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    popped(cx, &fixture, 0);
+    type_keys(cx, main, "shop");
+    assert_eq!(name(cx), "shop");
+    // The tab on screen gets the keyboard back from the dialog.
+    step(cx, main, |window, cx| window.press("escape", cx));
+    assert_eq!(strips(cx, main), ["Query 1*! Query 2"]);
+    type_keys(cx, main, "SELECT 1");
+    assert_eq!(sql_of(cx, &fixture.shell), "SELECT 1");
+
+    // A connect in another window opens tabs here behind a dialog too.
+    menu(cx, main, tab_id("Query 2"), "Move to new window");
+    let second = popped_one(cx, &fixture);
+    step(cx, second.window, |window, cx| {
+        window.click("disconnect", cx)
+    });
+    open_dialog(cx);
+    step(cx, second.window, |window, cx| window.click("connect", cx));
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find(tab_id("Query 1")).is_some()
+    });
+    type_keys(cx, main, "cache");
+    assert_eq!(name(cx), "cache");
 }

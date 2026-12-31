@@ -224,24 +224,34 @@ impl Shell {
 
     /// Opens the tabs that wait for connection `id`, whose session is open
     /// now. When the sidebar shows this connection, the tab it showed last
-    /// is active again.
+    /// is active again. A tab on screen gives way only if this window asked
+    /// to connect: the user may be typing in it. A dialog (`in_dialog`) keeps
+    /// the keyboard.
     pub(super) fn wake_tabs(
         &mut self,
         id: &ConnectionId,
+        in_dialog: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let waits = |tab: &Tab| {
             tab.target.connection() == id && matches!(tab.content, Content::Waiting { .. })
         };
+        let on_screen = self.layout.active();
+        if let Some(at) = on_screen {
+            // The focused pane and tab may be ones that waited until now.
+            self.layout.activate(at);
+        }
         // A query tab takes the keyboard as it opens.
         let focused = window.focused(cx);
         let mut woken = false;
         while let Some(at) = self.layout.position(waits) {
             woken |= self.wake_tab(at, window, cx);
         }
-        if !woken || self.active.as_ref() != Some(id) {
-            window.focus(focused.as_ref().unwrap_or(&self.focus_handle), cx);
+        window.focus(focused.as_ref().unwrap_or(&self.focus_handle), cx);
+        let asked = self.state.windows.read(cx).connects(id) == Some(self.number);
+        let stays = on_screen.is_some() && (in_dialog || !asked);
+        if !woken || stays || self.active.as_ref() != Some(id) {
             return;
         }
         let last = self
@@ -250,11 +260,10 @@ impl Shell {
             .max_by_key(|(tab, _)| tab.shown)
             .map(|(tab, _)| tab.target.clone());
         if let Some(at) = last.and_then(|target| self.position(&target)) {
-            // The shell takes the keyboard back first: it may sit in a query
-            // tab that is hidden now.
-            window.focus(&self.focus_handle, cx);
             self.focus_tab(at);
-            self.focus_shown(window, cx);
+            if !in_dialog {
+                self.park_keyboard(window, cx);
+            }
         }
     }
 
