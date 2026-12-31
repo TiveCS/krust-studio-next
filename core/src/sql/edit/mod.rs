@@ -361,12 +361,56 @@ impl Edits {
         self.keep(|_| false);
     }
 
-    /// The change of each entry with its target, in order.
+    /// The change of each entry with its target, in the order to apply them:
+    /// as the user made them, but a new row that takes the key of a row
+    /// marked for delete goes after that delete.
     pub fn changes(&self) -> Vec<(Target, RowChange)> {
-        self.entries
-            .iter()
-            .map(|entry| (entry.target(), self.change(entry)))
+        let deletes = self.deletes() > 0;
+        let turn = |(index, entry): &(usize, &Arc<Entry>)| {
+            let freed = match &***entry {
+                Entry::Draft(draft) if deletes => self.freed(&draft.values),
+                _ => None,
+            };
+            match freed.filter(|freed| freed > index) {
+                Some(freed) => (freed, 1, *index),
+                None => (*index, 0, *index),
+            }
+        };
+        let mut entries: Vec<_> = self.entries.iter().enumerate().collect();
+        entries.sort_by_cached_key(turn);
+        entries
+            .into_iter()
+            .map(|(_, entry)| (entry.target(), self.change(entry)))
             .collect()
+    }
+
+    /// The entry that deletes the row whose key is among `values`.
+    fn freed(&self, values: &[Option<Value>]) -> Option<usize> {
+        self.deleted(&self.key_of(values)?)
+    }
+
+    /// The primary key that a new row with `values` takes, when each part of
+    /// it is a text.
+    pub fn key_of(&self, values: &[Option<Value>]) -> Option<RowKey> {
+        let columns = self
+            .key
+            .iter()
+            .map(|&index| match values.get(index)? {
+                Some(Value::Text(text)) => Some((self.columns[index].clone(), text.clone())),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        RowKey::new(columns)
+    }
+
+    /// Whether the row with the key `key` is marked for delete.
+    pub fn is_deleted(&self, key: &RowKey) -> bool {
+        self.deleted(key).is_some()
+    }
+
+    fn deleted(&self, key: &RowKey) -> Option<usize> {
+        let index = self.position(&Target::Row(key.clone()))?;
+        matches!(&*self.entries[index], Entry::Row(edit) if edit.deleted).then_some(index)
     }
 
     /// The statements that apply the changes, one per entry, in order.

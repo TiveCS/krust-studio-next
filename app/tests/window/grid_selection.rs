@@ -440,6 +440,171 @@ fn a_paste_on_a_new_row_adds_more_new_rows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn pasted_rows_leave_the_key_to_the_database(cx: &mut TestAppContext) {
+    pasted_rows(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_pasted_rows_leave_the_key_to_the_database(cx: &mut TestAppContext) {
+    pasted_rows(cx, Store::MariaDb);
+}
+
+fn pasted_rows(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(store, "sel_ids", 5);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), store, &scratch);
+    let ids = |cx: &mut TestAppContext, rows: std::ops::Range<usize>| -> Vec<String> {
+        rows.map(|row| shown(cx, window, row, ID)).collect()
+    };
+
+    // Rows 1 and 2 over the last row and past it.
+    click(cx, window, 0, 0, PLAIN);
+    click(cx, window, 1, 0, SHIFT);
+    press(cx, window, &key("c"));
+    click(cx, window, 4, 0, PLAIN);
+    press(cx, window, &key("v"));
+    assert_eq!(ids(cx, 4..6), ["5", "auto"]);
+    let status = text(cx, window, "grid-status");
+    assert!(
+        status.ends_with("Pasted 2 rows × 4 columns  ·  1 generated column skipped"),
+        "{status}"
+    );
+    apply(cx, window);
+    common::settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, 5, NAME).as_deref() == Some("name 2")
+    });
+
+    // A new row, then a cut: the rows keep their keys in it. A second paste
+    // of them is a copy.
+    step(cx, window, |window, cx| window.click("add-row", cx));
+    press(cx, window, "escape");
+    click(cx, window, 3, 0, PLAIN);
+    click(cx, window, 4, 0, SHIFT);
+    press(cx, window, &key("x"));
+    click(cx, window, 0, 0, PLAIN);
+    press(cx, window, &key("v"));
+    assert_eq!(ids(cx, 0..3), ["3", "4", "1"]);
+    step(cx, window, |window, cx| window.click("add-row", cx));
+    press(cx, window, "escape");
+    click(cx, window, 2, 0, PLAIN);
+    press(cx, window, &key("v"));
+    assert_eq!(ids(cx, 0..5), ["3", "4", "auto", "auto", "1"]);
+    apply(cx, window);
+    let names: Vec<_> = scratch
+        .rows("id, name", "id")
+        .into_iter()
+        .map(|row| row.into_iter().map(Option::unwrap).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(
+        names[..5],
+        [
+            ["1", "name 1"],
+            ["2", "name 2"],
+            ["3", "name 3"],
+            ["4", "name 4"],
+            ["5", "name 1"],
+        ]
+    );
+    assert_eq!(
+        names[5..].iter().map(|row| &row[1]).collect::<Vec<_>>(),
+        ["name 2", "name 3", "name 4"]
+    );
+}
+
+#[gpui_kit::test]
+fn columns_that_the_server_computes_are_left_to_it(cx: &mut TestAppContext) {
+    computed_columns(cx, Store::Postgres);
+}
+
+#[gpui_kit::test]
+fn mariadb_columns_that_the_server_computes_are_left_to_it(cx: &mut TestAppContext) {
+    computed_columns(cx, Store::MariaDb);
+}
+
+fn computed_columns(cx: &mut TestAppContext, store: Store) {
+    if !common::live() {
+        return;
+    }
+    let columns = match store {
+        Store::Postgres => {
+            "id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text, \
+             big text GENERATED ALWAYS AS (upper(name)) STORED"
+        }
+        Store::MariaDb => {
+            "id int AUTO_INCREMENT PRIMARY KEY, name varchar(20), \
+             big varchar(20) AS (upper(name)) STORED"
+        }
+    };
+    let scratch = Scratch::create_in(
+        store,
+        "sel_generated",
+        columns,
+        "INSERT INTO {table} (name) VALUES ('a'), ('b'), ('c')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = common::open_table_in(cx, dir.path(), store, &scratch.name, false);
+    // Row 1 over the last row and past it, and row 2 twice.
+    click(cx, window, 0, 0, PLAIN);
+    click(cx, window, 1, 0, SHIFT);
+    press(cx, window, &key("c"));
+    click(cx, window, 2, 0, PLAIN);
+    press(cx, window, &key("v"));
+    let status = text(cx, window, "grid-status");
+    assert!(status.ends_with("2 generated columns skipped"), "{status}");
+    click(cx, window, 1, 0, PLAIN);
+    press(cx, window, &key("d"));
+    press(cx, window, "escape");
+    // NULL over a name and the column made of it.
+    click(cx, window, 1, NAME, PLAIN);
+    click(cx, window, 1, NOTE, SHIFT);
+    step(cx, window, |window, cx| {
+        window.right_click(cell_id(1, NAME), cx)
+    });
+    menu_click(cx, window, "Set 1 cell to NULL");
+    assert_eq!(
+        text(cx, window, "grid-notice"),
+        "Set 1 cell to NULL  ·  1 generated column skipped"
+    );
+    apply(cx, window);
+    let mut want = vec![some(&["", ""]), some(&["b", "B"]), some(&["a", "A"])];
+    want[0] = vec![None, None];
+    let rows = scratch.rows("name, big", "id");
+    assert_eq!(rows[..3], want);
+    assert_eq!(rows[3..], [some(&["b", "B"]), some(&["b", "B"])]);
+}
+
+/// A binary key is not text that finds the row again.
+#[gpui_kit::test]
+fn rows_with_a_binary_key_are_counted_as_skipped(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = Scratch::create_in(
+        Store::MariaDb,
+        "sel_binary_key",
+        "id binary(2) PRIMARY KEY, note text",
+        "INSERT INTO {table} VALUES (unhex('0001'), 'a'), (unhex('0002'), 'b')",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = common::open_table_in(cx, dir.path(), Store::MariaDb, &scratch.name, false);
+    let skipped = "2 rows with a binary primary key skipped";
+    click(cx, window, 0, 2, PLAIN);
+    click(cx, window, 1, 2, SHIFT);
+    press(cx, window, &key("x"));
+    let notice = text(cx, window, "grid-notice");
+    assert_eq!(notice, format!("Copied 2 rows × 1 column  ·  {skipped}"));
+    press(cx, window, &key("v"));
+    let status = text(cx, window, "grid-status");
+    assert!(status.ends_with(skipped), "{status}");
+    press(cx, window, "delete");
+    assert_eq!(text(cx, window, "grid-notice"), skipped);
+    assert_eq!(text(cx, window, "pending-count"), "");
+}
+
+#[gpui_kit::test]
 fn null_and_empty_text_survive_a_copy_inside_krust(cx: &mut TestAppContext) {
     if !common::live() {
         return;
@@ -688,7 +853,12 @@ fn cut_and_set_null_leave_not_null_columns(cx: &mut TestAppContext) {
     click(cx, window, 2, NOTE, SHIFT);
     press(cx, window, &key("x"));
     assert_eq!(clipboard(cx), "name 1\tnote 1\nname 2\t\nname 3\tnote 3");
-    assert_eq!(text(cx, window, "undo-step"), "Undo cut 6 cells");
+    assert_eq!(text(cx, window, "undo-step"), "Undo cut 2 cells");
+    assert_eq!(
+        text(cx, window, "grid-notice"),
+        "Copied 3 rows × 2 columns  ·  2 cells in NOT NULL columns kept  ·  \
+         1 row marked for delete skipped"
+    );
     for row in [0, 2] {
         assert_eq!(shown(cx, window, row, NAME), format!("name {}", row + 1));
         assert_eq!(shown(cx, window, row, NOTE), "NULL");
@@ -704,6 +874,7 @@ fn cut_and_set_null_leave_not_null_columns(cx: &mut TestAppContext) {
         window.right_click(cell_id(1, QTY), cx)
     });
     menu_click(cx, window, "Set 4 cells to NULL");
+    assert_eq!(text(cx, window, "undo-step"), "Undo set 4 cells to NULL");
     assert_eq!(marked(cx, window, 6, "selected"), whole(&[0, 1, 2]));
     for row in [0, 2] {
         assert_eq!(shown(cx, window, row, NOTE), "NULL");
@@ -711,6 +882,16 @@ fn cut_and_set_null_leave_not_null_columns(cx: &mut TestAppContext) {
         assert_eq!(shown(cx, window, row, NAME), format!("name {}", row + 1));
     }
     press(cx, window, &key("z"));
+
+    // One cell that cannot be cut: nothing changes, and the message says so.
+    click(cx, window, 3, NAME, PLAIN);
+    press(cx, window, &key("x"));
+    assert_eq!(clipboard(cx), "name 4");
+    assert_eq!(
+        text(cx, window, "grid-notice"),
+        "Copied 1 cell  ·  1 cell in a NOT NULL column kept"
+    );
+    assert_eq!(text(cx, window, "pending-count"), "1 change");
 
     // Cut on whole rows marks them for delete.
     click(cx, window, 3, 0, PLAIN);

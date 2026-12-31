@@ -236,6 +236,7 @@ mod tests {
             comment: None,
             collation: None,
             on_update: None,
+            generated: false,
         }
     }
 

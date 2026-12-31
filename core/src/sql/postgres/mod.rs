@@ -222,12 +222,13 @@ impl SqlDriver for PgDriver {
 
         let column_rows = self
             .query(
-                "SELECT n.nspname::text, c.relname::text,
+                &format!(
+                    "SELECT n.nspname::text, c.relname::text,
                         a.attname, format_type(a.atttypid, a.atttypmod),
                         CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
                         t.typcategory, NOT a.attnotnull,
                         pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
-                        a.attidentity <> ''
+                        a.attidentity <> '', {PG_GENERATED}
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid
@@ -237,7 +238,8 @@ impl SqlDriver for PgDriver {
                    AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
                    AND NOT c.relispartition
                    AND a.attnum > 0 AND NOT a.attisdropped
-                 ORDER BY n.nspname, c.relname, a.attnum",
+                 ORDER BY n.nspname, c.relname, a.attnum"
+                ),
                 &[&schemas],
             )
             .await?;
@@ -276,16 +278,18 @@ impl SqlDriver for PgDriver {
 
         let columns = self
             .query(
-                "SELECT a.attname, format_type(a.atttypid, a.atttypmod),
+                &format!(
+                    "SELECT a.attname, format_type(a.atttypid, a.atttypmod),
                         CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
                         t.typcategory, NOT a.attnotnull,
                         pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
-                        a.attidentity <> ''
+                        a.attidentity <> '', {PG_GENERATED}
                  FROM pg_attribute a
                  JOIN pg_type t ON t.oid = a.atttypid
                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
                  WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
-                 ORDER BY a.attnum",
+                 ORDER BY a.attnum"
+                ),
                 &[&oid],
             )
             .await?
@@ -599,6 +603,13 @@ fn pg_table_kind(relkind: i8) -> TableKind {
     }
 }
 
+/// Whether a column `a` with the default `d` is computed by the server
+/// ([`ColumnInfo::generated`]). Postgres 11 and older have no
+/// `attgenerated`, so it goes through `to_jsonb`, only for a column with a
+/// default expression, which is how the catalog stores a generated column.
+const PG_GENERATED: &str = "a.attidentity = 'a' OR (d.adbin IS NOT NULL
+                         AND COALESCE(to_jsonb(a) ->> 'attgenerated', '') <> '')";
+
 fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
     let default = if get(row, offset + 7)? {
         Some(ColumnDefault::AutoIncrement)
@@ -616,6 +627,7 @@ fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
         comment: get(row, offset + 6)?,
         collation: None,
         on_update: None,
+        generated: get(row, offset + 8)?,
     })
 }
 

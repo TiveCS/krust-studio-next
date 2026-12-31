@@ -297,6 +297,9 @@ pub struct ColumnInfo {
     /// `current_timestamp()`. Kept through a column edit like `collation`.
     /// Always `None` on Postgres.
     pub on_update: Option<String>,
+    /// The server computes every value and refuses a written one: a
+    /// generated column, or `GENERATED ALWAYS AS IDENTITY` on Postgres.
+    pub generated: bool,
 }
 
 /// A column default.

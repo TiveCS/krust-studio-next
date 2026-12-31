@@ -27,6 +27,19 @@ pub enum CopiedValue {
     Cut,
 }
 
+/// Where the cells on the clipboard come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// A block of cells in krust.
+    Cells,
+    /// Whole rows of a table in krust.
+    Rows,
+    /// Whole rows that a cut marked for delete.
+    CutRows,
+    /// Another app. An empty cell may stand for a value that is not there.
+    Foreign,
+}
+
 /// What a paste writes: rows of cells, all as wide as the widest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clip {
@@ -35,9 +48,7 @@ pub struct Clip {
     /// The cells, by row and column, that hold only the start of a binary
     /// value. They have no value in `rows`.
     pub cut: Vec<(usize, usize)>,
-    /// The text comes from another app, so an empty cell may stand for a
-    /// value that is not there.
-    pub foreign: bool,
+    pub origin: Origin,
 }
 
 impl Clip {
@@ -48,7 +59,7 @@ impl Clip {
 
 /// The clipboard item for `rows`, under `names` when the column names go
 /// along. One cell copies as its bare text, so it pastes as it is anywhere.
-pub fn copy(names: Option<&[String]>, rows: &[Vec<Copied>]) -> ClipboardItem {
+pub fn copy(names: Option<&[String]>, rows: &[Vec<Copied>], origin: Origin) -> ClipboardItem {
     let bare = names.is_none() && rows.len() == 1 && rows[0].len() == 1;
     let text = if bare {
         rows[0][0].text.clone()
@@ -73,7 +84,14 @@ pub fn copy(names: Option<&[String]>, rows: &[Vec<Copied>]) -> ClipboardItem {
                 .collect()
         })
         .collect();
-    let note = json!({ "krust": { "bare": bare, "names": names.is_some(), "cells": marks } });
+    let from = match origin {
+        Origin::Cells | Origin::Foreign => "cells",
+        Origin::Rows => "rows",
+        Origin::CutRows => "cut rows",
+    };
+    let note = json!({
+        "krust": { "bare": bare, "names": names.is_some(), "from": from, "cells": marks }
+    });
     ClipboardItem::new_string_with_metadata(text, note.to_string())
 }
 
@@ -101,7 +119,7 @@ pub fn paste(item: &ClipboardItem) -> Option<Clip> {
     Some(Clip {
         rows,
         cut: Vec::new(),
-        foreign: true,
+        origin: Origin::Foreign,
     })
 }
 
@@ -116,6 +134,11 @@ fn own(text: &str, note: &str) -> Option<Clip> {
         .iter()
         .map(Json::as_str)
         .collect::<Option<_>>()?;
+    let origin = match note.get("from")?.as_str()? {
+        "rows" => Origin::Rows,
+        "cut rows" => Origin::CutRows,
+        _ => Origin::Cells,
+    };
     let mut cells = if note.get("bare")?.as_bool()? {
         vec![vec![text.to_owned()]]
     } else {
@@ -156,11 +179,7 @@ fn own(text: &str, note: &str) -> Option<Clip> {
                 .collect()
         })
         .collect::<Option<_>>()?;
-    Some(Clip {
-        rows,
-        cut,
-        foreign: false,
-    })
+    Some(Clip { rows, cut, origin })
 }
 
 /// Tab-separated text, quoted as Excel and Google Sheets do: a cell with a
@@ -251,7 +270,11 @@ mod tests {
     use gpui_kit::ClipboardItem;
     use krust_core::model::Value;
 
-    use super::{Copied, CopiedValue, copy, parse, paste, write};
+    use super::{Copied, CopiedValue, Origin, parse, paste, write};
+
+    fn copy(names: Option<&[String]>, rows: &[Vec<Copied>]) -> ClipboardItem {
+        super::copy(names, rows, Origin::Cells)
+    }
 
     fn text(text: &str) -> Copied {
         Copied {
@@ -336,7 +359,7 @@ mod tests {
                 vec![value(""), value("NULL")]
             ]
         );
-        assert!(!clip.foreign);
+        assert_eq!(clip.origin, Origin::Cells);
 
         // One NULL cell: the clipboard text is empty, the note is not.
         let clip = paste(&copy(None, &[vec![null()]])).unwrap();
@@ -390,16 +413,16 @@ mod tests {
     #[test]
     fn text_from_another_app_is_read_without_the_note() {
         let clip = paste(&ClipboardItem::new_string("a\n\tb\n".into())).unwrap();
-        assert!(clip.foreign);
+        assert_eq!(clip.origin, Origin::Foreign);
         assert_eq!(clip.columns(), 2);
         // A short row leaves the cells it does not reach alone.
         assert_eq!(clip.rows, [[value("a"), None], [value(""), value("b")]]);
         // A note that does not fit the text is not used.
         let item = ClipboardItem::new_string_with_metadata(
             "a\tb".into(),
-            r#"{"krust":{"bare":false,"names":false,"cells":["n"]}}"#.into(),
+            r#"{"krust":{"bare":false,"names":false,"from":"cells","cells":["n"]}}"#.into(),
         );
-        assert!(paste(&item).unwrap().foreign);
+        assert_eq!(paste(&item).unwrap().origin, Origin::Foreign);
         assert!(paste(&ClipboardItem::new_string(String::new())).is_none());
     }
 }

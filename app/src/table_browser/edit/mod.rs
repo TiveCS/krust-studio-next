@@ -296,7 +296,11 @@ impl CellEditor {
                 Grid::step_edit(table, false, window, cx)
             }))
             .on_action(cx.listener(move |table, _: &SetCellNull, window, cx| {
-                let nullable = table.delegate().columns()[column].nullable;
+                let nullable = table
+                    .delegate()
+                    .nullable(column..column + 1)
+                    .next()
+                    .is_some();
                 if nullable {
                     Grid::write_editor(table, Some(Value::Null), window, cx);
                 }
@@ -967,7 +971,7 @@ impl Grid {
     pub(super) fn first_to_fill(&self) -> usize {
         self.columns()
             .iter()
-            .position(|info| info.default.is_none())
+            .position(|info| info.default.is_none() && !info.generated)
             .unwrap_or(0)
     }
 
@@ -1289,7 +1293,7 @@ fn append_cell_actions(
 ) -> PopupMenu {
     let grid = state.read(cx).delegate();
     let read_only = grid.edits().is_none();
-    let nullable = grid.columns()[column].nullable;
+    let nullable = grid.nullable(column..column + 1).next().is_some();
     let editor_touched = in_editor && grid.editing.as_ref().is_some_and(|editor| editor.touched);
     // The editor holds text of its own, with its own clipboard items.
     let clipboard = |mut menu: PopupMenu| {

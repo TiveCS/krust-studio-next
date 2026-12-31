@@ -10,7 +10,7 @@ use std::{collections::HashSet, ops::Range, time::Duration};
 use gpui_kit::component::table::{TableDelegate as _, TableState};
 use gpui_kit::*;
 use krust_core::{
-    model::{BYTES_PREVIEW_LEN, Cell, ColumnKind, Value},
+    model::{BYTES_PREVIEW_LEN, Cell, ColumnKind, RowKey, Value},
     sql::{
         ColumnInfo,
         browse::{PAGE_ROWS, RowCount, Rows, RowsError},
@@ -19,7 +19,7 @@ use krust_core::{
 };
 
 use super::{
-    clip::{self, Clip, Copied, CopiedValue},
+    clip::{self, Clip, Copied, CopiedValue, Origin},
     edit::is_generated_key,
     grid::{Grid, hex},
     selection::{At, Selection, Spot},
@@ -56,12 +56,44 @@ pub(super) struct Pasted {
     pub columns: usize,
     /// Columns of the clipboard past the table's last column.
     pub dropped_columns: usize,
-    /// Rows left alone: marked for delete, or without a key to edit them by.
-    pub skipped_rows: usize,
+    pub skipped: Skipped,
     /// `NULL` for a `NOT NULL` column of a row that the table holds.
     pub skipped_nulls: usize,
     /// Binary values that the clipboard holds only the start of.
     pub skipped_bytes: usize,
+}
+
+/// What a change left as it was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Skipped {
+    pub marked_rows: usize,
+    /// Rows without a key to edit them by.
+    pub unkeyed_rows: usize,
+    /// Columns that the server fills in.
+    pub generated_columns: usize,
+}
+
+impl Skipped {
+    fn parts(self) -> impl Iterator<Item = String> {
+        let marked = many(self.marked_rows, "row");
+        [
+            (
+                self.marked_rows,
+                format!("{marked} marked for delete skipped"),
+            ),
+            (self.unkeyed_rows, unkeyed_text(self.unkeyed_rows)),
+            (
+                self.generated_columns,
+                format!(
+                    "{} skipped",
+                    many(self.generated_columns, "generated column")
+                ),
+            ),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(_, text)| text)
+    }
 }
 
 impl Pasted {
@@ -78,9 +110,7 @@ impl Pasted {
                 many(self.dropped_columns, "column")
             ));
         }
-        if self.skipped_rows > 0 {
-            parts.push(format!("{} skipped", many(self.skipped_rows, "locked row")));
-        }
+        parts.extend(self.skipped.parts());
         if self.skipped_nulls > 0 {
             parts.push(format!(
                 "{} skipped in NOT NULL columns",
@@ -371,12 +401,15 @@ impl Grid {
         }
         let whole_rows = whole_rows || grid.selection.is_rows();
         let copying = Copying {
+            origin: match whole_rows {
+                true => Origin::Rows,
+                false => Origin::Cells,
+            },
             columns: match whole_rows {
                 true => 0..grid.columns().len(),
                 false => grid.selection.columns(grid.columns().len()),
             },
             names: names.then(|| grid.column_names()),
-            whole_rows,
         };
         let picked = grid.picked();
         let whole = copying.columns.clone();
@@ -428,7 +461,10 @@ impl Grid {
         let copying = Copying {
             columns: columns.clone(),
             names: None,
-            whole_rows: rows,
+            origin: match rows {
+                true => Origin::CutRows,
+                false => Origin::Cells,
+            },
         };
         let picked = grid.picked();
         Self::with_rows(
@@ -443,14 +479,19 @@ impl Grid {
                 if copy.cut > 0 {
                     return Self::say(table, not_whole(copy.cut, "cut"), true, cx);
                 }
+                let mut text = vec![copy.text.clone()];
                 Self::copied(table, copy, cx);
                 if rows {
                     let label = format!("cut {}", many(picked.len(), "row"));
-                    Self::mark_deleted(table, &picked, true, label, cx);
+                    let unkeyed = Self::mark_deleted(table, &picked, true, label, cx);
+                    text.extend((unkeyed > 0).then(|| unkeyed_text(unkeyed)));
                 } else {
-                    let cells = picked.len() * columns.len();
-                    let label = format!("cut {}", many(cells, "cell"));
-                    Self::write_null(table, &picked, columns, label, cx);
+                    let label = |cells| format!("cut {}", many(cells, "cell"));
+                    let nulled = Self::write_null(table, &picked, columns, label, cx);
+                    text.extend(nulled.skipped());
+                }
+                if text.len() > 1 {
+                    Self::say(table, text.join("  ·  "), true, cx);
                 }
             },
         );
@@ -463,10 +504,6 @@ impl Grid {
         }
         let grid = table.delegate();
         let columns = grid.selection.columns(grid.columns().len());
-        let nullable = grid.nullable(columns.clone()).count();
-        if nullable == 0 {
-            return;
-        }
         let single = grid.selection.single_cell();
         let single = single.map(|at| grid.columns()[at.column].column.name.clone());
         let picked = grid.picked();
@@ -478,11 +515,17 @@ impl Grid {
             window,
             cx,
             move |table, picked, _, cx| {
-                let label = match single {
+                let label = |cells| match single {
                     Some(name) => format!("set {name} to NULL"),
-                    None => format!("set {} to NULL", many(picked.len() * nullable, "cell")),
+                    None => format!("set {} to NULL", many(cells, "cell")),
                 };
-                Self::write_null(table, &picked, columns, label, cx)
+                let nulled = Self::write_null(table, &picked, columns, label, cx);
+                let skipped: Vec<String> = nulled.skipped().collect();
+                if !skipped.is_empty() {
+                    let text = format!("Set {} to NULL", many(nulled.cells, "cell"));
+                    let text = [vec![text], skipped].concat().join("  ·  ");
+                    Self::say(table, text, true, cx);
+                }
             },
         );
     }
@@ -491,10 +534,30 @@ impl Grid {
         table: &mut Table,
         picked: &Picked,
         columns: Range<usize>,
-        label: String,
+        label: impl FnOnce(usize) -> String,
         cx: &mut Context<Table>,
-    ) {
-        let nullable: Vec<usize> = table.delegate().nullable(columns).collect();
+    ) -> Nulled {
+        let grid = table.delegate();
+        let nullable: Vec<usize> = grid.nullable(columns.clone()).collect();
+        let Some(edits) = grid.edits() else {
+            return Nulled::default();
+        };
+        let marked_rows = picked.marked(edits);
+        let unkeyed = |(_, cells): &(u64, &[Cell])| edits.key(cells).is_none();
+        let unkeyed_rows = picked.rows.iter().filter(unkeyed).count();
+        let generated = grid.columns()[columns.clone()].iter();
+        let generated_columns = generated.filter(|info| info.generated).count();
+        let rows = picked.len() - marked_rows - unkeyed_rows;
+        let nulled = Nulled {
+            cells: rows * nullable.len(),
+            not_null: rows * (columns.len() - nullable.len() - generated_columns),
+            skipped: Skipped {
+                marked_rows,
+                unkeyed_rows,
+                generated_columns,
+            },
+        };
+        let label = label(nulled.cells);
         Self::change(table, cx, |edits| {
             edits.step(label, |edits| {
                 for (_, cells) in picked.rows.iter() {
@@ -512,6 +575,7 @@ impl Grid {
                 }
             })
         });
+        nulled
     }
 
     /// Gives the selected cells of new rows back to their default.
@@ -598,23 +662,27 @@ impl Grid {
                     (true, 1, 0) => "delete row".into(),
                     (true, rows, drafts) => format!("delete {}", many(rows + drafts, "row")),
                 };
-                Self::mark_deleted(table, &picked, deleted, label, cx);
+                let unkeyed = Self::mark_deleted(table, &picked, deleted, label, cx);
+                if unkeyed > 0 {
+                    Self::say(table, unkeyed_text(unkeyed), true, cx);
+                }
             },
         );
     }
 
+    /// Returns how many rows have no key to mark them by.
     fn mark_deleted(
         table: &mut Table,
         picked: &Picked,
         deleted: bool,
         label: String,
         cx: &mut Context<Table>,
-    ) {
+    ) -> usize {
         let drafts: HashSet<DraftId> = match deleted {
             true => picked.draft_ids().collect(),
             false => HashSet::new(),
         };
-        let locked = Self::change(table, cx, |edits| {
+        let unkeyed = Self::change(table, cx, |edits| {
             edits.step(label, |edits| {
                 edits.remove_drafts(&drafts);
                 let rows = picked.rows.iter();
@@ -622,9 +690,7 @@ impl Grid {
                     .count()
             })
         });
-        if let Some(locked) = locked.filter(|locked| *locked > 0) {
-            Self::say(table, locked_text(locked), true, cx);
-        }
+        unkeyed.unwrap_or_default()
     }
 
     /// Adds a new row for each selected one, with its values. A key that the
@@ -814,13 +880,36 @@ impl Grid {
                 format!("paste {} × {}", many(rows, "row"), many(columns, "column"))
             }
         };
+        // Whole rows bring a key that the database counts up. The table has
+        // it already, so a new row gets its own, and a row that is there
+        // keeps its own. A cut row frees its key when it goes, so the first
+        // new row that it is pasted into takes it.
+        let whole_rows = matches!(clip.origin, Origin::Rows | Origin::CutRows);
+        let own_key = |info: &ColumnInfo| whole_rows && is_generated_key(info, &grid.primary_key);
+        let skips = |info: &ColumnInfo| info.generated || own_key(info);
+        pasted.skipped.generated_columns = columns.iter().filter(|info| skips(info)).count();
+        let drafts = edits
+            .drafts()
+            .filter_map(|draft| edits.key_of(&draft.values));
+        let mut taken: HashSet<RowKey> = drafts.collect();
+        let mut takes_key = |edits: &Edits, row: &[Option<Value>]| {
+            clip.origin == Origin::CutRows
+                && start.column == 0
+                && edits
+                    .key_of(row)
+                    .is_some_and(|key| edits.is_deleted(&key) && taken.insert(key))
+        };
         edits.step(label, |edits| {
             let mut rows = clip.rows.into_iter();
-            let foreign = clip.foreign;
+            let foreign = clip.origin == Origin::Foreign;
             let cut = clip.cut.iter();
             pasted.skipped_bytes = cut.filter(|(_, column)| *column < columns.len()).count();
-            let write_draft = |edits: &mut Edits, id, row: Vec<Option<Value>>| {
+            let mut write_draft = |edits: &mut Edits, id, row: Vec<Option<Value>>| {
+                let keeps_key = takes_key(edits, &row);
                 for (index, (value, info)) in row.into_iter().zip(columns).enumerate() {
+                    if skips(info) && (info.generated || !keeps_key) {
+                        continue;
+                    }
                     let value = fitted(value, info, foreign)
                         // A new row leaves such a column to its default.
                         .filter(|value| info.nullable || *value != Value::Null);
@@ -833,11 +922,18 @@ impl Grid {
                 write_draft(edits, *id, row);
             }
             for ((_, cells), row) in picked.rows.iter().zip(&mut rows) {
-                if edits.key(cells).is_none() || edits.row(cells).is_some_and(|edit| edit.deleted) {
-                    pasted.skipped_rows += 1;
+                if edits.key(cells).is_none() {
+                    pasted.skipped.unkeyed_rows += 1;
+                    continue;
+                }
+                if edits.row(cells).is_some_and(|edit| edit.deleted) {
+                    pasted.skipped.marked_rows += 1;
                     continue;
                 }
                 for (index, (value, info)) in row.into_iter().zip(columns).enumerate() {
+                    if skips(info) {
+                        continue;
+                    }
                     match fitted(value, info, foreign) {
                         Some(Value::Null) if !info.nullable => pasted.skipped_nulls += 1,
                         Some(value) => {
@@ -870,9 +966,10 @@ impl Grid {
         cx.notify();
     }
 
-    /// The columns of `columns` that can hold `NULL`.
+    /// The columns of `columns` that take a written `NULL`.
     pub(super) fn nullable(&self, columns: Range<usize>) -> impl Iterator<Item = usize> {
-        columns.filter(|column| self.columns()[*column].nullable)
+        let info = |column: &usize| &self.columns()[*column];
+        columns.filter(move |column| info(column).nullable && !info(column).generated)
     }
 
     fn column_names(&self) -> Vec<String> {
@@ -906,11 +1003,31 @@ impl Grid {
     }
 }
 
+/// What setting cells to `NULL` did.
+#[derive(Default)]
+struct Nulled {
+    cells: usize,
+    /// Cells of `NOT NULL` columns, which keep their values.
+    not_null: usize,
+    skipped: Skipped,
+}
+
+impl Nulled {
+    fn skipped(&self) -> impl Iterator<Item = String> {
+        let not_null = match self.not_null {
+            0 => None,
+            1 => Some("1 cell in a NOT NULL column kept".into()),
+            cells => Some(format!("{} in NOT NULL columns kept", many(cells, "cell"))),
+        };
+        not_null.into_iter().chain(self.skipped.parts())
+    }
+}
+
 /// A copy to make from the picked rows.
 struct Copying {
     columns: Range<usize>,
     names: Option<Vec<String>>,
-    whole_rows: bool,
+    origin: Origin,
 }
 
 struct Copy {
@@ -957,7 +1074,8 @@ impl Copying {
             .as_ref()
             .map(|names| &names[self.columns.clone()]);
         let columns = self.columns.len();
-        let mut text = match (self.whole_rows, rows.len(), columns) {
+        let whole_rows = self.origin != Origin::Cells;
+        let mut text = match (whole_rows, rows.len(), columns) {
             (true, rows, _) => format!("Copied {}", many(rows, "row")),
             (false, 1, 1) => "Copied 1 cell".into(),
             (false, rows, columns) => {
@@ -971,7 +1089,7 @@ impl Copying {
             ));
         }
         Copy {
-            item: clip::copy(names, &rows),
+            item: clip::copy(names, &rows, self.origin),
             cut,
             text,
         }
@@ -1051,7 +1169,7 @@ fn duplicate(
     let columns = columns.iter().enumerate();
     columns
         .map(|(column, info)| {
-            if is_generated_key(info, primary_key) {
+            if info.generated || is_generated_key(info, primary_key) {
                 return None;
             }
             if let Some(value) = edit.and_then(|edit| edit.value(column)) {
@@ -1080,11 +1198,8 @@ fn not_whole(values: usize, done: &str) -> String {
     )
 }
 
-fn locked_text(rows: usize) -> String {
-    format!(
-        "{} not changed: the primary key is not text that krust can match.",
-        many(rows, "row")
-    )
+fn unkeyed_text(rows: usize) -> String {
+    format!("{} with a binary primary key skipped", many(rows, "row"))
 }
 
 /// `1 row`, `1,200 rows`.

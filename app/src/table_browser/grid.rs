@@ -366,7 +366,7 @@ impl Grid {
         let info = &self.columns[column];
         match &info.default {
             _ if edit::is_generated_key(info, &self.primary_key) => "auto",
-            None if info.nullable => "NULL",
+            None if info.nullable && !info.generated => "NULL",
             _ => "DEFAULT",
         }
     }
@@ -1813,6 +1813,7 @@ mod tests {
             comment: None,
             collation: None,
             on_update: None,
+            generated: false,
         };
         assert_eq!(
             column_hint(&info, true, Some("References shop.customers(id)")).as_ref(),

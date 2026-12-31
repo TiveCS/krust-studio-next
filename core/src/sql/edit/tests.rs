@@ -394,3 +394,34 @@ fn keys_that_join_to_the_same_text_stay_apart() {
     assert!(edits.row(&[text("12"), text("3"), Cell::Null]).is_none());
     assert!(edits.row(&[text("1"), text("23"), Cell::Null]).is_some());
 }
+
+#[test]
+fn a_new_row_with_the_key_of_a_deleted_row_goes_after_the_delete() {
+    let mut edits = edits();
+    let set = |edits: &mut Edits, draft, id: &str| {
+        edits.set_draft(draft, 0, Some(Value::Text(id.into())));
+    };
+    let (first, second) = (edits.add_draft(), edits.add_draft());
+    set(&mut edits, first, "1");
+    set(&mut edits, second, "9");
+    edits.set(&row("2", "bob", None), 1, Value::Text("Bob".into()));
+    edits.set_deleted(&row("1", "ada", None), true);
+    edits.set_deleted(&row("3", "cy", None), true);
+    assert!(edits.is_deleted(&key("1")) && !edits.is_deleted(&key("2")));
+    let order: Vec<_> = sql(&edits)
+        .into_iter()
+        .map(|(sql, params)| (sql[..6].to_string(), params))
+        .collect();
+    let want = [
+        ("INSERT", vec!["9"]),
+        ("UPDATE", vec!["Bob", "2"]),
+        ("DELETE", vec!["1"]),
+        ("INSERT", vec!["1"]),
+        ("DELETE", vec!["3"]),
+    ];
+    let want = want.map(|(sql, params)| {
+        let params = params.into_iter().map(Param::from).collect::<Vec<_>>();
+        (sql.to_string(), params)
+    });
+    assert_eq!(order, want);
+}

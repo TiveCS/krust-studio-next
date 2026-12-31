@@ -723,6 +723,10 @@ fn mariadb_column_info(
         comment: comment.filter(|comment| !comment.is_empty()),
         collation: collation.filter(|collation| Some(collation.as_str()) != table_collation),
         on_update,
+        // MySQL marks a default that is an expression `DEFAULT_GENERATED`.
+        generated: ["VIRTUAL GENERATED", "STORED GENERATED"]
+            .iter()
+            .any(|kind| extra.to_ascii_uppercase().contains(kind)),
     })
 }
 
