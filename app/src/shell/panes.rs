@@ -39,10 +39,8 @@ pub(super) struct Dragging {
     drop: Option<Target>,
 }
 
-/// What a tab drag carries.
-struct DraggedTab {
-    target: TabTarget,
-}
+/// Marks a drag of a tab. [`Shell::dragging`] says which one.
+struct DraggedTab;
 
 /// The dragged tab under the pointer.
 struct Ghost {
@@ -130,9 +128,8 @@ impl Shell {
         let Some(at) = self.layout.move_tab(from, to) else {
             return;
         };
-        window.focus(&self.focus_handle, cx);
         self.focus_tab(at);
-        self.focus_shown(window, cx);
+        self.park_keyboard(window, cx);
         // The places of other connections' tabs may have changed too.
         self.save_layout(cx);
         cx.notify();
@@ -146,27 +143,27 @@ impl Shell {
         }
     }
 
-    /// Makes `pane` the one that the sidebar and shortcuts follow. The
-    /// keyboard leaves the pane it was in.
+    /// The user acts in `pane`, so the sidebar and shortcuts follow the tab
+    /// it shows, also after the rail had moved them to another connection.
+    /// The keyboard leaves the pane it was in.
     fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.layout.focused() == pane {
+        if self.layout.focus(pane) {
+            let inside = |pane: &PaneFocus| pane.handle.contains_focused(window, cx);
+            let stays = self.pane_focus.get(&pane).is_some_and(inside);
+            if !stays && self.focus_handle.contains_focused(window, cx) {
+                window.focus(&self.focus_handle, cx);
+            }
+        } else if self.active_tab().map(|tab| tab.target.connection()) == self.active.as_ref() {
             return;
         }
-        let inside = |pane: &PaneFocus| pane.handle.contains_focused(window, cx);
-        let stays = self.pane_focus.get(&pane).is_some_and(inside);
-        if !self.layout.focus(pane) {
-            return;
-        }
-        if !stays && self.focus_handle.contains_focused(window, cx) {
-            window.focus(&self.focus_handle, cx);
-        }
-        self.follow_active();
+        // The strip does not scroll: this may be the press on a tab of it.
+        self.follow();
         self.mark_s3_folder(cx);
         cx.notify();
     }
 
     /// Gives the keyboard to the tab on screen, after the one that had it
-    /// left the window.
+    /// went away.
     pub(super) fn park_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         self.focus_shown(window, cx);
@@ -185,6 +182,38 @@ impl Shell {
             .entry(at.pane)
             .or_default()
             .scroll_to_item(on_strip);
+    }
+
+    /// Runs `drop_tabs`, which may take away the tab or the sidebar tree that
+    /// has the keyboard. GPUI would then send keys past the shell, and no
+    /// shortcut would work until a click. The tab on screen takes it instead.
+    pub(super) fn keep_keyboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        drop_tabs: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let tab = |shell: &Self| shell.active_tab().map(|tab| tab.target.clone());
+        let tree = |shell: &Self| {
+            let tree = shell.trees.get(shell.active.as_ref()?)?;
+            Some(tree.view().entity_id())
+        };
+        let before = (tab(self), tree(self));
+        let in_pane = self
+            .pane_focus
+            .get(&self.layout.focused())
+            .is_some_and(|pane| pane.handle.contains_focused(window, cx));
+        let in_shell =
+            self.focus_handle.contains_focused(window, cx) && !self.focus_handle.is_focused(window);
+        drop_tabs(self, cx);
+        let lost = if in_pane {
+            tab(self) != before.0
+        } else {
+            in_shell && tree(self) != before.1
+        };
+        if lost {
+            self.park_keyboard(window, cx);
+        }
     }
 
     pub(super) fn render_panes(
@@ -216,8 +245,12 @@ impl Shell {
     fn watch_pane(id: PaneId, window: &mut Window, cx: &mut Context<Self>) -> PaneFocus {
         let handle = cx.focus_handle();
         let _events = [
+            // The shell also puts the keyboard back here after a click on the
+            // rail, which chose another connection.
             cx.on_focus_in(&handle, window, move |this, window, cx| {
-                this.focus_pane(id, window, cx)
+                if this.layout.focused() != id {
+                    this.focus_pane(id, window, cx)
+                }
             }),
             // A click on something in the pane that takes no keyboard, such
             // as its strip: the rows of its table take it.
@@ -467,8 +500,8 @@ impl Shell {
                                     })),
                             )
                         })
-                        .on_drop(cx.listener(move |this, drag: &DraggedTab, window, cx| {
-                            this.drop_on_strip(&drag.target, id, None, window, cx)
+                        .on_drop(cx.listener(move |this, _: &DraggedTab, window, cx| {
+                            this.drop_on_strip(id, None, window, cx)
                         })),
                 ),
             )
@@ -510,13 +543,14 @@ impl Shell {
 
     fn drop_on_strip(
         &mut self,
-        target: &TabTarget,
         pane: PaneId,
         index: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(from) = self.open_position(target) {
+        if let Some(dragging) = self.dragging.take()
+            && let Some(from) = self.open_position(&dragging.target)
+        {
             self.move_tab(from, Target::Strip { pane, index }, window, cx);
         }
     }
@@ -624,24 +658,19 @@ impl Shell {
                 window.focus(&this.focus_handle, cx);
                 this.show_at(at, window, cx);
             }))
-            .on_drag(
-                DraggedTab {
-                    target: target.clone(),
-                },
-                {
-                    let shell = cx.entity().downgrade();
-                    move |drag, _, _, cx| {
-                        cx.stop_propagation();
-                        shell
-                            .update(cx, |shell, cx| shell.start_drag(&drag.target, cx))
-                            .ok();
-                        cx.new(|_| Ghost {
-                            icon: drag.target.icon(),
-                            title: drag.target.title(),
-                        })
-                    }
-                },
-            )
+            .on_drag(DraggedTab, {
+                let (shell, target) = (cx.entity().downgrade(), target.clone());
+                move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    shell
+                        .update(cx, |shell, cx| shell.start_drag(&target, cx))
+                        .ok();
+                    cx.new(|_| Ghost {
+                        icon: target.icon(),
+                        title: target.title(),
+                    })
+                }
+            })
             .drag_over::<DraggedTab>(move |tab, _, _, _| {
                 if lands_after {
                     tab.border_r_2().border_color(accent)
@@ -649,8 +678,8 @@ impl Shell {
                     tab.border_l_2().border_color(accent)
                 }
             })
-            .on_drop(cx.listener(move |this, drag: &DraggedTab, window, cx| {
-                this.drop_on_strip(&drag.target, at.pane, Some(at.index), window, cx)
+            .on_drop(cx.listener(move |this, _: &DraggedTab, window, cx| {
+                this.drop_on_strip(at.pane, Some(at.index), window, cx)
             }))
             .context_menu({
                 let shell = cx.entity().downgrade();

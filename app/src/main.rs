@@ -20,7 +20,7 @@ fn main() {
             let main = app::open_main_window(state.clone(), cx);
             cx.spawn(async move |cx| {
                 main.await?;
-                cx.update(|cx| app::open_saved_windows(&state, cx));
+                cx.update(|cx| app::shell::windows::open_saved(&state, cx));
                 gpui_kit::Result::<()>::Ok(())
             })
             .detach_and_log_err(cx);

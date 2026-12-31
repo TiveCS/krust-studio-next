@@ -464,14 +464,20 @@ Built on `wip/splits` from `main` at `101f3dc`, on a headless Linux VM with the 
   - `krust_core::layout::Layout<T>` is a pure tree of panes and splits. It alone owns the tab order, each pane's shown tab, the pins, the sizes and the focused pane. `Shell` renders it and has no `tabs` or `active_tab` any more.
   - Not gpui-kit's `Dock`: it holds the panels as entities of its own, knows no pinned tabs and no tabs that wait for a connection, and saves sizes in pixels. Not its resizable group either, which keeps a second copy of the sizes. The dividers use its handle, and the tree keeps the shares.
   - A tab whose connection is closed keeps its place in the tree, off screen, with its SQL. That is how a pane comes back in the same spot after a disconnect or a restart, whatever changed around it.
-  - `Windows` in `AppState` lists the open windows and holds what they share: the closed tabs and the `Query N` numbers.
+  - `Windows` in `AppState` lists the open windows and holds what they share: the closed tabs, the `Query N` numbers, and the moved tabs that their new window has not saved yet.
 - **Files**: the main window saves as before, in `workspace/<connection>.json`, with the same format, so files from older versions load. An older krust should read the new ones too; that was not run. A new `layout.json` beside `connections.json` holds the panes. Window N has the same two in `windows/<N>/`. The connection's file decides which tabs exist; a tab that the layout does not know goes to the focused pane.
+  - krust deletes or rewrites a file only when its tabs are safe in another one. A moved tab stays in the file of the window it left until its new window has saved it, so a crash or a failed write finds it twice and not never. A closed window's folder keeps each file whose tabs it could not show: one of a connection that `connections.json` does not list, or one that does not read.
+  - A workspace file that does not read, such as one of a newer krust, moves aside to `<connection>.unreadable-<n>.json` before the first save. `main` overwrites it.
+  - A window without a tab to show is not opened. So while `connections.json` does not read, only the main window opens, and no workspace or layout file changes.
 - **Rules picked** (all can be changed):
   - Opening something that another window has open goes to that window and tab.
   - Closing the main window closes krust. It asks once for the pending edits of every window, and every window comes back at the next start, behind the main one. Tabs open once their connection does, in any window.
-  - Closing another window closes its tabs, after the same question, and it does not come back. Reopen closed tab brings its tabs back in any window. Tabs that still waited for their connection go to the main window, because nobody could see them.
+  - Closing another window closes its tabs, after the same question, and it does not come back. Reopen closed tab brings all of its tabs back in any window: a closed window counts as one of the 20 closes that krust remembers, and a disconnect keeps them. Tabs that still waited for their connection go to the main window, because nobody could see them.
   - "Back to main window" moves all tabs into the main window's focused pane and closes the window. Its splits are not kept.
-  - A disconnect, a delete and a changed connection ask for the pending edits of every window. The window that asked to connect shows the SSH host key question.
+  - A disconnect, a delete (also the one in the connection dialog) and a changed connection ask for the pending edits of every window. The window that asked to connect shows the SSH host key question.
+  - All windows share one Redis session, which has one selected database. A switch in any window, by the picker or by `SELECT`, moves the key list and the console of all of them and closes the open keys of the old database, as one window did before. The key list and Add new key name their database, so they fail rather than act on another one.
+  - A click in a pane brings the sidebar back to the connection of the tab it shows, also after the rail chose another one. A click on the rail alone never moves the panes.
+  - When a connection opens, its last tab comes to the front only in the window that asked, or in one with nothing on screen. Tabs that arrive behind a dialog leave it the keyboard and the tab on screen.
   - A tab splits off only a pane with another tab. In a pane with one tab, the split items are disabled and `Ctrl \` does nothing.
 - **Where the design was silent**:
   - The picture's hint "Drop on an edge to split. Drop outside the window…" is left out: "UI rules" allow no explanatory text.
@@ -483,17 +489,33 @@ Built on `wip/splits` from `main` at `101f3dc`, on a headless Linux VM with the 
   - Saving a connection's settings reconnected and dropped its pending edits without a word. It asks now.
   - Two connections that both had a `Query 1` drew two tabs with one element id, and the second was missing from the accessibility tree.
   - gpui-kit's own close button, drawn on Linux desktops without server-side title bars, closes the window without the question about pending edits. Read in its source and wired to the question; not run, because the test desktop draws the title bar.
-- **Tests**: 14 unit tests of the tree and 3 new ones of the files in `core`, 7 window tests in `panes.rs` and 13 in `windows.rs`. The settings test scrolls to "Show completions" now, because the new `Ctrl \` row pushed it below the fold.
-- **Negative checks**: a script took 29 rules out one at a time and ran the tests that should notice. 26 were caught at once. The other three (the sidebar after a click into a pane, saving a split, saving a divider) had no test that saw them; the tests were tightened and catch them now.
-- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass. `KRUST_LIVE=1 cargo test -p app --test window` ran 194 tests and 193 passed. `connections_ui::verify_checks_the_certificate_and_takes_a_ca_file` fails the same way on `101f3dc` on this machine. The whole workspace suite was not run on this branch.
+- **Fixed after two reviews, 2026-12-31**. Ten problems were found by reading, and all ten were real:
+  - Closing a blank Window 2 deleted its SQL when `connections.json` did not read, and a failed save during a move lost the moved SQL. Both now follow the file rule above.
+  - The strip's "+" opened a query on the connection the rail had chosen, not on the one of its tab. A reconnect in one window moved the keyboard in another while the user typed. In both, the pane in use was not what `Shell` had stored.
+  - After a disconnect, a dropped table or a deleted key in one window, the shortcuts of the other were dead until a click. `Shell::keep_keyboard` hands the keyboard to the tab on screen.
+  - "Back to main window" took the keyboard from a dialog open there.
+  - Two panes with one id in `layout.json` hung krust on connect. A layout from a file now gets new ids.
+  - A Redis database switch reached only its own window.
+  - Delete in the connection dialog dropped pending edits without asking for them.
+  - Closing a window with more than 20 tabs lost the SQL of the oldest.
+  - Found on the way: when tabs that still waited joined the main window, it showed another tab than before.
+- **Tests**: 15 unit tests of the tree and 4 new ones of the files in `core`, 9 window tests in `panes.rs` and 25 in `windows.rs`. The settings test scrolls to "Show completions" now, because the new `Ctrl \` row pushed it below the fold.
+- **Negative checks**: a script took 29 rules out one at a time and ran the tests that should notice. 26 were caught at once. The other three (the sidebar after a click into a pane, saving a split, saving a divider) had no test that saw them; the tests were tightened and catch them now. After the reviews the script ran the 29 again and 26 new ones, one for each rule of the fixes, and all 55 are caught. Two of the new ones were missed at first. One needed a layout saved without tabs. The other showed that GPUI tells focus changes only to the front window, so a test of the keyboard has to activate its window.
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass. `KRUST_LIVE=1 cargo test -p app --test window` ran 208 tests and 207 passed, and the 249 unit tests of `core` pass. `connections_ui::verify_checks_the_certificate_and_takes_a_ca_file` fails the same way on `101f3dc` on this machine. The whole workspace suite was not run on this branch.
 - **Real app** (X11, the `panes-and-windows` recipe of `verify-krust`, which adds `drag`, `close`, `restart` and `--window` to `krustctl`):
   - `docs/screens/p3c-two-panes.png`: a Postgres table and a Redis list side by side, the first tab pinned.
   - `docs/screens/p3c-drag-to-split.png` and `p3c-tab-menu.png`: the drag and the menu.
   - `docs/screens/p3c-new-window.png`: a table with a pending edit in Window 2. Applying it there wrote the row.
   - `docs/screens/p3c-close-asks.png`: closing the main window asks for the edit in Window 2.
+  - `docs/screens/p3c-redis-windows.png`: the console in Window 2 after `SELECT 1`. The main window followed to DB 1, and a switch there moved the console back.
+  - By hand: "+" after a click on another connection in the rail, the question of Delete in the connection dialog, and a start with a damaged `connections.json`, which changed no file. With the file repaired, both windows came back.
   - `docs/screens/p3c-after-crash.png`: Window 3 after `kill -9`, with both panes and the SQL. A query that slept while its tab was dropped outside the window ended in the new one.
 - **Open**:
   - Also on `main`: after Structure is left for Data, no key reaches krust until a click, because the list that had the keyboard is gone. A focus-lost fallback in the shell broke the foreign key peek, so it belongs in the table tab.
+  - A Redis database switch closes keys that other windows show, and text typed into a value but not saved goes with them unasked, as on `main` in one window. Keys that stay open need a connection for each database.
+  - A failed save shows no message, as on `main`.
+  - From the code, not run: when another window takes away the tab that a dialog was opened from, the shortcuts are dead after the dialog closes, until a click.
+  - Also on `main`: Close all on more than 20 tabs keeps only the last 20 for Reopen closed tab.
   - A tab dragged onto another krust window opens a new window; it does not join the window under the pointer.
   - No key moves the keyboard from one pane to another.
   - The main window still opens centered at 1280 by 800; the other windows open where they were.

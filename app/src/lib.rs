@@ -131,9 +131,3 @@ pub fn open_main_window(
     let bounds = windows::default_bounds(cx);
     windows::open(state, |_| MAIN_WINDOW, bounds, true, cx, |_, _, _| {})
 }
-
-/// Opens the other windows that were open when krust closed, behind the main
-/// one.
-pub fn open_saved_windows(state: &AppState, cx: &mut App) {
-    windows::open_saved(state, cx);
-}

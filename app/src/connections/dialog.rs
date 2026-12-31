@@ -55,6 +55,9 @@ const ICONS: [&str; 12] = [
 pub enum DialogEvent {
     /// The connection was saved; the shell opens it.
     Saved(ConnectionId),
+    /// The user confirmed a delete. The shell calls
+    /// [`ConnectionDialog::delete`], after it asked about pending edits.
+    Delete(ConnectionId),
     Deleted(ConnectionId),
 }
 
@@ -668,7 +671,7 @@ impl ConnectionDialog {
         }
     }
 
-    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.editing.clone() else {
             return;
         };
@@ -1418,7 +1421,11 @@ impl ConnectionDialog {
                             .label("Delete")
                             .danger()
                             .small()
-                            .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(id) = this.editing.clone() {
+                                    cx.emit(DialogEvent::Delete(id));
+                                }
+                            })),
                     )
             })
             .when(!confirming, |footer| {

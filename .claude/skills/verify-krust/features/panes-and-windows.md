@@ -10,6 +10,8 @@ A user puts tabs side by side, drags them between panes, moves one to a window o
 - `window-drop` drops a tab outside the window, which opens a window for it.
 - `window-close` asks before a close drops edits, for this window or for all.
 - `window-restart` brings the panes and windows back after a crash.
+- `window-reopen` brings the tabs of a closed window back.
+- `window-shared` keeps two windows on one connection in step: the Redis database, and a disconnect.
 
 ## How to get to it (user POV)
 
@@ -33,7 +35,12 @@ Preconditions: the baseline.
 - **Split it there, then crash.** `krustctl click "New query" --window "krust · Window 3"` `krustctl key ctrl+backslash` `krustctl wait "Query 2" --role "page tab" --window "krust · Window 3"` `krustctl restart --kill`
 - **Find it all again.** Connect once, in the main window. `krustctl wait "Window 3"` `krustctl click verify-postgres --role "page tab" --window krust` `krustctl wait verify_panes --role "page tab" --window "krust · Window 2"` `krustctl wait "Query 1" --role "page tab" --window "krust · Window 3"` `krustctl wait "Query 2" --role "page tab" --window "krust · Window 3"` `krustctl shot panes-restarted --window "krust · Window 3"`
 - **Go back.** `krustctl click "Back to main window" --window "krust · Window 3"` `krustctl wait "Window 3" --gone` `krustctl wait "Query 2" --role "page tab" --window krust`
-- **Clean up.** `krustctl pg "drop table verify_panes"`
+- **Close a window and take its tab back.** `krustctl close --window "krust · Window 2"` `krustctl wait "Window 2" --gone` `krustctl click "Query 2" --role "page tab" --window krust` `krustctl key ctrl+shift+t` `krustctl wait verify_panes --role "page tab" --window krust`
+- **Put the Redis console in a window.** A key in each database. `krustctl redis set verify_in0 a --is OK` `krustctl redis eval "redis.call('select', 1) return redis.call('set', 'verify_in1', 'b')" 0 --is OK` `krustctl click verify-redis --role "page tab" --window krust` `krustctl wait verify_in0 --role "tree item" --window krust` `krustctl click verify_in0 --role "tree item" --window krust` `krustctl click "Command console" --window krust` `krustctl click Console --role "page tab" --right --window krust` `krustctl click "Move to new window" --window krust` `krustctl wait "Window 2"`
+- **Switch the database there.** The main window lists DB 1 and closes the key of DB 0. `krustctl type "select 1"` `krustctl key Return` `krustctl wait verify_in1 --role "tree item" --window krust` `krustctl wait "DB 1" --window krust` `krustctl wait verify_in0 --role "page tab" --gone --window krust` `krustctl shot panes-redis --screen`
+- **Switch it back in the main window.** The console follows. `krustctl click "DB 1" --window krust` `krustctl click "DB 0" --window krust` `krustctl wait verify_in0 --role "tree item" --window krust` `krustctl click "Enter a Redis command (e.g. PING, GET my:key)" --window "krust · Window 2"` `krustctl type "get verify_in0"` `krustctl key Return` `krustctl wait '"a"' --part --window "krust · Window 2"`
+- **Disconnect in one window, press a key in the other.** `krustctl click Disconnect --window krust` `krustctl wait Console --role "page tab" --gone --window "krust · Window 2"` `krustctl shot panes-disconnected --window "krust · Window 2"` `krustctl key ctrl+p` `krustctl wait "New connection" --window "krust · Window 2"` `krustctl key Escape`
+- **Clean up.** `krustctl pg "drop table verify_panes"` `krustctl redis del verify_in0 --is 1` `krustctl redis eval "redis.call('select', 1) return redis.call('del', 'verify_in1')" 0 --is 1`
 
 ## Gotchas
 

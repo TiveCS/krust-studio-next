@@ -3,10 +3,11 @@
 //! window opens, and each tab opens when its connection does, after a
 //! disconnect or a restart.
 //!
-//! [`Shell::save_workspace`] and [`Shell::save_layout`] are the only places
-//! that write them. Opening, closing and moving a tab save at once, SQL
-//! edits and a dragged divider after a pause. A disconnect and closing krust
-//! keep the tabs, so they do not count as the user closing tabs.
+//! [`Shell::save_tabs`] and [`Shell::save_layout`] are the only places that
+//! write them. Opening, closing and moving a tab save at once, SQL edits and
+//! a dragged divider after a pause. A disconnect and closing krust keep the
+//! tabs, so they do not count as the user closing tabs. A tab that moved to
+//! another window stays in this window's file until that one has saved it.
 
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
@@ -21,6 +22,7 @@ use krust_core::{
 use super::{
     Shell,
     tabs::{Content, Tab, TabBody, TabTarget},
+    windows::forget_files,
 };
 use crate::{s3::Place, settings::config_folder};
 
@@ -43,29 +45,63 @@ impl Shell {
             .filter(|tab| tab.target.connection() == id)
             .filter_map(|tab| Some((tab.shown, saved_tab(&tab.target, tab.sql(cx))?)))
             .collect();
+        let windows = self.state.windows.read(cx);
         let active = (0..tabs.len())
             .filter(|index| tabs[*index].0 > 0)
             .max_by_key(|index| tabs[*index].0);
         Workspace {
-            tabs: tabs.into_iter().map(|(_, saved)| saved).collect(),
+            tabs: tabs
+                .into_iter()
+                .map(|(_, saved)| saved)
+                .chain(windows.kept_by(self.number, id).cloned())
+                .collect(),
             active,
         }
     }
 
-    /// Writes the tabs of connection `id` and where they sit, or removes
-    /// them once the connection is deleted, and drops a save that waits. A
-    /// failed write keeps the last file; the tabs stay open.
-    pub(super) fn save_workspace(&mut self, id: &ConnectionId, cx: &App) {
+    /// Writes the tabs of connection `id` and where they sit.
+    pub(super) fn save_workspace(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+        self.save_workspaces(std::slice::from_ref(id), cx);
+    }
+
+    pub(super) fn save_workspaces(&mut self, ids: &[ConnectionId], cx: &mut Context<Self>) {
+        for id in ids {
+            self.save_tabs(id, cx);
+        }
+        self.save_layout(cx);
+    }
+
+    /// Writes the tabs of connection `id`, or removes them once the
+    /// connection is deleted, and drops a save that waits. A failed write
+    /// keeps the last file; the tabs stay open.
+    fn save_tabs(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
         self.pending_saves.remove(id);
         let Some(dir) = self.folder(cx) else {
             return;
         };
-        let _ = if self.state.connections.read(cx).get(id).is_some() {
+        let saved = if self.state.connections.read(cx).get(id).is_some() {
             self.workspace_of(id, cx).save(&dir, id)
         } else {
             Workspace::delete(&dir, id)
         };
-        self.save_layout(cx);
+        if saved.is_err() {
+            return;
+        }
+        let number = self.number;
+        let left = self
+            .state
+            .windows
+            .update(cx, |windows, _| windows.note_saved(number, id));
+        for from in left {
+            let open = self.others(cx).into_iter().find(|w| w.number == from);
+            match open {
+                Some(window) => {
+                    let id = id.clone();
+                    window.update_later(cx, move |shell, _, cx| shell.save_workspace(&id, cx));
+                }
+                None => forget_files(&self.state, from, cx),
+            }
+        }
     }
 
     /// Writes where the tabs sit.
@@ -86,13 +122,13 @@ impl Shell {
         let _ = state.save(&dir);
     }
 
-    /// Saves the workspace of connection `id` once SQL edits pause for
+    /// Saves the tabs of connection `id` once SQL edits pause for
     /// [`SAVE_DELAY`]. Each edit starts the wait again.
-    pub(super) fn save_workspace_soon(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+    pub(super) fn save_tabs_soon(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
         let connection = id.clone();
         let save = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            this.update(cx, |this, cx| this.save_workspace(&connection, cx))
+            this.update(cx, |this, cx| this.save_tabs(&connection, cx))
                 .ok();
         });
         self.pending_saves.insert(id.clone(), save);
@@ -109,15 +145,15 @@ impl Shell {
         }));
     }
 
-    /// Saves the workspace of every connection with open tabs, as the
-    /// window closes.
-    pub(super) fn save_all_workspaces(&mut self, cx: &App) {
+    /// Saves every tab, open or waiting, as the window closes.
+    pub(super) fn save_all(&mut self, cx: &mut Context<Self>) {
         let ids: BTreeSet<ConnectionId> = self
-            .open_tabs()
-            .map(|(tab, _)| tab.target.connection().clone())
+            .layout
+            .tabs()
+            .map(|tab| tab.target.connection().clone())
             .collect();
-        for id in &ids {
-            self.save_workspace(id, cx);
+        if !ids.is_empty() {
+            self.save_workspaces(&Vec::from_iter(ids), cx);
         }
     }
 
@@ -188,24 +224,34 @@ impl Shell {
 
     /// Opens the tabs that wait for connection `id`, whose session is open
     /// now. When the sidebar shows this connection, the tab it showed last
-    /// is active again.
+    /// is active again. A tab on screen gives way only if this window asked
+    /// to connect: the user may be typing in it. A dialog (`in_dialog`) keeps
+    /// the keyboard.
     pub(super) fn wake_tabs(
         &mut self,
         id: &ConnectionId,
+        in_dialog: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let waits = |tab: &Tab| {
             tab.target.connection() == id && matches!(tab.content, Content::Waiting { .. })
         };
+        let on_screen = self.layout.active();
+        if let Some(at) = on_screen {
+            // The focused pane and tab may be ones that waited until now.
+            self.layout.activate(at);
+        }
         // A query tab takes the keyboard as it opens.
         let focused = window.focused(cx);
         let mut woken = false;
         while let Some(at) = self.layout.position(waits) {
             woken |= self.wake_tab(at, window, cx);
         }
-        if !woken || self.active.as_ref() != Some(id) {
-            window.focus(focused.as_ref().unwrap_or(&self.focus_handle), cx);
+        window.focus(focused.as_ref().unwrap_or(&self.focus_handle), cx);
+        let asked = self.state.windows.read(cx).connects(id) == Some(self.number);
+        let stays = on_screen.is_some() && (in_dialog || !asked);
+        if !woken || stays || self.active.as_ref() != Some(id) {
             return;
         }
         let last = self
@@ -214,11 +260,10 @@ impl Shell {
             .max_by_key(|(tab, _)| tab.shown)
             .map(|(tab, _)| tab.target.clone());
         if let Some(at) = last.and_then(|target| self.position(&target)) {
-            // The shell takes the keyboard back first: it may sit in a query
-            // tab that is hidden now.
-            window.focus(&self.focus_handle, cx);
             self.focus_tab(at);
-            self.focus_shown(window, cx);
+            if !in_dialog {
+                self.park_keyboard(window, cx);
+            }
         }
     }
 
@@ -266,7 +311,7 @@ impl Shell {
     }
 }
 
-fn saved_tab(target: &TabTarget, sql: String) -> Option<SavedTab> {
+pub(super) fn saved_tab(target: &TabTarget, sql: String) -> Option<SavedTab> {
     Some(match target {
         TabTarget::Table { table, .. } => SavedTab::Table {
             schema: table.schema.clone(),

@@ -38,7 +38,7 @@ use self::{
     rename::RenameDialog,
     tabs::{Content, Tab, TabBody, TabTarget, tab_body},
     tree::{ObjectTree, TreeEvent},
-    windows::{ClosedTab, OpenWindow},
+    windows::OpenWindow,
 };
 use crate::{
     AppState,
@@ -197,6 +197,8 @@ enum Closing {
     Connection(ConnectionId),
     /// So does a connect with changed settings.
     Reconnect(ConnectionId),
+    /// And a delete from the open connection dialog.
+    Delete(ConnectionId),
     Window,
 }
 
@@ -204,7 +206,7 @@ impl Closing {
     fn closes(&self, tab: &TabTarget) -> bool {
         match self {
             Self::Tabs(targets) => targets.contains(tab),
-            Self::Connection(id) | Self::Reconnect(id) => tab.connection() == id,
+            Self::Connection(id) | Self::Reconnect(id) | Self::Delete(id) => tab.connection() == id,
             Self::Window => true,
         }
     }
@@ -231,28 +233,32 @@ impl Shell {
         }
         let focus_handle = cx.focus_handle();
         let subscriptions = vec![
-            cx.observe(&state.connections, |this, connections, cx| {
-                // Keep the active connection when it still exists.
-                let list = connections.read(cx).list();
-                let exists = |id: &ConnectionId| list.iter().any(|c| &c.id == id);
-                let active = this
-                    .active
-                    .clone()
-                    .filter(exists)
-                    .or_else(|| list.first().map(|c| c.id.clone()));
-                let mut gone: Vec<ConnectionId> = Vec::new();
-                for tab in this.layout.tabs() {
-                    let id = tab.target.connection();
-                    if !exists(id) && !gone.contains(id) {
-                        gone.push(id.clone());
+            cx.observe_in(
+                &state.connections,
+                window,
+                |this, connections, window, cx| {
+                    // Keep the active connection when it still exists.
+                    let list = connections.read(cx).list();
+                    let exists = |id: &ConnectionId| list.iter().any(|c| &c.id == id);
+                    let active = this
+                        .active
+                        .clone()
+                        .filter(exists)
+                        .or_else(|| list.first().map(|c| c.id.clone()));
+                    let mut gone: Vec<ConnectionId> = Vec::new();
+                    for tab in this.layout.tabs() {
+                        let id = tab.target.connection();
+                        if !exists(id) && !gone.contains(id) {
+                            gone.push(id.clone());
+                        }
                     }
-                }
-                this.active = active;
-                for id in gone {
-                    this.close_tabs_of(&id, cx);
-                }
-                cx.notify();
-            }),
+                    this.active = active;
+                    for id in gone {
+                        this.close_tabs_of(&id, window, cx);
+                    }
+                    cx.notify();
+                },
+            ),
             cx.observe(&state.sessions, |_, _, cx| cx.notify()),
             cx.subscribe_in(&state.sessions, window, Self::on_session_event),
             cx.observe(&state.update, |_, _, cx| cx.notify()),
@@ -310,7 +316,7 @@ impl Shell {
         shell.load_layout(cx);
         for id in shell.state.sessions.read(cx).open() {
             shell.open_tree(&id, window, cx);
-            shell.wake_tabs(&id, window, cx);
+            shell.wake_tabs(&id, false, window, cx);
         }
         shell
     }
@@ -325,7 +331,8 @@ impl Shell {
         match event {
             SessionEvent::Opened(id) => {
                 self.open_tree(id, window, cx);
-                self.wake_tabs(id, window, cx);
+                let in_dialog = window.has_active_dialog(cx);
+                self.wake_tabs(id, in_dialog, window, cx);
             }
             SessionEvent::UnknownHostKey(id, key) => {
                 // Every window hears of it; one of them asks.
@@ -337,8 +344,7 @@ impl Shell {
                 self.state
                     .activity
                     .update(cx, |activity, cx| activity.cancel_all(Some(id), cx));
-                self.trees.remove(id);
-                self.close_tabs_of(id, cx);
+                self.close_tabs_of(id, window, cx);
             }
         }
         cx.notify();
@@ -406,7 +412,7 @@ impl Shell {
                         cx,
                     ),
                     RedisTreeEvent::DatabaseChanged(db) => {
-                        this.on_redis_db_changed(&connection, *db, cx);
+                        this.redis_db_changed(&connection, *db, window, cx);
                     }
                     RedisTreeEvent::DeleteKey { database, key } => {
                         this.review_key_delete(&connection, *database, key, window, cx)
@@ -552,9 +558,9 @@ impl Shell {
             // A saved change takes effect on the next connect, which waits
             // when it would drop pending edits.
             DialogEvent::Saved(id) => this.close(Closing::Reconnect(id.clone()), window, cx),
+            DialogEvent::Delete(id) => this.close(Closing::Delete(id.clone()), window, cx),
             DialogEvent::Deleted(id) => {
-                this.trees.remove(id);
-                this.close_tabs_of(id, cx);
+                this.close_tabs_of(id, window, cx);
                 cx.notify();
             }
         });
@@ -1059,7 +1065,7 @@ impl Shell {
                         }
                     }
                 }
-                SchemaChange::DropTable => self.remove_tab(&old, cx),
+                SchemaChange::DropTable => self.remove_tabs(std::slice::from_ref(&old), window, cx),
                 _ => {}
             }
         }
@@ -1142,15 +1148,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let (id, key) = (id.clone(), key.clone());
-        self.in_every_window(window, cx, move |this, _, cx| {
-            this.remove_tab(
-                &TabTarget::RedisKey {
-                    connection: id.clone(),
-                    database,
-                    key: key.clone(),
-                },
-                cx,
-            );
+        self.in_every_window(window, cx, move |this, window, cx| {
+            let tab = TabTarget::RedisKey {
+                connection: id.clone(),
+                database,
+                key: key.clone(),
+            };
+            this.remove_tabs(&[tab], window, cx);
             if let Some(SidebarTree::Redis(tree)) = this.trees.get(&id) {
                 tree.update(cx, |tree, cx| tree.remove_key(database, &key, cx));
             }
@@ -1212,7 +1216,22 @@ impl Shell {
         self.new_key_dialog = Some((dialog, events));
     }
 
-    fn on_redis_db_changed(&mut self, id: &ConnectionId, new_db: u16, cx: &mut Context<Self>) {
+    /// Connection `id` selected database `new_db`. Every window works on its
+    /// one session, so all of them go along.
+    fn redis_db_changed(
+        &mut self,
+        id: &ConnectionId,
+        new_db: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = id.clone();
+        self.in_every_window(window, cx, move |this, window, cx| {
+            this.keep_keyboard(window, cx, |this, cx| this.follow_redis_db(&id, new_db, cx))
+        });
+    }
+
+    fn follow_redis_db(&mut self, id: &ConnectionId, new_db: u16, cx: &mut Context<Self>) {
         if let Some(SidebarTree::Redis(tree)) = self.trees.get(id)
             && tree.read(cx).database() != new_db
         {
@@ -1509,9 +1528,9 @@ impl Shell {
                 },
             ),
             TabBody::RedisConsole(console) => {
-                cx.subscribe(console, move |this, _, event: &ConsoleEvent, cx| {
+                cx.subscribe_in(console, window, move |this, _, event, window, cx| {
                     let ConsoleEvent::DatabaseChanged(new_db) = event;
-                    this.on_redis_db_changed(&connection, *new_db, cx);
+                    this.redis_db_changed(&connection, *new_db, window, cx);
                 })
             }
             TabBody::S3Folder(browser) => cx.subscribe_in(
@@ -1536,7 +1555,7 @@ impl Shell {
             ),
             TabBody::Query(editor) => cx.subscribe(editor, move |this, _, event, cx| {
                 let SqlEditorEvent::SqlChanged = event;
-                this.save_workspace_soon(&connection, cx);
+                this.save_tabs_soon(&connection, cx);
             }),
             TabBody::Table(browser) => cx.subscribe_in(
                 browser,
@@ -1629,18 +1648,23 @@ impl Shell {
         self.follow_active();
     }
 
-    /// Notes that the active tab is on screen, after it changed.
+    /// Notes that the active tab is on screen, after it changed, and scrolls
+    /// its strip to it.
     fn follow_active(&mut self) {
-        let Some(at) = self.layout.active() else {
-            return;
-        };
+        if let Some(at) = self.follow() {
+            self.scroll_to(at);
+        }
+    }
+
+    fn follow(&mut self) -> Option<TabAt> {
+        let at = self.layout.active()?;
         self.shown += 1;
         let shown = self.shown;
         if let Some(tab) = self.layout.get_mut(at) {
             tab.shown = shown;
             self.active = Some(tab.target.connection().clone());
         }
-        self.scroll_to(at);
+        Some(at)
     }
 
     /// Closes `closing` unless it would drop pending edits; then asks first.
@@ -1669,7 +1693,7 @@ impl Shell {
         };
         // A disconnect and closing the main window reach every window.
         let pending = match closing {
-            Closing::Connection(_) | Closing::Reconnect(_) => {
+            Closing::Connection(_) | Closing::Reconnect(_) | Closing::Delete(_) => {
                 self.in_all_windows(cx, edits).concat()
             }
             Closing::Window if self.is_main() => self.in_all_windows(cx, edits).concat(),
@@ -1677,7 +1701,7 @@ impl Shell {
         };
         // Transfers belong to the connection, not to a tab or a window.
         let moving = match closing {
-            Closing::Connection(id) | Closing::Reconnect(id) => {
+            Closing::Connection(id) | Closing::Reconnect(id) | Closing::Delete(id) => {
                 self.state.activity.read(cx).active(Some(id))
             }
             Closing::Window if self.is_main() => self.state.activity.read(cx).active(None),
@@ -1698,6 +1722,7 @@ impl Shell {
                     Closing::Tabs(_) | Closing::Window => "Stop and close",
                     Closing::Connection(_) => "Stop and disconnect",
                     Closing::Reconnect(_) => "Stop and reconnect",
+                    Closing::Delete(_) => "Stop and delete",
                 },
             };
             self.ask_to_close(text, closing, window, cx);
@@ -1725,9 +1750,10 @@ impl Shell {
                 .into(),
                 action: "Discard and close",
             },
-            Closing::Connection(id) | Closing::Reconnect(id) => {
+            Closing::Connection(id) | Closing::Reconnect(id) | Closing::Delete(id) => {
                 let (doing, action) = match closing {
                     Closing::Reconnect(_) => ("Reconnecting", "Discard and reconnect"),
+                    Closing::Delete(_) => ("Deleting the connection", "Discard and delete"),
                     _ => ("Disconnecting", "Discard and disconnect"),
                 };
                 let name = self
@@ -1781,22 +1807,17 @@ impl Shell {
     }
 
     fn close_now(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
-        // Removing the tab on screen while it has the keyboard leaves
-        // nothing focused, and the shell's keys (Ctrl P, Ctrl N) stop
-        // working until a click. The shell takes the keyboard first.
-        if self.closes_shown_tab(&closing) && self.focus_handle.contains_focused(window, cx) {
-            window.focus(&self.focus_handle, cx);
-        }
         match closing {
-            Closing::Tabs(targets) => {
-                for target in &targets {
-                    self.remove_tab(target, cx);
-                }
-            }
+            Closing::Tabs(targets) => self.remove_tabs(&targets, window, cx),
             Closing::Connection(id) => self.disconnect(&id, cx),
             Closing::Reconnect(id) => {
                 self.disconnect(&id, cx);
                 self.activate(id, cx);
+            }
+            Closing::Delete(_) => {
+                if let Some((dialog, _)) = &self.dialog {
+                    dialog.update(cx, |dialog, cx| dialog.delete(window, cx));
+                }
             }
             Closing::Window => {
                 self.leave(cx);
@@ -1816,29 +1837,17 @@ impl Shell {
         }
     }
 
-    /// Whether `closing` removes the tab on screen.
-    fn closes_shown_tab(&self, closing: &Closing) -> bool {
-        let Some(shown) = self.active_tab() else {
-            return false;
-        };
-        match closing {
-            Closing::Tabs(targets) => targets.contains(&shown.target),
-            Closing::Connection(id) | Closing::Reconnect(id) => shown.target.connection() == id,
-            Closing::Window => false,
-        }
-    }
-
     /// The user closes this window. Closing the main one closes krust: every
     /// window saves its tabs, to open them again next time.
     fn leave(&mut self, cx: &mut Context<Self>) {
         if !self.is_main() {
             return self.dissolve(cx);
         }
-        self.save_all_workspaces(cx);
+        self.save_all(cx);
         self.cancel_all_tabs(cx);
         for shell in self.others(cx).iter().filter_map(OpenWindow::shell) {
             shell.update(cx, |shell, cx| {
-                shell.save_all_workspaces(cx);
+                shell.save_all(cx);
                 shell.cancel_all_tabs(cx);
             });
         }
@@ -1851,18 +1860,12 @@ impl Shell {
         }
     }
 
-    /// Lets Reopen closed tab bring `tab` back.
-    fn remember_closed(&self, tab: &Tab, cx: &mut App) {
-        if matches!(tab.target, TabTarget::NewTable { .. }) {
-            return;
-        }
-        let closed = ClosedTab {
-            target: tab.target.clone(),
-            sql: tab.sql(cx),
-        };
-        self.state
-            .windows
-            .update(cx, |windows, _| windows.push_closed(closed));
+    fn remove_tabs(&mut self, targets: &[TabTarget], window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_keyboard(window, cx, |shell, cx| {
+            for target in targets {
+                shell.remove_tab(target, cx);
+            }
+        });
     }
 
     fn remove_tab(&mut self, target: &TabTarget, cx: &mut Context<Self>) {
@@ -1872,7 +1875,10 @@ impl Shell {
         else {
             return;
         };
-        self.remember_closed(&tab, cx);
+        let closed = tab.closed(cx).into_iter().collect();
+        self.state
+            .windows
+            .update(cx, |windows, _| windows.push_closed(closed));
         if let Some(body) = tab.body() {
             body.cancel_running(cx);
         }
@@ -1922,40 +1928,39 @@ impl Shell {
         if window.has_active_dialog(cx) {
             return;
         }
-        while let Some(closed) = self
-            .state
-            .windows
-            .update(cx, |windows, _| windows.pop_closed())
-        {
-            let connection = closed.target.connection().clone();
-            if self
-                .state
-                .sessions
-                .read(cx)
-                .connected(&connection)
-                .is_none()
-            {
-                continue;
-            }
-            self.open_tab_then(closed.target, window, cx, move |body, window, cx| {
-                if let TabBody::Query(editor) = body {
-                    let input = editor.read(cx).editor().clone();
-                    input.update(cx, |input, cx| input.set_value(closed.sql, window, cx));
-                }
-            });
-            self.save_workspace(&connection, cx);
+        let sessions = self.state.sessions.clone();
+        let Some(closed) = self.state.windows.update(cx, |windows, cx| {
+            windows.pop_closed(|id| sessions.read(cx).connected(id).is_some())
+        }) else {
             return;
-        }
+        };
+        let connection = closed.target.connection().clone();
+        self.open_tab_then(closed.target, window, cx, move |body, window, cx| {
+            if let TabBody::Query(editor) = body {
+                let input = editor.read(cx).editor().clone();
+                input.update(cx, |input, cx| input.set_value(closed.sql, window, cx));
+            }
+        });
+        self.save_workspace(&connection, cx);
     }
 
-    /// Closes the tabs of connection `id` as it disconnects or is deleted.
-    /// Each keeps its place and waits there for the next connect. A deleted
-    /// connection's tabs go, and what was saved of them.
-    fn close_tabs_of(&mut self, id: &ConnectionId, cx: &mut App) {
-        self.state
-            .windows
-            .update(cx, |windows, _| windows.forget_closed(id));
+    /// Closes the tree and the tabs of connection `id` as it disconnects or
+    /// is deleted. Each tab keeps its place and waits there for the next
+    /// connect. A deleted connection's tabs go, and what was saved of them.
+    fn close_tabs_of(&mut self, id: &ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_keyboard(window, cx, |shell, cx| {
+            shell.trees.remove(id);
+            shell.drop_tabs_of(id, cx);
+        });
+    }
+
+    fn drop_tabs_of(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
         let deleted = self.state.connections.read(cx).get(id).is_none();
+        if deleted {
+            self.state
+                .windows
+                .update(cx, |windows, _| windows.forget_closed(id));
+        }
         let goes = |tab: &Tab| {
             tab.target.connection() == id
                 && (deleted || matches!(tab.target, TabTarget::NewTable { .. }))
@@ -2088,23 +2093,27 @@ impl Shell {
             },
             window,
             cx,
-            move |_, cx| {
+            move |window, cx| {
                 shell
-                    .update(cx, |shell, cx| shell.delete_connection(&id, cx))
+                    .update(cx, |shell, cx| shell.delete_connection(&id, window, cx))
                     .ok();
             },
         );
     }
 
-    fn delete_connection(&mut self, id: &ConnectionId, cx: &mut Context<Self>) {
+    fn delete_connection(
+        &mut self,
+        id: &ConnectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let deleted = self
             .state
             .connections
             .update(cx, |connections, cx| connections.delete(id, cx));
         if deleted.is_ok() {
             self.disconnect(id, cx);
-            self.trees.remove(id);
-            self.close_tabs_of(id, cx);
+            self.close_tabs_of(id, window, cx);
             cx.notify();
         }
     }

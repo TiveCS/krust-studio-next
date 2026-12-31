@@ -5,8 +5,8 @@
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, ElementId, MouseButton, Pixels, Point, SharedString,
-    TestAppContext, Window, point, px,
+    AnyWindowHandle, App, AppContext as _, ElementId, MouseButton, Pixels, Point, ScrollDelta,
+    SharedString, TestAppContext, Window, point, px,
     test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _},
 };
 use krust_core::model::ConnectionId;
@@ -15,6 +15,24 @@ use crate::{
     common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell, cell_id, label, live, settle},
     sql_editor::{open_connected_query_tab, type_into_editor},
 };
+
+/// Clicks in the content of the pane that has `tab` on its strip.
+pub(crate) fn click_below(cx: &mut TestAppContext, window: AnyWindowHandle, tab: &str) {
+    step(cx, window, |window, cx| {
+        let tab = window.find(tab_id(tab)).bounds();
+        let at = point(tab.left() + px(60.), tab.bottom() + px(120.));
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    });
+}
+
+fn status(cx: &mut TestAppContext, window: AnyWindowHandle) -> String {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        label(window, "status-connection")
+    })
+    .unwrap()
+}
 
 /// Runs one step in the window, then lets the app settle.
 pub(crate) fn step(
@@ -597,4 +615,76 @@ fn the_status_bar_and_sidebar_follow_the_focused_pane(cx: &mut TestAppContext) {
     });
     assert_eq!(strips(cx, window), ["Query 1 Query 2*", "Query 1*!"]);
     assert!(shown(cx).contains("maria"), "{}", shown(cx));
+}
+
+#[gpui_kit::test]
+fn a_pane_acts_on_its_own_connection_after_the_rail_chose_another(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 1);
+    let window = fixture.window;
+    // GPUI tells focus changes only to the front window.
+    step(cx, window, |window, _| window.activate_window());
+    common::save_connection(cx, &fixture, "c-maria", "maria", Store::MariaDb.config());
+    let look_at_maria = |cx: &mut TestAppContext| {
+        step(cx, window, |window, cx| window.click("rail:c-maria", cx));
+        settle(cx, window, LIVE_WAIT, |window, _| {
+            window.try_find("new-query").is_some()
+        });
+        assert!(status(cx, window).contains("maria"));
+    };
+    look_at_maria(cx);
+
+    // "+" is on the strip of a tab of local-dev.
+    step(cx, window, |window, cx| window.click("new-tab", cx));
+    assert!(status(cx, window).contains("local-dev"));
+    let connections: Vec<ConnectionId> = cx.read(|cx| {
+        let tabs = fixture.shell.read(cx).tab_targets();
+        tabs.iter().map(|tab| tab.connection().clone()).collect()
+    });
+    let local = ConnectionId::new("c-local-dev");
+    assert_eq!(connections, [local.clone(), local]);
+
+    // So does a click in the tab, although its pane had the focus already.
+    look_at_maria(cx);
+    click_below(cx, window, "Query 1");
+    assert!(status(cx, window).contains("local-dev"));
+
+    // The rows of a table take the keyboard back after a click on the rail.
+    // That is no click in the pane, and the rail's choice stays.
+    let table = ElementId::from("table:public.type_matrix");
+    step(cx, window, |window, cx| window.click(table, cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        cell(window, 0, 1).is_some()
+    });
+    look_at_maria(cx);
+}
+
+#[gpui_kit::test]
+fn a_press_on_a_tab_does_not_scroll_it_away(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open_queries(cx, dir.path(), 14);
+    let window = fixture.window;
+    common::save_connection(cx, &fixture, "c-maria", "maria", Store::MariaDb.config());
+    step(cx, window, |window, cx| window.click("rail:c-maria", cx));
+    step(cx, window, |window, cx| {
+        let to_the_start = ScrollDelta::Pixels(point(px(5000.), px(0.)));
+        window.scroll("tab-strip", to_the_start, cx);
+    });
+    let mut at = Point::default();
+    step(cx, window, |window, cx| {
+        at = middle(window, tab_id("Query 2"));
+        window.pointer_down(at, MouseButton::Left, cx);
+    });
+    release(cx, window, at);
+    let shown = cx.read(|cx| {
+        let crumbs = fixture.shell.read(cx).breadcrumb(cx);
+        crumbs.last().unwrap().to_string()
+    });
+    assert_eq!(shown, "Query 2");
 }
