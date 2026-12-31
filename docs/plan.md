@@ -1735,7 +1735,7 @@ Feedback (operator, 2026-12-17, on `v0.4.0`): "I cannot quickly change or add a 
   - The Key cell adds `INDEX` or `UNIQUE` only: `SchemaChange` in `core` cannot change a primary key.
 
 - [x] One click on a Foreign key cell opens the search; Enter drafts the key, and the popover shows its pairs, rules, name, rows without a match, "Open table" and "Remove foreign key".
-- [x] An existing key opens the same popover, and a change of it is a delete and an add in the right order.
+- [x] An existing key opens the same popover, and a change of it is one change, which the server takes or refuses as a whole.
 - [x] "Add column pair" makes composite keys, and a composite key shows on each of its columns.
 - [x] Type and Default list what the store has and take typed text. The Key cell adds `INDEX`, `UNIQUE`, or an index with more columns.
 - [x] Add index with ordered chips and a search. Databases to show with a search, "Select all N" and "Clear".
@@ -1746,7 +1746,7 @@ Feedback (operator, 2026-12-17, on `v0.4.0`): "I cannot quickly change or add a 
 Built on `wip/structure` from `101f3dc`, on headless Linux with Postgres 17.12 and MariaDB 11.8.10 in Docker. It holds `F13` items 2 and 3, the Add index chips and the Databases to show search.
 
 - **Shape** (`app/src/table_browser/structure/`): one `Popover` with a typed `Content` (type, default, key, key search, key details, index) beside a cell or under Add index. `pick_list.rs` is the one list behind all of them. `candidates.rs` ranks what a column can point at, and `options.rs` holds the types and defaults; both are pure. Every pending change lives in the `Draft`. The popover holds only pairs that still lack a column, which no key can have.
-- **Core**: `Draft::edit_foreign_key` turns a change of a key the table has into a delete card and an add card. Undo on either takes both, and editing the key back drops both. `CatalogTable.keys` lists the `PRIMARY KEY` and `UNIQUE` keys that a foreign key can point at, without partial, expression, deferrable or prefix indexes. `TableDetails.kind` tells a view from a table. `SqlDriver::named_types` reads Postgres enums and domains.
+- **Core**: `Draft::edit_foreign_key` gives a key the table has one `ChangeForeignKey { from, to }` card, as `AlterColumn` does for a column. Editing the key back drops the card. `CatalogTable.keys` lists the `PRIMARY KEY` and `UNIQUE` keys that a foreign key can point at, without partial, expression, deferrable or prefix indexes. `TableDetails.kind` tells a view from a table. `SqlDriver::named_types` reads Postgres enums and domains.
 - **Catalog cost**: the search reuses the bulk read of quick open, so it costs no query per table. The keys are one more query per read, warm on 636 scratch tables 5 ms on MariaDB and 2 ms on Postgres, measured in the servers' own clients, not in the app.
 - **Tests**: `structure_cells.rs` (18 window tests), the old card's tests in `structure.rs` moved to the popover, `database_filter.rs` (1 more), `ddl_conformance.rs` (5 more), and unit tests beside the pure modules. Both stores apply the SQL and read the catalog back.
 - **Negative checks**: 23 fixes were removed one at a time and each made its test fail. Three tests passed without the fix at first and were made stricter: a press on the popover's own cell, a list taller than the room beside its cell, and the database filter, which holds in two places, so both had to go.
@@ -1761,13 +1761,25 @@ Built on `wip/structure` from `101f3dc`, on headless Linux with Postgres 17.12 a
   - "Clear" in Databases to show unticks only the names that the search lists, as "Select all N" ticks only those.
   - A column in several keys first asks which one to open.
   - A view offers none of these cells. Its Postgres columns can still be renamed and commented.
-- **Gotchas**: in Type and Default the typed text is the first option, so Enter on `st_tier` writes `st_tier`, not the enum `verify_st_tier`. A changed key counts as two changes.
+- **Gotchas**: in Type and Default the typed text is the first option, so Enter on `st_tier` writes `st_tier`, not the enum `verify_st_tier`. A changed key is one change, but with a type change of its column it is a delete and an add, so Review SQL then shows three cards.
 - **Open**:
-  - MariaDB runs the delete and the add of a changed key one at a time, so a refused add leaves the table without the old key. The add stays in Review SQL, and the count of rows without a match warns before it.
+  - A changed key can still be lost when a column in it also gets another type. The old key must go before the type changes, so Review SQL shows Delete, Change column and Add as three cards. On MariaDB, or on Postgres without "Run as one transaction", a refused add leaves no key, and the add stays in Review SQL. The same holds when the draft deletes a column or index and takes its name again. MariaDB takes the delete, the type and the add in one `ALTER TABLE` under another key name (measured), which would close this, but it makes one card of two changes.
+  - On MariaDB a key that keeps its name cannot move to other columns while an index with that name is on the old ones. The server refuses it with 1061 and the old key stays. Another name for the key works.
+  - Two keys that swap their names are refused, and both stay.
+  - A key that keeps its name is checked and built twice on MariaDB, which takes longer on a big table. The time was not measured.
   - Another key on a column that is in a key already cannot be added from its row. A composite key can, from its other column.
   - `integer` to `bigint` is flagged as another type, though Postgres takes that key.
   - Not offered, though other clients do: `MATCH FULL`, `DEFERRABLE`, index methods, sort order, partial and expression indexes.
   - The three open decisions of `P11b` are as they were.
+- **Changing a key without losing it** (later the same day). Before, a refused new key left the table with none: MariaDB commits each `ALTER TABLE`, and Postgres did the same without "Run as one transaction". Measured on MariaDB 11.8.10:
+  - `DROP FOREIGN KEY a, ADD CONSTRAINT b ...` in one `ALTER TABLE` is taken or refused as a whole. Under the same name it always fails with 1005 / errno 121, also when only the case differs.
+  - So a key that keeps its name takes two statements: to a temporary name with the new definition, then to its own. Only the first can meet rows without a match. Postgres takes one statement with the same name.
+  - The temporary name is made from the key's name with a hash. Key names are unique in a MariaDB database, so it is free, and it fits 64 characters. If it is taken, the first statement fails and the old key stays.
+  - The index that the server made for the key follows its name in each statement, so none is lost or left with the temporary name. When an index with the key's name does not cover the new columns, the second statement would fail with 1061. The first one then adds that index itself, so the server answers before the old key goes: it replaces an index it made on a prefix of the columns, and refuses any other.
+  - When the second statement fails, the table has the new key under the temporary name. Review SQL says so, and the card then only renames it on the next Apply.
+  - A delete of the old key's column or index, and `NOT NULL` on a column of a `SET NULL` key, run after the changed key, so a refused key stops them.
+  - Tests: 6 in `ddl_conformance.rs` on both stores and 1 on MariaDB, 2 on both stores in `structure_cells.rs` (one of them new) and 1 on MariaDB, and unit tests of the draft. `a_refused_key_leaves_the_old_one` failed on both stores before the fix. 12 rules were removed one at a time and each made a test fail.
+  - Screenshot: `docs/screens/f14-foreign-key-refused.png`.
 - **Real app**: `krustctl recipe structure` passed (89 commands, Postgres). The MariaDB flows were driven by hand and read back with `SHOW CREATE TABLE`. Screenshots: `docs/screens/f14-*.png`.
 - **Not checked**: Windows and macOS, MySQL 8, a real database of hundreds of tables in the app, and the whole workspace suite. `connections_ui::verify_checks_the_certificate_and_takes_a_ca_file` fails in this container with the dialog of `101f3dc` too, as in `P11b`.
 
