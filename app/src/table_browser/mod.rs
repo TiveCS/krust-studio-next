@@ -15,6 +15,10 @@ pub mod structure;
 
 use std::{sync::Arc, time::Duration};
 
+use gpui_kit::base::actions::{
+    SelectDown, SelectFirst, SelectLast, SelectNextColumn, SelectPageDown, SelectPageUp,
+    SelectPrevColumn, SelectUp,
+};
 use gpui_kit::component::{
     Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -781,7 +785,7 @@ impl Render for Browser {
                         let all = grid.delegate().selection.all();
                         Grid::select(grid, all, cx);
                     }))
-                    .map(|rows| self.extend_actions(rows, cx))
+                    .map(|rows| self.step_actions(rows, cx))
                     .on_action(cx.listener(Self::edit_cell))
                     .on_action(cx.listener(Self::open_value_editor))
                     .on_action(cx.listener(Self::peek_reference))
@@ -871,15 +875,38 @@ fn render_notice(grid: &Grid, palette: &Palette) -> Option<impl IntoElement + us
 }
 
 impl Browser {
-    /// Shift with the keys that move the selected cell.
-    fn extend_actions(&self, rows: Div, cx: &mut Context<Self>) -> Div {
+    /// The keys that move the selected cell, alone and with Shift. The
+    /// table's own moves would count the row number as a cell and run on
+    /// from the last cell to the first, so they end here.
+    fn step_actions(&self, rows: Div, cx: &mut Context<Self>) -> Div {
+        fn go<A: Action>(
+            this: &Browser,
+            step: Step,
+            cx: &mut Context<Browser>,
+        ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+            this.on_selection::<A>(cx, move |grid, _, cx| {
+                Grid::step_selection(grid, step, false, cx);
+                cx.stop_propagation();
+            })
+        }
         fn step<A: Action>(
             this: &Browser,
             step: Step,
             cx: &mut Context<Browser>,
         ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
-            this.on_selection::<A>(cx, move |grid, _, cx| Grid::step_selection(grid, step, cx))
+            this.on_selection::<A>(cx, move |grid, _, cx| {
+                Grid::step_selection(grid, step, true, cx)
+            })
         }
+        let rows = rows
+            .capture_action(go::<SelectUp>(self, Step::Up, cx))
+            .capture_action(go::<SelectDown>(self, Step::Down, cx))
+            .capture_action(go::<SelectPrevColumn>(self, Step::Left, cx))
+            .capture_action(go::<SelectNextColumn>(self, Step::Right, cx))
+            .capture_action(go::<SelectFirst>(self, Step::Home, cx))
+            .capture_action(go::<SelectLast>(self, Step::End, cx))
+            .capture_action(go::<SelectPageUp>(self, Step::PageUp, cx))
+            .capture_action(go::<SelectPageDown>(self, Step::PageDown, cx));
         rows.on_action(step::<ExtendUp>(self, Step::Up, cx))
             .on_action(step::<ExtendDown>(self, Step::Down, cx))
             .on_action(step::<ExtendLeft>(self, Step::Left, cx))

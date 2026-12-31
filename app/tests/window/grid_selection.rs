@@ -258,8 +258,11 @@ fn rows_picked_apart_copy_delete_and_restore_in_one_step(cx: &mut TestAppContext
     click(cx, window, 3, 0, ctrl());
     click(cx, window, 5, 0, ctrl());
     click(cx, window, 6, 0, SHIFT);
-    // Ctrl takes a picked row out again.
+    // Ctrl takes a picked row out again. A cell stands for its row.
     click(cx, window, 5, 0, ctrl());
+    click(cx, window, 7, NOTE, ctrl());
+    assert_eq!(marked(cx, window, 8, "selected"), whole(&[0, 1, 3, 6, 7]));
+    click(cx, window, 7, NAME, ctrl());
     let rows = whole(&[0, 1, 3, 6]);
     assert_eq!(marked(cx, window, 8, "selected"), rows);
     assert_eq!(text(cx, window, "grid-status"), "4 rows selected");
@@ -1432,4 +1435,47 @@ fn a_paste_ends_a_cut_that_still_reads(cx: &mut TestAppContext) {
     });
     assert_eq!(shown(cx, window, 0, 2), r"\x01 · 1 byte");
     assert_eq!(clipboard(cx), r"\x01");
+}
+
+#[gpui_kit::test]
+fn plain_keys_stay_on_the_cells(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let scratch = items(Store::Postgres, "sel_keys", 40);
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), Store::Postgres, &scratch);
+    let at = |cx: &mut TestAppContext, keys: &[&str]| {
+        for key in keys {
+            press(cx, window, key);
+        }
+        marked(cx, window, 40, "selected")
+    };
+    click(cx, window, 1, NOTE, PLAIN);
+    assert_eq!(at(cx, &["home"]), [(1, ID)]);
+    assert_eq!(at(cx, &["left"]), [(1, ID)]);
+    assert_eq!(at(cx, &["up", "up"]), [(0, ID)]);
+    assert_eq!(at(cx, &["end"]), [(0, QTY)]);
+    assert_eq!(at(cx, &["right"]), [(0, QTY)]);
+    assert_eq!(at(cx, &["down", "left"]), [(1, NOTE)]);
+    let page = at(cx, &["pagedown"]);
+    assert!(
+        page.len() == 1 && page[0].0 > 5 && page[0].1 == NOTE,
+        "{page:?}"
+    );
+    // The far end stops too, and stays on screen.
+    assert_eq!(
+        at(cx, &["pagedown", "pagedown", "pagedown", "down"]),
+        [(39, NOTE)]
+    );
+
+    // From nothing, a key starts at the first cell.
+    for key in ["right", "down"] {
+        press(cx, window, "escape");
+        assert_eq!(at(cx, &[key]), [(0, ID)]);
+    }
+    // From a row number, up and down go by rows.
+    click(cx, window, 1, 0, PLAIN);
+    assert_eq!(at(cx, &["down"]), whole(&[2]));
+    assert_eq!(at(cx, &["right"]), [(2, ID)]);
 }

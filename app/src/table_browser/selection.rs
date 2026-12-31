@@ -45,7 +45,7 @@ impl Spot {
     }
 }
 
-/// A move of the head with Shift held.
+/// A move of the head by a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Up,
@@ -216,12 +216,38 @@ impl Selection {
 
     /// Shift with an arrow, Home, End or a page key.
     pub fn step(&self, step: Step, grid: Extent) -> Self {
-        if grid.rows == 0 || grid.columns == 0 {
-            return self.clone();
+        match self.stepped(step, grid) {
+            Some(to) => self.extend(to),
+            None => self.clone(),
         }
-        let last_row = grid.rows - 1;
+    }
+
+    /// The same keys without Shift: one cell, or one row while whole rows
+    /// are selected. No key leaves a cell for its row number; from there,
+    /// those that move along the row go to its cells.
+    pub fn go(&self, step: Step, grid: Extent) -> Self {
+        let to = match self.stepped(step, grid) {
+            Some(Spot::Row(row)) => match step {
+                Step::Right | Step::Home => Spot::Cell(At { row, column: 0 }),
+                Step::End => Spot::Cell(At {
+                    row,
+                    column: grid.columns - 1,
+                }),
+                _ => Spot::Row(row),
+            },
+            Some(to) => to,
+            None => return self.clone(),
+        };
+        Self::at(to)
+    }
+
+    /// Where `step` takes the head: no farther than the edges, and to the
+    /// first cell from nothing. `None` in a grid without cells.
+    fn stepped(&self, step: Step, grid: Extent) -> Option<Spot> {
+        let last_row = grid.rows.checked_sub(1)?;
+        let last_column = grid.columns.checked_sub(1)?;
         let Some(head) = self.head() else {
-            return Self::at(Spot::Cell(At { row: 0, column: 0 }));
+            return Some(Spot::Cell(At { row: 0, column: 0 }));
         };
         let row = head.row();
         let row = match step {
@@ -232,15 +258,15 @@ impl Selection {
             Step::Left | Step::Right | Step::Home | Step::End => row,
         }
         .min(last_row);
-        self.extend(match head {
+        Some(match head {
             Spot::Row(_) => Spot::Row(row),
             Spot::Cell(At { column, .. }) => Spot::Cell(At {
                 row,
                 column: match step {
                     Step::Left => column.saturating_sub(1),
-                    Step::Right => (column + 1).min(grid.columns - 1),
+                    Step::Right => (column + 1).min(last_column),
                     Step::Home => 0,
-                    Step::End => grid.columns - 1,
+                    Step::End => last_column,
                     Step::Up | Step::Down | Step::PageUp | Step::PageDown => column,
                 },
             }),
@@ -474,6 +500,30 @@ mod tests {
         let rows = click(Spot::Row(5)).step(Step::Right, GRID);
         assert_eq!(rows.step(Step::Down, GRID).rows(), [5..7]);
         assert_eq!(Selection::Nothing.step(Step::Down, GRID), click(cell(0, 0)));
+    }
+
+    #[test]
+    fn a_plain_key_moves_one_cell_and_never_reaches_a_row_number() {
+        let go = |from: Spot, step| click(from).go(step, GRID);
+        assert_eq!(go(cell(1, 2), Step::Home), click(cell(1, 0)));
+        assert_eq!(go(cell(1, 0), Step::Left), click(cell(1, 0)));
+        assert_eq!(go(cell(1, 3), Step::Right), click(cell(1, 3)));
+        assert_eq!(go(cell(99, 1), Step::Down), click(cell(99, 1)));
+        // From a block, from beside its head.
+        let block = click(cell(1, 1)).extend(cell(3, 2));
+        assert_eq!(block.go(Step::Up, GRID), click(cell(2, 2)));
+
+        // From a row number, along the row or to the next row.
+        assert_eq!(go(Spot::Row(5), Step::Down), click(Spot::Row(6)));
+        assert_eq!(go(Spot::Row(5), Step::Right), click(cell(5, 0)));
+        assert_eq!(go(Spot::Row(5), Step::End), click(cell(5, 3)));
+        assert_eq!(go(Spot::Row(5), Step::Left), click(Spot::Row(5)));
+
+        for step in [Step::Down, Step::Right, Step::End, Step::PageUp] {
+            assert_eq!(Selection::Nothing.go(step, GRID), click(cell(0, 0)));
+        }
+        let empty = Extent { rows: 0, ..GRID };
+        assert!(Selection::Nothing.go(Step::Down, empty).is_empty());
     }
 
     #[test]

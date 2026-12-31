@@ -19,7 +19,7 @@ const SCROLL_TICK: Duration = Duration::from_millis(40);
 
 /// A drag that extends the selection.
 pub(super) struct Drag {
-    /// It began on a row number, so it picks whole rows.
+    /// It picks whole rows.
     rows: bool,
     pointer: Point<Pixels>,
     /// Scrolls while the pointer is outside the rows.
@@ -87,7 +87,10 @@ impl Grid {
         let grid = table.delegate();
         let selection = match spot {
             _ if shift => grid.selection.extend(spot),
-            Spot::Row(row) if ctrl => grid.selection.toggle_row(row, grid.rows_count(cx)),
+            // While whole rows are picked, a cell stands for its row.
+            _ if ctrl && (grid.selection.is_rows() || matches!(spot, Spot::Row(_))) => {
+                grid.selection.toggle_row(spot.row(), grid.rows_count(cx))
+            }
             _ => Selection::at(spot),
         };
         let picked = selection.contains(spot);
@@ -100,8 +103,9 @@ impl Grid {
             table.delegate_mut().drag = None;
             return Self::begin_edit(table, at.row, at.column, window, cx);
         }
+        let rows = table.delegate().selection.is_rows();
         table.delegate_mut().drag = picked.then(|| Drag {
-            rows: matches!(spot, Spot::Row(_)),
+            rows,
             pointer: event.position,
             scroll: None,
         });
@@ -312,10 +316,11 @@ impl Grid {
         Some(Spot::Cell(At { row, column }))
     }
 
-    /// Shift with an arrow, Home, End or a page key.
+    /// An arrow, Home, End or a page key; `extends` with Shift held.
     pub(super) fn step_selection(
         table: &mut TableState<Self>,
         step: Step,
+        extends: bool,
         cx: &mut Context<TableState<Self>>,
     ) {
         let grid = table.delegate();
@@ -324,7 +329,10 @@ impl Grid {
             columns: grid.columns().len(),
             page: table.visible_range().rows().len().saturating_sub(1).max(1),
         };
-        let selection = grid.selection.step(step, extent);
+        let selection = match extends {
+            true => grid.selection.step(step, extent),
+            false => grid.selection.go(step, extent),
+        };
         Self::select(table, selection, cx);
         Self::reveal_head(table, cx);
     }
