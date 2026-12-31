@@ -1142,6 +1142,72 @@ async fn mariadb_column_edits_keep_collation_and_on_update_and_move_columns() {
     .await;
 }
 
+/// An edit of a generated column leaves it generated, and the server goes on
+/// computing it. Another default makes it a plain column.
+async fn an_edit_keeps_a_generated_column(store: Store) {
+    let table = store.table(&unique("f14_generated"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        let stored: &[bool] = match store {
+            Store::Postgres => &[true],
+            Store::MariaDb => &[true, false],
+        };
+        for &stored in stored {
+            let kind = if stored { "STORED" } else { "VIRTUAL" };
+            for sql in [
+                format!(
+                    "CREATE TABLE {quoted} (a integer, s integer GENERATED ALWAYS AS (a + 1) {kind})"
+                ),
+                format!("INSERT INTO {quoted} (a) VALUES (1)"),
+            ] {
+                db.execute(&sql).await.unwrap();
+            }
+            let before = db.describe(&table).await.unwrap();
+            let read = find(&before.columns, "s").default.clone();
+            assert!(
+                matches!(&read, Some(ColumnDefault::Generated { stored: read, .. }) if *read == stored),
+                "{read:?}"
+            );
+            let mut draft = Draft::of(&before);
+            draft.edit_column(&ours("s"), |column| {
+                column.name = "total".into();
+                column.comment = Some("one more".into());
+                column.data_type = "bigint".into();
+            });
+            if db.dialect().moves_columns() {
+                draft.move_column(&ours("s"), None);
+            }
+            apply(&db, &table, &draft).await.unwrap();
+            let after = db.describe(&table).await.unwrap();
+            let total = find(&after.columns, "total");
+            assert_eq!(total.default, read);
+            assert_eq!(total.comment.as_deref(), Some("one more"));
+            assert_eq!(total.column.db_type, store.type_name("bigint"));
+            db.execute(&format!("INSERT INTO {quoted} (a) VALUES (5)"))
+                .await
+                .unwrap();
+            assert_eq!(
+                rows(&db, &table, &["a", "total"]).await,
+                [some(&["1", "2"]), some(&["5", "6"])]
+            );
+
+            // MariaDB changes only a `STORED` one to a plain column.
+            if stored {
+                let mut plain = Draft::of(&after);
+                plain.edit_column(&ours("total"), |column| {
+                    column.default = Some(ColumnDefault::Value("7".into()));
+                });
+                apply(&db, &table, &plain).await.unwrap();
+                insert_defaults(&db, &table).await;
+                let values = rows(&db, &table, &["total"]).await;
+                assert_eq!(values, [some(&["2"]), some(&["6"]), some(&["7"])]);
+            }
+            db.execute(&format!("DROP TABLE {quoted}")).await.unwrap();
+        }
+    })
+    .await;
+}
+
 /// The check before Add foreign key counts the rows whose value has no
 /// match, leaves out rows with `NULL`, and agrees with the server: the key
 /// fails while the count is above zero and goes on once it is zero.
@@ -1433,6 +1499,7 @@ for_each_store!(
     the_catalog_lists_the_keys_a_foreign_key_can_point_at,
     describe_tells_a_view_from_a_table,
     every_offered_rule_reads_back,
+    an_edit_keeps_a_generated_column,
     a_failed_change_set_undoes_what_it_can,
     one_statement_cannot_carry_another,
     rows_without_a_match_are_counted_before_a_key_is_added,

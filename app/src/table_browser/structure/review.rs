@@ -1260,11 +1260,9 @@ fn column_summary(column: &ColumnDef, dialect: Dialect) -> String {
         },
         match &column.default {
             None => "no default".to_string(),
-            Some(ColumnDefault::AutoIncrement) => default_text(
-                Some(&ColumnDefault::AutoIncrement),
-                column.nullable,
-                dialect,
-            ),
+            Some(own @ (ColumnDefault::AutoIncrement | ColumnDefault::Generated { .. })) => {
+                default_text(Some(own), column.nullable, dialect)
+            }
             Some(default) => format!(
                 "default {}",
                 default_text(Some(default), column.nullable, dialect)

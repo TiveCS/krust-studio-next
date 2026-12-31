@@ -723,7 +723,8 @@ fn params(statement: &Statement) -> Params {
 /// The columns of `information_schema.columns` that [`mariadb_column_info`]
 /// reads.
 const COLUMNS: &str = "column_name, column_type, data_type, is_nullable = 'YES',
-                       column_default, column_comment, extra, collation_name";
+                       column_default, column_comment, extra, collation_name,
+                       generation_expression";
 
 /// A row of [`COLUMNS`] from `offset` on, in a table whose default collation
 /// is `table_collation`.
@@ -743,12 +744,16 @@ fn mariadb_column_info(
     // A nullable column without a default reports the default `NULL`; a
     // string default comes quoted, as `'new'`.
     let default: Option<String> = get(row, offset + 4)?;
-    let default = if extra.eq_ignore_ascii_case("auto_increment") {
-        Some(ColumnDefault::AutoIncrement)
-    } else {
-        default
+    let generated: Option<String> = get(row, offset + 8)?;
+    let default = match generated.filter(|expression| !expression.is_empty()) {
+        Some(expression) => Some(ColumnDefault::Generated {
+            expression,
+            stored: extra.starts_with("STORED"),
+        }),
+        None if extra.eq_ignore_ascii_case("auto_increment") => Some(ColumnDefault::AutoIncrement),
+        None => default
             .filter(|default| default != "NULL")
-            .map(ColumnDefault::Expression)
+            .map(ColumnDefault::Expression),
     };
     let comment: Option<String> = get(row, offset + 5)?;
     let collation: Option<String> = get(row, offset + 7)?;

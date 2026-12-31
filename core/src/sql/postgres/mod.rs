@@ -229,7 +229,7 @@ impl SqlDriver for PgDriver {
                         CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
                         t.typcategory, NOT a.attnotnull,
                         pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
-                        a.attidentity <> ''
+                        a.attidentity <> '', to_jsonb(a)->>'attgenerated'
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid
@@ -336,7 +336,7 @@ impl SqlDriver for PgDriver {
                         CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
                         t.typcategory, NOT a.attnotnull,
                         pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
-                        a.attidentity <> ''
+                        a.attidentity <> '', to_jsonb(a)->>'attgenerated'
                  FROM pg_attribute a
                  JOIN pg_type t ON t.oid = a.atttypid
                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
@@ -654,10 +654,16 @@ fn pg_table_kind(relkind: i8) -> TableKind {
 }
 
 fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
-    let default = if get(row, offset + 7)? {
-        Some(ColumnDefault::AutoIncrement)
-    } else {
-        get::<Option<String>>(row, offset + 5)?.map(ColumnDefault::Expression)
+    let expression: Option<String> = get(row, offset + 5)?;
+    // `NULL` before Postgres 12, and empty for a column that is not generated.
+    let generated: Option<String> = get(row, offset + 8)?;
+    let default = match (get(row, offset + 7)?, expression, generated.as_deref()) {
+        (true, ..) => Some(ColumnDefault::AutoIncrement),
+        (false, Some(expression), Some(kind @ ("s" | "v"))) => Some(ColumnDefault::Generated {
+            expression,
+            stored: kind == "s",
+        }),
+        (false, expression, _) => expression.map(ColumnDefault::Expression),
     };
     Ok(ColumnInfo {
         column: Column {

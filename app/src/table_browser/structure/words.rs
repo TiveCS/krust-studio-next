@@ -13,6 +13,10 @@ pub fn default_text(default: Option<&ColumnDefault>, nullable: bool, dialect: Di
         Some(ColumnDefault::Value(value)) => format!("'{}'", value.replace('\'', "''")),
         Some(ColumnDefault::Expression(sql)) => sql.clone(),
         Some(ColumnDefault::AutoIncrement) => auto_increment_term(dialect).into(),
+        Some(ColumnDefault::Generated { expression, stored }) => {
+            let kind = if *stored { "STORED" } else { "VIRTUAL" };
+            format!("GENERATED ALWAYS AS ({expression}) {kind}")
+        }
         None if nullable => "NULL".into(),
         None => String::new(),
     }
@@ -264,6 +268,14 @@ mod tests {
         }
         assert_eq!(default_text(None, false, Dialect::Postgres), "");
         assert_eq!(default_text(None, false, Dialect::MariaDb), "");
+        let generated = ColumnDefault::Generated {
+            expression: "`a` + 1".into(),
+            stored: true,
+        };
+        assert_eq!(
+            default_text(Some(&generated), true, Dialect::MariaDb),
+            "GENERATED ALWAYS AS (`a` + 1) STORED"
+        );
         assert_eq!(parse_default(""), None);
         assert_eq!(parse_default("  "), None);
         assert_eq!(

@@ -332,6 +332,9 @@ pub enum ColumnDefault {
     /// The server numbers new rows: an identity column on Postgres,
     /// `AUTO_INCREMENT` on MariaDB.
     AutoIncrement,
+    /// The server computes the column from the others: `GENERATED ALWAYS AS
+    /// (expression)`, `STORED` or `VIRTUAL`.
+    Generated { expression: String, stored: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

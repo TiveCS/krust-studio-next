@@ -467,6 +467,60 @@ fn a_mariadb_column_edit_restates_the_whole_column() {
 }
 
 #[test]
+fn a_generated_column_keeps_its_expression() {
+    let total = |data_type: &str, stored| ColumnDef {
+        default: Some(ColumnDefault::Generated {
+            expression: "`a` + 1".into(),
+            stored,
+        }),
+        ..ColumnDef::new("total", data_type)
+    };
+    let alter = |from: ColumnDef, to: ColumnDef, cast: Option<&str>| SchemaChange::AlterColumn {
+        from,
+        to,
+        cast: cast.map(Into::into),
+    };
+    for (stored, kind) in [(true, "STORED"), (false, "VIRTUAL")] {
+        assert_eq!(
+            sql(
+                MARIADB,
+                &alter(total("int(11)", stored), total("bigint(20)", stored), None)
+            ),
+            [format!(
+                "ALTER TABLE `shop`.`orders` CHANGE COLUMN `total` `total` bigint(20) \
+                 GENERATED ALWAYS AS (`a` + 1) {kind}"
+            )]
+        );
+    }
+    let not_null = ColumnDef {
+        nullable: false,
+        ..total("int(11)", true)
+    };
+    let refused = alter(total("int(11)", true), not_null, None);
+    assert_eq!(
+        MARIADB.schema_change(&orders(), &refused),
+        Err(DdlError::GeneratedNotNull {
+            column: "total".into()
+        })
+    );
+    // Postgres computes the values again and refuses a `USING`.
+    let retype = alter(total("text", true), total("integer", true), Some("integer"));
+    assert_eq!(
+        sql(PG, &retype),
+        ["ALTER TABLE \"shop\".\"orders\" ALTER COLUMN \"total\" TYPE integer"]
+    );
+    let plain = alter(
+        total("integer", true),
+        ColumnDef::new("total", "integer"),
+        None,
+    );
+    assert_eq!(
+        sql(PG, &plain),
+        ["ALTER TABLE \"shop\".\"orders\" ALTER COLUMN \"total\" DROP EXPRESSION"]
+    );
+}
+
+#[test]
 fn only_mariadb_moves_a_column_and_warns_about_a_rewrite() {
     let after = SchemaChange::MoveColumn {
         column: status(),

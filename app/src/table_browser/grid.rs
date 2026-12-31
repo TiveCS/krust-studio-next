@@ -1320,6 +1320,9 @@ fn column_hint(info: &ColumnInfo, primary: bool, fk: Option<&str>) -> SharedStri
             parts.push(format!("default {sql}"));
         }
         Some(ColumnDefault::AutoIncrement) => parts.push("default auto_increment".into()),
+        Some(ColumnDefault::Generated { expression, .. }) => {
+            parts.push(format!("generated always as ({expression})"));
+        }
         None => {}
     }
     if let Some(comment) = &info.comment {
