@@ -83,6 +83,7 @@ fn non_live_sql_editor_completion_and_result_grid_render(cx: &mut TestAppContext
                 on_update: None,
                 attributes: Vec::new(),
                 check: None,
+                generated: false,
             }],
             keys: Vec::new(),
         }],

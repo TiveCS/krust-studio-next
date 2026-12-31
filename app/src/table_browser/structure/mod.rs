@@ -218,6 +218,7 @@ pub struct Structure {
     owner: Owner,
     parent: WeakEntity<TableBrowser>,
     sql_tree: Option<Entity<ObjectTree>>,
+    _tree_changes: Option<Subscription>,
     table: TableRef,
     details: TableDetails,
     used_by: Load<Vec<ReferencingKey>>,
@@ -280,7 +281,7 @@ impl Structure {
                 .placeholder("Filter columns")
                 .clean_on_escape()
         });
-        let mut subscriptions = vec![
+        let subscriptions = vec![
             cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.refresh(cx);
@@ -296,19 +297,14 @@ impl Structure {
                 },
             ),
         ];
-        if let Some(tree) = &sql_tree {
-            subscriptions.push(cx.observe(tree, |this, _, cx| {
-                this.sync_candidates(cx);
-                this.sync_their_columns(cx);
-            }));
-        }
         let mut structure = Self {
             draft: Draft::of(&table, &details),
             history: History::default(),
             driver,
             owner,
             parent,
-            sql_tree,
+            sql_tree: None,
+            _tree_changes: None,
             table,
             details,
             used_by: Load::Loading,
@@ -329,6 +325,7 @@ impl Structure {
             naming: None,
             _subscriptions: subscriptions,
         };
+        structure.set_tree(sql_tree, cx);
         if structure.table.name.is_empty() {
             structure.used_by = Load::Ready(Vec::new());
         } else {
@@ -396,18 +393,8 @@ impl Structure {
                 this.set_schema(picked.clone(), cx);
             }
         });
-        let mut subscriptions = vec![typing, pick_schema];
-        if let Some(tree) = structure.sql_tree.clone() {
-            subscriptions.push(cx.observe(&tree, |this, tree, cx| {
-                let visible = tree.read(cx).visible_schemas();
-                if let Some(naming) = &mut this.naming
-                    && !visible.is_empty()
-                {
-                    naming.schemas = visible;
-                    cx.notify();
-                }
-            }));
-        } else {
+        let subscriptions = vec![typing, pick_schema];
+        if structure.sql_tree.is_none() {
             let reading = krust_core::spawn(async move { driver.schemas().await });
             cx.spawn(async move |this, cx| {
                 if let Ok(Ok(schemas)) = reading.await {
@@ -480,6 +467,28 @@ impl Structure {
 
     pub fn draft(&self) -> &Draft {
         &self.draft
+    }
+
+    /// Follows `tree`, the object tree of the window that the tab is in. An
+    /// open popover goes: it hangs where the window before drew its cell.
+    pub fn set_tree(&mut self, tree: Option<Entity<ObjectTree>>, cx: &mut Context<Self>) {
+        self._tree_changes = tree
+            .as_ref()
+            .map(|tree| cx.observe(tree, Self::on_tree_changed));
+        self.sql_tree = tree;
+        self.drop_popover(cx);
+    }
+
+    fn on_tree_changed(&mut self, tree: Entity<ObjectTree>, cx: &mut Context<Self>) {
+        self.sync_candidates(cx);
+        self.sync_their_columns(cx);
+        let visible = tree.read(cx).visible_schemas();
+        if let Some(naming) = &mut self.naming
+            && !visible.is_empty()
+        {
+            naming.schemas = visible;
+            cx.notify();
+        }
     }
 
     /// How many changes wait for Review SQL.

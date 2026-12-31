@@ -17,6 +17,7 @@ RUN = RUNS / NAME
 STATE = RUN / "state.json"
 EVIDENCE = REPO / "target/verify" / NAME
 
+MAIN = "krust"  # the title of the main window
 PASSWORD = "krust-dev"  # the local dev value in dev/compose.yaml
 SQL = {"host": "127.0.0.1", "user": "krust", "database": "krust", "tls": "prefer"}
 CONNECTIONS = [
@@ -69,7 +70,7 @@ def load():
     state = json.loads(STATE.read_text())
     os.environ.update(state["env"])
     krust = state["processes"].get("krust")
-    if krust and not alive(krust) and sys.argv[1] != "doctor":
+    if krust and not alive(krust) and sys.argv[1] not in ("doctor", "restart"):
         log = (RUN / "krust.log").read_text(errors="replace")
         saved = EVIDENCE / "crash.log"
         saved.write_text(log)
@@ -113,7 +114,7 @@ def atspi():
 
 
 def nodes():
-    """(node, role, name, bounds, depth) of krust, in tree order."""
+    """(node, role, name, bounds, depth, window title) of krust, in tree order."""
     Atspi = atspi()
     pid = load()["processes"]["krust"]["pid"]
     desktop = Atspi.get_desktop(0)
@@ -121,9 +122,9 @@ def nodes():
         app = desktop.get_child_at_index(index)
         if app is None or app.get_process_id() != pid:
             continue
-        stack = [(app, 0)]
+        stack = [(app, 0, "")]
         while stack:
-            node, depth = stack.pop()
+            node, depth, window = stack.pop()
             try:
                 role, name = node.get_role_name(), node.get_name() or ""
                 try:
@@ -131,11 +132,12 @@ def nodes():
                     bounds = (box.x, box.y, box.width, box.height)
                 except Exception:
                     bounds = None
-                yield node, role, name, bounds, depth
+                window = name if role == "frame" else window
+                yield node, role, name, bounds, depth, window
                 children = [node.get_child_at_index(i) for i in range(node.get_child_count())]
             except Exception:
                 continue  # the view changed while we read it
-            stack.extend((child, depth + 1) for child in reversed(children) if child)
+            stack.extend((child, depth + 1, window) for child in reversed(children) if child)
 
 
 def states(node):
@@ -156,18 +158,28 @@ def value(node, role):
     return f" = {text!r}" if text else ""
 
 
-def matching(name, role=None, part=False):
-    for node, node_role, node_name, bounds, _ in nodes():
-        if role and node_role != role:
+def matching(name, role=None, part=False, window=None):
+    for node, node_role, node_name, bounds, _, title in nodes():
+        if role and node_role != role or window and title != window:
             continue
         if (name.lower() in node_name.lower()) if part else node_name == name:
             if bounds and bounds[2] > 0 and bounds[3] > 0:
-                yield node, node_role, node_name, bounds
+                yield node, node_role, node_name, bounds, title
 
 
-def krust_window():
+def krust_window(title=MAIN):
+    """The X window of the krust window with this title, in front."""
     pid = load()["processes"]["krust"]["pid"]
-    return run("xdotool", "search", "--onlyvisible", "--pid", str(pid)).split()[-1]
+    found = run("xdotool", "search", "--onlyvisible", "--pid", str(pid)).split()
+    window = next((window for window in found if run("xdotool", "getwindowname", window).strip() == title), None)
+    if window is None:
+        die(f"no krust window {title!r}")
+    active = subprocess.run(["xdotool", "getactivewindow"], text=True, capture_output=True).stdout.strip()
+    # Another krust window may cover it. A dialog of the system keeps the front.
+    if active != window and active in found:
+        run("xdotool", "windowactivate", "--sync", window)
+        time.sleep(0.2)
+    return window
 
 
 def move(window, x, y):
@@ -178,13 +190,13 @@ def move(window, x, y):
 
 
 def locate(args):
-    """The middle of the control that args name, inside the window."""
+    """The middle of the control that args name, inside its window."""
     def look():
-        found = list(matching(args.name, args.role, args.part))
+        found = list(matching(args.name, args.role, args.part, args.window))
         return found[args.nth] if -len(found) <= args.nth < len(found) else None
-    _, role, name, (x, y, width, height) = until(
+    _, role, name, (x, y, width, height), window = until(
         f"no control named {args.name!r}" + (f" with role {args.role!r}" if args.role else ""), look, args.timeout)
-    return role, name, x + width // 2, y + height // 2
+    return role, name, x + width // 2, y + height // 2, window
 
 
 # --- commands --------------------------------------------------------------
@@ -248,13 +260,39 @@ def launch(state, args):
                      f"{connection['id']}:password", "target", "default"]
             until("the private keychain opens", lambda: subprocess.run(
                 store, input=PASSWORD, text=True, capture_output=True).returncode == 0)
+    start(state)
+    print(f"run '{NAME}' is up on DISPLAY=:{display}. Evidence goes to {EVIDENCE}")
+
+
+def start(state):
     krust = spawn(state, "krust", [str(BINARY)], cwd=RUN)
     def ready():
         if krust.poll() is not None:
             die(f"krust exited with {krust.returncode}: {RUN}/krust.log")
         return next(matching("Settings", part=True), None)
     until("krust shows its controls", ready, 40)
-    print(f"run '{NAME}' is up on DISPLAY=:{display}. Evidence goes to {EVIDENCE}")
+
+
+def restart(args):
+    """Starts krust again on the same config, after it was closed or is killed here."""
+    state = load()
+    process = state["processes"]["krust"]
+    if alive(process):
+        if not args.kill:
+            die("krust still runs. Close it first, or pass --kill")
+        os.killpg(process["pid"], signal.SIGKILL)
+        until("krust ends", lambda: not alive(process))
+    start(state)
+    print("krust runs again")
+
+
+def close(args):
+    """Presses the close button of a krust window, as the window manager does."""
+    load()
+    krust_window(args.window or MAIN)
+    run("xdotool", "key", "--clearmodifiers", "alt+F4")  # openbox closes the active window
+    time.sleep(0.4)
+    print(f"closed {args.window or MAIN!r}")
 
 
 def stop():
@@ -310,8 +348,8 @@ def doctor(_):
 def tree(args):
     load()
     lines = []
-    for node, role, name, bounds, depth in nodes():
-        if args.role and role != args.role:
+    for node, role, name, bounds, depth, window in nodes():
+        if args.role and role != args.role or args.window and window != args.window:
             continue
         if args.match and args.match.lower() not in name.lower():
             continue
@@ -330,15 +368,37 @@ def tree(args):
 
 def click(args):
     load()
-    role, name, x, y = locate(args)
+    role, name, x, y, window = locate(args)
     held = [arg for key in args.hold for arg in ("keydown", key)]
     freed = [arg for key in args.hold for arg in ("keyup", key)]
-    move(krust_window(), x, y)
+    move(krust_window(window), x, y)
     time.sleep(0.1)  # the hover state paints first, as for a person
     presses = ["click", "--repeat", "2", "--delay", "60"] if args.double else ["click"]
     run("xdotool", *held, *presses, "3" if args.right else "1", *freed)
     time.sleep(0.25)
     print(f"clicked {role} {name!r} at {x},{y}")
+
+
+def drag(args):
+    """Presses on one control and lets go on another, or some pixels further on."""
+    load()
+    role, name, x, y = locate(args)
+    if args.to:
+        _, _, end_x, end_y = locate(argparse.Namespace(**{**vars(args), "name": args.to, "nth": args.to_nth}))
+    else:
+        end_x, end_y = x + args.by[0], y + args.by[1]
+    window = krust_window()
+    move(window, x, y)
+    run("xdotool", "mousedown", "1")
+    for step in range(1, 9):
+        move(window, x + (end_x - x) * step // 8, y + (end_y - y) * step // 8)
+        time.sleep(0.03)
+    time.sleep(args.rest)
+    if args.shot:
+        shot(argparse.Namespace(label=args.shot))
+    run("xdotool", "mouseup", "1")
+    time.sleep(0.25)
+    print(f"dragged {role} {name!r} from {x},{y} to {end_x},{end_y}")
 
 
 def key(args):
@@ -356,7 +416,7 @@ def type_text(args):
 
 def wait(args):
     load()
-    look = lambda: any(True for _ in matching(args.name, args.role, args.part))
+    look = lambda: any(True for _ in matching(args.name, args.role, args.part, args.window))
     until(f"{args.name!r} {'goes' if args.gone else 'shows'}", (lambda: not look()) if args.gone else look, args.timeout)
     print(f"{'gone' if args.gone else 'shown'}: {args.name!r}")
 
@@ -364,7 +424,7 @@ def wait(args):
 def shot(args):
     load()
     path = EVIDENCE / f"{args.label}.png"
-    run("import", "-window", krust_window(), str(path))
+    run("import", "-window", "root" if args.screen else krust_window(args.window or MAIN), str(path))
     print(path)
 
 
@@ -440,7 +500,7 @@ def clip(args):
 def drop(args):
     """Drags files from another window onto a control, as from a file manager."""
     state = load()
-    _, name, x, y = locate(args)
+    _, name, x, y, over = locate(args)
     source = spawn(state, "drag-source", [sys.executable, "-I", __file__, "drag-source",
                                           *[str(Path(path).resolve(strict=True)) for path in args.paths]])
     window = until("the drag source opens", lambda: subprocess.run(
@@ -453,9 +513,9 @@ def drop(args):
         move(window[-1], nudge, 80)
         time.sleep(0.05)
     for step in range(6, 0, -1):
-        move(krust_window(), x - 8 * step, y)
+        move(krust_window(over), x - 8 * step, y)
         time.sleep(0.1)
-    move(krust_window(), x, y)
+    move(krust_window(over), x, y)
     time.sleep(0.3)
     if args.shot:
         run("import", "-window", "root", str(EVIDENCE / f"{args.shot}.png"))
@@ -472,6 +532,43 @@ def drop(args):
     if refused:
         die(f"{name!r} did not take the files")
     print(f"dropped {len(args.paths)} on {name!r}")
+
+
+def drag(args):
+    """Drags a control, such as a tab, inside krust."""
+    load()
+    _, name, x, y, title = locate(args)
+    window = krust_window(title)
+    if args.onto:
+        args.name, args.role, args.nth = args.onto, args.onto_role, 0
+        _, onto, to_x, to_y, _ = locate(args)
+    else:
+        size = re.search(r"WIDTH=(\d+)\s+HEIGHT=(\d+)", run("xdotool", "getwindowgeometry", "--shell", window))
+        width, height = map(int, size.groups())
+        # The tabs end at the right edge, over the status bar.
+        onto, to_x, to_y = {
+            "right": ("the right edge", width - 40, height // 2),
+            "bottom": ("the bottom edge", width - width // 4, height - 60),
+            "out": ("the outside", width + 30, height // 2),
+        }[args.to]
+    move(window, x, y)
+    time.sleep(0.2)
+    run("xdotool", "mousedown", "1")
+    # A drag starts only after the pointer has moved a little.
+    move(window, x + 5, y)
+    time.sleep(0.05)
+    for step in range(1, 11):
+        move(window, x + (to_x - x) * step // 10, y + (to_y - y) * step // 10)
+        time.sleep(0.05)
+    time.sleep(0.3)
+    if args.shot:
+        run("import", "-window", window, str(EVIDENCE / f"{args.shot}.png"))
+    if args.escape:
+        run("xdotool", "key", "Escape")
+        time.sleep(0.2)
+    run("xdotool", "mouseup", "1")
+    time.sleep(0.4)
+    print(f"dragged {name!r} to {onto}")
 
 
 def drag_source(args):
@@ -508,12 +605,16 @@ def main():
         sub.set_defaults(call=call)
         return sub
 
+    def inside(sub):
+        sub.add_argument("--window", metavar="TITLE", help=f"only this window, such as {MAIN!r} or '{MAIN} · Window 2'")
+
     def target(sub, timeout=10.0):
         sub.add_argument("name", help="the control's accessible name")
         sub.add_argument("--role", help="its role, as `tree` prints it")
         sub.add_argument("--part", action="store_true", help="match any part of the name, ignoring case")
         sub.add_argument("--nth", type=int, default=0, help="which match, from 0; -1 is the last, such as the button of an open dialog")
         sub.add_argument("--timeout", type=float, default=timeout)
+        inside(sub)
 
     def expects(sub):
         sub.add_argument("--is", dest="expected", metavar="TEXT", help=r"fail unless the answer is this; \n is a line break")
@@ -526,11 +627,19 @@ def main():
     sub.add_argument("--role")
     sub.add_argument("--all", action="store_true", help="also controls without a name")
     sub.add_argument("--save", metavar="LABEL", help="write to the evidence folder instead")
+    inside(sub)
     sub = command("click", click, "click a control")
     target(sub)
     sub.add_argument("--double", action="store_true")
     sub.add_argument("--right", action="store_true")
     sub.add_argument("--hold", action="append", default=[], metavar="KEY", help="ctrl or shift, held while clicking")
+    sub = command("drag", drag, "press on a control, and let go on another one")
+    target(sub)
+    sub.add_argument("--to", metavar="NAME", help="the control to let go on, of the same role")
+    sub.add_argument("--to-nth", type=int, default=0)
+    sub.add_argument("--by", nargs=2, type=int, default=(0, 0), metavar=("X", "Y"), help="instead, how many pixels to go")
+    sub.add_argument("--rest", type=float, default=0.1, metavar="SECONDS", help="hold still there first")
+    sub.add_argument("--shot", metavar="LABEL", help="also save the screen just before letting go")
     sub = command("key", key, "press keys, such as ctrl+z or Escape")
     sub.add_argument("keys", nargs="+")
     sub = command("type", type_text, "type text where the keyboard is")
@@ -538,8 +647,10 @@ def main():
     sub = command("wait", wait, "wait until a control shows, or goes")
     target(sub, 20.0)
     sub.add_argument("--gone", action="store_true")
-    sub = command("shot", shot, "save a screenshot of the krust window")
+    sub = command("shot", shot, "save a screenshot of the main krust window")
     sub.add_argument("label")
+    sub.add_argument("--screen", action="store_true", help="the whole screen, with every window")
+    inside(sub)
     sub = command("clip", clip, "print the clipboard, or set it")
     sub.add_argument("--set", metavar="TEXT")
     expects(sub)
@@ -560,9 +671,20 @@ def main():
     target(sub)
     sub.add_argument("--shot", metavar="LABEL", help="also save the screen just before the drop")
     sub.add_argument("paths", nargs="+")
+    sub = command("drag", drag, "drag a control inside krust, such as a tab")
+    target(sub)
+    sub.add_argument("--to", choices=["right", "bottom", "out"], default="right", help="an edge of the window, or past it")
+    sub.add_argument("--onto", metavar="NAME", help="another control instead")
+    sub.add_argument("--onto-role", metavar="ROLE")
+    sub.add_argument("--shot", metavar="LABEL", help="also save the window just before the drop")
+    sub.add_argument("--escape", action="store_true", help="press Escape before letting go")
     sub = commands.add_parser("drag-source")
     sub.set_defaults(call=drag_source)
     sub.add_argument("paths", nargs="+")
+    sub = command("close", close, "press a krust window's close button")
+    inside(sub)
+    sub = command("restart", restart, "start krust again on the same config, once it is closed")
+    sub.add_argument("--kill", action="store_true", help="kill it first, as in a crash")
     command("down", down, "stop the run; evidence stays")
 
     if os.environ.get("KRUSTCTL_PYTHON") != sys.executable and not any(a in ("-h", "--help") for a in sys.argv):

@@ -270,7 +270,7 @@ fn insert_update_delete(cx: &mut TestAppContext, store: Store) {
         assert!(row_marked(window, 0, "draft"));
         assert_eq!(cell(window, 0, 0).as_deref(), Some("new"));
         assert_eq!(cell(window, 0, NAME).as_deref(), Some("delta"));
-        assert_eq!(cell(window, 0, ID).as_deref(), Some("DEFAULT"));
+        assert_eq!(cell(window, 0, ID).as_deref(), Some("auto"));
         assert_eq!(cell(window, 0, QTY).as_deref(), Some("DEFAULT"));
         // The table's rows moved down one; their numbers did not.
         assert_eq!(cell(window, 1, 0).as_deref(), Some("1"));
@@ -1067,15 +1067,15 @@ fn grid_shortcuts_step_cells_set_null_duplicate_and_apply_review(cx: &mut TestAp
     })
     .unwrap();
 
-    // Duplicate row 0 via shortcut: creates a draft row above with copied values and DEFAULT id.
+    // Duplicate row 0 via shortcut: creates a draft row above with copied values, its id left to the server.
     step(cx, window, |window, cx| {
         window.click(cell_id(0, NAME), cx);
         window.press(duplicate_key, cx);
     });
     step(cx, window, |window, cx| window.press("escape", cx));
     cx.update_window(window, |_, window, _| {
-        // Draft row sits at index 0: id stays DEFAULT, name/note/qty copied from row 0.
-        assert_eq!(cell(window, 0, ID), text("DEFAULT"));
+        // Draft row sits at index 0: id is the server's, name/note/qty copied from row 0.
+        assert_eq!(cell(window, 0, ID), text("auto"));
         assert_eq!(cell(window, 0, NAME), text("stepped"));
         assert_eq!(cell(window, 0, NOTE), text("tabbed"));
         assert_eq!(cell(window, 0, QTY), text("1"));

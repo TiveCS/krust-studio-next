@@ -9,6 +9,7 @@ mod atomic_write;
 pub mod connections;
 pub mod history;
 pub mod json;
+pub mod layout;
 pub mod model;
 pub mod preferences;
 pub mod redis;

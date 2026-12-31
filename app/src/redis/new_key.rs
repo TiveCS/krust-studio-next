@@ -80,6 +80,8 @@ pub enum NewKeyEvent {
 
 pub struct NewKeyDialog {
     driver: Arc<RedisDriver>,
+    /// The key goes here, or nowhere once another window switched.
+    database: u16,
     kind: NewKeyKind,
     key_input: Entity<InputState>,
     field_input: Entity<InputState>,
@@ -122,6 +124,7 @@ impl NewKeyDialog {
         let score_input = cx.new(|cx| InputState::new(window, cx).default_value("0"));
         let ttl_input = cx.new(|cx| InputState::new(window, cx).placeholder("No expiry"));
         Self {
+            database: driver.current_db(),
             driver,
             kind: NewKeyKind::String,
             key_input,
@@ -189,7 +192,7 @@ impl NewKeyDialog {
 
         let driver = self.driver.clone();
         let kind = self.kind;
-        let database = driver.current_db();
+        let database = self.database;
         let key_out = key.clone();
         let writing = krust_core::spawn(async move {
             let db = driver.on_db(database);
@@ -239,7 +242,7 @@ impl NewKeyDialog {
 impl Render for NewKeyDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::of(cx);
-        let db = self.driver.current_db();
+        let db = self.database;
 
         v_flex()
             .id("redis-new-key-dialog")

@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use app::settings::REPOSITORY_URL;
 use gpui_kit::{
-    AppContext as _, TestAppContext,
+    AppContext as _, ScrollDelta, TestAppContext,
     base::test_support::texts,
+    point, px,
     test::{TestAppContextExt as _, TestWindowExt as _},
 };
 
@@ -179,8 +180,7 @@ async fn settings_shows_general_keyboard_and_about_only(cx: &mut TestAppContext)
             run_script_keys.as_str(),
             "Open settings",
             open_settings_keys.as_str(),
-            "Show completions",
-            "Ctrl Space",
+            "Split right",
         ] {
             assert!(
                 painted.iter().any(|text| text == expected),
@@ -217,6 +217,24 @@ async fn settings_shows_general_keyboard_and_about_only(cx: &mut TestAppContext)
         );
         // Commands with no keys run from the palette only.
         assert!(window.try_find("shortcut-new-connection").is_none());
+
+        // The list is longer than the dialog.
+        window.scroll(
+            "shortcut-run-query",
+            ScrollDelta::Pixels(point(px(0.), px(-200.))),
+            cx,
+        );
+        let painted: Vec<String> = texts(window)
+            .into_iter()
+            .filter(|t| t.visible())
+            .map(|t| t.text().to_owned())
+            .collect();
+        for expected in ["Show completions", "Ctrl Space"] {
+            assert!(
+                painted.iter().any(|text| text == expected),
+                "Keyboard section did not paint {expected:?}: {painted:?}"
+            );
+        }
     })
     .unwrap();
 

@@ -447,10 +447,79 @@ P3b findings, 2026-12-13 (Windows 11, Alpine `sshd` bastion on port 12222, Postg
 
 ### P3c: splits, pop-out windows and activity tray
 
-- [ ] Depends on: `P3`, and `P2` and `P8` for the live test.
-- [ ] UI: "Activity tray", and the splits, tab menu and pop-out parts of "Shell" in the UI spec.
-- [ ] Change: many connections at once. Tabs from any connection share one tab strip, and the `Dock` splits the center into panes, so a MariaDB table, a Redis key list, and an S3 prefix can sit side by side. A tab or a pane can move to its own window, by drag or by "Move to new window". Open connections, pools, and SSH tunnels live at the app level, so every window shares them. Each window saves its own layout.
-- [ ] Live: a window test opens a MariaDB tab and a Redis tab in two panes, moves the Redis tab to a new window, and both windows keep working on one shared connection each.
+- [x] Depends on: `P3`, and `P2` and `P8` for the live test.
+- [x] UI: the splits, tab menu and pop-out parts of "Shell" in the UI spec. The "Activity tray" was built with `P9`.
+- [x] Change: many connections at once. Tabs from any connection share the panes, so a MariaDB table, a Redis key and an S3 folder can sit side by side. A tab can move to its own window, by drag or by "Move to new window". Open connections, pools, and SSH tunnels live at the app level, so every window shares them. Each window saves its own layout.
+- [x] Live: a window test opens a MariaDB tab and a Redis tab in two panes, moves the Redis tab to a new window, and both windows keep working on one shared connection each (`windows::a_redis_tab_moves_to_a_new_window_and_both_windows_keep_working`).
+
+#### P3c findings, 2026-12-30
+
+Built on `wip/splits` from `main` at `101f3dc`, on a headless Linux VM with the dev databases in Docker.
+
+- **Can a live view move to another window?** Yes, so a move carries the view itself and rebuilds nothing. A throwaway window test ran it before the design settled.
+  - GPUI 0.3.16 keeps the current window of each entity: the last window that read it while drawing. `subscribe_in`, `observe_in`, `defer_in` and `update_in` all run there, also inside a task that `spawn_in` started in the old window. A running query ended in the new window, and typing, undo and a second run worked there after the old window was gone.
+  - A view that moves behind another tab is not drawn. With the old window closed, its running query then reported to nobody and the tab stayed on "Running…". Reading the view once while the new window draws fixes that (`TabBody::claim`).
+  - Focus and blur listeners do stay with the window they were made in, and gpui-kit inputs make theirs when they are created. Measured in a moved view: an input gets no focus or blur event, and its caret timer keeps running after it loses the keyboard (10 repaints in 5 s, 0 before the move). From the gpui-kit source, an input reached with Tab then shows no caret until a click. No krust code depends on those events in a long-lived input. gpui-kit has no public call to fix it.
+- **Data shape**:
+  - `krust_core::layout::Layout<T>` is a pure tree of panes and splits. It alone owns the tab order, each pane's shown tab, the pins, the sizes and the focused pane. `Shell` renders it and has no `tabs` or `active_tab` any more.
+  - Not gpui-kit's `Dock`: it holds the panels as entities of its own, knows no pinned tabs and no tabs that wait for a connection, and saves sizes in pixels. Not its resizable group either, which keeps a second copy of the sizes. The dividers use its handle, and the tree keeps the shares.
+  - A tab whose connection is closed keeps its place in the tree, off screen, with its SQL. That is how a pane comes back in the same spot after a disconnect or a restart, whatever changed around it.
+  - `Windows` in `AppState` lists the open windows and holds what they share: the closed tabs, the `Query N` numbers, and the moved tabs that their new window has not saved yet.
+- **Files**: the main window saves as before, in `workspace/<connection>.json`, with the same format, so files from older versions load. An older krust should read the new ones too; that was not run. A new `layout.json` beside `connections.json` holds the panes. Window N has the same two in `windows/<N>/`. The connection's file decides which tabs exist; a tab that the layout does not know goes to the focused pane.
+  - krust deletes or rewrites a file only when its tabs are safe in another one. A moved tab stays in the file of the window it left until its new window has saved it, so a crash or a failed write finds it twice and not never. A closed window's folder keeps each file whose tabs it could not show: one of a connection that `connections.json` does not list, or one that does not read.
+  - A workspace file that does not read, such as one of a newer krust, moves aside to `<connection>.unreadable-<n>.json` before the first save. `main` overwrites it.
+  - A window without a tab to show is not opened. So while `connections.json` does not read, only the main window opens, and no workspace or layout file changes.
+- **Rules picked** (all can be changed):
+  - Opening something that another window has open goes to that window and tab.
+  - Closing the main window closes krust. It asks once for the pending edits of every window, and every window comes back at the next start, behind the main one. Tabs open once their connection does, in any window.
+  - Closing another window closes its tabs, after the same question, and it does not come back. Reopen closed tab brings all of its tabs back in any window: a closed window counts as one of the 20 closes that krust remembers, and a disconnect keeps them. Tabs that still waited for their connection go to the main window, because nobody could see them.
+  - "Back to main window" moves all tabs into the main window's focused pane and closes the window. Its splits are not kept.
+  - A disconnect, a delete (also the one in the connection dialog) and a changed connection ask for the pending edits of every window. The window that asked to connect shows the SSH host key question.
+  - All windows share one Redis session, which has one selected database. A switch in any window, by the picker or by `SELECT`, moves the key list and the console of all of them and closes the open keys of the old database, as one window did before. The key list and Add new key name their database, so they fail rather than act on another one.
+  - A click in a pane brings the sidebar back to the connection of the tab it shows, also after the rail chose another one. A click on the rail alone never moves the panes.
+  - When a connection opens, its last tab comes to the front only in the window that asked, or in one with nothing on screen. Tabs that arrive behind a dialog leave it the keyboard and the tab on screen.
+  - A tab splits off only a pane with another tab. In a pane with one tab, the split items are disabled and `Ctrl \` does nothing.
+- **Where the design was silent**:
+  - The picture's hint "Drop on an edge to split. Drop outside the window…" is left out: "UI rules" allow no explanatory text.
+  - A drop on the centre of another pane tints the whole pane with "Drop to move here". A pane's edge zone is the outer quarter. Escape ends a drag.
+  - A pinned tab shows a pin where its close button was; the pin unpins it. Close all, kept from `F4b`, closes pinned tabs too, and all close items act on the tab's own pane.
+  - The strip's "+" opens a query on a SQL connection and the console on Redis. S3 has none.
+  - Quick open offers Split right, Split down and Move to new window.
+- **Fixed on the way**:
+  - Saving a connection's settings reconnected and dropped its pending edits without a word. It asks now.
+  - Two connections that both had a `Query 1` drew two tabs with one element id, and the second was missing from the accessibility tree.
+  - gpui-kit's own close button, drawn on Linux desktops without server-side title bars, closes the window without the question about pending edits. Read in its source and wired to the question; not run, because the test desktop draws the title bar.
+- **Fixed after two reviews, 2026-12-31**. Ten problems were found by reading, and all ten were real:
+  - Closing a blank Window 2 deleted its SQL when `connections.json` did not read, and a failed save during a move lost the moved SQL. Both now follow the file rule above.
+  - The strip's "+" opened a query on the connection the rail had chosen, not on the one of its tab. A reconnect in one window moved the keyboard in another while the user typed. In both, the pane in use was not what `Shell` had stored.
+  - After a disconnect, a dropped table or a deleted key in one window, the shortcuts of the other were dead until a click. `Shell::keep_keyboard` hands the keyboard to the tab on screen.
+  - "Back to main window" took the keyboard from a dialog open there.
+  - Two panes with one id in `layout.json` hung krust on connect. A layout from a file now gets new ids.
+  - A Redis database switch reached only its own window.
+  - Delete in the connection dialog dropped pending edits without asking for them.
+  - Closing a window with more than 20 tabs lost the SQL of the oldest.
+  - Found on the way: when tabs that still waited joined the main window, it showed another tab than before.
+- **Tests**: 15 unit tests of the tree and 4 new ones of the files in `core`, 9 window tests in `panes.rs` and 25 in `windows.rs`. The settings test scrolls to "Show completions" now, because the new `Ctrl \` row pushed it below the fold.
+- **Negative checks**: a script took 29 rules out one at a time and ran the tests that should notice. 26 were caught at once. The other three (the sidebar after a click into a pane, saving a split, saving a divider) had no test that saw them; the tests were tightened and catch them now. After the reviews the script ran the 29 again and 26 new ones, one for each rule of the fixes, and all 55 are caught. Two of the new ones were missed at first. One needed a layout saved without tabs. The other showed that GPUI tells focus changes only to the front window, so a test of the keyboard has to activate its window.
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass. `KRUST_LIVE=1 cargo test -p app --test window` ran 208 tests and 207 passed, and the 249 unit tests of `core` pass. `connections_ui::verify_checks_the_certificate_and_takes_a_ca_file` fails the same way on `101f3dc` on this machine. The whole workspace suite was not run on this branch.
+- **Real app** (X11, the `panes-and-windows` recipe of `verify-krust`, which adds `drag`, `close`, `restart` and `--window` to `krustctl`):
+  - `docs/screens/p3c-two-panes.png`: a Postgres table and a Redis list side by side, the first tab pinned.
+  - `docs/screens/p3c-drag-to-split.png` and `p3c-tab-menu.png`: the drag and the menu.
+  - `docs/screens/p3c-new-window.png`: a table with a pending edit in Window 2. Applying it there wrote the row.
+  - `docs/screens/p3c-close-asks.png`: closing the main window asks for the edit in Window 2.
+  - `docs/screens/p3c-redis-windows.png`: the console in Window 2 after `SELECT 1`. The main window followed to DB 1, and a switch there moved the console back.
+  - By hand: "+" after a click on another connection in the rail, the question of Delete in the connection dialog, and a start with a damaged `connections.json`, which changed no file. With the file repaired, both windows came back.
+  - `docs/screens/p3c-after-crash.png`: Window 3 after `kill -9`, with both panes and the SQL. A query that slept while its tab was dropped outside the window ended in the new one.
+- **Open**:
+  - Also on `main`: after Structure is left for Data, no key reaches krust until a click, because the list that had the keyboard is gone. A focus-lost fallback in the shell broke the foreign key peek, so it belongs in the table tab.
+  - A Redis database switch closes keys that other windows show, and text typed into a value but not saved goes with them unasked, as on `main` in one window. Keys that stay open need a connection for each database.
+  - A failed save shows no message, as on `main`.
+  - From the code, not run: when another window takes away the tab that a dialog was opened from, the shortcuts are dead after the dialog closes, until a click.
+  - Also on `main`: Close all on more than 20 tabs keeps only the last 20 for Reopen closed tab.
+  - A tab dragged onto another krust window opens a new window; it does not join the window under the pointer.
+  - No key moves the keyboard from one pane to another.
+  - The main window still opens centered at 1280 by 800; the other windows open where they were.
+  - Not run on Windows or macOS, nor on Wayland. There, check a drop outside the window, the window positions after a restart, and the close button.
 
 ### P4: table browser
 
@@ -1305,15 +1374,61 @@ F6 findings, 2026-12-15 (`f6-table-ux-refresh` branch, headless Linux VM, Postgr
   - Copying a selected row number emptied the clipboard; it now copies the row.
   - Negative check: without the fix `ctrl_c_copies_after_clicks_outside_the_grid` fails.
   - If it still fails on Windows: gpui's Windows backend opens the clipboard once and only logs when another app holds it (`gpui-pre-windows/src/clipboard.rs`, `ClipboardGuard::open`). Read in the code, not seen happen.
-- [ ] Change: row copy & context menu. Selecting or clicking the `#` row-number column currently selects `Cell(row, 0)` where `cell_text` returns `""`; support selecting and copying whole rows, and add `Copy`, `Copy row`, and `Paste` items to the cell right-click menu.
-- [ ] Change: multi-cell and multi-row ("block") selection. Support drag, `Shift+click`, and `Shift+arrow` rectangular cell ranges and multi-row selection (beyond gpui-kit's single-cell `TableSelection`), copying as TSV.
-- [ ] Change: grid paste (`Ctrl+V`). Paste a single value or multi-cell/multi-row TSV block into existing cells or new rows. Operator decision: when pasted rows overflow past the bottom of the table, auto-create draft rows (`Add row`) for the extra rows.
-- [ ] Live: window tests covering single-cell copy, row copy, multi-cell block copy, and multi-row paste with auto-created draft rows.
+- [x] Change: row copy & context menu. Selecting or clicking the `#` row-number column currently selects `Cell(row, 0)` where `cell_text` returns `""`; support selecting and copying whole rows, and add `Copy`, `Copy row`, and `Paste` items to the cell right-click menu.
+- [x] Change: multi-cell and multi-row ("block") selection. Support drag, `Shift+click`, and `Shift+arrow` rectangular cell ranges and multi-row selection (beyond gpui-kit's single-cell `TableSelection`), copying as TSV.
+- [x] Change: grid paste (`Ctrl+V`). Paste a single value or multi-cell/multi-row TSV block into existing cells or new rows. Operator decision: when pasted rows overflow past the bottom of the table, auto-create draft rows (`Add row`) for the extra rows.
+- [x] Live: window tests covering single-cell copy, row copy, multi-cell block copy, and multi-row paste with auto-created draft rows.
 - [x] Design approved by the operator, 2026-12-16 (canvas row "Grid: select, copy, paste", frames `Grid / 1 Block selected, right-click`, `Grid / 2 Rows selected`, `Grid / 3 Pasted past the last row`).
   - Block selection: an orange outlined box with a light orange fill; the selected columns' headers and the selected rows' numbers get a light orange tint. Clicking row numbers (with Shift or drag for a range) selects whole rows across all columns. The grid footer starts with "4 rows × 2 columns selected" or "3 rows selected".
   - Ctrl C copies tab-separated text without column names (pastes straight into Excel or Sheets) and shows a short "Copied N rows" message.
   - Cell right-click menu with a selection: Cut (Ctrl X), Copy (Ctrl C), Copy with column names, Paste (Ctrl V); separator; "Set N cells to NULL"; separator; "Copy N whole rows", "Delete N rows" (red). No "Copy as" submenu now; CSV, JSON and SQL INSERT copies are a later, separate PR.
   - Paste starts at the top-left selected cell and takes the clipboard's shape (like Excel), whatever the selection's shape. Columns that run past the last column are dropped and the footer says "N columns didn't fit". Pasted cells on existing rows become edited cells (orange), keyed by primary key; rows past the end of the table become new draft rows (green) whose other columns show `auto`, DEFAULT or NULL. A dashed orange outline marks the pasted block until the next selection, the footer says "Pasted 5 rows × 2 columns", and the change count includes every pasted row.
+
+#### F7 findings, 2026-12-30 (with `F17` items 2 to 4)
+
+Built on Linux, not checked on Windows or macOS. The Windows box above stays open.
+
+- Shape: `selection.rs` holds one `Selection` (nothing, a block with its two corners, or a set of rows) and is pure. The table's own selected cell follows its head, so the editor, the foreign key peek and `Tab` act from there. `clip.rs` reads and writes the clipboard, `bulk.rs` holds the actions, `drag.rs` the mouse and the outline.
+- The last row is the real one. A row count is often an estimate, so a paste or `Ctrl A` reads the rows it needs (`core/src/sql/browse/rows.rs`) and takes the end from the read.
+- `NULL` travels in the clipboard item's metadata. Another app sees only the tab-separated text, with `NULL` as empty text. One cell copies as its bare text, without quotes.
+- Limits: a copy takes up to 100,000 rows or about 256 MB, a change up to 10,000 rows, and one action reads up to 16 MB of binary values. Past them nothing happens and a message says so. The limits are choices, not measured walls. For all rows of a table whose count is an estimate, only the read finds out, so `Ctrl A`, `Ctrl C` on a huge table reads 100,000 rows before it refuses.
+- Measured on Linux, release build, 10,000 rows of 4 columns: copy 62 ms, delete 59 ms, Review opens in 58 ms. A frame of `big_table` takes a median of 4.3 to 4.4 ms, against 4.1 to 4.2 ms on `main`. The test window was used, without a GPU. Not measured again after the fixes of 2026-12-31.
+- Review drew every change on every frame: 3.2 s per frame for 10,000 deletes in a debug build. Past 200 changes it now draws only the ones on screen (30 ms), and compiles the SQL again only when the changes do.
+- Pending edits are found by a hash of their key. Before, each painted cell and each changed row walked all of them.
+- Choices where the design was silent:
+  - New rows from a paste sit after the last row, as drawn. Add row and Duplicate still put theirs on top.
+  - The cell the keyboard acts from keeps its own thin box inside a block. gpui-kit draws it and has no switch for it.
+  - Cut on whole rows marks them for delete. Cut on cells writes `NULL` and leaves `NOT NULL` columns as they are.
+  - An empty cell from a spreadsheet becomes `NULL` in a column that has no empty text (number, date, boolean, UUID, JSON, array). In a new row a `NOT NULL` one keeps its default.
+  - A paste skips rows marked for delete and `NULL` for a `NOT NULL` column, and the footer counts both. Cut and Set NULL say what they left as it was.
+  - The operator can change these two. A paste that starts on a new row at the top puts its other lines into more new rows there, never over the table's rows. Whole rows paste without their generated key, into new rows and over existing ones. A cut row keeps its key in the first new row it goes into, because its delete runs before that insert; over an existing row, after the cut was applied, and in a second paste it does not.
+  - While whole rows are picked, `Ctrl` click on a cell takes its row. Plain keys stay on the cells and stop at the edges; before, `Home` and `Left` reached the row number, where a cut marks the whole row.
+  - The menu and the footer name a number only when the grid holds every selected row. Otherwise they say "Delete rows" and "Restore rows", and each does what it says.
+  - A block copied with column names pastes back into krust without them.
+  - One cell keeps its longer menu (Edit cell, Revert cell, Add row and so on) with the clipboard items added. The plan's menu shows for a block or rows; Restore joins it when marked rows are selected.
+  - A second click on the selected cell no longer selects its row; the row number does.
+  - Reload clears the selection, because another row can take a selected one's place.
+- Gotchas:
+  - The grid ends the left press itself (`Grid::press`). gpui-kit's own click runs on release and would select one cell again.
+  - The grid holds the first 64 bytes of a binary value. Copy, cut and duplicate read the rest by the row's primary key. When that is not possible (past 16 MB, or a row without a text key), cut and duplicate refuse, and a copy takes the start and says so; a paste skips it and the footer counts it.
+  - Without a primary key the server gives no order, so rows read from two pages can repeat or miss one, as in the grid itself.
+- Fixed after two code reviews, 2026-12-31. Each was reproduced by its test, which fails without the fix:
+  - MariaDB stored a pasted binary value as the text of its hex form. Statements now carry bytes to both drivers (`Param::Bytes`). Hex typed or pasted after `\x` into a binary column is bytes on MariaDB too, so the open item of `P2` about typed `BLOB` edits holds only for other text.
+  - A cut of a binary value over 64 bytes deleted the source and kept its start. A duplicate dropped every binary value.
+  - An action could hit other rows than the picked ones: a page left the cache, and another client's insert moved the rows before it was read again. The selection still holds positions, but the pages with the ends of each picked range stay in the cache, and a page read beside a held one must meet it by primary key (`core/src/sql/browse/read.rs`). If it does not, the grid reads its rows again and clears the selection, and an action refuses. What lies between the ends of a range, or in "all rows", is what the server has there at that time.
+  - A slow copy replaced the clipboard after a later cut. A waiting read ends with the next action, another selection or an editor.
+  - Delete restored the rows when more were selected than the grid held. `Ctrl A` refused small results because MariaDB estimates a filter as a full scan.
+  - Generated columns, and `GENERATED ALWAYS AS IDENTITY`, made the whole apply fail. `ColumnInfo` has a new field `generated`; paste, cut, Set NULL and duplicate skip those columns.
+  - MariaDB prints a `FLOAT` with six digits, so 123456.789 was copied as 123457. The grid now reads and shows every digit it holds (measured on 11.8.10). `FLOAT(M,D)` is as before. The SQL editor still shows the server's text.
+  - A blank cell that comes back from a spreadsheet over a `NULL` changes nothing. `Ctrl A` on no rows selects nothing, and rows that are gone do not empty the clipboard.
+- In the real app, 2026-12-31: `select-many` (with moving and copying rows), `copy-cells` and `edit-rows` pass. On MariaDB two rows with binary values of 4 and 240 bytes and a `FLOAT`, copied into new rows, have the same `md5` and number on the server, and a cut row with 200 bytes kept its `id` and its bytes.
+- After a paste the keyboard's own box is at the far corner of the block, so `Shift` grows it from there. `f7-pasted-past-end.png` still shows it at the first cell.
+- Apply order: changes run in the order the user made them. The one exception is a new row that takes the key of a row marked for delete: it runs right after that delete. Tested on both stores.
+- Open after the reviews: a row selected while its page still showed `…` is taken by its position. A primary key that is not generated (such as a `uuid` without a default) is copied, and the server refuses the double. Typing into a generated column is still allowed, and the server refuses it. A row whose key is a `FLOAT` cannot be found by it on MariaDB, as before.
+- Negative checks: 13 rules were removed one at a time, and a window test failed for each: clearing on sort or reload, the footer giving the keyboard back, the real end, the `NULL` note, `NOT NULL` in cut and set NULL, blank spreadsheet cells, the limit, the right-click inside a selection, new rows after the last one, scrolling on a drag, Delete against Restore, rows past the held pages, and the long Review list. For the fixes after the reviews, 34 more were removed one at a time, and a test failed for each.
+- In the real app: recipe `select-many`, and `copy-cells` and `edit-rows` again. A drag past the bottom and right edges scrolls, and 50,000 rows copied to another X11 app.
+- Screenshots: `docs/screens/f7-block-menu.png`, `f7-pasted-past-end.png`, `f17-rows-picked.png`, `f17-rows-deleted.png`.
+- Not built, for a later round: filling a whole selection from one copied cell, selecting a whole column, `Ctrl Shift` with an arrow to jump to the edge, blocks picked apart, and "Copy as" CSV, JSON or SQL.
 
 ### F8: SQL editor focused database/schema and catalog filtering
 
@@ -1806,6 +1921,7 @@ Two reviews of `F14` found 20 problems, on the same branch and stores. 18 are fi
   - The check of rows without a match uses the names the table has now, and does not run for a key with the ends it was read with.
   - Escape in the constraint name takes back what was typed and closes the popover. Every other way out keeps it.
   - Enter in a field of the connection dialog does what its primary button says, "Save" or "Save and connect". In the search of Databases to show, and while the footer asks about a delete or a host key, it does nothing. On a button it presses that button.
+- **With panes, windows and grid selection** (merged into this branch, 2026-12-31): `ColumnInfo.generated` of the grid says that the server refuses a written value, and both drivers derive it from `ColumnDefault::Generated`, or from `GENERATED ALWAYS AS IDENTITY`. A Structure tab that moves to another window keeps its drafts, follows that window's object tree, and leaves an open popover behind.
 - **Simplifications taken**: one `column_list` for `id` and `(id, region)`, `PickOption::current(bool)`, one `Draft::key_over_what_is_there` for the check and "Show N rows", one `index_name` for the Key cell and Add index (which gave a taken name before), a condition in `candidates.rs` that decided nothing, and a second copy of `load_catalog`.
 - **Tests**: 12 more live tests in `ddl_conformance.rs` (49 in all), 12 more in `structure_cells.rs` (33 in all), 1 in `database_filter.rs`, and unit tests beside the code. 37 parts of the fixes were removed one at a time, and each made a test fail. `a_key_without_its_name_gets_it_on_the_next_apply` made its index after the structure was read, which the new check now finds, so it uses an index over the start of the column.
 - **Open**:
@@ -1864,6 +1980,9 @@ The list below is an audit, not the operator's list: every key binding in `app/s
   - An apply clears the steps, also a partial one, so undo never brings back a change the table has. An open cell editor keeps its own text undo.
   - Negative checks: without the clear on apply, or with card ids reused after an undo, a test fails.
   - Screenshot: `docs/screens/f17-undo.png`.
+- Items 2 to 4 (selection and bulk actions) are built, 2026-12-30. The findings are under `F7`. Two notes for this section:
+  - Each bulk action is one step, named with its size (`Undo delete 6 rows`). `Ctrl D` duplicates; `Ctrl Shift D` still does too.
+  - After Delete the rows stay selected, tinted red, so Delete again restores them, as the footer says then. When the grid does not hold every selected row it cannot tell that all are marked, so the footer keeps saying Delete and "Restore rows" is in the menu. The frame `Grid actions / 2` shows them without a selection.
 - Suggested order: 1 (undo), then 2 to 4 (selection and bulk actions), then 5 to 9 (small bindings, one commit each).
 - Tests: each binding gets a window test, and undo gets one per kind of step (edit, delete, add) plus redo. Negative checks as usual.
 

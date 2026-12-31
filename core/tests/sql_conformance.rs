@@ -17,13 +17,18 @@ use std::{
 
 use krust_core::{
     model::{
-        Cell, Column, ColumnKind, Direction, Filter, Op, ResultSet, RowChange, RowKey, Secret,
-        Sort, SqlConfig, TlsMode, Value,
+        BYTES_PREVIEW_LEN, Cell, Column, ColumnKind, Direction, Filter, Op, ResultSet, RowChange,
+        RowKey, Secret, Sort, SqlConfig, TlsMode, Value,
     },
     sql::{
-        Browse, ColumnDefault, ForeignKey, ForeignKeyColumn, IndexInfo, KeyOptions, Outcome,
-        ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableInfo, TableKind, TableRef,
-        browse::{Anchor, PAGE_ROWS, Query, REFERENCED_PAGE_ROWS, ReferencedRows, search_filter},
+        Browse, ColumnDefault, ColumnInfo, ForeignKey, ForeignKeyColumn, IndexInfo, KeyOptions,
+        Outcome, ReferencingKey, ReferentialAction, SqlDriver, SqlError, TableInfo, TableKind,
+        TableRef,
+        browse::{
+            Anchor, PAGE_ROWS, PageCache, Query, REFERENCED_PAGE_ROWS, ReferencedRows, Rows,
+            RowsError, search_filter,
+        },
+        edit::Edits,
         mariadb::MariaDbDriver,
         postgres::PgDriver,
     },
@@ -365,6 +370,7 @@ async fn type_matrix_reads_back_as_server_text(store: Store) {
                 limit: 10,
                 offset: 0,
                 seek: None,
+                keep_bytes: BYTES_PREVIEW_LEN,
             })
             .await
             .unwrap();
@@ -402,6 +408,7 @@ async fn browse_filters_sorts_and_pages(store: Store) {
                 limit,
                 offset,
                 seek: None,
+                keep_bytes: BYTES_PREVIEW_LEN,
             })
             .await?;
         Ok::<_, SqlError>(firsts(&page))
@@ -883,6 +890,7 @@ async fn apply_writes_a_change_set_in_one_transaction(store: Store) {
                 limit: 100,
                 offset: 0,
                 seek: None,
+                keep_bytes: BYTES_PREVIEW_LEN,
             })
             .await
             .unwrap();
@@ -1212,6 +1220,7 @@ async fn first_page_of_big_table(store: Store) {
                     limit: 500,
                     offset,
                     seek: None,
+                    keep_bytes: BYTES_PREVIEW_LEN,
                 })
                 .await
                 .unwrap();
@@ -1507,6 +1516,307 @@ async fn keyset_pages_match_offset_pages(store: Store) {
     }
 }
 
+/// A scratch table that this run alone uses, dropped and created anew.
+async fn scratch(db: &dyn SqlDriver, store: Store, name: &str, columns: &str) -> TableRef {
+    let table = store.table(&format!("{name}_{}", std::process::id()));
+    let quoted = db.dialect().quote_table(&table);
+    db.execute(&format!("DROP TABLE IF EXISTS {quoted}"))
+        .await
+        .unwrap();
+    db.execute(&format!("CREATE TABLE {quoted} ({columns})"))
+        .await
+        .unwrap();
+    table
+}
+
+async fn drop_table(db: &dyn SqlDriver, table: &TableRef) {
+    let quoted = db.dialect().quote_table(table);
+    db.execute(&format!("DROP TABLE {quoted}")).await.unwrap();
+}
+
+async fn bytes_are_written_as_they_are(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    // The last column is as narrow as its value.
+    let (columns, hex) = match store {
+        Store::Postgres => (
+            "id int PRIMARY KEY, a bytea, b bytea",
+            "encode(a, 'hex'), encode(b, 'hex')",
+        ),
+        Store::MariaDb => (
+            "id int PRIMARY KEY, a blob, b binary(2), c bit(10)",
+            "hex(a), hex(b), hex(c)",
+        ),
+    };
+    let table = scratch(&*db, store, "bytes", columns).await;
+    let quoted = db.dialect().quote_table(&table);
+    let every_byte: Vec<u8> = (0..=255).collect();
+    let bytes = |bytes: &[u8]| Value::Bytes(bytes.into());
+    let mut values = vec![
+        ("id".to_string(), Value::Text("1".into())),
+        ("a".into(), bytes(&every_byte)),
+        ("b".into(), bytes(&[0xde, 0xad])),
+    ];
+    let mut want = vec![
+        every_byte
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        "dead".to_string(),
+    ];
+    if store == Store::MariaDb {
+        values.push(("c".into(), bytes(&[2, 0xff])));
+        want.push("2ff".into());
+    }
+    let changes = [
+        RowChange::Insert { values },
+        RowChange::Update {
+            key: RowKey::new(vec![("id".into(), "1".into())]).unwrap(),
+            changes: vec![("b".into(), bytes(&[0, 0x5c]))],
+        },
+    ];
+    want[1] = "005c".into();
+    db.apply(&db.dialect().changes(&table, &changes))
+        .await
+        .unwrap();
+    let read = single_rows(
+        db.execute(&format!("SELECT {hex} FROM {quoted}"))
+            .await
+            .unwrap(),
+    );
+    let read: Vec<_> = texts(read.row(0))
+        .into_iter()
+        .map(|text| text.unwrap().to_lowercase())
+        .collect();
+    assert_eq!(read, want);
+    drop_table(&*db, &table).await;
+}
+
+/// The text of a float writes the same float again.
+async fn floats_read_back_as_they_are(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let float = match store {
+        Store::Postgres => "real",
+        Store::MariaDb => "float",
+    };
+    let columns = format!("id int PRIMARY KEY, f {float}, copy {float}");
+    let table = scratch(&*db, store, "floats", &columns).await;
+    let quoted = db.dialect().quote_table(&table);
+    db.execute(&format!(
+        "INSERT INTO {quoted} (id, f) VALUES (1, 123456.789), (2, 0.1), (3, 16777216), \
+         (4, 33333334), (5, 1e-10), (6, 3.40282e38), (7, -0.33333334), (8, 1e15)"
+    ))
+    .await
+    .unwrap();
+    let details = db.describe(&table).await.unwrap();
+    let columns: Vec<_> = details.columns.iter().map(|c| c.column.clone()).collect();
+    let page = Query::default().page(&table, &columns, &details.primary_key, 0, None);
+    let read = db.browse(&page).await.unwrap();
+    assert_eq!(read.row(1)[1], Cell::Text("0.1".into()));
+    let changes: Vec<_> = read
+        .rows()
+        .map(|row| {
+            let [id, f] = [0, 1].map(|at| texts(row)[at].clone().unwrap());
+            RowChange::Update {
+                key: RowKey::new(vec![("id".into(), id)]).unwrap(),
+                changes: vec![("copy".into(), Value::Text(f))],
+            }
+        })
+        .collect();
+    db.apply(&db.dialect().changes(&table, &changes))
+        .await
+        .unwrap();
+    let count = format!("SELECT count(*) FROM {quoted} WHERE f = copy");
+    let same = single_rows(db.execute(&count).await.unwrap());
+    assert_eq!(firsts(&same), ["8"]);
+    drop_table(&*db, &table).await;
+}
+
+async fn describe_tells_the_columns_that_the_server_computes(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let (columns, want): (_, &[bool]) = match store {
+        Store::Postgres => (
+            "id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+             n int GENERATED BY DEFAULT AS IDENTITY,
+             name text DEFAULT upper('x'),
+             upper_name text GENERATED ALWAYS AS (upper(name)) STORED",
+            &[true, false, false, true],
+        ),
+        Store::MariaDb => (
+            "id int AUTO_INCREMENT PRIMARY KEY,
+             name varchar(20) DEFAULT (upper('x')),
+             upper_name varchar(20) AS (upper(name)) STORED,
+             lower_name varchar(20) AS (lower(name)) VIRTUAL,
+             at timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp()",
+            &[false, false, true, true, false],
+        ),
+    };
+    let table = scratch(&*db, store, "generated", columns).await;
+    let generated = |columns: &[ColumnInfo]| -> Vec<bool> {
+        columns.iter().map(|info| info.generated).collect()
+    };
+    let details = db.describe(&table).await.unwrap();
+    assert_eq!(generated(&details.columns), want);
+    let catalog = db
+        .catalog_tables(std::slice::from_ref(&table.schema))
+        .await
+        .unwrap();
+    let listed = catalog.iter().find(|listed| listed.name == table.name);
+    assert_eq!(generated(&listed.unwrap().columns), want);
+    drop_table(&*db, &table).await;
+}
+
+/// A cut row that is pasted into a new row keeps its key, also when the new
+/// row was there before the cut.
+async fn a_new_row_takes_the_key_of_a_deleted_one(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let table = scratch(&*db, store, "key_moves", "id int PRIMARY KEY, name text").await;
+    let quoted = db.dialect().quote_table(&table);
+    db.execute(&format!("INSERT INTO {quoted} VALUES (1, 'old')"))
+        .await
+        .unwrap();
+    let columns = vec!["id".to_string(), "name".into()];
+    let mut edits = Edits::new(columns, &["id".into()]).unwrap();
+    let draft = edits.add_draft();
+    let text = |text: &str| Some(Value::Text(text.into()));
+    edits.set_draft(draft, 0, text("1"));
+    edits.set_draft(draft, 1, text("new"));
+    edits.set_deleted(&[Cell::Text("1".into()), Cell::Text("old".into())], true);
+    let statements: Vec<_> = edits
+        .statements(db.dialect(), &table)
+        .into_iter()
+        .map(|(_, statement)| statement)
+        .collect();
+    assert_eq!(db.apply(&statements).await.unwrap(), [1, 1]);
+    let rows = single_rows(
+        db.execute(&format!("SELECT name FROM {quoted}"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(firsts(&rows), ["new"]);
+    drop_table(&*db, &table).await;
+}
+
+/// The grid holds the start of a long binary value; an action that keeps the
+/// value reads the rest by the row's key, which may have several columns.
+async fn long_bytes_are_read_whole_by_key(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let kind = match store {
+        Store::Postgres => "bytea",
+        Store::MariaDb => "blob",
+    };
+    let columns = format!("a int, b varchar(20), data {kind}, more {kind}, PRIMARY KEY (a, b)");
+    let table = scratch(&*db, store, "whole", &columns).await;
+    let long = |seed: u8| (0..300).map(|n| n as u8 ^ seed).collect::<Vec<u8>>();
+    let insert = |a: &str, b: &str, data: Vec<u8>| RowChange::Insert {
+        values: vec![
+            ("a".into(), Value::Text(a.into())),
+            ("b".into(), Value::Text(b.into())),
+            ("data".into(), Value::Bytes(data)),
+        ],
+    };
+    let changes = [
+        insert("1", "x", long(1)),
+        insert("1", "y", long(2)),
+        insert("2", "x", vec![7]),
+    ];
+    db.apply(&db.dialect().changes(&table, &changes))
+        .await
+        .unwrap();
+    let details = db.describe(&table).await.unwrap();
+    let columns: Vec<_> = details.columns.iter().map(|c| c.column.clone()).collect();
+    let rows = PageCache::new(1)
+        .rows([0..1, 1..3])
+        .read(
+            &*db,
+            &Query::default(),
+            &table,
+            &columns,
+            &details.primary_key,
+            10,
+        )
+        .await
+        .unwrap();
+    let data = |rows: &Rows| -> Vec<Cell> { rows.iter().map(|(_, row)| row[2].clone()).collect() };
+    assert!(data(&rows)[..2].iter().all(Cell::is_cut));
+    assert_eq!(rows.cut_bytes(0..4), 600);
+    assert_eq!(rows.cut_bytes(3..4), 0);
+    let whole = |rows: Rows| rows.read_whole(&*db, &table, &columns, &details.primary_key, 0..4);
+    let read = whole(rows.clone()).await.unwrap();
+    let want = [long(1), long(2), vec![7]].map(|bytes| Cell::Bytes {
+        len: bytes.len() as u64,
+        preview: bytes,
+    });
+    assert_eq!(data(&read), want);
+    assert_eq!(read.cut_bytes(0..4), 0);
+
+    // Another client wrote a value of the same length, then took the row.
+    let quoted = db.dialect().quote_table(&table);
+    for change in [
+        format!(
+            "UPDATE {quoted} SET data = repeat('z', 300){} WHERE b = 'y'",
+            match store {
+                Store::Postgres => "::bytea",
+                Store::MariaDb => "",
+            }
+        ),
+        format!("DELETE FROM {quoted} WHERE b = 'y'"),
+    ] {
+        db.execute(&change).await.unwrap();
+        assert!(matches!(whole(rows.clone()).await, Err(RowsError::Changed)));
+    }
+    drop_table(&*db, &table).await;
+}
+
+/// An action on rows that the grid does not hold reads them, up to a limit.
+#[allow(clippy::single_range_in_vec_init)] // `0..MAX` is one range, not many rows.
+async fn rows_at_positions_are_read_up_to_a_limit(store: Store) {
+    let Some(db) = store.connect().await else {
+        return;
+    };
+    let table = store.table("big_table");
+    let columns = [Column {
+        name: "id".into(),
+        db_type: "bigint".into(),
+        kind: ColumnKind::Integer,
+    }];
+    let query = Query {
+        filter: None,
+        sort: Some(Sort {
+            column: "id".into(),
+            direction: Direction::Desc,
+        }),
+    };
+    let key = ["id".to_string()];
+    let read = async |ranges, limit| {
+        PageCache::new(1)
+            .rows(ranges)
+            .read(&*db, &query, &table, &columns, &key, limit)
+            .await
+    };
+    // Across a page boundary, and past the end of the table.
+    let rows = read(vec![1_498..1_502, 999_999..u64::MAX], 5)
+        .await
+        .unwrap();
+    let ids: Vec<_> = rows.iter().map(|(_, cells)| cells[0].clone()).collect();
+    let want = ["998502", "998501", "998500", "998499", "1"];
+    assert_eq!(ids, want.map(|id| Cell::Text(id.into())));
+    assert_eq!(rows.end(), Some(1_000_000));
+    assert!(matches!(
+        read(vec![0..u64::MAX], 5_000).await,
+        Err(RowsError::TooMany)
+    ));
+}
+
 /// The rows behind a foreign key: the referenced row first, then the rows
 /// after it in key order over several pages, without a gap or a repeat. The
 /// key is composite, not the primary key, and its text differs only in case
@@ -1790,5 +2100,11 @@ for_each_store!(
     table_browser_reads_of_big_table,
     keyset_pages_match_offset_pages,
     referenced_rows_start_at_the_key,
+    floats_read_back_as_they_are,
+    describe_tells_the_columns_that_the_server_computes,
+    a_new_row_takes_the_key_of_a_deleted_one,
+    bytes_are_written_as_they_are,
+    long_bytes_are_read_whole_by_key,
+    rows_at_positions_are_read_up_to_a_limit,
     describe_reads_single_and_composite_foreign_keys,
 );

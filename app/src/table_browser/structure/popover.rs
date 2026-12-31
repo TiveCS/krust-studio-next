@@ -190,12 +190,16 @@ impl Structure {
             return;
         }
         self.commit_key_name(window, cx);
+        self.drop_popover(cx);
+        window.focus(&self.rows_focus(cx), cx);
+    }
+
+    pub(super) fn drop_popover(&mut self, cx: &mut Context<Self>) {
         self.popover = None;
         self.columns.update(cx, |list, cx| {
             list.delegate_mut().hung = None;
             cx.notify();
         });
-        window.focus(&self.rows_focus(cx), cx);
         cx.notify();
     }
 

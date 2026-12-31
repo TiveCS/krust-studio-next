@@ -234,6 +234,7 @@ mod tests {
                     on_update: None,
                     attributes: Vec::new(),
                     check: None,
+                    generated: false,
                 })
                 .collect(),
             keys: keys

@@ -166,6 +166,13 @@ mod tests {
             "circle-alert",
             "corner-down-right",
             "ban",
+            "pin",
+            "pin-off",
+            "columns-2",
+            "rows-2",
+            "panel-top",
+            "app-window",
+            "square-arrow-down-left",
         ] {
             let path = format!("icons/{name}.svg");
             assert!(

@@ -28,6 +28,6 @@ Preconditions: the baseline.
 
 ## Gotchas
 
-- A second single click on the selected cell selects the whole row, and Ctrl+C then copies the row.
+- Blocks of cells and many rows are in [Select many cells and rows](./select-many.md).
 - A `NULL` cell copies as empty text.
 - This proves the X11 clipboard only. The report that led to this recipe was about Windows.

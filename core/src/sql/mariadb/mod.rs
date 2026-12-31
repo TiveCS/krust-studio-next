@@ -19,12 +19,13 @@ use tokio::sync::Mutex;
 
 use super::{
     Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo,
-    KeyOptions, Outcome, ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver,
+    KeyOptions, Outcome, Param, ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver,
     SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef,
+    dialect::is_mariadb_float,
     query::{CatalogKey, CatalogTable},
     tls::{connection_error, trusted_roots},
 };
-use crate::model::{Column, Filter, ResultSet, Secret, SqlConfig, TlsMode};
+use crate::model::{BYTES_PREVIEW_LEN, Column, Filter, ResultSet, Secret, SqlConfig, TlsMode};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -579,7 +580,7 @@ impl SqlDriver for MariaDbDriver {
             }
             let columns: Vec<Column> = meta.iter().map(text::statement_column).collect();
             let rows: Vec<Row> = result.collect().await.map_err(sql_error)?;
-            outcomes.push(Outcome::Rows(result_set(columns, rows)));
+            outcomes.push(Outcome::Rows(result_set(columns, rows, BYTES_PREVIEW_LEN)));
         }
         // A later statement that failed left its error behind.
         result.drop_result().await.map_err(sql_error)?;
@@ -590,7 +591,15 @@ impl SqlDriver for MariaDbDriver {
         let rows = self
             .statement_rows(&Dialect::MariaDb.browse(browse))
             .await?;
-        Ok(result_set(browse.columns.clone(), rows))
+        let mut set = result_set(browse.columns.clone(), rows, browse.keep_bytes);
+        for (index, column) in browse.columns.iter().enumerate() {
+            if is_mariadb_float(column) {
+                for row in 0..set.len() {
+                    text::shorten_float(set.cell_mut(row, index));
+                }
+            }
+        }
+        Ok(set)
     }
 
     async fn count(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64> {
@@ -719,7 +728,7 @@ impl SqlDriver for MariaDbDriver {
     }
 }
 
-fn result_set(columns: Vec<Column>, rows: Vec<Row>) -> ResultSet {
+fn result_set(columns: Vec<Column>, rows: Vec<Row>, keep_bytes: usize) -> ResultSet {
     let kinds: Vec<_> = columns.iter().map(|column| column.kind).collect();
     let mut set = ResultSet::new(columns);
     for row in rows {
@@ -727,14 +736,13 @@ fn result_set(columns: Vec<Column>, rows: Vec<Row>) -> ResultSet {
             kinds
                 .iter()
                 .zip(row.unwrap())
-                .map(|(kind, value)| text::cell(*kind, value)),
+                .map(|(kind, value)| text::cell(*kind, value, keep_bytes)),
         );
     }
     set
 }
 
-/// The parameters of a built statement, each one text that the server
-/// converts to the type the statement needs.
+/// The parameters of a built statement.
 fn params(statement: &Statement) -> Params {
     if statement.params.is_empty() {
         return Params::Empty;
@@ -743,7 +751,10 @@ fn params(statement: &Statement) -> Params {
         statement
             .params
             .iter()
-            .map(|param| Value::from(param.as_str()))
+            .map(|param| match param {
+                Param::Text(text) => Value::from(text.as_str()),
+                Param::Bytes(bytes) => Value::Bytes(bytes.clone()),
+            })
             .collect(),
     )
 }
@@ -780,8 +791,8 @@ fn mariadb_column_info(
     // A nullable column without a default reports the default `NULL`; a
     // string default comes quoted, as `'new'`.
     let default: Option<String> = get(row, offset + 4)?;
-    let generated: Option<String> = get(row, offset + 8)?;
-    let default = match generated.filter(|expression| !expression.is_empty()) {
+    let expression: Option<String> = get(row, offset + 8)?;
+    let default = match expression.filter(|expression| !expression.is_empty()) {
         Some(expression) => Some(ColumnDefault::Generated {
             expression,
             stored: extra.starts_with("STORED"),
@@ -791,6 +802,7 @@ fn mariadb_column_info(
             .filter(|default| default != "NULL")
             .map(ColumnDefault::Expression),
     };
+    let generated = matches!(default, Some(ColumnDefault::Generated { .. }));
     let comment: Option<String> = get(row, offset + 5)?;
     let collation: Option<String> = get(row, offset + 7)?;
     Ok(ColumnInfo {
@@ -806,6 +818,7 @@ fn mariadb_column_info(
         on_update,
         attributes,
         check: None,
+        generated,
     })
 }
 

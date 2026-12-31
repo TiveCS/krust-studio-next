@@ -1,7 +1,10 @@
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
-use super::{Anchor, PAGE_ROWS};
-use crate::model::{Cell, ResultSet};
+use super::{PAGE_ROWS, PageRead, Query, Rows};
+use crate::{
+    model::{Cell, Column, ResultSet},
+    sql::TableRef,
+};
 
 /// The pages of one query that the grid holds, and the page to read next.
 ///
@@ -10,7 +13,8 @@ use crate::model::{Cell, ResultSet};
 /// pages and drops the ones farthest from the viewport, so memory stays flat
 /// however far the user scrolls.
 pub struct PageCache {
-    pages: HashMap<u64, ResultSet>,
+    /// Shared with the actions that work on [`Rows`].
+    pages: HashMap<u64, Arc<ResultSet>>,
     reading: Option<Ticket>,
     generation: u64,
     capacity: usize,
@@ -67,21 +71,23 @@ impl PageCache {
         (index < page.len()).then(|| page.row(index))
     }
 
-    /// A held row to read `page` from: the last row of the page before when
-    /// that page is full, else the first row of the page after.
-    pub fn anchor(&self, page: u64) -> Option<Anchor<'_>> {
-        let before = page
-            .checked_sub(1)
-            .and_then(|before| self.pages.get(&before))
-            .filter(|before| before.len() as u64 == PAGE_ROWS);
-        if let Some(before) = before {
-            return Some(Anchor::After(before.row(before.len() - 1)));
-        }
-        let after = self
-            .pages
-            .get(&(page + 1))
-            .filter(|after| !after.is_empty())?;
-        Some(Anchor::Before(after.row(0)))
+    /// The read of page `page` of `query`, which fits it to the held pages
+    /// beside it.
+    pub fn read(
+        &self,
+        page: u64,
+        query: &Query,
+        table: &TableRef,
+        columns: &[Column],
+        primary_key: &[String],
+    ) -> PageRead {
+        PageRead::new(&self.pages, query, table, columns, primary_key, page)
+    }
+
+    /// The rows at `ranges`, which are in order and apart, from the held
+    /// pages. [`Rows::read`] fetches the ones that are missing.
+    pub fn rows(&self, ranges: impl IntoIterator<Item = Range<u64>>) -> Rows {
+        Rows::new(ranges, self.pages.clone())
     }
 
     /// The next page to read for the rows in `viewport` of a grid that shows
@@ -103,12 +109,14 @@ impl PageCache {
     }
 
     /// Takes the outcome of a read: its rows, or `None` when it failed.
-    /// Returns `false`, and keeps nothing, when the ticket is stale.
+    /// Returns `false`, and keeps nothing, when the ticket is stale. A page
+    /// that `pinned` names stays however far it is, on top of the capacity.
     pub fn finish(
         &mut self,
         ticket: Ticket,
         rows: Option<ResultSet>,
         viewport: Range<u64>,
+        pinned: impl Fn(u64) -> bool,
     ) -> bool {
         if ticket.generation != self.generation {
             return false;
@@ -117,13 +125,17 @@ impl PageCache {
             self.reading = None;
         }
         if let Some(rows) = rows {
-            self.pages.insert(ticket.page, rows);
+            self.pages.insert(ticket.page, Arc::new(rows));
             while self.pages.len() > self.capacity {
-                let farthest = *self
+                let farthest = self
                     .pages
                     .keys()
-                    .max_by_key(|page| distance(**page, &viewport))
-                    .expect("the cache is over capacity, so it holds a page");
+                    .copied()
+                    .filter(|page| !pinned(*page))
+                    .max_by_key(|page| distance(*page, &viewport));
+                let Some(farthest) = farthest else {
+                    break;
+                };
                 self.pages.remove(&farthest);
             }
         }
@@ -176,7 +188,12 @@ mod tests {
         let mut read = Vec::new();
         while let Some(ticket) = cache.next(viewport.clone(), total) {
             read.push(ticket.page);
-            assert!(cache.finish(ticket, Some(page(ticket.page, PAGE_ROWS)), viewport.clone()));
+            assert!(cache.finish(
+                ticket,
+                Some(page(ticket.page, PAGE_ROWS)),
+                viewport.clone(),
+                |_| false
+            ));
         }
         read
     }
@@ -200,7 +217,7 @@ mod tests {
         assert_eq!(first.page, 0);
         assert_eq!(cache.next(0..30, 1_000_000), None, "page 0 is in flight");
         // A failed read frees the slot, and the page is asked for again.
-        assert!(cache.finish(first, None, 0..30));
+        assert!(cache.finish(first, None, 0..30, |_| false));
         assert_eq!(cache.next(0..30, 1_000_000).unwrap().page, 0);
     }
 
@@ -223,14 +240,14 @@ mod tests {
         let new = cache.next(0..30, 1_000).unwrap();
         assert_eq!(new.page, 0);
         assert_ne!(old, new);
-        assert!(!cache.finish(old, Some(page(0, 3)), 0..30));
+        assert!(!cache.finish(old, Some(page(0, 3)), 0..30, |_| false));
         assert!(cache.is_empty(), "the stale page was not kept");
         assert_eq!(
             cache.next(0..30, 1_000),
             None,
             "the new read is still in flight"
         );
-        assert!(cache.finish(new, Some(page(0, PAGE_ROWS)), 0..30));
+        assert!(cache.finish(new, Some(page(0, PAGE_ROWS)), 0..30, |_| false));
         assert_eq!(cache.len(), 1);
     }
 
@@ -254,29 +271,16 @@ mod tests {
     }
 
     #[test]
-    fn a_page_anchors_on_the_full_page_before_it_or_the_page_after_it() {
-        let mut cache = PageCache::new(20);
-        assert_eq!(cache.anchor(3), None, "nothing held");
-        for (page, len) in [(2, PAGE_ROWS), (5, PAGE_ROWS)] {
-            let ticket = Ticket {
-                generation: cache.generation(),
-                page,
-            };
-            assert!(cache.finish(ticket, Some(self::page(page, len)), 0..30));
+    fn a_pinned_page_outlives_the_scroll() {
+        let mut cache = PageCache::new(3);
+        for start in (0..20_000).step_by(500) {
+            while let Some(ticket) = cache.next(start..start + 30, 20_000) {
+                let rows = Some(page(ticket.page, PAGE_ROWS));
+                assert!(cache.finish(ticket, rows, start..start + 30, |page| page == 2));
+            }
+            assert!(cache.len() <= 4, "{} pages at row {start}", cache.len());
         }
-        let last_of_2 = [Cell::Text((3 * PAGE_ROWS - 1).to_string())];
-        let first_of_5 = [Cell::Text((5 * PAGE_ROWS).to_string())];
-        assert_eq!(cache.anchor(3), Some(Anchor::After(&last_of_2[..])));
-        assert_eq!(cache.anchor(4), Some(Anchor::Before(&first_of_5[..])));
-        assert_eq!(cache.anchor(0), None);
-
-        // A short page is the end of the rows, so nothing follows it.
-        let mut cache = PageCache::new(20);
-        let ticket = Ticket {
-            generation: cache.generation(),
-            page: 0,
-        };
-        assert!(cache.finish(ticket, Some(page(0, 3)), 0..30));
-        assert_eq!(cache.anchor(1), None);
+        assert_eq!(cache.row(1_200), Some(&[Cell::Text("1200".into())][..]));
+        assert_eq!(cache.row(700), None);
     }
 }
