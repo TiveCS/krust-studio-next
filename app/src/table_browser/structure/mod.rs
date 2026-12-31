@@ -301,7 +301,7 @@ impl Structure {
             }));
         }
         let mut structure = Self {
-            draft: Draft::of(&details),
+            draft: Draft::of(&table, &details),
             history: History::default(),
             driver,
             owner,
@@ -809,7 +809,7 @@ impl Structure {
         let empty = if self.draft.is_new_table() {
             first_draft()
         } else {
-            Draft::of(&self.details)
+            Draft::of(&self.table, &self.details)
         };
         self.step(discard_label(self.draft.len()), |draft| {
             draft.become_step(|draft| {
@@ -915,7 +915,7 @@ impl Structure {
     ) -> bool {
         let shown = self.draft.clone();
         self.notice = None;
-        self.draft.rebase(&details);
+        self.draft.rebase(&self.table, &details);
         self.details = details;
         if self.draft != shown {
             // An older step has the structure as it was read then.

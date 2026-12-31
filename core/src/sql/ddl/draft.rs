@@ -151,19 +151,23 @@ impl Pending {
         }
     }
 
-    /// Takes in that columns of the table have other names now, each `was`
-    /// with its `now`: the server renamed them in the key and the index that
-    /// this change was read with, too.
-    fn follow_renames(&mut self, renames: &[(ColumnKey, ColumnKey)]) {
+    /// Takes in that columns of `table`, the draft's own, have other names
+    /// now, each `was` with its `now`: the server renamed them in the key and
+    /// the index that this change was read with, too.
+    fn follow_renames(&mut self, renames: &[(ColumnKey, ColumnKey)], table: Option<&TableRef>) {
+        let points_home = |key: &NewForeignKey| table == Some(&key.referenced_table);
         let names: Vec<&mut String> = match self {
-            Self::ChangeForeignKey { from, to, .. } => from
-                .columns
-                .iter_mut()
-                .map(|pair| &mut pair.column)
-                .chain(&mut from.options.delete_columns)
-                .chain(&mut to.options.delete_columns)
-                .collect(),
-            Self::AddForeignKey(key) => key.options.delete_columns.iter_mut().collect(),
+            Self::ChangeForeignKey { from, to, .. } => {
+                let own = points_home(to);
+                names_in(from, table)
+                    .into_iter()
+                    .chain(names_as_read(to, own))
+                    .collect()
+            }
+            Self::AddForeignKey(key) => {
+                let own = points_home(key);
+                names_as_read(key, own)
+            }
             Self::DropIndex(index) => index.columns.iter_mut().collect(),
             _ => Vec::new(),
         };
@@ -197,6 +201,25 @@ impl Pending {
             _ => false,
         }
     }
+}
+
+/// The names of columns of `table` that `key` holds: our columns, and the ones
+/// they point at when the key points at its own table.
+fn names_in<'a>(key: &'a mut ForeignKey, table: Option<&TableRef>) -> Vec<&'a mut String> {
+    let own = table == Some(&key.referenced_table);
+    let pairs = key.columns.iter_mut().flat_map(|pair| {
+        let theirs = own.then_some(&mut pair.referenced_column);
+        std::iter::once(&mut pair.column).chain(theirs)
+    });
+    pairs.chain(&mut key.options.delete_columns).collect()
+}
+
+/// The names that `key` holds as they were read. With `own`, the key points at
+/// its own table.
+fn names_as_read(key: &mut NewForeignKey, own: bool) -> Vec<&mut String> {
+    let theirs = key.columns.iter_mut().map(|(_, theirs)| theirs);
+    let theirs = theirs.filter(|_| own);
+    theirs.chain(&mut key.options.delete_columns).collect()
 }
 
 /// Whether `index` can serve `key`: the key's columns come first in it, in
@@ -251,6 +274,8 @@ pub struct DraftColumn {
 /// The pending changes to one table.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Draft {
+    /// `None` while the table does not exist yet.
+    table: Option<TableRef>,
     /// The columns as read, in table order. Empty for a new table.
     read: Vec<ColumnDef>,
     indexes: Vec<IndexInfo>,
@@ -263,9 +288,10 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// No changes yet to the table `details` describes.
-    pub fn of(details: &TableDetails) -> Self {
+    /// No changes yet to `table`, which `details` describes.
+    pub fn of(table: &TableRef, details: &TableDetails) -> Self {
         Self {
+            table: Some(table.clone()),
             read: details.columns.iter().map(ColumnDef::from).collect(),
             indexes: details.indexes.clone(),
             foreign_keys: details.foreign_keys.clone(),
@@ -819,8 +845,7 @@ impl Draft {
 
     fn renamed_key(&self, read: &ForeignKey) -> ForeignKey {
         let mut key = read.clone();
-        let columns = key.columns.iter_mut().map(|pair| &mut pair.column);
-        for name in columns.chain(&mut key.options.delete_columns) {
+        for name in names_in(&mut key, self.table.as_ref()) {
             *name = self.renamed(name);
         }
         key
@@ -988,7 +1013,7 @@ impl Draft {
             {
                 card.pending = Pending::AddForeignKey(to.clone());
             }
-            card.pending.follow_renames(&now_read);
+            card.pending.follow_renames(&now_read, self.table.as_ref());
             for key in card.pending.keys_mut() {
                 if let Some((_, read)) = now_read.iter().find(|(was, _)| was == key) {
                     *key = read.clone();
@@ -1003,10 +1028,11 @@ impl Draft {
     /// and the card goes when nothing is left of it. A changed key that
     /// MariaDB left under its temporary name ([`temporary_key_name`]) keeps
     /// its card, which has only the name to change then.
-    pub fn rebase(&mut self, details: &TableDetails) {
+    pub fn rebase(&mut self, table: &TableRef, details: &TableDetails) {
         if self.new_table.is_some() {
             return;
         }
+        self.table = Some(table.clone());
         self.read = details.columns.iter().map(ColumnDef::from).collect();
         self.indexes = details.indexes.clone();
         self.foreign_keys = details.foreign_keys.clone();
@@ -1095,8 +1121,10 @@ impl Draft {
         keys.iter().map(|key| self.name_of(key)).collect()
     }
 
-    /// `key` with our columns' names as they will be.
+    /// `key` with the names that this table's columns will have, also where
+    /// the key points at its own table.
     fn named_key(&self, key: &NewForeignKey) -> Option<ForeignKey> {
+        let own = self.table.as_ref() == Some(&key.referenced_table);
         Some(ForeignKey {
             name: key.name.clone(),
             columns: key
@@ -1105,7 +1133,11 @@ impl Draft {
                 .map(|(ours, theirs)| {
                     Some(ForeignKeyColumn {
                         column: self.name_of(ours)?,
-                        referenced_column: theirs.clone(),
+                        referenced_column: if own {
+                            self.renamed(theirs)
+                        } else {
+                            theirs.clone()
+                        },
                     })
                 })
                 .collect::<Option<_>>()?,
@@ -1278,6 +1310,11 @@ mod tests {
         }
     }
 
+    /// What [`orders`] describes.
+    fn table() -> TableRef {
+        TableRef::new("public", "orders")
+    }
+
     fn read(name: &str) -> ColumnKey {
         ColumnKey::Read(name.into())
     }
@@ -1305,7 +1342,7 @@ mod tests {
 
     #[test]
     fn an_edit_is_one_card_per_column_and_undoing_it_by_hand_drops_it() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         draft.edit_column(&read("note"), |c| c.name = "remark".into());
         draft.edit_column(&read("note"), |c| c.data_type = "varchar(200)".into());
         draft.edit_column(&read("note"), |c| c.nullable = false);
@@ -1337,7 +1374,7 @@ mod tests {
 
     #[test]
     fn a_new_column_is_edited_in_its_card_and_deleting_it_drops_the_card() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         let added = draft.add_column(ColumnDef::new("column_4", "text"));
         draft.edit_column(&added, |c| {
             c.name = "tier".into();
@@ -1356,7 +1393,7 @@ mod tests {
 
     #[test]
     fn a_deleted_column_drops_its_edit_stays_listed_and_comes_back() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         draft.edit_column(&read("note"), |c| c.comment = Some("x".into()));
         draft.delete_column(&read("note"));
         assert_eq!(kinds(&draft), ["drop"], "the edit went with the delete");
@@ -1371,7 +1408,7 @@ mod tests {
 
     #[test]
     fn changes_run_drops_first_and_additions_last() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         let added = draft.add_column(ColumnDef::new("zone_id", "bigint"));
         draft.add_foreign_key(new_key("orders_zone_fk", added.clone()));
         draft.add_index("orders_zone_idx".into(), vec![added.clone()], false);
@@ -1408,7 +1445,7 @@ mod tests {
 
     #[test]
     fn undo_drops_one_card() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         draft.edit_column(&read("note"), |c| c.nullable = false);
         draft.drop_index("orders_customer_idx");
         let index_card = draft.dropped_index("orders_customer_idx").unwrap();
@@ -1419,7 +1456,7 @@ mod tests {
 
     #[test]
     fn dropping_an_added_index_or_key_takes_it_back() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         draft.add_index("new_idx".into(), vec![read("note")], true);
         draft.add_foreign_key(new_key("new_fk", read("note")));
         draft.drop_index("new_idx");
@@ -1433,7 +1470,7 @@ mod tests {
 
     #[test]
     fn a_changed_key_is_one_change() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         let read_key = KeyRef::Read("orders_customer_fk".into());
         let [(at, key)] = draft.keys_on(&read("customer_id")).try_into().unwrap();
         assert_eq!(at, read_key);
@@ -1479,7 +1516,7 @@ mod tests {
 
     /// `orders` with its key set to `CASCADE` in the draft.
     fn cascading() -> Draft {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         let key = KeyRef::Read("orders_customer_fk".into());
         draft.edit_foreign_key(&key, |key| key.on_delete = ReferentialAction::Cascade);
         draft
@@ -1509,7 +1546,7 @@ mod tests {
         draft.applied(&ids[..1]);
         let mut details = orders();
         details.foreign_keys.clear();
-        draft.rebase(&details);
+        draft.rebase(&table(), &details);
         assert_eq!(kinds(&draft), ["alter", "add key"]);
         assert_eq!(draft.changes()[1].0, ids[2], "the add keeps its card");
     }
@@ -1517,7 +1554,7 @@ mod tests {
     #[test]
     fn what_needs_the_old_key_gone_runs_after_the_changed_key() {
         // The key moves to a new column, and its old column goes.
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         let account = draft.add_column(ColumnDef::new("account_id", "bigint"));
         let key = KeyRef::Read("orders_customer_fk".into());
         draft.edit_foreign_key(&key, |key| key.columns[0].0 = account.clone());
@@ -1534,7 +1571,7 @@ mod tests {
         // `NOT NULL` waits for the end of `SET NULL`, and so does a move.
         let mut details = orders();
         details.foreign_keys[0].on_delete = ReferentialAction::SetNull;
-        let mut draft = Draft::of(&details);
+        let mut draft = Draft::of(&table(), &details);
         draft.edit_foreign_key(&key, |key| key.on_delete = ReferentialAction::Cascade);
         draft.edit_column(&read("customer_id"), |c| c.nullable = false);
         draft.move_column(&read("customer_id"), None);
@@ -1558,7 +1595,7 @@ mod tests {
         details.columns[1].column.name = "client_id".into();
         details.indexes[0].columns = vec!["client_id".into()];
         details.foreign_keys = vec![key("orders_customer_fk", "client_id")];
-        draft.rebase(&details);
+        draft.rebase(&table(), &details);
         assert_eq!(kinds(&draft), ["change key"]);
 
         // Each column has the name of the other one now.
@@ -1567,7 +1604,7 @@ mod tests {
             to: new_key("k", read("a")),
             delete: CardId(9),
         };
-        pending.follow_renames(&[(read("a"), read("b")), (read("b"), read("a"))]);
+        pending.follow_renames(&[(read("a"), read("b")), (read("b"), read("a"))], None);
         assert!(matches!(&pending, Pending::ChangeForeignKey { from, .. }
                 if from.columns[0].column == "b"));
 
@@ -1576,13 +1613,66 @@ mod tests {
         draft.delete_column(&read("customer_id"));
         assert_eq!(kinds(&draft), ["drop key", "drop"]);
         // The key goes back to its own column when the one it moved to goes.
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         let account = draft.add_column(ColumnDef::new("account_id", "bigint"));
         let at = KeyRef::Read("orders_customer_fk".into());
         draft.edit_foreign_key(&at, |key| key.columns[0].0 = account.clone());
         draft.delete_column(&account);
         assert!(draft.is_empty());
         assert!(draft.foreign_key(&at).is_some());
+    }
+
+    /// `orders` with a key from `parent` to its own `id`.
+    fn tree() -> TableDetails {
+        let mut details = orders();
+        details.columns.push(info("parent", "bigint", true));
+        let mut own = key("orders_parent_fk", "parent");
+        own.referenced_table = table();
+        details.foreign_keys = vec![own];
+        details
+    }
+
+    #[test]
+    fn a_key_to_its_own_table_follows_a_rename_at_both_ends() {
+        let ends = |key: &ForeignKey| {
+            let [pair] = key.columns.as_slice() else {
+                panic!("one pair: {key:?}")
+            };
+            (pair.column.clone(), pair.referenced_column.clone())
+        };
+        let now = ("parent".to_owned(), "node_id".to_owned());
+        let mut draft = Draft::of(&table(), &tree());
+        let at = KeyRef::Read("orders_parent_fk".into());
+        draft.edit_foreign_key(&at, |key| key.on_delete = ReferentialAction::Cascade);
+        let mut second = new_key("second_fk", read("note"));
+        second.referenced_table = table();
+        draft.add_foreign_key(second);
+        // A key to another table has an `id` of its own.
+        draft.add_foreign_key(new_key("other_fk", read("note")));
+        draft.edit_column(&read("id"), |c| c.name = "node_id".into());
+        let changes = draft.changes();
+        let [
+            (rename, SchemaChange::AlterColumn { .. }),
+            (_, SchemaChange::ChangeForeignKey { from, to, .. }),
+            (_, SchemaChange::AddForeignKey(second)),
+            (_, SchemaChange::AddForeignKey(other)),
+        ] = changes.as_slice()
+        else {
+            panic!("{changes:?}");
+        };
+        assert_eq!((ends(from), ends(to)), (now.clone(), now));
+        assert_eq!(ends(second).1, "node_id");
+        assert_eq!(ends(other).1, "id");
+
+        // The rename ran and the keys did not: each keeps its card.
+        draft.applied(&[*rename]);
+        let mut details = tree();
+        details.columns[0].column.name = "node_id".into();
+        details.foreign_keys[0].columns[0].referenced_column = "node_id".into();
+        draft.rebase(&table(), &details);
+        let left: Vec<SchemaChange> = draft.changes().into_iter().map(|(_, c)| c).collect();
+        let before: Vec<SchemaChange> = changes[1..].iter().map(|(_, c)| c.clone()).collect();
+        assert_eq!(left, before);
     }
 
     #[test]
@@ -1592,7 +1682,7 @@ mod tests {
         let mut details = orders();
         details.foreign_keys[0].name = temporary_key_name("orders_customer_fk");
         details.foreign_keys[0].on_delete = ReferentialAction::Cascade;
-        draft.rebase(&details);
+        draft.rebase(&table(), &details);
         let changes = draft.changes();
         let [(id, SchemaChange::ChangeForeignKey { from, to, .. })] = changes.as_slice() else {
             panic!("{changes:?}");
@@ -1608,7 +1698,7 @@ mod tests {
             column: "note".into(),
             referenced_column: "region".into(),
         });
-        let mut draft = Draft::of(&details);
+        let mut draft = Draft::of(&table(), &details);
         assert_eq!(draft.keys_on(&read("customer_id")).len(), 1);
         assert_eq!(
             draft.keys_on(&read("customer_id")),
@@ -1661,7 +1751,7 @@ mod tests {
 
     #[test]
     fn rebase_keeps_the_cards_that_still_fit() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         draft.edit_column(&read("note"), |c| c.comment = Some("ran".into()));
         let alter = draft.cards()[0].id;
         draft.delete_column(&read("customer_id"));
@@ -1671,19 +1761,19 @@ mod tests {
         draft.applied(&[alter]);
         let mut details = orders();
         details.columns[2].comment = Some("ran".into());
-        draft.rebase(&details);
+        draft.rebase(&table(), &details);
         assert_eq!(kinds(&draft), ["drop index", "drop", "add"]);
         assert_eq!(draft.columns()[2].column.comment.as_deref(), Some("ran"));
 
         // Someone dropped the index meanwhile: its delete goes.
         details.indexes.clear();
-        draft.rebase(&details);
+        draft.rebase(&table(), &details);
         assert_eq!(kinds(&draft), ["drop", "add"]);
     }
 
     #[test]
     fn rebase_makes_an_edit_to_what_the_table_has_now() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         draft.edit_column(&read("note"), |c| c.comment = Some("mine".into()));
         draft.edit_column(&read("id"), |c| c.data_type = "integer".into());
         draft.move_column(&read("customer_id"), None);
@@ -1697,7 +1787,7 @@ mod tests {
         details.columns[2].column.db_type = "varchar(200)".into();
         details.columns[2].nullable = false;
         details.foreign_keys[0].on_delete = ReferentialAction::Cascade;
-        draft.rebase(&details);
+        draft.rebase(&table(), &details);
         assert_eq!(kinds(&draft), ["alter", "move", "change key"]);
         let note = ColumnDef::from(&details.columns[2]);
         let changes = draft.changes();
@@ -1726,7 +1816,7 @@ mod tests {
         // Both are gone now, and so are their cards.
         details.columns.pop();
         details.foreign_keys.clear();
-        draft.rebase(&details);
+        draft.rebase(&table(), &details);
         assert_eq!(kinds(&draft), ["move"]);
     }
 
@@ -1748,7 +1838,7 @@ mod tests {
 
     #[test]
     fn a_rename_carries_into_drafted_indexes_and_keys() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         let zone = draft.add_column(ColumnDef::new("column_4", "bigint"));
         draft.add_index("zone_idx".into(), vec![zone.clone(), read("note")], false);
         draft.add_foreign_key(new_key("zone_fk", zone.clone()));
@@ -1786,7 +1876,7 @@ mod tests {
 
     #[test]
     fn deleting_a_column_takes_the_indexes_and_keys_that_name_it() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         let zone = draft.add_column(ColumnDef::new("zone_id", "bigint"));
         draft.add_index("zone_idx".into(), vec![zone.clone()], false);
         draft.add_foreign_key(new_key("zone_fk", zone.clone()));
@@ -1812,7 +1902,7 @@ mod tests {
 
     #[test]
     fn what_is_left_after_a_partial_apply_names_the_columns_as_they_are() {
-        let mut draft = Draft::of(&orders());
+        let mut draft = Draft::of(&table(), &orders());
         let zone = draft.add_column(ColumnDef::new("zone_id", "bigint"));
         draft.add_index("zone_idx".into(), vec![zone.clone()], false);
         draft.edit_column(&read("note"), |c| c.name = "remark".into());
@@ -1833,7 +1923,7 @@ mod tests {
         let mut details = orders();
         details.columns[2].column.name = "remark".into();
         details.columns.push(info("zone_id", "bigint", true));
-        draft.rebase(&details);
+        draft.rebase(&table(), &details);
         assert_eq!(
             added(&draft),
             [
@@ -1844,7 +1934,7 @@ mod tests {
 
         // Someone dropped `zone_id` meanwhile: its index goes.
         details.columns.pop();
-        draft.rebase(&details);
+        draft.rebase(&table(), &details);
         assert_eq!(kinds(&draft), ["add key"]);
 
         // Once a new table exists, its index names the column the table has.
@@ -1852,14 +1942,17 @@ mod tests {
         let id = ColumnKey::New(CardId(1));
         table.add_index("t_idx".into(), vec![id], true);
         table.applied(&[CardId::CREATE_TABLE]);
-        table.rebase(&TableDetails {
-            columns: vec![info("id", "bigint", true)],
-            primary_key: Vec::new(),
-            foreign_keys: Vec::new(),
-            indexes: Vec::new(),
-            estimated_rows: None,
-            kind: TableKind::Table,
-        });
+        table.rebase(
+            &super::tests::table(),
+            &TableDetails {
+                columns: vec![info("id", "bigint", true)],
+                primary_key: Vec::new(),
+                foreign_keys: Vec::new(),
+                indexes: Vec::new(),
+                estimated_rows: None,
+                kind: TableKind::Table,
+            },
+        );
         assert_eq!(added(&table), [("t_idx".to_string(), vec!["id".into()])]);
     }
 }

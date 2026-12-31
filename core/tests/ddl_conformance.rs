@@ -620,7 +620,7 @@ async fn postgres_an_identity_starts_past_the_rows() {
                     .await
                     .unwrap();
             }
-            let mut draft = Draft::of(&db.describe(&table).await.unwrap());
+            let mut draft = Draft::of(&table, &db.describe(&table).await.unwrap());
             draft.edit_column(&ours("it's Id"), |column| {
                 column.default = Some(ColumnDefault::AutoIncrement);
             });
@@ -677,7 +677,7 @@ async fn postgres_a_changed_key_keeps_what_krust_does_not_offer() {
             }
         );
 
-        let mut draft = Draft::of(&before);
+        let mut draft = Draft::of(&family.child, &before);
         for name in [key.clone(), format!("{key}_full")] {
             draft.edit_foreign_key(&KeyRef::Read(name), |key| {
                 key.on_update = ReferentialAction::Cascade;
@@ -708,7 +708,7 @@ async fn postgres_a_changed_key_keeps_what_krust_does_not_offer() {
              WHERE conrelid = '{child}'::regclass AND contype = 'f'"
         );
         let was = value(&db, &oid).await;
-        let mut draft = Draft::of(&after);
+        let mut draft = Draft::of(&family.child, &after);
         draft.edit_foreign_key(&family.read_key(), |key| key.name += "_2");
         apply(&db, &family.child, &draft).await.unwrap();
         let renamed = db.describe(&family.child).await.unwrap();
@@ -726,7 +726,7 @@ async fn a_refused_key_leaves_the_old_one(store: Store) {
     with_scratch(store, family.tables(), move |db| async move {
         let before = family.create(&db, "ON DELETE CASCADE").await;
         for name in [family.key.clone(), format!("{}_2", family.key)] {
-            let mut draft = Draft::of(&before);
+            let mut draft = Draft::of(&family.child, &before);
             draft.edit_foreign_key(&family.read_key(), |key| {
                 key.name = name.clone();
                 key.referenced_table = family.new.clone();
@@ -746,7 +746,7 @@ async fn a_changed_rule_keeps_the_name_of_the_key(store: Store) {
     let family = Family::new(store, "f14_rule");
     with_scratch(store, family.tables(), move |db| async move {
         let before = family.create(&db, "ON DELETE CASCADE").await;
-        let mut draft = Draft::of(&before);
+        let mut draft = Draft::of(&family.child, &before);
         draft.edit_foreign_key(&family.read_key(), |key| {
             key.on_delete = ReferentialAction::SetNull;
         });
@@ -770,7 +770,7 @@ async fn a_changed_key_gets_another_name(store: Store) {
     with_scratch(store, family.tables(), move |db| async move {
         let before = family.create(&db, "").await;
         let name = format!("{}_2", family.key);
-        let mut draft = Draft::of(&before);
+        let mut draft = Draft::of(&family.child, &before);
         draft.edit_foreign_key(&family.read_key(), |key| {
             key.name = name.clone();
             key.on_delete = ReferentialAction::Cascade;
@@ -798,7 +798,7 @@ async fn a_key_moves_to_other_columns_or_stays(store: Store) {
     let family = Family::new(store, "f14_moved");
     with_scratch(store, family.tables(), move |db| async move {
         let before = family.create(&db, "").await;
-        let mut draft = Draft::of(&before);
+        let mut draft = Draft::of(&family.child, &before);
         draft.edit_foreign_key(&family.read_key(), |key| {
             key.columns.push((ours("b"), "region".into()));
         });
@@ -815,7 +815,7 @@ async fn a_key_moves_to_other_columns_or_stays(store: Store) {
         ))
         .await
         .unwrap();
-        let mut draft = Draft::of(&wide);
+        let mut draft = Draft::of(&family.child, &wide);
         draft.edit_foreign_key(&family.read_key(), |key| {
             key.columns = vec![(ours("b"), "id".into())];
         });
@@ -833,7 +833,7 @@ async fn a_key_moves_to_other_columns_or_stays(store: Store) {
         assert_eq!(index_names(&after), index_names(&wide));
 
         // Under another name both stores take it.
-        let mut draft = Draft::of(&after);
+        let mut draft = Draft::of(&family.child, &after);
         draft.edit_foreign_key(&family.read_key(), |key| {
             key.name = format!("{}_b", family.key);
             key.columns = vec![(ours("b"), "id".into())];
@@ -859,7 +859,7 @@ async fn a_changed_key_and_its_columns_type(store: Store) {
         ] {
             db.execute(&sql).await.unwrap();
         }
-        let mut draft = Draft::of(&before);
+        let mut draft = Draft::of(&family.child, &before);
         draft.edit_foreign_key(&family.read_key(), |key| {
             key.referenced_table = family.new.clone();
             key.columns[0].1 = "big".into();
@@ -883,13 +883,58 @@ async fn a_changed_key_and_its_columns_type(store: Store) {
     .await;
 }
 
+/// A key that points at its own table changes in the same draft that renames
+/// the column it points at.
+async fn a_key_to_its_own_table_follows_a_rename(store: Store) {
+    let table = store.table(&unique("f14_tree"));
+    with_scratch(store, vec![table.clone()], move |db| async move {
+        let quoted = db.dialect().quote_table(&table);
+        let key = format!("{}_fk", table.name);
+        db.execute(&format!(
+            "CREATE TABLE {quoted} (id integer PRIMARY KEY, parent integer, second integer, \
+             CONSTRAINT {key} FOREIGN KEY (parent) REFERENCES {quoted} (id))"
+        ))
+        .await
+        .unwrap();
+        let before = db.describe(&table).await.unwrap();
+        let mut draft = Draft::of(&table, &before);
+        draft.edit_column(&ours("id"), |column| column.name = "node_id".into());
+        let at = draft.edit_foreign_key(&KeyRef::Read(key.clone()), |key| {
+            key.on_delete = ReferentialAction::Cascade;
+        });
+        let mut second = draft.foreign_key(&at).unwrap();
+        second.name = format!("{key}_2");
+        second.columns[0].0 = ours("second");
+        draft.add_foreign_key(second);
+        apply(&db, &table, &draft).await.unwrap();
+        let after = db.describe(&table).await.unwrap();
+        let read = |name: String, column: &str| ForeignKey {
+            name,
+            columns: vec![ForeignKeyColumn {
+                column: column.into(),
+                referenced_column: "node_id".into(),
+            }],
+            on_delete: ReferentialAction::Cascade,
+            ..before.foreign_keys[0].clone()
+        };
+        assert_eq!(
+            after.foreign_keys,
+            [
+                read(key.clone(), "parent"),
+                read(format!("{key}_2"), "second")
+            ]
+        );
+    })
+    .await;
+}
+
 /// The old column of a key is deleted only once the new key is in, and
 /// `NOT NULL` waits for the end of `SET NULL`.
 async fn a_refused_key_stops_the_deletes_behind_it(store: Store) {
     let family = Family::new(store, "f14_behind");
     with_scratch(store, family.tables(), move |db| async move {
         let before = family.create(&db, "ON DELETE SET NULL").await;
-        let mut draft = Draft::of(&before);
+        let mut draft = Draft::of(&family.child, &before);
         draft.edit_foreign_key(&family.read_key(), |key| {
             key.name = format!("{}_b", family.key);
             key.columns = vec![(ours("b"), "id".into())];
@@ -900,7 +945,7 @@ async fn a_refused_key_stops_the_deletes_behind_it(store: Store) {
         assert_eq!(after.foreign_keys, before.foreign_keys);
         assert_eq!(after.columns, before.columns, "`a` is still there");
 
-        let mut not_null = Draft::of(&before);
+        let mut not_null = Draft::of(&family.child, &before);
         not_null.edit_foreign_key(&family.read_key(), |key| {
             key.on_delete = ReferentialAction::Cascade;
         });
@@ -933,7 +978,7 @@ async fn a_key_left_with_a_temporary_name_gets_its_own_back() {
     let family = Family::new(store, "f14_halfway");
     with_scratch(store, family.tables(), move |db| async move {
         let before = family.create(&db, "").await;
-        let mut draft = Draft::of(&before);
+        let mut draft = Draft::of(&family.child, &before);
         draft.edit_foreign_key(&family.read_key(), |key| {
             key.on_delete = ReferentialAction::Cascade;
         });
@@ -954,7 +999,7 @@ async fn a_key_left_with_a_temporary_name_gets_its_own_back() {
             ReferentialAction::Cascade
         );
 
-        draft.rebase(&halfway);
+        draft.rebase(&family.child, &halfway);
         apply(&db, &family.child, &draft).await.unwrap();
         let after = db.describe(&family.child).await.unwrap();
         assert_eq!(after.foreign_keys[0].name, family.key);
@@ -1294,7 +1339,7 @@ async fn an_edit_keeps_a_generated_column(store: Store) {
                 matches!(&read, Some(ColumnDefault::Generated { stored: read, .. }) if *read == stored),
                 "{read:?}"
             );
-            let mut draft = Draft::of(&before);
+            let mut draft = Draft::of(&table, &before);
             draft.edit_column(&ours("s"), |column| {
                 column.name = "total".into();
                 column.comment = Some("one more".into());
@@ -1319,7 +1364,7 @@ async fn an_edit_keeps_a_generated_column(store: Store) {
 
             // MariaDB changes only a `STORED` one to a plain column.
             if stored {
-                let mut plain = Draft::of(&after);
+                let mut plain = Draft::of(&table, &after);
                 plain.edit_column(&ours("total"), |column| {
                     column.default = Some(ColumnDefault::Value("7".into()));
                 });
@@ -1360,7 +1405,7 @@ async fn mariadb_an_edit_keeps_an_invisible_column_and_what_else_it_has() {
         assert_eq!(id.attributes, ["INVISIBLE"]);
         assert!(find(&before.columns, "note").attributes.is_empty());
 
-        let mut draft = Draft::of(&before);
+        let mut draft = Draft::of(&table, &before);
         let mut expected = before.columns.clone();
         for info in &mut expected[1..] {
             draft.edit_column(&ours(&info.column.name), |column| {
@@ -1664,6 +1709,7 @@ for_each_store!(
     a_changed_key_gets_another_name,
     a_key_moves_to_other_columns_or_stays,
     a_changed_key_and_its_columns_type,
+    a_key_to_its_own_table_follows_a_rename,
     a_refused_key_stops_the_deletes_behind_it,
     the_catalog_lists_the_keys_a_foreign_key_can_point_at,
     describe_tells_a_view_from_a_table,
