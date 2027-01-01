@@ -116,6 +116,8 @@ fn says(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str, text
 const STRUCTURE_RUNS: &str =
     "Nothing was changed: an apply of structure changes still ran on this table.";
 const ROWS_RUN: &str = "Nothing was changed: an apply of changes to rows still ran on this table.";
+const NOT_READ: &str = "Nothing was changed: the structure of this table changed and has to be read \
+     again first.";
 
 #[gpui_kit::test]
 fn undo_during_a_structure_apply_moves_no_edit_to_another_column(cx: &mut TestAppContext) {
@@ -316,4 +318,50 @@ fn a_rename_of_the_table_waits_for_an_apply_in_its_tab(cx: &mut TestAppContext) 
     });
     assert_eq!(shown(cx, second, cell_id(0, 3)), "kept");
     assert_eq!(shown(cx, second, "pending-count"), "1 change");
+}
+
+/// The table goes by another name for a moment when the tab reads it again:
+/// a rename waits behind the apply in the same session, as from a SQL tab.
+#[gpui_kit::test]
+fn edits_follow_their_column_after_a_read_that_failed(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = statuses("wa_read");
+    let _drop = DropTable(Store::Postgres, format!("{}_b", table.name));
+    let away = structure::quoted(Store::Postgres, &_drop.1);
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open(cx, dir.path(), &table);
+    let window = fixture.window;
+    change(cx, window, 0, 3, "kept");
+    view(cx, window, "view-structure");
+    structure::edit(cx, window, 2, NAME, "state");
+    start_structure(cx, window, &table);
+    let session = session(cx, &fixture);
+    let name = structure::quoted(Store::Postgres, &table.name);
+    let away_name = away.rsplit('.').next().unwrap().to_owned();
+    let sql = format!("ALTER TABLE {name} RENAME TO {away_name}");
+    let renaming = krust_core::spawn(async move { session.execute(&sql).await });
+    table.run("COMMIT");
+    common::block(async move { renaming.await.unwrap() }).unwrap();
+    says(
+        cx,
+        window,
+        "structure-error",
+        "The table has no columns, or it no longer exists.",
+    );
+    let name = name.rsplit('.').next().unwrap().to_owned();
+    table.run(&format!("ALTER TABLE {away} RENAME TO {name}"));
+
+    // The rows still are in the old columns, so nothing is written before
+    // the tab has the new ones.
+    view(cx, window, "view-data");
+    click(cx, window, "review-open");
+    click(cx, window, "review-apply");
+    says(cx, window, "review-error", NOT_READ);
+    press(cx, window, "escape");
+    settle_columns(cx, window, &["id", "status", "state"]);
+    assert_eq!(shown(cx, window, "pending-count"), "1 change");
+    apply_rows(cx, window);
+    assert_eq!(table.rows("state", "id")[0], some(&["kept"]));
 }

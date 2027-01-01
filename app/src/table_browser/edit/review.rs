@@ -223,7 +223,7 @@ impl Review {
         }
         let tab = self.grid.read(cx).delegate().parent.clone();
         // A tab that closed has no other apply.
-        let turn = tab.update(cx, |tab, cx| tab.begin(Work::Rows, cx));
+        let turn = tab.update(cx, |tab, cx| tab.begin(Work::Rows, window, cx));
         let turn = match turn.ok().flatten().transpose() {
             Ok(turn) => turn,
             Err(work) => {

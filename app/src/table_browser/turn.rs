@@ -4,11 +4,16 @@ use std::rc::{Rc, Weak};
 
 use gpui_kit::SharedString;
 
-/// What an apply changes.
+/// What has a table tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Work {
+    /// An apply of the changes to rows.
     Rows,
+    /// An apply of the structure draft.
     Structure,
+    /// The read of a structure that changed: the tab still has the columns
+    /// from before.
+    Reading,
 }
 
 impl Work {
@@ -20,6 +25,10 @@ impl Work {
             }
             Self::Structure => {
                 "Nothing was changed: an apply of structure changes still ran on this table."
+            }
+            Self::Reading => {
+                "Nothing was changed: the structure of this table changed and has to be read \
+                 again first."
             }
         }
         .into()

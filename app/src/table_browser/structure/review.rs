@@ -365,7 +365,9 @@ impl ReviewSql {
         }
         let turn = match &self.source {
             Source::Draft(structure) => structure
-                .update(cx, |structure, _| structure.begin(Work::Structure))
+                .update(cx, |structure, cx| {
+                    structure.begin(Work::Structure, window, cx)
+                })
                 .map(Some),
             Source::Rename(_, running) | Source::Drop(running) => match running(cx) {
                 Some(work) => Err(work),

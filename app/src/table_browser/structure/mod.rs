@@ -202,6 +202,17 @@ fn first_draft() -> Draft {
     Draft::new_table(id)
 }
 
+/// What changed the table and the tab has not taken in. Nothing else knows
+/// what became of the columns, so it stays when the read after an apply fails.
+#[derive(Default)]
+struct Behind {
+    moved: Vec<Moved>,
+    /// The pending changes to rows that the user agreed to lose.
+    dropped: Lost,
+    /// Why the read failed.
+    error: Option<SharedString>,
+}
+
 /// What a column menu item does to the structure.
 type RunOnStructure = dyn Fn(&mut Structure, &mut Window, &mut Context<Structure>);
 
@@ -246,10 +257,11 @@ pub struct Structure {
     checks: HashMap<CardId, Check>,
     /// The apply that the tab runs, also one of its rows.
     turn: Turn,
+    /// `Some` until the tab has the columns as they are now.
+    behind: Option<Behind>,
     /// The last Review SQL; held so its apply outlives the close.
     pub(super) review: Option<Entity<ReviewSql>>,
-    /// What the last apply lost, why the structure could not be read after
-    /// it, or why the draft did not change.
+    /// What the last apply lost, or why the draft did not change.
     notice: Option<SharedString>,
     /// `Some` in a New table tab until the table exists.
     naming: Option<Naming>,
@@ -330,6 +342,7 @@ impl Structure {
             named_types: None,
             checks: HashMap::new(),
             turn: Turn::default(),
+            behind: None,
             review: None,
             notice: None,
             naming: None,
@@ -541,8 +554,25 @@ impl Structure {
     }
 
     /// Gives the turn to apply to `work`: see [`Turn`].
-    pub(super) fn begin(&mut self, work: Work) -> Result<Rc<Work>, Work> {
+    pub(super) fn begin(
+        &mut self,
+        work: Work,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Rc<Work>, Work> {
+        if self.turn.now().is_none() && self.behind.is_some() {
+            self.catch_up(window, cx);
+            return Err(Work::Reading);
+        }
         self.turn.take(work)
+    }
+
+    /// Reads the structure again when the last read of it failed.
+    pub(super) fn catch_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let failed = |behind: &Behind| behind.error.is_some();
+        if self.behind.as_ref().is_some_and(failed) {
+            self.reload(window, cx).detach();
+        }
     }
 
     /// Takes back the last step (`back`), or does the last one taken back
@@ -942,7 +972,12 @@ impl Structure {
         // Undo must not bring back a change that the table already has.
         self.history.clear();
         self.forget_checks();
-        self.reload(moved, dropped, window, cx)
+        self.behind = Some(Behind {
+            moved,
+            dropped,
+            error: None,
+        });
+        self.reload(window, cx)
     }
 
     /// The table has the name `table` now.
@@ -953,28 +988,26 @@ impl Structure {
         cx: &mut Context<Self>,
     ) {
         self.table = table;
-        self.reload(Vec::new(), Lost::default(), window, cx)
-            .detach();
+        self.behind.get_or_insert_default();
+        self.reload(window, cx).detach();
     }
 
-    /// Reads the table's structure again after the columns in `moved`
-    /// changed, keeps the drafts that still fit it, and has the Data view
-    /// follow. Says which changes to rows did not fit, except `dropped`.
-    fn reload(
-        &mut self,
-        moved: Vec<Moved>,
-        dropped: Lost,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Task<()> {
+    /// Reads the table's structure again, keeps the drafts that still fit it,
+    /// and has the Data view follow. Says which changes to rows did not fit,
+    /// except those that the user agreed to lose.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        if let Some(behind) = &mut self.behind {
+            behind.error = None;
+        }
         let driver = self.driver.clone();
         let table = self.table.clone();
         let describing = krust_core::spawn(async move { driver.describe(&table).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = describing.await;
             this.update_in(cx, |this, window, cx| {
-                match result {
+                let error: SharedString = match result {
                     Ok(Ok(details)) if !details.columns.is_empty() => {
+                        let Behind { moved, dropped, .. } = this.behind.take().unwrap_or_default();
                         this.take_in(details.clone(), window, cx);
                         if !this.draft.is_new_table() {
                             this.naming = None;
@@ -988,13 +1021,14 @@ impl Structure {
                         if lost.changes > 0 && lost != dropped {
                             this.notice = Some(dropped_text(&lost).into());
                         }
+                        return this.refresh(cx);
                     }
-                    Ok(Ok(_)) => {
-                        this.notice =
-                            Some("The table has no columns, or it no longer exists.".into())
-                    }
-                    Ok(Err(error)) => this.notice = Some(error.to_string().into()),
-                    Err(error) => this.notice = Some(error.to_string().into()),
+                    Ok(Ok(_)) => "The table has no columns, or it no longer exists.".into(),
+                    Ok(Err(error)) => error.to_string().into(),
+                    Err(error) => error.to_string().into(),
+                };
+                if let Some(behind) = &mut this.behind {
+                    behind.error = Some(error);
                 }
                 this.refresh(cx);
             })
@@ -1873,7 +1907,10 @@ impl Structure {
         };
         let failed = match (&self.used_by, self.section) {
             (Load::Failed(error), Section::UsedBy) => Some(error.clone()),
-            _ => self.notice.clone(),
+            _ => {
+                let unread = self.behind.as_ref().and_then(|behind| behind.error.clone());
+                unread.or_else(|| self.notice.clone())
+            }
         };
         let body = match self.section {
             Section::Columns => div()

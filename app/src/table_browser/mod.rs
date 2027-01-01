@@ -352,12 +352,17 @@ impl TableBrowser {
 
     /// Gives the turn to apply in this tab to `work`: see [`turn::Turn`].
     /// `None` while the tab has no table.
-    fn begin(&self, work: Work, cx: &mut Context<Self>) -> Option<Result<Rc<Work>, Work>> {
+    fn begin(
+        &self,
+        work: Work,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<Rc<Work>, Work>> {
         let Load::Ready(views) = &self.state else {
             return None;
         };
         let structure = views.structure.clone();
-        Some(structure.update(cx, |structure, _| structure.begin(work)))
+        Some(structure.update(cx, |structure, cx| structure.begin(work, window, cx)))
     }
 
     /// How many edits wait for Review & apply or Review SQL.
@@ -459,12 +464,14 @@ impl TableBrowser {
         lost
     }
 
-    /// Reloads rows from the database when the table is ready.
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if let Load::Ready(Views {
-            data: Some(data), ..
-        }) = &self.state
-        {
+    /// Reloads rows from the database when the table is ready, and the
+    /// structure when its last read failed.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Load::Ready(Views { data, structure }) = &self.state else {
+            return;
+        };
+        structure.update(cx, |structure, cx| structure.catch_up(window, cx));
+        if let Some(data) = data {
             data.update(cx, |browser, cx| browser.grid.update(cx, Grid::reload));
         }
     }
