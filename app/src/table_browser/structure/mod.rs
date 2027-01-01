@@ -956,6 +956,8 @@ impl Structure {
         self.filter.update(cx, |filter, cx| {
             filter.set_placeholder(placeholder, window, cx);
         });
+        // The list that had the keyboard may leave the screen.
+        window.focus(&self.rows_focus(cx), cx);
         self.refresh(cx);
     }
 

@@ -13,7 +13,7 @@ use gpui_kit::{
 use crate::{
     common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell_id, label, live, settle},
     panes::{menu, step, strips, tab_id},
-    structure::{self, items},
+    structure::{self, items, open_structure},
 };
 
 /// Presses and releases the mouse on `target` with a frame between the two,
@@ -293,6 +293,38 @@ fn the_keyboard_outlives_an_editor_that_the_view_switch_closes(cx: &mut TestAppC
     });
     cx.update_window(window, |_, window, _| {
         assert_eq!(common::cell(window, 0, 3).as_deref(), Some("kept!"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_keyboard_follows_the_section_of_structure(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = items(Store::Postgres, "tog_section");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_structure(cx, dir.path(), Store::Postgres, &table.name, false).window;
+    step(cx, window, |window, _| window.activate_window());
+    let tab = path_of(&table);
+    click(cx, window, &tab, cell_id(1, structure::NAME));
+    for (section, list) in [
+        ("section-indexes", "structure-indexes"),
+        ("section-foreign-keys", "structure-points-to"),
+        ("section-used-by", "structure-used-by"),
+        ("section-columns", "structure-columns"),
+    ] {
+        click(cx, window, &tab, section.into());
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find(list).is_some(), "{section} shows its list");
+        })
+        .unwrap();
+        shortcuts_work(cx, window);
+    }
+    // The rows have it, not only the window: F2 opens the cell selected there.
+    step(cx, window, |window, cx| window.press("f2", cx));
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("structure-editor").is_some());
     })
     .unwrap();
 }
