@@ -188,7 +188,7 @@ The screens live on the Troupe canvas in `design.figcraft`. Each feature has one
 
 The operator's first checkpoint is an MVP: connect to Postgres, manage connections, and browse and manage tables. It is `P0`, `P1`, `P3` and `P4`, then `P6` (row editing). In `P3` the dialog offers all four store types, but only Postgres connects; MariaDB, Redis and S3 show "Coming soon" on Test and Connect until `P2`, `P8` and `P9`. Splits, pop-out windows and the activity tray move out of the MVP into a later `P3c`. The operator then tests the MVP on the work laptop, which is slower than the dev machine.
 
-MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups (PR #37), the SSH tunnel reopen (PR #38) and `P12` (PR #39, with a fix for an `F10` reconnect race) merged to `main` after `v0.3.0`. Table structure editing merged to `main`: `P11a`, its `core` half (PR #41), and `P11b`, the Structure tab (PR #42). The P11 follow-ups (composite foreign keys, a rename carrying into drafted indexes and keys, value conversion on a Postgres type change, and a lock timeout for structure changes) merged in PR #44. `F3` and `F7` are designed and approved, not built. `F11` and `F12`, from the operator's `0.3.0` feedback, are designed and approved (2026-12-22), not built, except the small part of `F12`: the text default (`F12a`) and the column search (`F12b`), merged in PR #40. See "Handover" and "0.2.0 feedback". Palette actions, the last open item of `F4c`, merged in PR #43. PR #45 bumped the workspace to `0.4.0`, and `v0.4.0` is tagged and published. PR #46 lets the Release workflow create the tag on a manual run, and PR #47 moves CI to the Node.js 24 actions. The `0.4.0` feedback (`F13` to `F19`) is recorded and not built; see "0.4.0 feedback".
+MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` branch. `P2` (MariaDB) is built on the `p2-mariadb` branch, from `mvp`. The `mvp-fixes` branch, from `p2-mariadb`, fixes four findings (see "MVP fixes" below). `P3b` (SSH tunnels) is built on the `p3b-ssh` branch, from `mvp-fixes`. `P10` (packaging) is built on the `p10-packaging` branch, from `p3b-ssh`, ahead of `P3c`, `P5`, `P7`, `P8` and `P9` at the operator's request. PRs #1 to #5 merged up the stack, and PR #6 (`p3b-ssh` → `main`) landed `P2`, `mvp-fixes`, `P3b` and `P10` on `main` with all CI and Release packaging checks passing. The `dev-build-size` branch (PR #7) trims dev disk usage by combining window tests into one `window` binary and setting dependency debug info to `line-tables-only`. `P5` (SQL editor) is built on `p5-sql-editor`, stacked on `dev-build-size`. `P8` (Redis) is built on `p8-redis`, stacked on `p5-sql-editor`. Keyset page reads for `P4` are on `p4-keyset`, stacked on `p8-redis`. PRs #7 to #11 merged, and PR #11 brought `P8` and the keyset reads to `main`. New work branches from `main`. `v0.1.0` is tagged on `main`; its GitHub release is still a draft. The operator's feedback on it is planned in "0.1.0 feedback" (`F1` to `F5`, with `F4` split into `F4a` to `F4d`, and `P11`). `F1` (with the small UX items of `F2` and `F4`) merged to `main` in PR #16. `F2` is done: its last item, Redis "connect anyway", was declined by the operator. `F4d` (PR #19), `F1b` (PR #20), `F4a` (PR #21), `F5` (PR #23), `F4c` (PR #24), and the `0.2.0` release bump (PR #22) merged, and `v0.2.0` is tagged and published as Latest on GitHub. The `0.2.0` feedback plan landed in PR #25, followed by `F5b` (PR #26), `F6` (PR #27), and `F8` (PR #28) on `main`. `F9` (PR #30) and `F10` (PR #31) merged to `main`. `F4b` (PR #32) bumped the workspace to `0.3.0`, and `v0.3.0` (`F5b`, `F6`, `F8`, `F9`, `F10`, `F4b`) is tagged and published as Latest. The F9 follow-ups (PR #37), the SSH tunnel reopen (PR #38) and `P12` (PR #39, with a fix for an `F10` reconnect race) merged to `main` after `v0.3.0`. Table structure editing merged to `main`: `P11a`, its `core` half (PR #41), and `P11b`, the Structure tab (PR #42). The P11 follow-ups (composite foreign keys, a rename carrying into drafted indexes and keys, value conversion on a Postgres type change, and a lock timeout for structure changes) merged in PR #44. `F3`, `F11` and `F12` shipped in `v0.5.0`; the text default (`F12a`) and the column search (`F12b`) had merged before, in PR #40. `F7`, `F14`, `F17` items 2 to 4 and `P3c` are built on `claude/festive-albattani-xjpnjh`, not on `main` yet. See "Handover" and "0.2.0 feedback". Palette actions, the last open item of `F4c`, merged in PR #43. PR #45 bumped the workspace to `0.4.0`, and `v0.4.0` is tagged and published. PR #46 lets the Release workflow create the tag on a manual run, and PR #47 moves CI to the Node.js 24 actions. The `0.4.0` feedback (`F13` to `F19`) is built except the open items that "Handover" lists; see "0.4.0 feedback".
 
 - End to end, the operator can:
   - Create, edit, test and delete Postgres and MariaDB connections, with the password in the OS keychain, and flag one as Production.
@@ -201,8 +201,11 @@ MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Open SQL editor tabs on Postgres and MariaDB with SQL syntax highlighting, schema-backed completions, statement/selection/script execution, multi-statement result tabs, error line diagnostics, query cancellation, and per-connection query history.
   - Browse S3 buckets and folders, preview, upload (also by drag and drop), download and delete objects, and copy presigned URLs, with an activity tray (`P9`).
   - Read and edit long text and JSON in a large editor (`F3`), see and pick the row behind a foreign key (`F11`), and mix `AND` and `OR` in filter chips (`F12`).
+  - On `claude/festive-albattani-xjpnjh`, not on `main` yet:
+    - Split the window into panes, and move a tab to its own window (`P3c`).
+    - Select many cells and rows, and copy, cut, paste, set `NULL`, delete, restore or duplicate them in one step (`F7`, `F17`).
+    - Change a column's type, default, key and foreign key from its own row (`F14`).
 - Deferred:
-  - `P3c` splits and pop-out windows.
   - `P7` dump and restore.
   - The `Ctrl K` palette and side inspectors (`P3` findings).
 - Decided, 2026-12-14:
@@ -447,10 +450,81 @@ P3b findings, 2026-12-13 (Windows 11, Alpine `sshd` bastion on port 12222, Postg
 
 ### P3c: splits, pop-out windows and activity tray
 
-- [ ] Depends on: `P3`, and `P2` and `P8` for the live test.
-- [ ] UI: "Activity tray", and the splits, tab menu and pop-out parts of "Shell" in the UI spec.
-- [ ] Change: many connections at once. Tabs from any connection share one tab strip, and the `Dock` splits the center into panes, so a MariaDB table, a Redis key list, and an S3 prefix can sit side by side. A tab or a pane can move to its own window, by drag or by "Move to new window". Open connections, pools, and SSH tunnels live at the app level, so every window shares them. Each window saves its own layout.
-- [ ] Live: a window test opens a MariaDB tab and a Redis tab in two panes, moves the Redis tab to a new window, and both windows keep working on one shared connection each.
+- [x] Depends on: `P3`, and `P2` and `P8` for the live test.
+- [x] UI: the splits, tab menu and pop-out parts of "Shell" in the UI spec. The "Activity tray" was built with `P9`.
+- [x] Change: many connections at once. Tabs from any connection share the panes, so a MariaDB table, a Redis key and an S3 folder can sit side by side. A tab can move to its own window, by drag or by "Move to new window". Open connections, pools, and SSH tunnels live at the app level, so every window shares them. Each window saves its own layout.
+- [ ] Change: a pane can move to its own window with all its tabs, as the operator decided for tabs and panes. Needs design: the approved screens show no control for it. Until then its tabs move one at a time.
+- [x] Live: a window test opens a MariaDB tab and a Redis tab in two panes, moves the Redis tab to a new window, and both windows keep working on one shared connection each (`windows::a_redis_tab_moves_to_a_new_window_and_both_windows_keep_working`).
+
+#### P3c findings, 2026-12-30
+
+Built on `wip/splits` from `main` at `101f3dc`, on a headless Linux VM with the dev databases in Docker.
+
+- **Can a live view move to another window?** Yes, so a move carries the view itself and rebuilds nothing. A throwaway window test ran it before the design settled.
+  - GPUI 0.3.16 keeps the current window of each entity: the last window that read it while drawing. `subscribe_in`, `observe_in`, `defer_in` and `update_in` all run there, also inside a task that `spawn_in` started in the old window. A running query ended in the new window, and typing, undo and a second run worked there after the old window was gone.
+  - A view that moves behind another tab is not drawn. With the old window closed, its running query then reported to nobody and the tab stayed on "Running…". Reading the view once while the new window draws fixes that (`TabBody::claim`). At first it read only the outer views of a table tab; see "Findings of the three features together".
+  - Focus and blur listeners do stay with the window they were made in, and gpui-kit inputs make theirs when they are created. Measured in a moved view: an input gets no focus or blur event, and its caret timer keeps running after it loses the keyboard (10 repaints in 5 s, 0 before the move). From the gpui-kit source, an input reached with Tab then shows no caret until a click. No krust code depends on those events in a long-lived input. gpui-kit has no public call to fix it.
+- **Data shape**:
+  - `krust_core::layout::Layout<T>` is a pure tree of panes and splits. It alone owns the tab order, each pane's shown tab, the pins, the sizes and the focused pane. `Shell` renders it and has no `tabs` or `active_tab` any more.
+  - Not gpui-kit's `Dock`: it holds the panels as entities of its own, knows no pinned tabs and no tabs that wait for a connection, and saves sizes in pixels. Not its resizable group either, which keeps a second copy of the sizes. The dividers use its handle, and the tree keeps the shares.
+  - A tab whose connection is closed keeps its place in the tree, off screen, with its SQL. That is how a pane comes back in the same spot after a disconnect or a restart, whatever changed around it.
+  - `Windows` in `AppState` lists the open windows and holds what they share: the closed tabs, the `Query N` numbers, and the moved tabs that their new window has not saved yet.
+- **Files**: the main window saves as before, in `workspace/<connection>.json`, with the same format, so files from older versions load. An older krust should read the new ones too; that was not run. A new `layout.json` beside `connections.json` holds the panes. Window N has the same two in `windows/<N>/`. The connection's file decides which tabs exist; a tab that the layout does not know goes to the focused pane.
+  - krust deletes or rewrites a file only when its tabs are safe in another one. A moved tab stays in the file of the window it left until its new window has saved it, so a crash or a failed write finds it twice and not never. A closed window's folder keeps each file whose tabs it could not show: one of a connection that `connections.json` does not list, or one that does not read.
+  - A workspace file that does not read, such as one of a newer krust, moves aside to `<connection>.unreadable-<n>.json` before the first save. `main` overwrites it.
+  - A window without a tab to show is not opened. So while `connections.json` does not read, only the main window opens, and no workspace or layout file changes.
+- **Rules picked** (all can be changed):
+  - Opening something that another window has open goes to that window and tab.
+  - Closing the main window closes krust. It asks once for the pending edits of every window, and every window comes back at the next start, behind the main one. Tabs open once their connection does, in any window.
+  - Closing another window closes its tabs, after the same question, and it does not come back. Reopen closed tab brings all of its tabs back in any window: a closed window counts as one of the 20 closes that krust remembers, and a disconnect keeps them. Tabs that still waited for their connection go to the main window, because nobody could see them.
+  - "Back to main window" moves all tabs into the main window's focused pane and closes the window. Its splits are not kept.
+  - A disconnect, a delete (also the one in the connection dialog) and a changed connection ask for the pending edits of every window. The window that asked to connect shows the SSH host key question.
+  - All windows share one Redis session, which has one selected database. A switch in any window, by the picker or by `SELECT`, moves the key list and the console of all of them and closes the open keys of the old database, as one window did before. The key list and Add new key name their database, so they fail rather than act on another one.
+  - A click in a pane brings the sidebar back to the connection of the tab it shows, also after the rail chose another one. A click on the rail alone never moves the panes.
+  - When a connection opens, its last tab comes to the front only in the window that asked, or in one with nothing on screen. Tabs that arrive behind a dialog leave it the keyboard and the tab on screen.
+  - A tab splits off only a pane with another tab. In a pane with one tab, the split items are disabled and `Ctrl \` does nothing.
+- **Where the design was silent**:
+  - The picture's hint "Drop on an edge to split. Drop outside the window…" is left out: "UI rules" allow no explanatory text.
+  - A drop on the centre of another pane tints the whole pane with "Drop to move here". A pane's edge zone is the outer quarter. Escape ends a drag.
+  - A pinned tab shows a pin where its close button was; the pin unpins it. Close all, kept from `F4b`, closes pinned tabs too, and all close items act on the tab's own pane.
+  - The strip's "+" opens a query on a SQL connection and the console on Redis. S3 has none.
+  - Quick open offers Split right, Split down and Move to new window.
+- **Fixed on the way**:
+  - After Structure was left for Data, no key reached krust until a click, also on `main`: the list that had the keyboard was gone. `TableBrowser::set_view` gives it to the rows of the view it shows, also for a jump to a column from quick open. `structure::the_keyboard_follows_the_data_and_structure_switch` fails without it.
+  - Saving a connection's settings reconnected and dropped its pending edits without a word. It asks now.
+  - Two connections that both had a `Query 1` drew two tabs with one element id, and the second was missing from the accessibility tree.
+  - gpui-kit's own close button, drawn on Linux desktops without server-side title bars, closes the window without the question about pending edits. Read in its source and wired to the question; not run, because the test desktop draws the title bar.
+- **Fixed after two reviews, 2026-12-31**. Ten problems were found by reading, and all ten were real:
+  - Closing a blank Window 2 deleted its SQL when `connections.json` did not read, and a failed save during a move lost the moved SQL. Both now follow the file rule above.
+  - The strip's "+" opened a query on the connection the rail had chosen, not on the one of its tab. A reconnect in one window moved the keyboard in another while the user typed. In both, the pane in use was not what `Shell` had stored.
+  - After a disconnect, a dropped table or a deleted key in one window, the shortcuts of the other were dead until a click. `Shell::keep_keyboard` hands the keyboard to the tab on screen.
+  - "Back to main window" took the keyboard from a dialog open there.
+  - Two panes with one id in `layout.json` hung krust on connect. A layout from a file now gets new ids.
+  - A Redis database switch reached only its own window.
+  - Delete in the connection dialog dropped pending edits without asking for them.
+  - Closing a window with more than 20 tabs lost the SQL of the oldest.
+  - Found on the way: when tabs that still waited joined the main window, it showed another tab than before.
+- **Tests**: 15 unit tests of the tree and 4 new ones of the files in `core`, 9 window tests in `panes.rs` and 25 in `windows.rs`. The settings test scrolls to "Show completions" now, because the new `Ctrl \` row pushed it below the fold.
+- **Negative checks**: a script took 29 rules out one at a time and ran the tests that should notice. 26 were caught at once. The other three (the sidebar after a click into a pane, saving a split, saving a divider) had no test that saw them; the tests were tightened and catch them now. After the reviews the script ran the 29 again and 26 new ones, one for each rule of the fixes, and all 55 are caught. Two of the new ones were missed at first. One needed a layout saved without tabs. The other showed that GPUI tells focus changes only to the front window, so a test of the keyboard has to activate its window.
+- **Verification**: `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass. `KRUST_LIVE=1 cargo test -p app --test window` ran 208 tests and 207 passed, and the 249 unit tests of `core` pass. `connections_ui::verify_checks_the_certificate_and_takes_a_ca_file` fails the same way on `101f3dc` on this machine. The whole workspace suite was not run on this branch.
+- **Real app** (X11, the `panes-and-windows` recipe of `verify-krust`, which adds `drag`, `close`, `restart` and `--window` to `krustctl`):
+  - `docs/screens/p3c-two-panes.png`: a Postgres table and a Redis list side by side, the first tab pinned.
+  - `docs/screens/p3c-drag-to-split.png` and `p3c-tab-menu.png`: the drag and the menu.
+  - `docs/screens/p3c-new-window.png`: a table with a pending edit in Window 2. Applying it there wrote the row.
+  - `docs/screens/p3c-close-asks.png`: closing the main window asks for the edit in Window 2.
+  - `docs/screens/p3c-redis-windows.png`: the console in Window 2 after `SELECT 1`. The main window followed to DB 1, and a switch there moved the console back.
+  - By hand: "+" after a click on another connection in the rail, the question of Delete in the connection dialog, and a start with a damaged `connections.json`, which changed no file. With the file repaired, both windows came back.
+  - `docs/screens/p3c-after-crash.png`: Window 3 after `kill -9`, with both panes and the SQL. A query that slept while its tab was dropped outside the window ended in the new one.
+- **Open**:
+  - A Redis database switch closes keys that other windows show, and text typed into a value but not saved goes with them unasked, as on `main` in one window. Keys that stay open need a connection for each database.
+  - A failed save shows no message, as on `main`.
+  - From the code, not run: when another window takes away the tab that a dialog was opened from, the shortcuts are dead after the dialog closes, until a click.
+  - Also on `main`: Close all on more than 20 tabs keeps only the last 20 for Reopen closed tab.
+  - A whole pane cannot move to its own window yet, only one tab at a time. Needs design, see the open box above.
+  - A tab dragged onto another krust window opens a new window; it does not join the window under the pointer.
+  - No key moves the keyboard from one pane to another.
+  - The main window still opens centered at 1280 by 800; the other windows open where they were.
+  - Not run on Windows or macOS, nor on Wayland. There, check a drop outside the window, the window positions after a restart, and the close button.
 
 ### P4: table browser
 
@@ -652,7 +726,7 @@ P8 findings, 2026-12-14 (Windows 11, Redis 7.4.9 in Podman, `redis` crate 1.8.5)
 
 ### P10: packaging and release
 
-- [ ] Depends on: every PR above. Built early, after `P3b`, at the operator's request; `P3c`, `P5`, `P7`, `P8` and `P9` are not built.
+- [ ] Depends on: every PR above. Built early, after `P3b`, at the operator's request. Of the PRs above, only `P7` is not built.
 - [x] Files: `.github/workflows/release.yml`, `app/packaging/`. Also `app/Cargo.toml` (`[package.metadata.packager]`), `app/build.rs`, `app/assets/fonts/`, `app/src/{theme,lib,main}.rs`, `app/src/shell/mod.rs`, `core/src/update.rs`, `core/tests/update.rs`, `app/tests/update_check.rs`.
 - [x] Change: builds for Windows (MSI), macOS (DMG), and Linux (AppImage and deb), plus an update check. Windows also gets a per-user setup.exe. Unsigned: on 2026-12-14 the operator chose not to pay for signing certificates (a Windows code-signing certificate or Azure Trusted Signing, and an Apple Developer ID). Windows SmartScreen warns on first run ("More info", then "Run anyway"), and macOS asks to allow the app in Privacy & Security.
 - [ ] Live: install the Windows build on a clean machine and run the manual steps of the definition of done. Not a clean machine: the setup.exe was installed, run and uninstalled on the dev machine.
@@ -689,7 +763,18 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 
 For the next agent picking up this work:
 
-- Update, 2026-12-25, evening (read this first): Tier 1 (PR #51), the `Ctrl+C` fix of `F7` with undo and redo (`F17` item 1, PR #52), and the S3 browser with the activity tray (`P9`, PR #53) are on `main`. `F3`, `F11` and the rest of `F12` are built on `claude/dreamy-darwin-8ux2k3`, with the bump to `0.5.0`. See the findings in each section.
+- Update, 2027-01-01 (read this first): `v0.5.0` is released, and everything up to it is on `main` (PR #54). Split panes and pop-out windows (`P3c`), grid selection, paste and bulk actions (`F7`, and `F17` items 2 to 4) and the Structure tab redesign (`F14`, with `F13` items 2 and 3, the Add index chips and the Databases to show search) are built on `claude/festive-albattani-xjpnjh`, from `main` at `101f3dc`. One PR from that branch to `main` holds all three, because the last fixes cut across them.
+  - Read "P3c findings", "F7 findings, 2026-12-30", "F14 findings", "F14 review findings" and "Findings of the three features together, 2027-01-01". Each lists its choices and what stays open.
+  - Evidence: `fmt` and `clippy` are clean, and `KRUST_LIVE=1 cargo test --workspace -j 2` has 864 passed and 2 failed. The two are the container failures described in the next update (`verify_checks_the_certificate_and_takes_a_ca_file`, `reads_the_latest_release_of_a_public_repo`). All 11 `verify-krust` recipes passed in the real app on X11.
+  - Known risk: a draft that changes a foreign key and also the type of one of its columns can leave the table without the key, when the server refuses the new one. It happens on MariaDB, and on Postgres without "Run as one transaction". Review SQL shows the three steps.
+  - Each feature had two reviews by separate agents, and the merge and the fixes after it had one each. The last round, one apply at a time in a table tab, was read by the lead agent only. All reviewers were of one model family: the second family in the operator's config was out of credits.
+  - Next: `P7` (dump and restore). It waits for the operator's go. Moving a whole pane to its own window (`P3c`) needs a design.
+  - To check on Windows and macOS: a tab dropped outside its window, window positions after a restart, and the clipboard in the grid. The `Ctrl+C` and S3 items of the next update are still open.
+  - Waiting for the operator:
+    - Whether a MariaDB draft runs as one `ALTER TABLE`. It is all or nothing and closes the cases where a changed foreign key can still be lost, but it changes Review SQL, and an error no longer names one change (`F14`).
+    - Two paste rules that go beyond the approved text (`F7`): a paste on a new top row goes on in more new rows, and copied whole rows leave out a generated key.
+    - Still from before: the MariaDB move warning wording, the Production typed name for a column delete, asking before "Delete table" drops a tab's pending changes, Redis `TTL` wording (`F13`), the SQL formatter (`F18` item 10) and "Undo shown" (`F16`).
+- Update, 2026-12-25, evening: Tier 1 (PR #51), the `Ctrl+C` fix of `F7` with undo and redo (`F17` item 1, PR #52), and the S3 browser with the activity tray (`P9`, PR #53) are on `main`. `F3`, `F11` and the rest of `F12` are built on `claude/dreamy-darwin-8ux2k3`, with the bump to `0.5.0`. See the findings in each section.
   - Next, in the order the operator got (win for the effort): `F7` with `F17` items 2 to 4 (selection, copy, paste, bulk actions), `F14`, then `P7` and `P3c`. Each waits for the operator's go.
   - To confirm on Windows: `Ctrl+C` in the grid, and S3 file pickers and drag and drop (also right after typing, see below).
   - `verify-krust` (`.claude/skills/verify-krust/`) drives the real app on Linux by accessible names, with recipes that run as scripts (`krustctl recipe <name>`). Building it found two bugs, both fixed with a test that fails without the fix:
@@ -699,7 +784,7 @@ For the next agent picking up this work:
   - In a cloud container `verify_checks_the_certificate_and_takes_a_ca_file` can fail with `BadSignature` (probably another `CN=localhost` root in the system store), and `reads_the_latest_release_of_a_public_repo` fails where GitHub's API is blocked. Both failed the same way without these changes or do not touch them.
   - The canvas can be read without Troupe: `design.figcraft` is a zip with a `document.json` of absolute positions.
   - The CI failure of `hidden_databases_stay_out_of_quick_open` on Linux (also seen on `main` and PR #51) was a race in the test: quick open draws 10 rows, and with every database shown the scratch databases of parallel tests, which sort before `krust`, could fill them. The test now searches for each table. Reproduce with a database that sorts first and holds 12 tables.
-- Update, 2026-12-25 (read this first): Tier 1 quick wins are built and verified locally on branch `tier-1-quick-wins` (8 code commits ahead of `main`: `be1c419` through `199548c`, not pushed yet). All 471 workspace tests pass with `KRUST_LIVE=1 cargo test --workspace -j 2` (73 `app` lib, 123 `app` window, 198 `krust-core` lib, 77 `krust-core` live integration tests), plus `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. See "Tier 1 quick wins findings, 2026-12-25" under `F19`.
+- Update, 2026-12-25: Tier 1 quick wins are built and verified locally on branch `tier-1-quick-wins` (8 code commits ahead of `main`: `be1c419` through `199548c`, not pushed yet). All 471 workspace tests pass with `KRUST_LIVE=1 cargo test --workspace -j 2` (73 `app` lib, 123 `app` window, 198 `krust-core` lib, 77 `krust-core` live integration tests), plus `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. See "Tier 1 quick wins findings, 2026-12-25" under `F19`.
   - Built on `tier-1-quick-wins`:
     - Dependabot monthly schedule and skipping Release packaging on Dependabot PRs (`be1c419`).
     - `F15`: inline editor typography, mono font, height, and padding matching cells in Data grid, Structure, and Redis (`76a9162`).
@@ -711,7 +796,7 @@ For the next agent picking up this work:
   - Still open after Tier 1:
     - Designed and approved, not built: `F17` items 1–4 (undo/redo, multi-row/cell selection, bulk actions), `F7` (grid copy/paste & Windows `Ctrl+C`), `F11` (foreign key peek and picker), `F14` (Structure tab redesign, taking in `F13`'s Add foreign key card, Type/Default free-text pickers, Add index chips, and Databases to show search), `F12` (filter bar option `A`), `F3` (value editor).
     - Waiting for operator go / decisions: pushing `tier-1-quick-wins` & opening PR, "Undo shown" in Review search (`F16`), Redis `TTL` wording (`F13`), SQL formatter (`F18` item 10), `F11` click-on-`FK` behavior, three Structure tab decisions, and go for `P9` (S3), `P7` (dump and restore), and `P3c` (splits and pop-out windows).
-- Update, 2026-12-22 (read this first): the operator approved the designs for `F14` (Structure tab, with `F13`'s pickers), `F11` (foreign key peek and picker), the rest of `F12` (filter bar, option `A`) and `F17` (grid selection, undo and redo). Their canvas rows are listed in each section. None is built, and building them waits for the operator's go. Pictures of every approved screen that is not built are in `docs/design/` (see its `README.md`), for agents that cannot open the canvas.
+- Update, 2026-12-22: the operator approved the designs for `F14` (Structure tab, with `F13`'s pickers), `F11` (foreign key peek and picker), the rest of `F12` (filter bar, option `A`) and `F17` (grid selection, undo and redo). Their canvas rows are listed in each section. None is built, and building them waits for the operator's go. Pictures of every approved screen that is not built are in `docs/design/` (see its `README.md`), for agents that cannot open the canvas.
   - The operator builds from a remote session, not on the laptop, which is short on disk space.
   - Build order proposed to the operator, ranked by win for the effort (estimates, not measured). It replaces the older "build `F7` first" order below. The operator has not said go yet:
     1. `F16` and `F19`: Review dialog size and SQL highlighting.
@@ -1110,13 +1195,13 @@ Built on the `p11a-ddl` branch, on a headless Linux VM with Postgres 17.12 and M
 - **Per-store differences**, measured on the dev stores:
   - Postgres edits a column with one `ALTER TABLE` holding only the parts that changed, in order: drop the identity or default, type, `NULL`, then the new identity or default. A comment change follows, and a rename comes last so the statements before it use the old name.
   - Postgres refuses a text to number type change without `USING` ("cannot be cast automatically", 42804), even on an empty table. krust writes no `USING`, because an explicit cast to `varchar(n)` cuts text without an error.
-  - MariaDB edits a column with `CHANGE COLUMN old <whole definition>`. `MODIFY` or `CHANGE` without `COLLATE` resets the column to the table's collation, and without `ON UPDATE` drops it, so `describe` reads both and the edit writes them back. A generated column refuses `CHANGE` without its expression (error 1907); krust does not read the expression, so the server refuses rather than losing it.
+  - MariaDB edits a column with `CHANGE COLUMN old <whole definition>`. `MODIFY` or `CHANGE` without `COLLATE` resets the column to the table's collation, and without `ON UPDATE` drops it, so `describe` reads both and the edit writes them back. It does the same with a generated column's expression, `INVISIBLE` and the column's own `CHECK` (since `F14`): without its expression, a `STORED` column becomes a plain one without an error, and only a `VIRTUAL` one is refused (error 1907).
   - MariaDB needs a default expression in parentheses (`DEFAULT 1 + 1` is a syntax error) and reads it back simplified (`(0)` as `0`).
   - MariaDB moves a column with `MODIFY COLUMN <definition> FIRST` or `AFTER x`. On 11.8 it ran with `ALGORITHM=INSTANT`, so the "table rewrite" in the approved design is not what MariaDB 10.4+ does (MySQL rebuilds the table). The warning is named `MayRewriteTable`; the review's words for it are open.
   - MariaDB takes `SET DEFAULT` rules without an error and stores `RESTRICT`. A rule left out reads as `NO ACTION` on Postgres and `RESTRICT` on MariaDB. InnoDB refuses `SET NULL` on a `NOT NULL` column.
   - MariaDB keeps the index InnoDB made for a foreign key after the key is dropped.
   - `RENAME TO` names the schema on MariaDB; a bare name moves the table to the session's database.
-  - MariaDB's `information_schema.columns.extra` holds one attribute at a time (`auto_increment`, `on update …`, `VIRTUAL GENERATED`, `INVISIBLE`).
+  - MariaDB's `information_schema.columns.extra` lists attributes with a comma between them, such as `auto_increment, INVISIBLE` or `on update current_timestamp(), INVISIBLE`. The others are `VIRTUAL GENERATED`, `STORED GENERATED` and `WITHOUT SYSTEM VERSIONING`.
 - **Tests**:
   - 16 unit tests in `core/src/sql/ddl/tests.rs`: SQL for every change on both dialects; names with quotes, backticks and `; DROP TABLE`; nine nasty values (quotes, backslashes, `\'`, `*/`, `--`, `#`, `$$`, `;`, NUL, line breaks) decoded back from each literal under each reading; types and expressions that pass or fail the self-contained check, including texts that only one reading splits.
   - 13 live tests in `core/tests/ddl_conformance.rs`, 6 on each store and 1 on MariaDB only, each on scratch tables it drops even when it fails:
@@ -1167,9 +1252,9 @@ Built on the `p11b-structure` branch, stacked on `p11a-ddl` (part 1 is not merge
 - **Indexes**: "Add index" opens a card with the name (`<table>_<columns>_idx`, `_key` when Unique, until the user types one), the columns in the order they are picked, and Unique. Right-click deletes an index or undoes the delete; the primary key's index has no Delete.
 - **Foreign keys**: "Add foreign key" opens the inline card: our column with its type, their table searched across every schema the connection lists (tables whose name the column names come first, a same-type key before a different one, marked with a spark), their column (their primary key unless picked), and the two rules from the dialect's list in plain words. A type difference shows "Types differ: integer and bigint". As soon as both ends are picked the card counts the rows whose value has no match (`SqlDriver::count_unmatched`, new in `core`) and shows "Checked just now: N rows have no match in <table>" with "Show the N rows ↗", which opens a query tab with `Dialect::select_unmatched`. On Production the count waits for "Check data", in the card and on the Review SQL card ("Not checked yet: Production rows are checked only when you ask."), and never blocks Apply. A new or renamed column, or a new table, has nothing to count yet and shows nothing. The key is named `<table>_<column>_fkey`. Right-click deletes a key or undoes the delete.
 - **Review SQL** (`structure/review.rs`): one card per change with Undo, a collapsible "SQL that will run" with Copy SQL, Cancel and "Apply N changes". Postgres shows "Run as one transaction" (on by default) and wraps the statements in `BEGIN`/`COMMIT`; a failure says "Nothing was changed: the transaction rolled back." MariaDB says "MariaDB runs these changes one at a time.", calls `apply_ddl` once per card, stops at the first failure, says "Applied N of M changes, then stopped.", outlines the failing card in red, and the cards that ran leave the draft. On Production a change that deletes data (Delete column, Delete table) asks for the table's typed name; other changes apply at once. `DdlWarning::MayRewriteTable` (a MariaDB move) reads "Older MariaDB versions rebuild the table for this." because 11.8 moved the column instantly (`P11a`), so the review does not claim a rewrite.
-- **After an apply** the tab reads the table again, keeps the drafts that still fit, rebuilds the Data view with the new columns, and the sidebar reads the schema again.
+- **After an apply** the tab reads the table again, keeps the drafts that still fit, and the sidebar reads the schema again. The Data view goes on in the new columns with its pending changes (since 2027-01-01; it was built anew before, which dropped them).
 - **New table**: right-click a schema, or its Tables group, for "New table". The tab opens in Structure with `id bigint`, "Next number", primary key; a name box and an "in <schema>" picker sit in the top bar; Data is off and Review SQL waits for a name. Once `CREATE TABLE` runs the tab becomes the table's tab (`TabTarget::NewTable` → `TabTarget::Table`) and the workspace keeps it. The workspace (`P12`) skips a New table tab until then.
-- **Rename and delete a table**: a table row's right-click menu adds "Rename table" and "Delete table", both through Review SQL (the rename has a "New name" box). Open tabs of a renamed table follow it and read it again; a deleted table's tabs close; the tree reads the schema again; the workspace is saved.
+- **Rename and delete a table**: a table row's right-click menu adds "Rename table" and "Delete table", both through Review SQL (the rename has a "New name" box). Open tabs of a renamed table follow it and read it again, with their pending changes (since 2027-01-01); a deleted table's tabs close; the tree reads the schema again; the workspace is saved.
 - **Tests**: `app/tests/window/structure.rs`, 16 window tests, all live, each on scratch tables of its own: lists, counts, filter, Keys only, rule words, Open, Used by (both stores); add a column, edit one (rename, type, can be empty, default), delete one, Review SQL's SQL, Undo removes a card, apply, Data follows (both stores); a failed Postgres apply rolls back all, a failed MariaDB apply says which ran; a Production column delete waits for the typed name; add and delete indexes (both stores); add a key with the no-match count, the server refusing it, applying it once the row is gone, deleting it, and "Show the 1 row" running in a query tab (both stores); a Production key checked only on "Check data", not blocking Apply; create a table with a column and an index from a New table tab, the tab and workspace following (both stores); rename then delete a table from the tree on Production with the typed name, the tab following and closing (both stores). `core`: 8 draft unit tests, 1 unit test for the no-match SQL, and `rows_without_a_match_are_counted_before_a_key_is_added` live on both stores (`ddl_conformance` now 15). `app` lib: 3 unit tests for defaults, new names and table suggestions.
 - **Negative checks** (each fix removed, the test seen failing, the fix put back):
   - `count_unmatched` with `OR NOT EXISTS`: the core test failed on both stores (5 counted, 2 expected); with the `IS NOT NULL` guard dropped: failed on both (3, 2).
@@ -1188,7 +1273,7 @@ Built on the `p11b-structure` branch, stacked on `p11a-ddl` (part 1 is not merge
 - **Open**:
   - ~~Add foreign key offers one column; a composite key cannot be added from the card (it reads and deletes fine).~~ (closed by the P11 follow-ups below)
   - ~~Renaming a new column does not rename it inside a drafted index or key that names it; the server then refuses the index or key.~~ (closed by the P11 follow-ups below)
-  - "Rename table" and "Delete table" from the tree drop drafts open in that table's tab without asking.
+  - "Delete table" from the tree drops drafts open in that table's tab without asking. "Rename table" did too, and keeps them since 2027-01-01.
   - The New table name box does not always have the keyboard when the tab opens; click it.
   - Long lines in the SQL preview are cut at the dialog's edge; Copy SQL copies them whole.
   - At 1440 px with the sidebar open, Comment, the last column of the Columns list, is past the right edge; scroll or narrow the other columns.
@@ -1273,7 +1358,7 @@ Built on the `structure-followups` branch from `main` at `50dc104` (after PR #41
   - "SQL that will run" and Copy SQL leave out the lock timeout that apply sets around the statements.
   - The 5 s timeout is fixed, not a setting.
   - The conversion check has run only with base types, not with domains or arrays.
-  - Not changed here, waiting on the operator: the MariaDB move warning's words, the typed name for a Production column delete, asking before a tree rename or delete drops drafts, the focus of the New table name box, and long lines in the SQL preview.
+  - Not changed here, waiting on the operator: the MariaDB move warning's words, the typed name for a Production column delete, asking before a tree delete drops drafts (a rename keeps them since 2027-01-01), the focus of the New table name box, and long lines in the SQL preview.
 
 ## 0.2.0 feedback
 
@@ -1305,15 +1390,61 @@ F6 findings, 2026-12-15 (`f6-table-ux-refresh` branch, headless Linux VM, Postgr
   - Copying a selected row number emptied the clipboard; it now copies the row.
   - Negative check: without the fix `ctrl_c_copies_after_clicks_outside_the_grid` fails.
   - If it still fails on Windows: gpui's Windows backend opens the clipboard once and only logs when another app holds it (`gpui-pre-windows/src/clipboard.rs`, `ClipboardGuard::open`). Read in the code, not seen happen.
-- [ ] Change: row copy & context menu. Selecting or clicking the `#` row-number column currently selects `Cell(row, 0)` where `cell_text` returns `""`; support selecting and copying whole rows, and add `Copy`, `Copy row`, and `Paste` items to the cell right-click menu.
-- [ ] Change: multi-cell and multi-row ("block") selection. Support drag, `Shift+click`, and `Shift+arrow` rectangular cell ranges and multi-row selection (beyond gpui-kit's single-cell `TableSelection`), copying as TSV.
-- [ ] Change: grid paste (`Ctrl+V`). Paste a single value or multi-cell/multi-row TSV block into existing cells or new rows. Operator decision: when pasted rows overflow past the bottom of the table, auto-create draft rows (`Add row`) for the extra rows.
-- [ ] Live: window tests covering single-cell copy, row copy, multi-cell block copy, and multi-row paste with auto-created draft rows.
+- [x] Change: row copy & context menu. Selecting or clicking the `#` row-number column currently selects `Cell(row, 0)` where `cell_text` returns `""`; support selecting and copying whole rows, and add `Copy`, `Copy row`, and `Paste` items to the cell right-click menu.
+- [x] Change: multi-cell and multi-row ("block") selection. Support drag, `Shift+click`, and `Shift+arrow` rectangular cell ranges and multi-row selection (beyond gpui-kit's single-cell `TableSelection`), copying as TSV.
+- [x] Change: grid paste (`Ctrl+V`). Paste a single value or multi-cell/multi-row TSV block into existing cells or new rows. Operator decision: when pasted rows overflow past the bottom of the table, auto-create draft rows (`Add row`) for the extra rows.
+- [x] Live: window tests covering single-cell copy, row copy, multi-cell block copy, and multi-row paste with auto-created draft rows.
 - [x] Design approved by the operator, 2026-12-16 (canvas row "Grid: select, copy, paste", frames `Grid / 1 Block selected, right-click`, `Grid / 2 Rows selected`, `Grid / 3 Pasted past the last row`).
   - Block selection: an orange outlined box with a light orange fill; the selected columns' headers and the selected rows' numbers get a light orange tint. Clicking row numbers (with Shift or drag for a range) selects whole rows across all columns. The grid footer starts with "4 rows × 2 columns selected" or "3 rows selected".
   - Ctrl C copies tab-separated text without column names (pastes straight into Excel or Sheets) and shows a short "Copied N rows" message.
   - Cell right-click menu with a selection: Cut (Ctrl X), Copy (Ctrl C), Copy with column names, Paste (Ctrl V); separator; "Set N cells to NULL"; separator; "Copy N whole rows", "Delete N rows" (red). No "Copy as" submenu now; CSV, JSON and SQL INSERT copies are a later, separate PR.
   - Paste starts at the top-left selected cell and takes the clipboard's shape (like Excel), whatever the selection's shape. Columns that run past the last column are dropped and the footer says "N columns didn't fit". Pasted cells on existing rows become edited cells (orange), keyed by primary key; rows past the end of the table become new draft rows (green) whose other columns show `auto`, DEFAULT or NULL. A dashed orange outline marks the pasted block until the next selection, the footer says "Pasted 5 rows × 2 columns", and the change count includes every pasted row.
+
+#### F7 findings, 2026-12-30 (with `F17` items 2 to 4)
+
+Built on Linux, not checked on Windows or macOS. The Windows box above stays open.
+
+- Shape: `selection.rs` holds one `Selection` (nothing, a block with its two corners, or a set of rows) and is pure. The table's own selected cell follows its head, so the editor, the foreign key peek and `Tab` act from there. `clip.rs` reads and writes the clipboard, `bulk.rs` holds the actions, `drag.rs` the mouse and the outline.
+- The last row is the real one. A row count is often an estimate, so a paste or `Ctrl A` reads the rows it needs (`core/src/sql/browse/rows.rs`) and takes the end from the read.
+- `NULL` travels in the clipboard item's metadata. Another app sees only the tab-separated text, with `NULL` as empty text. One cell copies as its bare text, without quotes.
+- Limits: a copy takes up to 100,000 rows or about 256 MB, a change up to 10,000 rows, and one action reads up to 16 MB of binary values. Past them nothing happens and a message says so. The limits are choices, not measured walls. For all rows of a table whose count is an estimate, only the read finds out, so `Ctrl A`, `Ctrl C` on a huge table reads 100,000 rows before it refuses.
+- Measured on Linux, release build, 10,000 rows of 4 columns: copy 62 ms, delete 59 ms, Review opens in 58 ms. A frame of `big_table` takes a median of 4.3 to 4.4 ms, against 4.1 to 4.2 ms on `main`. The test window was used, without a GPU. Not measured again after the fixes of 2026-12-31.
+- Review drew every change on every frame: 3.2 s per frame for 10,000 deletes in a debug build. Past 200 changes it now draws only the ones on screen (30 ms), and compiles the SQL again only when the changes do.
+- Pending edits are found by a hash of their key. Before, each painted cell and each changed row walked all of them.
+- Choices where the design was silent:
+  - New rows from a paste sit after the last row, as drawn. Add row and Duplicate still put theirs on top.
+  - The cell the keyboard acts from keeps its own thin box inside a block. gpui-kit draws it and has no switch for it.
+  - Cut on whole rows marks them for delete. Cut on cells writes `NULL` and leaves `NOT NULL` columns as they are.
+  - An empty cell from a spreadsheet becomes `NULL` in a column that has no empty text (number, date, boolean, UUID, JSON, array). In a new row a `NOT NULL` one keeps its default.
+  - A paste skips rows marked for delete and `NULL` for a `NOT NULL` column, and the footer counts both. Cut and Set NULL say what they left as it was.
+  - The operator can change these two. A paste that starts on a new row at the top puts its other lines into more new rows there, never over the table's rows. Whole rows paste without their generated key, into new rows and over existing ones. A cut row keeps its key in the first new row it goes into, because its delete runs before that insert; over an existing row, after the cut was applied, and in a second paste it does not.
+  - While whole rows are picked, `Ctrl` click on a cell takes its row. Plain keys stay on the cells and stop at the edges; before, `Home` and `Left` reached the row number, where a cut marks the whole row.
+  - The menu and the footer name a number only when the grid holds every selected row. Otherwise they say "Delete rows" and "Restore rows", and each does what it says.
+  - A block copied with column names pastes back into krust without them.
+  - One cell keeps its longer menu (Edit cell, Revert cell, Add row and so on) with the clipboard items added. The plan's menu shows for a block or rows; Restore joins it when marked rows are selected.
+  - A second click on the selected cell no longer selects its row; the row number does.
+  - Reload clears the selection, because another row can take a selected one's place.
+- Gotchas:
+  - The grid ends the left press itself (`Grid::press`). gpui-kit's own click runs on release and would select one cell again.
+  - The grid holds the first 64 bytes of a binary value. Copy, cut and duplicate read the rest by the row's primary key. When that is not possible (past 16 MB, or a row without a text key), cut and duplicate refuse, and a copy takes the start and says so; a paste skips it and the footer counts it.
+  - Without a primary key the server gives no order, so rows read from two pages can repeat or miss one, as in the grid itself.
+- Fixed after two code reviews, 2026-12-31. Each was reproduced by its test, which fails without the fix:
+  - MariaDB stored a pasted binary value as the text of its hex form. Statements now carry bytes to both drivers (`Param::Bytes`). Hex typed or pasted after `\x` into a binary column is bytes on MariaDB too, so the open item of `P2` about typed `BLOB` edits holds only for other text.
+  - A cut of a binary value over 64 bytes deleted the source and kept its start. A duplicate dropped every binary value.
+  - An action could hit other rows than the picked ones: a page left the cache, and another client's insert moved the rows before it was read again. The selection still holds positions, but the pages with the ends of each picked range stay in the cache, and a page read beside a held one must meet it by primary key (`core/src/sql/browse/read.rs`). If it does not, the grid reads its rows again and clears the selection, and an action refuses. What lies between the ends of a range, or in "all rows", is what the server has there at that time.
+  - A slow copy replaced the clipboard after a later cut. A waiting read ends with the next action, another selection or an editor.
+  - Delete restored the rows when more were selected than the grid held. `Ctrl A` refused small results because MariaDB estimates a filter as a full scan.
+  - Generated columns, and `GENERATED ALWAYS AS IDENTITY`, made the whole apply fail. `ColumnInfo` has a new field `generated`; paste, cut, Set NULL and duplicate skip those columns.
+  - MariaDB prints a `FLOAT` with six digits, so 123456.789 was copied as 123457. The grid now reads and shows every digit it holds (measured on 11.8.10). `FLOAT(M,D)` is as before. The SQL editor still shows the server's text.
+  - A blank cell that comes back from a spreadsheet over a `NULL` changes nothing. `Ctrl A` on no rows selects nothing, and rows that are gone do not empty the clipboard.
+- In the real app, 2026-12-31: `select-many` (with moving and copying rows), `copy-cells` and `edit-rows` pass. On MariaDB two rows with binary values of 4 and 240 bytes and a `FLOAT`, copied into new rows, have the same `md5` and number on the server, and a cut row with 200 bytes kept its `id` and its bytes.
+- After a paste the keyboard's own box is at the far corner of the block, so `Shift` grows it from there. `f7-pasted-past-end.png` still shows it at the first cell.
+- Apply order: changes run in the order the user made them. The one exception is a new row that takes the key of a row marked for delete: it runs right after that delete. Tested on both stores.
+- Open after the reviews: a row selected while its page still showed `…` is taken by its position. A primary key that is not generated (such as a `uuid` without a default) is copied, and the server refuses the double. Typing into a generated column is still allowed, and the server refuses it. A row whose key is a `FLOAT` cannot be found by it on MariaDB, as before.
+- Negative checks: 13 rules were removed one at a time, and a window test failed for each: clearing on sort or reload, the footer giving the keyboard back, the real end, the `NULL` note, `NOT NULL` in cut and set NULL, blank spreadsheet cells, the limit, the right-click inside a selection, new rows after the last one, scrolling on a drag, Delete against Restore, rows past the held pages, and the long Review list. For the fixes after the reviews, 34 more were removed one at a time, and a test failed for each.
+- In the real app: recipe `select-many`, and `copy-cells` and `edit-rows` again. A drag past the bottom and right edges scrolls, and 50,000 rows copied to another X11 app.
+- Screenshots: `docs/screens/f7-block-menu.png`, `f7-pasted-past-end.png`, `f17-rows-picked.png`, `f17-rows-deleted.png`.
+- Not built, for a later round: filling a whole selection from one copied cell, selecting a whole column, `Ctrl Shift` with an arrow to jump to the edge, blocks picked apart, and "Copy as" CSV, JSON or SQL.
 
 ### F8: SQL editor focused database/schema and catalog filtering
 
@@ -1674,9 +1805,9 @@ Status: feedback collection only, nothing is built yet (operator, 2026-12-17). A
 | Item | Needs design | Why |
 |---|---|---|
 | 1. Terms | No | Same layout, only the words change. The two-line `ON DELETE` / `ON UPDATE` items wait with item 2. |
-| 2. Add foreign key card | Approved 2026-12-22 in F14 | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
-| 3. Type and Default | Approved 2026-12-22 in F14 | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
-| 4. Sweep | Partly | SQL editor database and schema pickers, new table schema picker and filter operator picker reuse the filter bar's searchable `Select`: no design. Add index columns (chips) and the Databases to show search: need design. |
+| 2. Add foreign key card | Built 2026-12-30 in F14 | New card layout: table dropdown in place of the inline list, searchable column pickers with types, two-line rule items, button text. The table list following the database filter is logic only and can go first. |
+| 3. Type and Default | Built 2026-12-30 in F14 | A new control: searchable dropdown that takes free text, its "Use …" option, ordering, inline in a 28 px row. |
+| 4. Sweep | Partly | SQL editor database and schema pickers, new table schema picker and filter operator picker reuse the filter bar's searchable `Select`: no design. Add index columns (chips) and the Databases to show search: built 2026-12-30 in F14. |
 
 Build order once go is given: the no-design parts first (terms, the FK table list filter, the searchable `Select` swaps), then each designed part as its screens land. One branch, one commit per item, pushed only when the operator says so and once all pass, so CI runs as few times as possible (the operator's CI minutes are limited).
 
@@ -1734,6 +1865,129 @@ Feedback (operator, 2026-12-17, on `v0.4.0`): "I cannot quickly change or add a 
   - `/ 3` draws the pickers: Type and Default with free text, Key, the `ON DELETE` menu, Add index columns as ordered chips, and the search in Databases to show.
   - The Key cell adds `INDEX` or `UNIQUE` only: `SchemaChange` in `core` cannot change a primary key.
 
+- [x] One click on a Foreign key cell opens the search; Enter drafts the key, and the popover shows its pairs, rules, name, rows without a match, "Open table" and "Remove foreign key".
+- [x] An existing key opens the same popover, and a change of it is one change, which the server takes or refuses as a whole.
+- [x] "Add column pair" makes composite keys, and a composite key shows on each of its columns.
+- [x] Type and Default list what the store has and take typed text. The Key cell adds `INDEX`, `UNIQUE`, or an index with more columns.
+- [x] Add index with ordered chips and a search. Databases to show with a search, "Select all N" and "Clear".
+- [x] An edit leaves every part of the column or key that the user did not change, also when another session changed the table since it was read.
+- [x] The Add foreign key card is gone. The Foreign keys section is a list.
+
+#### F14 findings, 2026-12-30
+
+Built on `wip/structure` from `101f3dc`, on headless Linux with Postgres 17.12 and MariaDB 11.8.10 in Docker. It holds `F13` items 2 and 3, the Add index chips and the Databases to show search.
+
+- **Shape** (`app/src/table_browser/structure/`): one `Popover` with a typed `Content` (type, default, key, key search, key details, index) beside a cell or under Add index. `pick_list.rs` is the one list behind all of them. `candidates.rs` ranks what a column can point at, and `options.rs` holds the types and defaults; both are pure. Every pending change lives in the `Draft`. The popover holds only pairs that still lack a column, which no key can have.
+- **Core**: `Draft::edit_foreign_key` gives a key the table has one `ChangeForeignKey { from, to }` card, as `AlterColumn` does for a column. Editing the key back drops the card. `CatalogTable.keys` lists the `PRIMARY KEY` and `UNIQUE` keys that a foreign key can point at, without partial, expression, deferrable or prefix indexes. `TableDetails.kind` tells a view from a table. `SqlDriver::named_types` reads Postgres enums and domains.
+- **Catalog cost**: the search reuses the bulk read of quick open, so it costs no query per table. The keys are one more query per read, warm on 636 scratch tables 5 ms on MariaDB and 2 ms on Postgres, measured in the servers' own clients, not in the app.
+- **Tests**: `structure_cells.rs` (18 window tests), the old card's tests in `structure.rs` moved to the popover, `database_filter.rs` (1 more), `ddl_conformance.rs` (5 more), and unit tests beside the pure modules. Both stores apply the SQL and read the catalog back.
+- **Negative checks**: 23 fixes were removed one at a time and each made its test fail. Three tests passed without the fix at first and were made stricter: a press on the popover's own cell, a list taller than the room beside its cell, and the database filter, which holds in two places, so both had to go.
+- **Found in the real app, not by the tests**, all fixed: the popover waited for the next key press before it showed, as a notify during a draw did not start another frame; the cell's tooltip covered the search box; `shipping_zones` was suggested before `zones`; an empty cell had no accessible name; the Foreign key column was outside the window at its first size of 1280 px.
+- **Choices where the design is silent**:
+  - Type, Default, Key and Foreign key open on one click, or Enter and F2. Name, Comment and Nullable keep the double click.
+  - Tab puts the highlighted type or default into the search box, to change a part of it.
+  - The Key cell reads `INDEX` for a column of a unique index over several columns, as only the set is unique.
+  - Picking `IDENTITY` or `AUTO_INCREMENT` makes the column `NOT NULL`. On MariaDB `AUTO_INCREMENT` is off with "Column is not a key" or "Table has an AUTO_INCREMENT column".
+  - A key of several columns fills our other columns by name. It is drafted once no column is missing, and closing the popover before drops it.
+  - Their column belongs to one pair, so picking a taken one swaps the two pairs.
+  - "Clear" in Databases to show unticks only the names that the search lists, as "Select all N" ticks only those.
+  - A column in several keys first asks which one to open.
+  - A view offers none of these cells. Its Postgres columns can still be renamed and commented.
+- **Gotchas**: in Type and Default the typed text is the first option, so Enter on `st_tier` writes `st_tier`, not the enum `verify_st_tier`. A changed key is one change, but with a type change of its column it is a delete and an add, so Review SQL then shows three cards.
+- **Open**:
+  - A changed key can still be lost when a column in it also gets another type. The old key must go before the type changes, so Review SQL shows Delete, Change column and Add as three cards. On MariaDB, or on Postgres without "Run as one transaction", a refused add leaves no key, and the add stays in Review SQL. The same holds when the draft deletes a column or index and takes its name again. MariaDB takes the delete, the type and the add in one `ALTER TABLE` under another key name (measured), which would close this, but it makes one card of two changes.
+  - On MariaDB a key that keeps its name cannot move to other columns while an index with that name is on the old ones. The server refuses it with 1061 and the old key stays. Another name for the key works.
+  - Two keys that swap their names are refused, and both stay.
+  - A key that keeps its name is checked and built twice on MariaDB, which takes longer on a big table. The time was not measured.
+  - Another key on a column that is in a key already cannot be added from its row. A composite key can, from its other column.
+  - `integer` to `bigint` is flagged as another type, though Postgres takes that key.
+  - Not offered, though other clients do: `MATCH FULL`, `DEFERRABLE`, index methods, sort order, partial and expression indexes.
+  - The three open decisions of `P11b` are as they were.
+- **Changing a key without losing it** (later the same day). Before, a refused new key left the table with none: MariaDB commits each `ALTER TABLE`, and Postgres did the same without "Run as one transaction". Measured on MariaDB 11.8.10:
+  - `DROP FOREIGN KEY a, ADD CONSTRAINT b ...` in one `ALTER TABLE` is taken or refused as a whole. Under the same name it always fails with 1005 / errno 121, also when only the case differs.
+  - So a key that keeps its name takes two statements: to a temporary name with the new definition, then to its own. Only the first can meet rows without a match. Postgres takes one statement with the same name.
+  - The temporary name is made from the key's name with a hash. Key names are unique in a MariaDB database, so it is free, and it fits 64 characters. If it is taken, the first statement fails and the old key stays.
+  - The index that the server made for the key follows its name in each statement, so none is lost or left with the temporary name. When an index with the key's name does not cover the new columns, the second statement would fail with 1061. The first one then adds that index itself, so the server answers before the old key goes: it replaces an index it made on a prefix of the columns, and refuses any other.
+  - When the second statement fails, the table has the new key under the temporary name. Review SQL says so, and the card then only renames it on the next Apply.
+  - A delete of the old key's column or index, and `NOT NULL` on a column of a `SET NULL` key, run after the changed key, so a refused key stops them.
+  - Tests: 6 in `ddl_conformance.rs` on both stores and 1 on MariaDB, 2 on both stores in `structure_cells.rs` (one of them new) and 1 on MariaDB, and unit tests of the draft. `a_refused_key_leaves_the_old_one` failed on both stores before the fix. 12 rules were removed one at a time and each made a test fail.
+  - Screenshot: `docs/screens/f14-foreign-key-refused.png`.
+- **Real app**: `krustctl recipe structure` passed (89 commands, Postgres). The MariaDB flows were driven by hand and read back with `SHOW CREATE TABLE`. Screenshots: `docs/screens/f14-*.png`.
+- **Not checked**: Windows and macOS, MySQL 8, a real database of hundreds of tables in the app, and the whole workspace suite. `connections_ui::verify_checks_the_certificate_and_takes_a_ca_file` fails in this container with the dialog of `101f3dc` too, as in `P11b`.
+
+#### F14 review findings, 2026-12-31
+
+Two reviews of `F14` found 20 problems, on the same branch and stores. 18 are fixed, each with a test that fails without the fix. Two are open, below. Most were in core code from before `F14`, which one-click editing makes easy to hit.
+
+- **What an edit lost, or took back**:
+  - MariaDB restates the whole column in `CHANGE` and `MODIFY`. krust left out the expression of a generated column, `AUTO_INCREMENT` beside `INVISIBLE`, and `INVISIBLE`. Each is read and written back now (`ColumnDefault::Generated`, `ColumnInfo.attributes`). An attribute that krust does not know is written back as the server names it, so the server takes it or refuses the edit.
+  - Not in the reviews, found while testing them: the column's own `CHECK` went too. A `json` column is `longtext` with ``CHECK (json_valid(`doc`))``, so an edit of its comment left a column that takes any text. `ColumnInfo.check` comes from `SHOW CREATE TABLE`, as `information_schema.check_constraints` keeps the old name of a renamed column. Another type goes without the check of `json`, and Review SQL lists that.
+  - A changed Postgres key lost `DEFERRABLE`, `MATCH FULL`, the columns of `ON DELETE SET NULL (a)`, and its comment. They are in `ForeignKey.options`. A new name alone is `RENAME CONSTRAINT`.
+  - Apply reads the table again. When the drafts do something else to it than Review SQL showed, nothing runs, the review shows them over what the table has now, and the error area says "The table changed on the server after it was read. Review the changes and apply again." An edit keeps what the user changed, and takes the rest from the server (`Draft::rebase`). It covers columns, moves, keys and indexes. A change in the moment between that read and the first statement is not seen.
+- **What the server refused, or took and then failed on**:
+  - `IDENTITY` on a table with rows: the card has a second statement, `SELECT setval(…)`, that starts the sequence past the highest value. The fix proposed in the review, with `pg_get_serial_sequence`, does not work on a `serial` column: it returns the old sequence, which the column still owns (measured). The statement finds the identity's own in `pg_depend`. The old sequence stays, unused, until the table goes.
+  - A Postgres type change that needs a cast drops the default and sets it again for the new type. Text goes in as a plain literal, so one that does not fit is refused at once. Anything else is cast.
+  - A key to its own table follows a rename of the column it points at (`Draft` knows its table).
+  - Order beside a changed key: a deleted column waits with the deleted index over it, an added key runs last, and a type change of the column that a key to its own table points at waits for that key.
+- **`runs_apart` and `waits_for_the_end_of` stay.** The simpler rule, to block Apply with "Apply the foreign key first", is not as good: a key that moves to a column of another type together with the type of its own column could then not be applied on MariaDB in either order.
+- **Popovers and the connection dialog**:
+  - A pair that loses its column to a new pair waits for another one, and the key stays as it was until then.
+  - Tab stays in a popover that is one list. In Add index it goes to the next control.
+  - "Current" in the Key cell stands beside an index over that column alone. A row is marked when the draft adds or deletes an index over its column, also when the cell reads the same.
+  - The check of rows without a match uses the names the table has now, and does not run for a key with the ends it was read with.
+  - Escape in the constraint name takes back what was typed and closes the popover. Every other way out keeps it.
+  - Enter in a field of the connection dialog does what its primary button says, "Save" or "Save and connect". In the search of Databases to show, and while the footer asks about a delete or a host key, it does nothing. On a button it presses that button.
+- **With panes, windows and grid selection** (merged into this branch, 2026-12-31): `ColumnInfo.generated` of the grid says that the server refuses a written value, and both drivers derive it from `ColumnDefault::Generated`, or from `GENERATED ALWAYS AS IDENTITY`. A Structure tab that moves to another window keeps its drafts, follows that window's object tree, and leaves an open popover behind.
+- **Simplifications taken**: one `column_list` for `id` and `(id, region)`, `PickOption::current(bool)`, one `Draft::key_over_what_is_there` for the check and "Show N rows", one `index_name` for the Key cell and Add index (which gave a taken name before), a condition in `candidates.rs` that decided nothing, and a second copy of `load_catalog`.
+- **Tests**: 12 more live tests in `ddl_conformance.rs` (49 in all), 12 more in `structure_cells.rs` (33 in all), 1 in `database_filter.rs`, and unit tests beside the code. 37 parts of the fixes were removed one at a time, and each made a test fail. `a_key_without_its_name_gets_it_on_the_next_apply` made its index after the structure was read, which the new check now finds, so it uses an index over the start of the column.
+- **Open**:
+  - MariaDB: an index that serves a key cannot be replaced in one Apply. The old one is deleted before the new one is added, and the server refuses that: `Cannot drop index 'f_fk': needed in a foreign key constraint` (1553). Nothing is damaged. Adding the new index first, in an Apply of its own, works. It was so before `F14`.
+  - Column edits run in the order their cards were made. With `a` edited first, `b` renamed to `c` and `a` to `b` fails: `column "b" of relation … already exists` on Postgres, 1060 on MariaDB. So does a swap of two names, and on MariaDB `AUTO_INCREMENT` that moves to a column that was edited first (1075). The first statement fails and nothing is damaged. It was so before `F14`.
+  - The same order on MariaDB: a rename of `a`, and then an edit of a column that is computed from `a` or has it in its `CHECK`. The rename runs and the edit fails with 1054. The next Apply works, as the server renames `a` in the expression.
+  - **For the operator to decide**: one `ALTER TABLE` for a whole MariaDB draft. The server takes or refuses it as a whole. The review ran a drop and add of a key, a `CHANGE`, a dropped and added column and index as one statement, and also the swap of two names and the replaced index. It would close the two items above, the order beside a changed key, and "A changed key can still be lost" in the findings of 2026-12-30. It changes what the operator approved: Review SQL would show one statement for several cards, a failure would no longer name one card, and "MariaDB runs these changes one at a time" would go.
+  - A generation or `CHECK` expression with a quote in a string (`'it\'s'`) is refused, with the reason: the server writes it with a backslash, which another `sql_mode` reads as the end of the string.
+  - A Postgres key that is `NOT VALID` is checked over every row when it changes, and refused when one has no match.
+- **Real app**: `krustctl recipe structure` passed (89 commands, Postgres). On MariaDB by hand, read back with `SHOW CREATE TABLE`: a `STORED`, a `VIRTUAL` and a `json` column renamed, a column that another session changed between the draft and Apply, and a rename beside an edit of the column computed from it. Screenshot: `docs/screens/f14-table-changed.png`.
+- **Not checked**: MySQL 8, accounts with limited rights, partitioned tables, Postgres before 17, Windows and macOS.
+
+#### Findings of the three features together, 2027-01-01
+
+A review read panes and windows (`P3c`), grid bulk edits (`F7`, `F17`) and the Structure tab (`F14`) as one product and found four problems. All four were real: each failed in a window test first. Built and tested on Linux, on Postgres and MariaDB.
+
+- **Structure dropped the pending changes to rows.** An apply built the Data view anew, and a renamed table loaded its tab again in every window. Both dropped the changes, their undo, the filter and the sort without a word, and a rename dropped the Structure draft too.
+  - The Data view goes on now. `Edits::carry` (`core/src/sql/edit/carry.rs`) moves each change to its column's new name and its row's primary key. A new row keeps its id, so an apply that runs still finds it. Filter, sort, and an open cell or value editor follow too.
+  - When the draft deletes a column that changes have values for, or a column of the primary key, Apply asks with the question for pending edits: "Discard 2 changes to orders?", "They wait for Review & apply. Applying drops their values in column note.", "Discard and apply". It asks after Apply has read the table again, so a column that someone else deleted counts. Cancel changes nothing.
+  - What loses its place without a question is named in red over the Structure lists: a change made while the apply runs, or a column that went on the server in the meantime.
+  - A rename of a table asks nothing, as every change fits. The Structure draft stays, and a drafted key to the table itself follows the name.
+  - Undo of row changes ends at an apply that renames, adds, deletes or moves a column: its steps hold positions of the old columns. It goes on after any other apply and after a rename of the table. Undo in Structure ends at both.
+- **A result went to a window that was gone.** After Escape during an apply and "Back to main window", the changes stayed pending, and the next Apply inserted the row again. A copy that still read its rows never happened. `TabBody::claim` now also reads the grid, both Reviews and the delete dialog of a Redis key, and says what a new view has to do. The S3 dialogs (delete, new folder) report without a window.
+  - Found on the way, without any window: Escape during an apply, then Review & apply and Apply again, inserted the row twice. It shows the running apply now. The end of an apply also closed whatever dialog was on top; it closes its own.
+- **The keyboard went back to the table it had left.** An open cell or Structure editor took it when a click elsewhere closed it. With two panes, Delete marked a row of the other table, `Ctrl V` pasted there, and typed SQL went nowhere. Enter, Escape and Tab keep it in the rows; a click leaves it where the user went.
+  - The condition editor of the filter bar and the peek of a foreign key did the same after a press outside. The Structure popovers did not. The value editor is a dialog, and the inline editors of Redis and the S3 browser do not close on a click elsewhere, so they have no such case.
+- **A section of Structure left the keyboard nowhere.** The menu gives it to the rows of the section it shows.
+- **Acting on a table while its apply still runs wrote to the wrong column, or lost edits.** Escape leaves the dialog and the apply goes on. A second review found five cases by reading. All five were real and failed in a window test first.
+  - The rule is in `app/src/table_browser/turn.rs`: a table tab runs one apply at a time, from the click until the tab has the new columns. Review SQL stays on "Applying…" until then too. `Structure::begin` gives the turn. Rows can still be edited meanwhile.
+  - The other apply of the tab says "Nothing was changed: an apply of structure changes still ran on this table." in the place where Review shows why an apply stopped. So do "Rename table" and "Delete table" from the sidebar of any window. They are asked at the click on Apply, as the apply can start after the dialog opens.
+  - The draft does not change under an apply of it. Undo, Redo, a menu or a click on a cell say so over the Structure lists, and no editor or popover opens. Before, two presses of `Ctrl Z` during "delete `status`, rename `status_new` to `status`" moved the edits of the old column to the new one.
+  - A rename that began before the apply is safe without the turn: the calls of a connection run in order, so the apply finds no table with the old name and changes nothing.
+  - What an apply did to the columns comes from the changes that ran, and stays (`Structure::behind`) when the read after it fails. Until a read succeeds no apply starts. Apply and Refresh read again.
+  - An open Review & apply follows a renamed column or table in its SQL. Review SQL shows the changes that run while they run.
+  - Text typed in an open cell whose column goes is staged first, so it counts as lost, and the rows get the keyboard. What an apply dropped is said over the rows too (`grid-notice`), not only in Structure. It leaves out a change only when the user agreed to lose that one. Before, the same number of changes in the same columns was enough.
+  - A change to a row that is being applied stays pending, on the row as the table has it then. Before, it went when the apply ended. A new row that was inserted meanwhile has no known key, and a deleted one no row: a change to those goes and is named over the rows.
+  - Two tabs of one table cannot exist: opening a table goes to its open tab, in any window (`open_tab_then`, `window_of`).
+- **Tests**: `app/tests/window/while_applying.rs` (12) for acting during an apply, `app/tests/window/together.rs` (18), one each in `redis.rs` and `s3.rs`, and 7 unit tests in `core`. Each fix was taken out and a test failed. In `while_applying.rs` a lock of another session holds the apply, and a call on the app's own session holds the read after it. Focus events reach only the window in front, and no window is in front in a test until `window.activate_window()`. Without that an editor does not hear that it lost the keyboard.
+- **Real app** (X11): all 11 recipes passed. `structure` got the kept change and the question, `panes-and-windows` the click from an open cell into the SQL editor. After the second review `structure` (now with an `ALTER TABLE` of 15 seconds and what a user does under it), `edit-rows`, `select-many` and `panes-and-windows` passed again. Screenshots: `docs/screens/together-structure-asks.png`, `together-rows-wait.png` and `together-late-change.png`.
+- **Open**:
+  - An apply that fails after Escape says nothing: its error is in the dialog that was closed. Nothing is lost, as its changes stay pending. Seen in the real app, where a lock held longer than the 5 seconds that DDL waits. It was so before these features.
+  - Undo of a change that is being applied comes too late: the apply writes it, and the grid shows it.
+  - Apply asks "Discard 1 change" for an edit under a row that is marked for delete, though the `DELETE` stays. The edit does go: Restore would have brought it back.
+  - Review SQL that is open while another window renames the table keeps the old name, shown and run. Apply then says that the table no longer exists; opening it again helps.
+  - A rename from the sidebar of a second window reports to that window. When the window closes before the rename ends, which needs a lock on the table, the tabs in other windows keep the old name. Their changes stay pending.
+  - "Delete table" drops pending changes to it without a question, as before.
+  - Review shows `NULL` for a column that was added after the change was made, until the change touches that column.
+  - A type change of a primary key keeps the changes. If the server then writes the key in another way (`007` as `7`), the grid does not show them at the row; Review & apply still lists them.
+- **Not checked**: Windows and macOS.
+
 ### F15: inline editors use smaller text than the cell they replace
 
 Feedback (operator, 2026-12-17): editing a grid cell or a Structure cell shrinks the text, clearly smaller than the rows around it: a grid value (`KPI_PERUSAHAAN_APPROVAL`), a Structure type (`int(11)`) and a Structure column name (`WorkpaperID`). The Structure tab uses one editor for every column (Name, Type, Default, Comment), so all of them shrink; Name is drawn in the default font and Type and Default in mono, and the editor matches neither.
@@ -1780,6 +2034,9 @@ The list below is an audit, not the operator's list: every key binding in `app/s
   - An apply clears the steps, also a partial one, so undo never brings back a change the table has. An open cell editor keeps its own text undo.
   - Negative checks: without the clear on apply, or with card ids reused after an undo, a test fails.
   - Screenshot: `docs/screens/f17-undo.png`.
+- Items 2 to 4 (selection and bulk actions) are built, 2026-12-30. The findings are under `F7`. Two notes for this section:
+  - Each bulk action is one step, named with its size (`Undo delete 6 rows`). `Ctrl D` duplicates; `Ctrl Shift D` still does too.
+  - After Delete the rows stay selected, tinted red, so Delete again restores them, as the footer says then. When the grid does not hold every selected row it cannot tell that all are marked, so the footer keeps saying Delete and "Restore rows" is in the menu. The frame `Grid actions / 2` shows them without a selection.
 - Suggested order: 1 (undo), then 2 to 4 (selection and bulk actions), then 5 to 9 (small bindings, one commit each).
 - Tests: each binding gets a window test, and undo gets one per kind of step (edit, delete, add) plus redo. Negative checks as usual.
 

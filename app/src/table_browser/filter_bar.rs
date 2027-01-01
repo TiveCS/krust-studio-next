@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
     model::{Column, ColumnKind},
-    sql::browse::OpKind,
+    sql::{browse::OpKind, edit::Shape},
 };
 
 use super::filters::{Chain, Condition, Conditions, Joiner, Term, op_for_new_column};
@@ -216,6 +216,40 @@ impl FilterBar {
         }
     }
 
+    /// The table has `columns` now, in `shape`. The conditions follow their
+    /// columns; the ones on a column that is gone go.
+    pub fn take_in(&mut self, columns: Vec<Column>, shape: &Shape, cx: &mut Context<Self>) {
+        if self.columns == columns && shape.moved.is_empty() {
+            return;
+        }
+        let kind = |columns: &[Column], name: &str| {
+            let column = columns.iter().find(|column| column.name == name);
+            column.map(|column| column.kind)
+        };
+        for chip in (0..self.conditions.len()).rev() {
+            let Some(mut condition) = self.conditions.get(chip).cloned() else {
+                continue;
+            };
+            let from = kind(&self.columns, &condition.column);
+            let now = shape.now(&condition.column).map(str::to_owned);
+            let to = now.as_deref().and_then(|now| kind(&columns, now));
+            match (now, from, to) {
+                (Some(now), Some(from), Some(to)) => {
+                    condition.column = now;
+                    if from != to {
+                        condition.op = op_for_new_column(condition.op, from, to);
+                    }
+                    self.conditions.change(chip, condition);
+                }
+                _ => self.conditions.remove(chip),
+            }
+        }
+        self.columns = columns;
+        self.editor = None;
+        self.menu = None;
+        cx.notify();
+    }
+
     pub fn conditions(&self) -> &Conditions {
         &self.conditions
     }
@@ -400,7 +434,12 @@ impl FilterBar {
 
     /// A press outside the popover closes it, except on the open lists,
     /// which reach past it, and on the controls whose click closes it.
-    fn on_press_outside(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+    fn on_press_outside(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(editor) = &self.editor else {
             return;
         };
@@ -408,7 +447,16 @@ impl FilterBar {
             && (self.anchor.contains(&event.position)
                 || (editor.chip.is_none() && self.button.contains(&event.position)));
         if !toggles && !editor.choosing(cx) {
-            self.close_editor(cx);
+            let keyboard = editor.focus_handle.clone();
+            self.editor = None;
+            cx.notify();
+            // The press gives the keyboard to what it lands on, if that
+            // takes it.
+            cx.defer_in(window, move |_, window, cx| {
+                if keyboard.contains_focused(window, cx) {
+                    cx.emit(FilterBarEvent::Released);
+                }
+            });
         }
     }
 
@@ -766,7 +814,7 @@ impl FilterBar {
             .text_color(palette.text)
             .on_action(cx.listener(Self::on_apply))
             .on_action(cx.listener(Self::on_close))
-            .on_mouse_down_out(cx.listener(|this, event, _, cx| this.on_press_outside(event, cx)))
+            .on_mouse_down_out(cx.listener(Self::on_press_outside))
             .child(
                 div().w(px(170.)).child(
                     Select::new(&editor.column_select)

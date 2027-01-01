@@ -51,7 +51,13 @@ pub fn confirm(
                                 .text_size(px(14.))
                                 .font_weight(FontWeight::MEDIUM),
                         )
-                        .child(Label::new(text.detail.clone()).text_color(palette.muted)),
+                        .child(
+                            div()
+                                .id("discard-detail")
+                                .test_support()
+                                .aria_label(text.detail.clone())
+                                .child(Label::new(text.detail.clone()).text_color(palette.muted)),
+                        ),
                 )
                 .child(
                     h_flex()

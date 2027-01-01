@@ -2,7 +2,7 @@
 //! will run, and applies the change set. See "Table browser and Review &
 //! apply" and "Production connections" in the UI spec.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -19,18 +19,19 @@ use gpui_kit::*;
 use krust_core::{
     model::{Cell, ColumnKind, Value},
     sql::{
-        ColumnInfo, SqlDriver, SqlError, Statement,
+        ColumnInfo, Param, SqlDriver, SqlError, Statement, TableRef,
         edit::{Entry, Target},
     },
 };
 
 use super::super::{
-    grid::Grid, new_sql_preview_editor, review_dialog_max_height, review_dialog_width,
-    review_sql_height,
+    grid::{Grid, hex},
+    new_sql_preview_editor, review_dialog_max_height, review_dialog_width, review_sql_height,
+    turn::Work,
 };
 use super::ApplyReview;
 use crate::{
-    shell::production_tag,
+    shell::{opened_dialog::OpenedDialog, production_tag},
     theme::{Palette, lucide},
 };
 
@@ -55,6 +56,7 @@ enum State {
 }
 
 pub struct Review {
+    this: WeakEntity<Self>,
     grid: Entity<TableState<Grid>>,
     connection: SharedString,
     production: bool,
@@ -66,8 +68,31 @@ pub struct Review {
     focus_handle: FocusHandle,
     search: Entity<InputState>,
     sql_editor: Entity<EditorState>,
+    prepared: Prepared,
+    /// Draws a long list of changes: only the ones on screen.
+    long_list: ListState,
     state: State,
+    dialog: Option<OpenedDialog>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// More changes than this show in a list that draws only the ones on screen.
+/// A shorter list draws all of them, and the dialog is as high as they are.
+const LONG_LIST: usize = 200;
+
+/// What the dialog shows, made again only when the changes, the names in
+/// their SQL or the search do: a bulk action can leave thousands of changes.
+#[derive(Default)]
+struct Prepared {
+    entries: Vec<Arc<Entry>>,
+    /// The table and its columns: an entry has the place of a column only.
+    names: Option<(TableRef, Vec<String>)>,
+    one_transaction: bool,
+    query: SharedString,
+    /// The changes that match the search, by place in `entries`.
+    shown: Vec<usize>,
+    sql: SharedString,
+    lines: usize,
 }
 
 /// Opens Review & apply for the pending edits of `grid`, on the connection
@@ -79,7 +104,7 @@ pub fn open_review(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<Review> {
-    let review = cx.new(|cx| {
+    let review = cx.new(|cx: &mut Context<Review>| {
         let focus_handle = cx.focus_handle();
         let search = cx.new(|cx| {
             InputState::new(window, cx)
@@ -96,6 +121,7 @@ pub fn open_review(
             }),
         ];
         Review {
+            this: cx.entity().downgrade(),
             grid,
             connection,
             production,
@@ -104,23 +130,14 @@ pub fn open_review(
             focus_handle,
             search,
             sql_editor,
+            prepared: Prepared::default(),
+            long_list: ListState::new(0, ListAlignment::Top, px(400.)),
             state: State::Idle,
+            dialog: None,
             _subscriptions: subscriptions,
         }
     });
-    let content = review.clone();
-    let first_build = std::cell::Cell::new(true);
-    window.open_dialog(cx, move |surface, window, cx| {
-        if first_build.replace(false) {
-            let focus = content.read(cx).focus_handle.clone();
-            window.focus(&focus, cx);
-        }
-        surface
-            .w(review_dialog_width(window.viewport_size()))
-            .p_0()
-            .close_button(false)
-            .child(content.clone())
-    });
+    Review::show(&review, window, cx);
     review
 }
 
@@ -167,7 +184,26 @@ impl Review {
         self.sql_editor.clone()
     }
 
-    fn applying(&self) -> bool {
+    /// Opens the dialog of `review`.
+    pub(crate) fn show(review: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let content = review.clone();
+        let first_build = std::cell::Cell::new(true);
+        let id = window.open_dialog(cx, move |surface, window, cx| {
+            if first_build.replace(false) {
+                let focus = content.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+            }
+            surface
+                .w(review_dialog_width(window.viewport_size()))
+                .p_0()
+                .close_button(false)
+                .child(content.clone())
+        });
+        let dialog = OpenedDialog::new(id, window);
+        review.update(cx, |review, _| review.dialog = Some(dialog));
+    }
+
+    pub(crate) fn applying(&self) -> bool {
         matches!(self.state, State::Applying { .. })
     }
 
@@ -187,12 +223,26 @@ impl Review {
         if !self.can_apply(cx) {
             return;
         }
+        let tab = self.grid.read(cx).delegate().parent.clone();
+        // A tab that closed has no other apply.
+        let turn = tab.update(cx, |tab, cx| tab.begin(Work::Rows, window, cx));
+        let turn = match turn.ok().flatten().transpose() {
+            Ok(turn) => turn,
+            Err(work) => {
+                self.state = State::Failed {
+                    message: work.refusal(),
+                    missing: None,
+                };
+                return cx.notify();
+            }
+        };
         let grid = self.grid.read(cx).delegate();
         let Some(edits) = grid.edits() else {
             return;
         };
         let statements = edits.statements(grid.dialect(), grid.table());
         let total = statements.len();
+        let sent = edits.entries().to_vec();
         let driver = grid.driver();
         let one_transaction = self.one_transaction;
         let running = krust_core::spawn(run(driver, statements, one_transaction));
@@ -204,39 +254,43 @@ impl Review {
                     one_transaction,
                 });
                 this.update_in(cx, |this, window, cx| {
-                    this.finish(applied, total, window, cx)
+                    this.finish(applied, sent, total, window, cx)
                 })
                 .ok();
+                drop(turn);
             }),
         };
         cx.notify();
     }
 
-    /// Drops the applied changes, reloads the rows, and closes the dialog,
+    /// Drops the changes of `sent` that were applied, reloads the rows, and closes the dialog,
     /// or shows why the apply stopped.
     fn finish(
         &mut self,
         applied: Applied,
+        sent: Vec<Arc<Entry>>,
         total: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let done = applied.targets.len();
+        let targets: HashSet<&Target> = applied.targets.iter().collect();
+        let ran = sent.into_iter();
+        let ran: Vec<_> = ran
+            .filter(|entry| targets.contains(&entry.target()))
+            .collect();
         self.grid.update(cx, |table, cx| {
-            if let Some(edits) = &mut table.delegate_mut().edits {
-                for target in &applied.targets {
-                    edits.applied(target);
-                }
-            }
+            Grid::applied(table, &ran, window, cx);
             if done > 0 {
-                table.clear_selection(cx);
                 Grid::reload(table, cx);
             }
         });
         match applied.stop {
             None => {
                 self.state = State::Idle;
-                window.close_dialog(cx);
+                if let Some(dialog) = self.dialog.take() {
+                    dialog.close(window, cx);
+                }
             }
             Some(stop) => {
                 let error = stop.text();
@@ -325,28 +379,8 @@ fn error_text(error: &SqlError) -> String {
 
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sql = {
-            let grid = self.grid.read(cx).delegate();
-            let Some(edits) = grid.edits() else {
-                return div().into_any_element();
-            };
-            let statements = edits.statements(grid.dialect(), grid.table());
-            sql_preview(
-                statements.iter().map(|(_, statement)| statement),
-                self.one_transaction,
-            )
-        };
-        if self.sql_editor.read(cx).value().as_ref() != sql.as_str() {
-            self.sql_editor
-                .update(cx, |state, cx| state.set_value(sql.clone(), window, cx));
-        }
-
-        let viewport = window.viewport_size();
-        let max_h = review_dialog_max_height(viewport);
-        let sql_height = review_sql_height(&sql, viewport);
+        self.prepare(cx);
         let palette = Palette::of(cx);
-        let query = self.search.read(cx).value();
-        let filtering = !query.trim().is_empty();
         let grid = self.grid.read(cx).delegate();
         let Some(edits) = grid.edits() else {
             return div().into_any_element();
@@ -354,29 +388,32 @@ impl Render for Review {
         let total = edits.len();
         let deletes = edits.deletes();
         let table_name = format!("{}.{}", grid.table().schema, grid.table().name);
-        let columns = grid.columns();
-        let primary_key = grid.primary_key();
-        let (error, missing) = match &self.state {
-            State::Failed { message, missing } => (Some(message.clone()), missing.as_ref()),
-            State::Idle | State::Applying { .. } => (None, None),
+        let error = match &self.state {
+            State::Failed { message, .. } => Some(message.clone()),
+            State::Idle | State::Applying { .. } => None,
         };
-        let card = Card {
-            review: cx.entity().downgrade(),
-            columns,
-            primary_key,
-            can_undo: !self.applying(),
-            missing,
-            palette: &palette,
-            mono: cx.theme().mono_font_family.clone(),
+        let filtering = !self.prepared.query.trim().is_empty();
+        let shown = self.prepared.shown.len();
+        let long = shown > LONG_LIST;
+        let cards: Vec<AnyElement> = if long {
+            let review = cx.entity().downgrade();
+            let card = move |place: usize, _: &mut Window, cx: &mut App| {
+                let card = review.upgrade().and_then(|review| {
+                    let review = review.read(cx);
+                    let index = *review.prepared.shown.get(place)?;
+                    Some(review.render_card(index, cx))
+                });
+                div().pb_3().children(card).into_any_element()
+            };
+            vec![
+                list(self.long_list.clone(), card)
+                    .size_full()
+                    .into_any_element(),
+            ]
+        } else {
+            let shown = self.prepared.shown.iter();
+            shown.map(|&index| self.render_card(index, cx)).collect()
         };
-        let cards: Vec<AnyElement> = edits
-            .entries()
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry_matches(entry, columns, primary_key, query.as_ref()))
-            .map(|(index, entry)| card.render(index, entry))
-            .collect();
-        let shown = cards.len();
         let title = if filtering {
             format!("Review {shown} of {total} {}", changes(total))
         } else {
@@ -385,7 +422,14 @@ impl Render for Review {
         let can_apply = self.can_apply(cx);
         let applying = self.applying();
         let sql_open = cx.try_global::<SqlPreviewOpen>().is_some_and(|open| open.0);
-        let lines = sql.lines().count();
+        let (sql, lines) = (self.prepared.sql.clone(), self.prepared.lines);
+        if sql_open && self.sql_editor.read(cx).value().as_ref() != sql.as_ref() {
+            self.sql_editor
+                .update(cx, |state, cx| state.set_value(sql.clone(), window, cx));
+        }
+        let viewport = window.viewport_size();
+        let max_h = review_dialog_max_height(viewport);
+        let sql_height = review_sql_height(&sql, viewport);
 
         v_flex()
             .id("review-dialog")
@@ -399,6 +443,7 @@ impl Render for Review {
             }))
             .w_full()
             .max_h(max_h)
+            .when(long, |dialog| dialog.h(max_h))
             .text_color(palette.text)
             .text_size(px(13.))
             .child(
@@ -478,8 +523,7 @@ impl Render for Review {
                             .test_support()
                             .flex_auto()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .gap_3()
+                            .when(!long, |list| list.overflow_y_scroll().gap_3())
                             .when(cards.is_empty(), |list| {
                                 list.child(
                                     Label::new(if total == 0 {
@@ -562,16 +606,76 @@ impl Render for Review {
 }
 
 impl Review {
+    /// Brings `prepared` up to the changes, the search and the switch.
+    fn prepare(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value();
+        let grid = self.grid.read(cx).delegate();
+        let Some(edits) = grid.edits() else {
+            return;
+        };
+        let prepared = &mut self.prepared;
+        let names = prepared.names.as_ref();
+        let renamed = names.is_none_or(|(table, columns)| {
+            table != grid.table() || columns.as_slice() != edits.columns()
+        });
+        if renamed {
+            prepared.names = Some((grid.table().clone(), edits.columns().to_vec()));
+        }
+        let changed = renamed || prepared.entries != edits.entries();
+        if changed || prepared.one_transaction != self.one_transaction {
+            let statements = edits.statements(grid.dialect(), grid.table());
+            let statements = statements.iter().map(|(_, statement)| statement);
+            prepared.one_transaction = self.one_transaction;
+            prepared.sql = sql_preview(statements, self.one_transaction).into();
+            prepared.lines = prepared.sql.lines().count();
+        }
+        if changed || prepared.query != query {
+            let (columns, primary_key) = (grid.columns(), grid.primary_key());
+            let entries = edits.entries().iter().enumerate();
+            prepared.shown = entries
+                .filter(|(_, entry)| entry_matches(entry, columns, primary_key, query.as_ref()))
+                .map(|(index, _)| index)
+                .collect();
+            prepared.entries = edits.entries().to_vec();
+            // An Undo keeps the place in the list; a new search starts at
+            // its top.
+            let top = self.long_list.logical_scroll_top();
+            self.long_list.reset(prepared.shown.len());
+            if prepared.query == query {
+                self.long_list.scroll_to(top);
+            }
+            prepared.query = query;
+        }
+    }
+
+    fn render_card(&self, index: usize, cx: &App) -> AnyElement {
+        let grid = self.grid.read(cx).delegate();
+        let palette = Palette::of(cx);
+        let card = Card {
+            review: self.this.clone(),
+            columns: grid.columns(),
+            primary_key: grid.primary_key(),
+            can_undo: !self.applying(),
+            missing: match &self.state {
+                State::Failed { missing, .. } => missing.as_ref(),
+                State::Idle | State::Applying { .. } => None,
+            },
+            palette: &palette,
+            mono: cx.theme().mono_font_family.clone(),
+        };
+        card.render(index, &self.prepared.entries[index])
+    }
+
     fn render_sql(
         &self,
-        sql: &str,
+        sql: &SharedString,
         lines: usize,
         open: bool,
         sql_height: Pixels,
         palette: &Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let copied = sql.to_string();
+        let copied = sql.clone();
         v_flex()
             .flex_none()
             .gap_1()
@@ -618,7 +722,7 @@ impl Review {
                             .icon(lucide("copy"))
                             .label("Copy SQL")
                             .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()))
                             }),
                     ),
             )
@@ -627,7 +731,7 @@ impl Review {
                     div()
                         .id("review-sql")
                         .test_support()
-                        .aria_label(SharedString::from(sql.to_string()))
+                        .aria_label(sql.clone())
                         .h(sql_height)
                         .overflow_hidden()
                         .rounded(px(6.))
@@ -921,6 +1025,7 @@ fn entry_matches(
     let value_matches = |value: &Value| match value {
         Value::Null => contains("null"),
         Value::Text(text) => contains(text),
+        Value::Bytes(bytes) => contains(&format!("{} bytes", bytes.len())),
     };
     match entry {
         Entry::Row(edit) if edit.deleted => {
@@ -1021,6 +1126,7 @@ fn shown_value(value: &Value, palette: &Palette, mono: SharedString) -> AnyEleme
         Value::Null => token("NULL", palette, mono),
         Value::Text(text) if text.is_empty() => token("''", palette, mono),
         Value::Text(text) => div().truncate().child(short(text, 120)).into_any_element(),
+        Value::Bytes(bytes) => token(&format!("{} bytes", bytes.len()), palette, mono),
     }
 }
 
@@ -1051,7 +1157,12 @@ fn sql_preview<'a>(
             let values: Vec<String> = statement
                 .params
                 .iter()
-                .map(|value| literal(value))
+                .map(|param| match param {
+                    Param::Text(text) => literal(text),
+                    Param::Bytes(bytes) => {
+                        literal(&hex(&bytes[..bytes.len().min(32)], bytes.len() as u64))
+                    }
+                })
                 .collect();
             line.push_str("  -- values: ");
             line.push_str(&values.join(", "));
@@ -1097,7 +1208,7 @@ fn changes(n: usize) -> &'static str {
 mod tests {
     use krust_core::{
         model::{Cell, Column, ColumnKind, Value},
-        sql::{ColumnInfo, edit::Edits},
+        sql::{ColumnInfo, Param, edit::Edits},
     };
 
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
@@ -1106,7 +1217,7 @@ mod tests {
     fn statement(sql: &str, params: &[&str]) -> Statement {
         Statement {
             sql: sql.into(),
-            params: params.iter().map(|param| param.to_string()).collect(),
+            params: params.iter().map(|param| Param::from(*param)).collect(),
         }
     }
 
@@ -1122,6 +1233,9 @@ mod tests {
             comment: None,
             collation: None,
             on_update: None,
+            attributes: Vec::new(),
+            check: None,
+            generated: false,
         }
     }
 
@@ -1175,7 +1289,7 @@ mod tests {
             Cell::Text("to remove".into()),
         ];
         edits.set(&row1, 2, Value::Text("updated note".into()));
-        edits.toggle_delete(&row2);
+        edits.set_deleted(&row2, true);
         let draft = edits.add_draft();
         edits.set_draft(draft, 1, Some(Value::Text("Gamma".into())));
         edits.set_draft(draft, 2, Some(Value::Null));

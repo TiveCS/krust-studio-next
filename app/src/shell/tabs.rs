@@ -1,4 +1,4 @@
-//! Tabs in the shell's tab strip. A [`TabTarget`] names what a tab shows and
+//! Tabs in the shell's panes. A [`TabTarget`] names what a tab shows and
 //! keys it; [`tab_body`] builds its view.
 //!
 //! To add a kind of tab, add a [`TabTarget`] variant, a [`TabBody`] variant,
@@ -7,6 +7,7 @@
 use gpui_kit::{AnyView, App, AppContext as _, Entity, SharedString, Subscription, Window};
 use krust_core::{
     connections::{Connected, Session},
+    layout::Slot,
     model::ConnectionId,
     preferences::Preferences,
     redis::RedisKey,
@@ -18,13 +19,13 @@ use crate::{
     connections::Connections,
     redis::{RedisConsole, RedisKeyView},
     s3::{Place, S3Browser},
-    shell::tree::ObjectTree,
+    shell::{tree::ObjectTree, windows::ClosedTab},
     sql_editor::SqlEditor,
     table_browser::{Owner, TableBrowser},
 };
 
-/// What a tab shows. Opening a target that already has a tab activates that
-/// tab.
+/// What a tab shows. No two tabs show the same target, in all windows
+/// together: opening one that is open somewhere goes to its tab.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TabTarget {
     Table {
@@ -107,11 +108,64 @@ impl TabTarget {
 
 pub struct Tab {
     pub target: TabTarget,
-    pub body: TabBody,
-    pub _subscription: Option<Subscription>,
+    pub content: Content,
+    /// Counts up over all tabs of the window as they are shown. The highest
+    /// one of a connection is the tab it showed last.
+    pub shown: u64,
+}
+
+pub enum Content {
+    Open {
+        body: TabBody,
+        _events: Subscription,
+    },
+    /// Keeps the tab's place while its connection is closed, and the SQL of
+    /// a query tab.
+    Waiting { sql: String },
+}
+
+impl Slot for Tab {
+    fn is_open(&self) -> bool {
+        self.body().is_some()
+    }
+}
+
+impl Tab {
+    pub fn body(&self) -> Option<&TabBody> {
+        match &self.content {
+            Content::Open { body, .. } => Some(body),
+            Content::Waiting { .. } => None,
+        }
+    }
+
+    /// The text of a query tab. Empty for the others.
+    pub fn sql(&self, cx: &App) -> String {
+        match &self.content {
+            Content::Open {
+                body: TabBody::Query(editor),
+                ..
+            } => editor.read(cx).editor().read(cx).text().to_string(),
+            Content::Open { .. } => String::new(),
+            Content::Waiting { sql } => sql.clone(),
+        }
+    }
+
+    /// What Reopen closed tab needs to bring the tab back.
+    pub(super) fn closed(&self, cx: &App) -> Option<ClosedTab> {
+        (!matches!(self.target, TabTarget::NewTable { .. })).then(|| ClosedTab {
+            target: self.target.clone(),
+            sql: self.sql(cx),
+        })
+    }
+
+    /// How many edits closing the tab would drop.
+    pub fn pending_edits(&self, cx: &App) -> usize {
+        self.body().map_or(0, |body| body.pending_edits(cx))
+    }
 }
 
 /// The view of a tab.
+#[derive(Clone)]
 pub enum TabBody {
     Table(Entity<TableBrowser>),
     Query(Entity<SqlEditor>),
@@ -149,10 +203,40 @@ impl TabBody {
         }
     }
 
+    /// Makes the window that draws now the one the view's callbacks run in.
+    ///
+    /// GPUI runs them in the last window that read the view while drawing.
+    /// A view that moved here behind another tab is not drawn, and the window
+    /// it came from may be gone, so a query that ends in it would report to
+    /// nobody. Call this once while drawing the new window.
+    ///
+    /// A view inside another one is drawn apart from it, so each view of a
+    /// tab that runs callbacks in its window (`spawn_in`, `subscribe_in` and
+    /// the like) needs a read of its own here or in the `claim` that this
+    /// calls. A dialog counts: it reports after the user closed it.
+    pub fn claim(&self, cx: &App) {
+        match self {
+            Self::Table(browser) => browser.read(cx).claim(cx),
+            Self::Query(editor) => _ = editor.read(cx),
+            Self::RedisKey(key_view) => key_view.read(cx).claim(cx),
+            Self::RedisConsole(console) => _ = console.read(cx),
+            Self::S3Folder(browser) => _ = browser.read(cx),
+        }
+    }
+
+    /// Follows the object tree of the window the tab moved to.
+    pub fn set_tree(&self, tree: Option<Entity<ObjectTree>>, cx: &mut App) {
+        match self {
+            Self::Table(browser) => browser.update(cx, |browser, cx| browser.set_tree(tree, cx)),
+            Self::Query(editor) => editor.update(cx, |editor, cx| editor.set_tree(tree, cx)),
+            Self::RedisKey(_) | Self::RedisConsole(_) | Self::S3Folder(_) => {}
+        }
+    }
+
     /// Reloads the active tab when its view supports refreshing.
     pub fn refresh(&self, window: &mut Window, cx: &mut App) {
         match self {
-            Self::Table(browser) => browser.update(cx, |browser, cx| browser.reload(cx)),
+            Self::Table(browser) => browser.update(cx, |browser, cx| browser.reload(window, cx)),
             Self::RedisKey(key_view) => key_view.update(cx, |view, cx| view.reload(window, cx)),
             Self::S3Folder(browser) => browser.update(cx, |browser, cx| browser.reload(cx)),
             Self::Query(_) | Self::RedisConsole(_) => {}

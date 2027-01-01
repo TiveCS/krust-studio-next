@@ -15,11 +15,12 @@ use tokio_postgres::{
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use self::text::TextParam;
+use self::text::BoundParam;
 use super::{
-    Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome,
-    ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
-    TableDetails, TableInfo, TableKind, TableRef, query::CatalogTable,
+    Browse, ColumnDefault, ColumnInfo, Deferrable, Dialect, ForeignKey, ForeignKeyColumn,
+    IndexInfo, KeyOptions, NamedType, Outcome, ReferencingKey, ReferentialAction, Result,
+    ServerError, SqlDriver, SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef,
+    query::{CatalogKey, CatalogTable},
 };
 use crate::model::{Column, ColumnKind, Filter, ResultSet, Secret, SqlConfig};
 
@@ -86,11 +87,11 @@ impl PgDriver {
         client.query(sql, params).await.map_err(sql_error)
     }
 
-    /// Runs a built statement, its parameters sent as text.
+    /// Runs a built statement.
     async fn query_statement(&self, statement: &Statement) -> Result<Vec<Row>> {
         let client = self.client.lock().await;
         client
-            .query_raw(&statement.sql, text_params(statement))
+            .query_raw(&statement.sql, params(statement))
             .await
             .map_err(sql_error)?
             .try_collect()
@@ -197,6 +198,7 @@ impl SqlDriver for PgDriver {
                     name: get(row, 1)?,
                     kind: pg_table_kind(get(row, 2)?),
                     columns: Vec::new(),
+                    keys: Vec::new(),
                 })
             })
             .collect::<Result<_>>()?;
@@ -222,12 +224,13 @@ impl SqlDriver for PgDriver {
 
         let column_rows = self
             .query(
-                "SELECT n.nspname::text, c.relname::text,
+                &format!(
+                    "SELECT n.nspname::text, c.relname::text,
                         a.attname, format_type(a.atttypid, a.atttypmod),
                         CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
                         t.typcategory, NOT a.attnotnull,
                         pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
-                        a.attidentity <> ''
+                        a.attidentity <> '', {PG_GENERATED}
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  JOIN pg_attribute a ON a.attrelid = c.oid
@@ -237,7 +240,8 @@ impl SqlDriver for PgDriver {
                    AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
                    AND NOT c.relispartition
                    AND a.attnum > 0 AND NOT a.attisdropped
-                 ORDER BY n.nspname, c.relname, a.attnum",
+                 ORDER BY n.nspname, c.relname, a.attnum"
+                ),
                 &[&schemas],
             )
             .await?;
@@ -248,7 +252,59 @@ impl SqlDriver for PgDriver {
                 tables[table_index].columns.push(pg_column_info(row, 2)?);
             }
         }
+
+        // A foreign key needs a unique index over whole columns and every
+        // row, checked at once.
+        let key_rows = self
+            .query(
+                "SELECT n.nspname::text, c.relname::text, i.indisprimary,
+                        ARRAY(SELECT a.attname::text
+                              FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                              JOIN pg_attribute a
+                                ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                              WHERE k.ord <= i.indnkeyatts
+                              ORDER BY k.ord)
+                 FROM pg_index i
+                 JOIN pg_class c ON c.oid = i.indrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname::text = ANY($1)
+                   AND i.indisunique AND i.indimmediate AND i.indisvalid
+                   AND i.indpred IS NULL AND i.indexprs IS NULL
+                 ORDER BY n.nspname, c.relname, i.indisprimary DESC, i.indexrelid",
+                &[&schemas],
+            )
+            .await?;
+        for row in &key_rows {
+            if let Some(&table_index) = index.get(&(get(row, 0)?, get(row, 1)?)) {
+                tables[table_index].keys.push(CatalogKey {
+                    primary: get(row, 2)?,
+                    columns: get(row, 3)?,
+                });
+            }
+        }
         Ok(tables)
+    }
+
+    async fn named_types(&self) -> Result<Vec<NamedType>> {
+        let rows = self
+            .query(
+                r"SELECT n.nspname::text, format_type(t.oid, NULL)
+                  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+                  WHERE t.typtype IN ('e', 'd')
+                    AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%'
+                    AND has_type_privilege(t.oid, 'USAGE')
+                  ORDER BY n.nspname, t.typname",
+                &[],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(NamedType {
+                    schema: get(row, 0)?,
+                    sql: get(row, 1)?,
+                })
+            })
+            .collect()
     }
 
     async fn describe(&self, table: &TableRef) -> Result<TableDetails> {
@@ -256,7 +312,8 @@ impl SqlDriver for PgDriver {
             .query(
                 "SELECT c.oid,
                         CASE WHEN c.relkind IN ('r', 'p', 'm') AND c.reltuples >= 0
-                             THEN c.reltuples::float8 END
+                             THEN c.reltuples::float8 END,
+                        c.relkind
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                  WHERE n.nspname = $1 AND c.relname = $2",
                 &[&table.schema, &table.name],
@@ -269,6 +326,7 @@ impl SqlDriver for PgDriver {
                 foreign_keys: Vec::new(),
                 indexes: Vec::new(),
                 estimated_rows: None,
+                kind: TableKind::Table,
             });
         };
         let oid: u32 = get(relation, 0)?;
@@ -276,16 +334,18 @@ impl SqlDriver for PgDriver {
 
         let columns = self
             .query(
-                "SELECT a.attname, format_type(a.atttypid, a.atttypmod),
+                &format!(
+                    "SELECT a.attname, format_type(a.atttypid, a.atttypmod),
                         CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END,
                         t.typcategory, NOT a.attnotnull,
                         pg_get_expr(d.adbin, d.adrelid), col_description(a.attrelid, a.attnum),
-                        a.attidentity <> ''
+                        a.attidentity <> '', {PG_GENERATED}
                  FROM pg_attribute a
                  JOIN pg_type t ON t.oid = a.atttypid
                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
                  WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
-                 ORDER BY a.attnum",
+                 ORDER BY a.attnum"
+                ),
                 &[&oid],
             )
             .await?
@@ -353,6 +413,7 @@ impl SqlDriver for PgDriver {
             foreign_keys,
             indexes,
             estimated_rows,
+            kind: pg_table_kind(get(relation, 2)?),
         })
     }
 
@@ -447,7 +508,7 @@ impl SqlDriver for PgDriver {
         let client = self.client.lock().await;
         let mut stream = pin!(
             client
-                .query_raw(&statement.sql, text_params(&statement))
+                .query_raw(&statement.sql, params(&statement))
                 .await
                 .map_err(sql_error)?
         );
@@ -457,7 +518,10 @@ impl SqlDriver for PgDriver {
                 .columns
                 .iter()
                 .enumerate()
-                .map(|(index, column)| Ok(text::cell(column.kind, get(&row, index)?)))
+                .map(|(index, column)| {
+                    let text = get(&row, index)?;
+                    Ok(text::cell_keeping(column.kind, text, browse.keep_bytes))
+                })
                 .collect::<Result<Vec<_>>>()?;
             set.push_row(cells);
         }
@@ -487,7 +551,7 @@ impl SqlDriver for PgDriver {
         let mut counts = Vec::with_capacity(statements.len());
         for (index, statement) in statements.iter().enumerate() {
             let count = transaction
-                .execute_raw(&statement.sql, text_params(statement))
+                .execute_raw(&statement.sql, params(statement))
                 .await
                 .map_err(sql_error)?;
             if count == 0 {
@@ -583,8 +647,8 @@ fn no_rows(what: &str) -> SqlError {
     SqlError::Connection(format!("the server returned no row for {what}"))
 }
 
-fn text_params(statement: &Statement) -> impl ExactSizeIterator<Item = TextParam<'_>> {
-    statement.params.iter().map(|param| TextParam(param))
+fn params(statement: &Statement) -> impl ExactSizeIterator<Item = BoundParam<'_>> {
+    statement.params.iter().map(BoundParam)
 }
 
 fn pg_table_kind(relkind: i8) -> TableKind {
@@ -596,12 +660,27 @@ fn pg_table_kind(relkind: i8) -> TableKind {
     }
 }
 
+/// For a column `a` with the default `d`: what kind of generated column it is,
+/// and whether the server numbers it whatever an insert says. Postgres 11 and
+/// older have no `attgenerated`, so it goes through `to_jsonb`, only for a
+/// column with a default expression, which is how the catalog stores a
+/// generated column.
+const PG_GENERATED: &str = "CASE WHEN d.adbin IS NOT NULL THEN to_jsonb(a) ->> 'attgenerated' END,
+                        a.attidentity = 'a'";
+
 fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
-    let default = if get(row, offset + 7)? {
-        Some(ColumnDefault::AutoIncrement)
-    } else {
-        get::<Option<String>>(row, offset + 5)?.map(ColumnDefault::Expression)
+    let expression: Option<String> = get(row, offset + 5)?;
+    let kind: Option<String> = get(row, offset + 8)?;
+    let default = match (get(row, offset + 7)?, expression, kind.as_deref()) {
+        (true, ..) => Some(ColumnDefault::AutoIncrement),
+        (false, Some(expression), Some(kind @ ("s" | "v"))) => Some(ColumnDefault::Generated {
+            expression,
+            stored: kind == "s",
+        }),
+        (false, expression, _) => expression.map(ColumnDefault::Expression),
     };
+    let always: bool = get(row, offset + 9)?;
+    let generated = always || matches!(default, Some(ColumnDefault::Generated { .. }));
     Ok(ColumnInfo {
         column: Column {
             name: get(row, offset)?,
@@ -613,6 +692,9 @@ fn pg_column_info(row: &Row, offset: usize) -> Result<ColumnInfo> {
         comment: get(row, offset + 6)?,
         collation: None,
         on_update: None,
+        attributes: Vec::new(),
+        check: None,
+        generated,
     })
 }
 
@@ -629,7 +711,15 @@ fn foreign_keys_sql(condition: &str) -> String {
                 ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY AS k(attnum, ord)
                       JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.attnum
                       ORDER BY k.ord),
-                c.confdeltype, c.confupdtype
+                c.confdeltype, c.confupdtype, c.confmatchtype = 'f', c.condeferrable,
+                c.condeferred,
+                ARRAY(SELECT a.attname::text FROM jsonb_array_elements_text(
+                          -- Absent before Postgres 15.
+                          COALESCE(NULLIF(to_jsonb(c)->'confdelsetcols', 'null'), '[]')
+                      ) WITH ORDINALITY AS k(attnum, ord)
+                      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum::int
+                      ORDER BY k.ord),
+                obj_description(c.oid, 'pg_constraint')
          FROM pg_constraint c
          JOIN pg_class lc ON lc.oid = c.conrelid
          JOIN pg_namespace ln ON ln.oid = lc.relnamespace
@@ -660,6 +750,16 @@ fn pg_foreign_key(row: &Row, offset: usize) -> Result<ForeignKey> {
         ),
         on_delete: pg_action(get(row, offset + 5)?)?,
         on_update: pg_action(get(row, offset + 6)?)?,
+        options: KeyOptions {
+            match_full: get(row, offset + 7)?,
+            deferrable: match (get(row, offset + 8)?, get(row, offset + 9)?) {
+                (false, _) => Deferrable::No,
+                (true, false) => Deferrable::Immediate,
+                (true, true) => Deferrable::Deferred,
+            },
+            delete_columns: get(row, offset + 10)?,
+            comment: get(row, offset + 11)?,
+        },
     })
 }
 

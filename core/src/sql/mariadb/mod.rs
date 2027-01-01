@@ -18,13 +18,14 @@ use mysql_async::{
 use tokio::sync::Mutex;
 
 use super::{
-    Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, Outcome,
-    ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver, SqlError, Statement,
-    TableDetails, TableInfo, TableKind, TableRef,
-    query::CatalogTable,
+    Browse, ColumnDefault, ColumnInfo, Dialect, ForeignKey, ForeignKeyColumn, IndexInfo,
+    KeyOptions, Outcome, Param, ReferencingKey, ReferentialAction, Result, ServerError, SqlDriver,
+    SqlError, Statement, TableDetails, TableInfo, TableKind, TableRef,
+    dialect::is_mariadb_float,
+    query::{CatalogKey, CatalogTable},
     tls::{connection_error, trusted_roots},
 };
-use crate::model::{Column, Filter, ResultSet, Secret, SqlConfig, TlsMode};
+use crate::model::{BYTES_PREVIEW_LEN, Column, Filter, ResultSet, Secret, SqlConfig, TlsMode};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -125,6 +126,24 @@ impl MariaDbDriver {
         conn.exec(sql, params).await.map_err(sql_error)
     }
 
+    /// The checks that are part of a column of `table`, by the column's name.
+    /// `information_schema.check_constraints` names such a check after its
+    /// column, but keeps the old name when the column is renamed. A user who
+    /// may not see the definition cannot change it either.
+    async fn column_checks(&self, table: &TableRef) -> Result<Vec<(String, String)>> {
+        let sql = format!("SHOW CREATE TABLE {}", Dialect::MariaDb.quote_table(table));
+        let mut conn = self.conn.lock().await;
+        let row: Option<Row> = match conn.query_first(sql).await {
+            Err(mysql_async::Error::Server(_)) => None,
+            row => row.map_err(sql_error)?,
+        };
+        let create: Option<String> = row.map(|row| get(&row, 1)).transpose()?;
+        Ok(create
+            .as_deref()
+            .map(text::column_checks)
+            .unwrap_or_default())
+    }
+
     /// The foreign keys whose key columns `columns` picks in
     /// `information_schema.key_column_usage` and whose rules `rules` picks in
     /// `referential_constraints`, by table and constraint name. Each filter
@@ -190,6 +209,7 @@ impl MariaDbDriver {
                             ),
                             on_delete,
                             on_update,
+                            options: KeyOptions::default(),
                         },
                     });
                 }
@@ -343,6 +363,7 @@ impl SqlDriver for MariaDbDriver {
                             TableKind::Table
                         },
                         columns: Vec::new(),
+                        keys: Vec::new(),
                     },
                     get::<Option<String>>(row, 3)?,
                 ));
@@ -386,6 +407,40 @@ impl SqlDriver for MariaDbDriver {
                     table.columns.push(info);
                 }
             }
+            let key_sql = format!(
+                "SELECT table_schema, table_name, index_name, column_name, sub_part IS NULL
+                 FROM information_schema.statistics
+                 WHERE table_schema IN ({placeholders}) AND non_unique = 0
+                 ORDER BY table_schema, table_name, index_name <> 'PRIMARY', index_name,
+                          seq_in_index"
+            );
+            let mut keys: Vec<(usize, String, bool, Vec<String>)> = Vec::new();
+            for row in &self.catalog(&key_sql, &params).await? {
+                let Some(&at) = index.get(&(get(row, 0)?, get(row, 1)?)) else {
+                    continue;
+                };
+                let name: String = get(row, 2)?;
+                // MySQL leaves the column empty for a functional key part.
+                let column: Option<String> = get(row, 3)?;
+                // A foreign key cannot point at an index over a prefix.
+                let whole = column.is_some() && get(row, 4)?;
+                let column = column.unwrap_or_default();
+                match keys.last_mut() {
+                    Some((table, last, all, columns)) if *table == at && *last == name => {
+                        *all &= whole;
+                        columns.push(column);
+                    }
+                    _ => keys.push((at, name, whole, vec![column])),
+                }
+            }
+            for (at, name, whole, columns) in keys {
+                if whole {
+                    tables[at].0.keys.push(CatalogKey {
+                        columns,
+                        primary: name == "PRIMARY",
+                    });
+                }
+            }
         }
         Ok(tables.into_iter().map(|(table, _)| table).collect())
     }
@@ -394,7 +449,8 @@ impl SqlDriver for MariaDbDriver {
         let at = [table.schema.as_str(), table.name.as_str()];
         let relation = self
             .catalog(
-                "SELECT IF(table_type = 'VIEW', NULL, table_rows), table_collation
+                "SELECT IF(table_type = 'VIEW', NULL, table_rows), table_collation,
+                        table_type = 'VIEW'
                  FROM information_schema.tables
                  WHERE table_schema = ? AND table_name = ?",
                 &at,
@@ -407,12 +463,15 @@ impl SqlDriver for MariaDbDriver {
                 foreign_keys: Vec::new(),
                 indexes: Vec::new(),
                 estimated_rows: None,
+                kind: TableKind::Table,
             });
         };
         let estimated_rows = get(relation, 0)?;
         let table_collation: Option<String> = get(relation, 1)?;
 
-        let columns = self
+        let is_view: bool = get(relation, 2)?;
+
+        let mut columns: Vec<ColumnInfo> = self
             .catalog(
                 &format!(
                     "SELECT {COLUMNS} FROM information_schema.columns
@@ -425,6 +484,13 @@ impl SqlDriver for MariaDbDriver {
             .iter()
             .map(|row| mariadb_column_info(row, 0, table_collation.as_deref()))
             .collect::<Result<_>>()?;
+        if !is_view {
+            for (name, check) in self.column_checks(table).await? {
+                if let Some(info) = columns.iter_mut().find(|info| info.column.name == name) {
+                    info.check = Some(check);
+                }
+            }
+        }
 
         let mut indexes: Vec<IndexInfo> = Vec::new();
         let keys = self
@@ -478,6 +544,11 @@ impl SqlDriver for MariaDbDriver {
             foreign_keys,
             indexes,
             estimated_rows,
+            kind: if is_view {
+                TableKind::View
+            } else {
+                TableKind::Table
+            },
         })
     }
 
@@ -509,7 +580,7 @@ impl SqlDriver for MariaDbDriver {
             }
             let columns: Vec<Column> = meta.iter().map(text::statement_column).collect();
             let rows: Vec<Row> = result.collect().await.map_err(sql_error)?;
-            outcomes.push(Outcome::Rows(result_set(columns, rows)));
+            outcomes.push(Outcome::Rows(result_set(columns, rows, BYTES_PREVIEW_LEN)));
         }
         // A later statement that failed left its error behind.
         result.drop_result().await.map_err(sql_error)?;
@@ -520,7 +591,15 @@ impl SqlDriver for MariaDbDriver {
         let rows = self
             .statement_rows(&Dialect::MariaDb.browse(browse))
             .await?;
-        Ok(result_set(browse.columns.clone(), rows))
+        let mut set = result_set(browse.columns.clone(), rows, browse.keep_bytes);
+        for (index, column) in browse.columns.iter().enumerate() {
+            if is_mariadb_float(column) {
+                for row in 0..set.len() {
+                    text::shorten_float(set.cell_mut(row, index));
+                }
+            }
+        }
+        Ok(set)
     }
 
     async fn count(&self, table: &TableRef, filter: Option<&Filter>) -> Result<u64> {
@@ -649,7 +728,7 @@ impl SqlDriver for MariaDbDriver {
     }
 }
 
-fn result_set(columns: Vec<Column>, rows: Vec<Row>) -> ResultSet {
+fn result_set(columns: Vec<Column>, rows: Vec<Row>, keep_bytes: usize) -> ResultSet {
     let kinds: Vec<_> = columns.iter().map(|column| column.kind).collect();
     let mut set = ResultSet::new(columns);
     for row in rows {
@@ -657,14 +736,13 @@ fn result_set(columns: Vec<Column>, rows: Vec<Row>) -> ResultSet {
             kinds
                 .iter()
                 .zip(row.unwrap())
-                .map(|(kind, value)| text::cell(*kind, value)),
+                .map(|(kind, value)| text::cell(*kind, value, keep_bytes)),
         );
     }
     set
 }
 
-/// The parameters of a built statement, each one text that the server
-/// converts to the type the statement needs.
+/// The parameters of a built statement.
 fn params(statement: &Statement) -> Params {
     if statement.params.is_empty() {
         return Params::Empty;
@@ -673,7 +751,10 @@ fn params(statement: &Statement) -> Params {
         statement
             .params
             .iter()
-            .map(|param| Value::from(param.as_str()))
+            .map(|param| match param {
+                Param::Text(text) => Value::from(text.as_str()),
+                Param::Bytes(bytes) => Value::Bytes(bytes.clone()),
+            })
             .collect(),
     )
 }
@@ -681,7 +762,8 @@ fn params(statement: &Statement) -> Params {
 /// The columns of `information_schema.columns` that [`mariadb_column_info`]
 /// reads.
 const COLUMNS: &str = "column_name, column_type, data_type, is_nullable = 'YES',
-                       column_default, column_comment, extra, collation_name";
+                       column_default, column_comment, extra, collation_name,
+                       generation_expression";
 
 /// A row of [`COLUMNS`] from `offset` on, in a table whose default collation
 /// is `table_collation`.
@@ -691,23 +773,36 @@ fn mariadb_column_info(
     table_collation: Option<&str>,
 ) -> Result<ColumnInfo> {
     let data_type: String = get(row, offset + 2)?;
-    // `extra` holds one attribute, such as `auto_increment` or
-    // `on update current_timestamp()`.
+    // `extra` lists attributes, such as `auto_increment, INVISIBLE`.
     let extra: String = get::<Option<String>>(row, offset + 6)?.unwrap_or_default();
-    let on_update = extra
-        .get(..10)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("on update "))
-        .map(|_| extra[10..].trim().to_owned());
+    let mut attributes: Vec<String> = Vec::new();
+    let (mut auto_increment, mut on_update) = (false, None);
+    for attribute in extra.split(", ").filter(|attribute| !attribute.is_empty()) {
+        match attribute.to_ascii_lowercase().as_str() {
+            "auto_increment" => auto_increment = true,
+            // The expression is a column of its own.
+            "stored generated" | "virtual generated" => {}
+            lower if lower.starts_with("on update ") => {
+                on_update = Some(attribute["on update ".len()..].trim().to_owned());
+            }
+            _ => attributes.push(attribute.to_owned()),
+        }
+    }
     // A nullable column without a default reports the default `NULL`; a
     // string default comes quoted, as `'new'`.
     let default: Option<String> = get(row, offset + 4)?;
-    let default = if extra.eq_ignore_ascii_case("auto_increment") {
-        Some(ColumnDefault::AutoIncrement)
-    } else {
-        default
+    let expression: Option<String> = get(row, offset + 8)?;
+    let default = match expression.filter(|expression| !expression.is_empty()) {
+        Some(expression) => Some(ColumnDefault::Generated {
+            expression,
+            stored: extra.starts_with("STORED"),
+        }),
+        None if auto_increment => Some(ColumnDefault::AutoIncrement),
+        None => default
             .filter(|default| default != "NULL")
-            .map(ColumnDefault::Expression)
+            .map(ColumnDefault::Expression),
     };
+    let generated = matches!(default, Some(ColumnDefault::Generated { .. }));
     let comment: Option<String> = get(row, offset + 5)?;
     let collation: Option<String> = get(row, offset + 7)?;
     Ok(ColumnInfo {
@@ -721,6 +816,9 @@ fn mariadb_column_info(
         comment: comment.filter(|comment| !comment.is_empty()),
         collation: collation.filter(|collation| Some(collation.as_str()) != table_collation),
         on_update,
+        attributes,
+        check: None,
+        generated,
     })
 }
 

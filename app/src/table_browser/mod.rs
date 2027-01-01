@@ -2,43 +2,57 @@
 //! and the table's columns, indexes and keys (Structure). See "Table
 //! browser" in the UI spec and "P11: table management" in `docs/plan.md`.
 
+mod bulk;
+mod clip;
+mod drag;
 mod edit;
 mod filter_bar;
 mod filters;
 mod grid;
 mod reference;
+mod selection;
 pub mod structure;
+pub mod turn;
 
-use std::{sync::Arc, time::Duration};
+use std::{rc::Rc, sync::Arc, time::Duration};
 
+use gpui_kit::base::actions::{
+    SelectDown, SelectFirst, SelectLast, SelectNextColumn, SelectPageDown, SelectPageUp,
+    SelectPrevColumn, SelectUp,
+};
 use gpui_kit::component::{
     Disableable as _, FocusableExt as _, Selectable as _, Sizable as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{EditorState, Input, InputEvent, InputState},
     label::Label,
-    table::{DataTable, TableDelegate as _, TableEvent, TableSelection, TableState},
+    table::{DataTable, TableDelegate as _, TableEvent, TableState},
     tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
-    model::{ColumnKind, ConnectionId, Value},
+    model::{ColumnKind, ConnectionId},
     sql::{
         SqlDriver, TableDetails, TableRef,
         browse::{Query, RowCount, search_filter},
+        edit::{Lost, Moved, Place, Shape},
     },
 };
 
+use self::bulk::many;
 use self::edit::{
-    DeleteRow, DuplicateRow, EditCell, OpenReview, PeekReference, RedoEdit, Review, SetCellNull,
-    UndoEdit, UseCellDefault, open_review,
+    CutCells, DeleteRow, DuplicateRow, EditCell, ExtendDown, ExtendEnd, ExtendHome, ExtendLeft,
+    ExtendPageDown, ExtendPageUp, ExtendRight, ExtendUp, OpenReview, PasteCells, PeekReference,
+    RedoEdit, Review, SelectAllRows, SetCellNull, UndoEdit, UseCellDefault, open_review,
 };
 use self::filter_bar::{FilterBar, FilterBarEvent};
 pub use self::grid::Grid;
 pub(crate) use self::grid::one_line;
+use self::selection::{Selection, Step};
 use self::structure::Structure;
+use self::turn::Work;
 use crate::{
     connections::Connections,
     shell::tree::{Load, ObjectTree},
@@ -188,8 +202,8 @@ impl TableBrowser {
 
     /// Switches to Data view and scrolls/selects `column`, deferring if the
     /// table metadata is still loading.
-    pub fn focus_column(&mut self, column: String, cx: &mut Context<Self>) {
-        self.view = View::Data;
+    pub fn focus_column(&mut self, column: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_view(View::Data, window, cx);
         if let Load::Ready(views) = &self.state
             && let Some(data) = &views.data
         {
@@ -198,7 +212,6 @@ impl TableBrowser {
         } else {
             self.pending_column = Some(column);
         }
-        cx.notify();
     }
 
     /// Gives the keyboard to the rows on screen, so the selected cell
@@ -229,10 +242,18 @@ impl TableBrowser {
             .map(|info| info.column.name.clone())
     }
 
-    /// The table was renamed: the tab reads it again under `table`.
+    /// The table was renamed: the tab goes on under `table`, with its pending
+    /// changes, and reads the structure again.
     pub fn retarget(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
-        self.table = table;
-        self.load(window, cx);
+        self.table = table.clone();
+        let Load::Ready(views) = &self.state else {
+            return self.load(window, cx);
+        };
+        if let Some(data) = &views.data {
+            data.update(cx, |data, cx| data.rename(table.clone(), cx));
+        }
+        let structure = views.structure.clone();
+        structure.update(cx, |structure, cx| structure.retarget(table, window, cx));
     }
 
     /// Reads the table's columns, then builds both views.
@@ -292,6 +313,58 @@ impl TableBrowser {
         .detach();
     }
 
+    /// The tab moved to the window whose object tree is `tree`.
+    pub fn set_tree(&mut self, tree: Option<Entity<ObjectTree>>, cx: &mut Context<Self>) {
+        self.sql_tree = tree.clone();
+        if let Load::Ready(views) = &self.state {
+            views
+                .structure
+                .update(cx, |structure, cx| structure.set_tree(tree, cx));
+        }
+    }
+
+    /// Reads every view of the tab that runs callbacks in its window, for
+    /// [`TabBody::claim`](crate::shell::tabs::TabBody::claim).
+    pub fn claim(&self, cx: &App) {
+        let Load::Ready(Views { data, structure }) = &self.state else {
+            return;
+        };
+        if let Some(review) = &structure.read(cx).review {
+            review.read(cx);
+        }
+        if let Some(data) = data {
+            let data = data.read(cx);
+            data.grid.read(cx);
+            data.filters.read(cx);
+            if let Some(review) = &data.review {
+                review.read(cx);
+            }
+        }
+    }
+
+    /// The apply that runs in this tab.
+    pub fn applying(&self, cx: &App) -> Option<Work> {
+        let Load::Ready(views) = &self.state else {
+            return None;
+        };
+        views.structure.read(cx).applying()
+    }
+
+    /// Gives the turn to apply in this tab to `work`: see [`turn::Turn`].
+    /// `None` while the tab has no table.
+    fn begin(
+        &self,
+        work: Work,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<Rc<Work>, Work>> {
+        let Load::Ready(views) = &self.state else {
+            return None;
+        };
+        let structure = views.structure.clone();
+        Some(structure.update(cx, |structure, cx| structure.begin(work, window, cx)))
+    }
+
     /// How many edits wait for Review & apply or Review SQL.
     pub fn pending_edits(&self, cx: &App) -> usize {
         match &self.state {
@@ -343,39 +416,73 @@ impl TableBrowser {
         }
     }
 
-    /// The structure of `table` changed: the Data view reads the new
-    /// columns, and the sidebar reads the schema again. A New table tab
-    /// becomes the table's tab.
+    /// The pending changes to rows that the table has no place for in
+    /// `shape`.
+    fn lost_in(&self, shape: &Shape, cx: &App) -> Lost {
+        let Load::Ready(Views {
+            data: Some(data), ..
+        }) = &self.state
+        else {
+            return Lost::default();
+        };
+        let edits = data.read(cx).grid.read(cx).delegate().edits();
+        edits.map_or_else(Lost::default, |edits| edits.carry(shape).1)
+    }
+
+    /// The structure of `table` changed, and the columns in `moved` with it:
+    /// the Data view goes on in the new columns, and the sidebar reads the
+    /// schema again. A New table tab becomes the table's tab. Returns the
+    /// pending changes to rows that the table has no place for.
     fn structure_changed(
         &mut self,
         table: TableRef,
         details: TableDetails,
+        moved: Vec<Moved>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Lost {
         let created = self.is_new();
         self.table = table.clone();
+        let mut lost = Lost::default();
         if let Load::Ready(views) = &mut self.state {
-            let parent = cx.entity().downgrade();
-            let (driver, owner) = (self.driver.clone(), self.owner.clone());
-            views.data =
-                Some(cx.new(|cx| {
-                    Browser::new(driver, owner, parent, table.clone(), details, window, cx)
-                }));
+            if let Some(data) = &views.data {
+                lost = data.update(cx, |data, cx| data.take_in(details, moved, window, cx));
+            } else {
+                let parent = cx.entity().downgrade();
+                let (driver, owner) = (self.driver.clone(), self.owner.clone());
+                let table = table.clone();
+                let data =
+                    cx.new(|cx| Browser::new(driver, owner, parent, table, details, window, cx));
+                views.data = Some(data);
+            }
         }
         if created {
             cx.emit(TableTabEvent::Created(table.clone()));
         }
         cx.emit(TableTabEvent::StructureChanged(table));
         cx.notify();
+        lost
     }
 
-    /// Reloads rows from the database when the table is ready.
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
+    /// Says `text` over the rows.
+    fn say(&self, text: String, cx: &mut Context<Self>) {
         if let Load::Ready(Views {
             data: Some(data), ..
         }) = &self.state
         {
+            let grid = data.read(cx).grid.clone();
+            grid.update(cx, |grid, cx| Grid::say(grid, text, true, cx));
+        }
+    }
+
+    /// Reloads rows from the database when the table is ready, and the
+    /// structure when its last read failed.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Load::Ready(Views { data, structure }) = &self.state else {
+            return;
+        };
+        structure.update(cx, |structure, cx| structure.catch_up(window, cx));
+        if let Some(data) = data {
             data.update(cx, |browser, cx| browser.grid.update(cx, Grid::reload));
         }
     }
@@ -384,9 +491,11 @@ impl TableBrowser {
         self.view
     }
 
-    /// Shows `view`.
-    pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+    /// Shows `view` and gives its rows the keyboard. The rows that had it
+    /// may leave the screen, and then no shortcut would reach krust.
+    pub fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.view = view;
+        self.focus_rows(window, cx);
         cx.notify();
     }
 
@@ -440,9 +549,9 @@ fn view_switch(
             .ghost()
             .label(label)
             .selected(active == view)
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
                 parent
-                    .update(cx, |parent, cx| parent.set_view(view, cx))
+                    .update(cx, |parent, cx| parent.set_view(view, window, cx))
                     .ok();
             })
     };
@@ -461,6 +570,22 @@ fn view_switch(
 
 /// Typing in the search box applies after this pause; Enter applies at once.
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
+
+fn title(table: &TableRef) -> SharedString {
+    format!("{}.{}", table.schema, table.name).into()
+}
+
+fn search_placeholder(details: &TableDetails) -> String {
+    let columns = details.columns.iter();
+    match columns
+        .filter(|info| info.column.kind == ColumnKind::Text)
+        .count()
+    {
+        0 => "No text columns to search".to_string(),
+        1 => "Search 1 text column".to_string(),
+        n => format!("Search {n} text columns"),
+    }
+}
 
 /// A table tab once the table's columns are known.
 pub struct Browser {
@@ -488,12 +613,8 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let text_columns = details
-            .columns
-            .iter()
-            .filter(|info| info.column.kind == ColumnKind::Text)
-            .count();
-        let title = format!("{}.{}", table.schema, table.name).into();
+        let searches = search_placeholder(&details);
+        let title = title(&table);
         let filters = cx.new(|_| {
             let columns = details.columns.iter().map(|info| info.column.clone());
             FilterBar::new(columns.collect())
@@ -508,37 +629,18 @@ impl Browser {
             Grid::reload(&mut state, cx);
             state
         });
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(match text_columns {
-                0 => "No text columns to search".to_string(),
-                1 => "Search 1 text column".to_string(),
-                n => format!("Search {n} text columns"),
-            })
-        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(searches));
         let subscriptions = vec![
             cx.observe(&grid, |_, grid, cx| {
-                grid.update(cx, |grid, _| {
-                    let cell = grid.selected_cell();
-                    grid.delegate_mut().set_selected(cell);
-                });
+                grid.update(cx, Grid::sync_selection);
                 cx.notify();
             }),
-            cx.subscribe_in(
-                &grid,
-                window,
-                |_, grid, event: &TableEvent, window, cx| match event {
-                    TableEvent::ColumnWidthsChanged(widths) => {
-                        let widths = widths.clone();
-                        grid.update(cx, |grid, _| grid.delegate_mut().set_widths(widths));
-                    }
-                    &TableEvent::DoubleClickedCell(row, col) if col > 0 => {
-                        grid.update(cx, |grid, cx| {
-                            Grid::begin_edit(grid, row, col - 1, window, cx)
-                        });
-                    }
-                    _ => {}
-                },
-            ),
+            cx.subscribe(&grid, |_, grid, event: &TableEvent, cx| {
+                if let TableEvent::ColumnWidthsChanged(widths) = event {
+                    let widths = widths.clone();
+                    grid.update(cx, |grid, _| grid.delegate_mut().set_widths(widths));
+                }
+            }),
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
                 InputEvent::Change => {
                     this.search_delay = cx.spawn(async move |this, cx| {
@@ -555,7 +657,7 @@ impl Browser {
             // The Filter button in the toolbar shows the state of the bar.
             cx.observe(&filters, |_, _, cx| cx.notify()),
             cx.subscribe_in(&filters, window, |this, _, event, window, cx| match event {
-                FilterBarEvent::Changed => this.requery(cx),
+                FilterBarEvent::Changed => _ = this.requery(cx),
                 FilterBarEvent::Released => {
                     window.focus(&this.grid.focus_handle(cx), cx);
                 }
@@ -575,6 +677,54 @@ impl Browser {
         }
     }
 
+    fn rename(&mut self, table: TableRef, cx: &mut Context<Self>) {
+        self.title = title(&table);
+        self.grid
+            .update(cx, |grid, _| grid.delegate_mut().rename(table));
+        cx.notify();
+    }
+
+    /// Goes on with the table as `details` has it now, after the columns in
+    /// `moved` changed. Returns the pending changes that it has no place for.
+    fn take_in(
+        &mut self,
+        details: TableDetails,
+        moved: Vec<Moved>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Lost {
+        let columns: Vec<_> = details
+            .columns
+            .iter()
+            .map(|info| info.column.clone())
+            .collect();
+        let shape = Shape {
+            columns: columns.iter().map(|column| column.name.clone()).collect(),
+            primary_key: details.primary_key.clone(),
+            moved,
+        };
+        let searches = search_placeholder(&details);
+        self.search.update(cx, |search, cx| {
+            search.set_placeholder(searches, window, cx)
+        });
+        self.filters
+            .update(cx, |filters, cx| filters.take_in(columns, &shape, cx));
+        let lost = self.grid.update(cx, |grid, cx| {
+            // What the user typed in a cell that goes counts as lost, and the
+            // rows get the keyboard.
+            if !grid.delegate().editor_fits(&shape) {
+                Grid::commit(grid, window, cx);
+            }
+            let lost = grid.delegate_mut().take_in(details, &shape);
+            grid.refresh(cx);
+            lost
+        });
+        if !self.requery(cx) {
+            self.grid.update(cx, Grid::reload);
+        }
+        lost
+    }
+
     fn focus_column(&mut self, column: &str, cx: &mut Context<Self>) {
         let col_idx = self
             .grid
@@ -586,15 +736,15 @@ impl Browser {
         if let Some(col_idx) = col_idx {
             self.grid.update(cx, |table, cx| {
                 table.scroll_to_col(col_idx + 1, cx);
-                table.set_selected_cell(0, col_idx + 1, cx);
+                Grid::select_cell(table, 0, col_idx, cx);
             });
             cx.notify();
         }
     }
 
     /// Shows the rows that pass the applied conditions and the search, in
-    /// the current sort.
-    fn requery(&mut self, cx: &mut Context<Self>) {
+    /// the current sort. `false` when those are on screen already.
+    fn requery(&mut self, cx: &mut Context<Self>) -> bool {
         let grid = self.grid.read(cx).delegate();
         let columns: Vec<_> = grid
             .columns()
@@ -609,11 +759,13 @@ impl Browser {
                 .filter(search_filter(&columns, &self.searched)),
             sort: grid.query().sort.clone(),
         };
-        if &query != grid.query() {
+        let differs = &query != grid.query();
+        if differs {
             self.grid
                 .update(cx, |grid, cx| Grid::set_query(grid, query, cx));
         }
         cx.notify();
+        differs
     }
 
     fn apply_search(&mut self, cx: &mut Context<Self>) {
@@ -621,21 +773,44 @@ impl Browser {
         self.requery(cx);
     }
 
-    /// Copies the selected cell, or the selected row as tab-separated text.
-    /// A selected row number stands for its row. A `NULL` copies as empty
-    /// text.
-    fn copy(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
-        let state = self.grid.read(cx);
-        let grid = state.delegate();
-        let text = match state.selection() {
-            TableSelection::Cell(row, col) if col > 0 => grid.cell_text(row, col, cx),
-            TableSelection::Cell(row, _) | TableSelection::Row(row) => (1..grid.columns_count(cx))
-                .map(|col| grid.cell_text(row, col, cx))
-                .collect::<Vec<_>>()
-                .join("\t"),
-            TableSelection::Column(_) | TableSelection::None => return,
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    /// Listens for an action on the selection. An open cell editor keeps the
+    /// keys that it has a use for: they reach here only when it does not.
+    fn on_selection<A: Action>(
+        &self,
+        cx: &mut Context<Self>,
+        act: impl Fn(&mut TableState<Grid>, &mut Window, &mut Context<TableState<Grid>>) + 'static,
+    ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, _: &A, window, cx| {
+            if this.grid.read(cx).delegate().editing.is_some() {
+                return cx.propagate();
+            }
+            this.act(&act, window, cx);
+        })
+    }
+
+    /// A click on a control that acts on the selection. The rows take the
+    /// keyboard back, so the next key acts on them too.
+    fn act_by_click(
+        &self,
+        act: impl Fn(&mut TableState<Grid>, &mut Window, &mut Context<TableState<Grid>>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.grid.focus_handle(cx), cx);
+        self.act(act, window, cx);
+    }
+
+    /// Runs `act` on what is selected now.
+    fn act(
+        &self,
+        act: impl Fn(&mut TableState<Grid>, &mut Window, &mut Context<TableState<Grid>>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.grid.update(cx, |grid, cx| {
+            Grid::sync_selection(grid, cx);
+            act(grid, window, cx);
+        });
     }
 
     /// Enter or F2: opens the editor on the selected cell.
@@ -672,48 +847,6 @@ impl Browser {
         });
     }
 
-    /// Delete: marks the selected row for delete, or takes the mark back.
-    fn delete_row(&mut self, _: &DeleteRow, _: &mut Window, cx: &mut Context<Self>) {
-        self.grid.update(cx, |grid, cx| {
-            let row = match grid.selection() {
-                TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
-                TableSelection::Column(_) | TableSelection::None => return,
-            };
-            Grid::toggle_delete(grid, row, cx);
-        });
-    }
-
-    fn duplicate_row(&mut self, _: &DuplicateRow, window: &mut Window, cx: &mut Context<Self>) {
-        self.grid.update(cx, |grid, cx| {
-            let row = match grid.selection() {
-                TableSelection::Cell(row, _) | TableSelection::Row(row) => row,
-                TableSelection::Column(_) | TableSelection::None => return,
-            };
-            Grid::duplicate_row(grid, row, window, cx);
-        });
-    }
-
-    fn set_cell_null(&mut self, _: &SetCellNull, _: &mut Window, cx: &mut Context<Self>) {
-        self.grid.update(cx, |grid, cx| {
-            if let Some((row, col)) = grid.selected_cell()
-                && col > 0
-                && grid.delegate().columns()[col - 1].nullable
-            {
-                Grid::set_cell(grid, row, col - 1, Some(Value::Null), cx);
-            }
-        });
-    }
-
-    fn use_cell_default(&mut self, _: &UseCellDefault, _: &mut Window, cx: &mut Context<Self>) {
-        self.grid.update(cx, |grid, cx| {
-            if let Some((row, col)) = grid.selected_cell()
-                && col > 0
-            {
-                Grid::set_cell(grid, row, col - 1, None, cx);
-            }
-        });
-    }
-
     /// The Undo and Redo buttons. The editor's text is written first, so
     /// Undo takes it back.
     fn cross_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -739,6 +872,13 @@ impl Browser {
         {
             return;
         }
+        // An apply goes on after its dialog closes. Another one would write
+        // the same changes again.
+        if let Some(review) = &self.review
+            && review.read(cx).applying()
+        {
+            return Review::show(review, window, cx);
+        }
         let (name, production) = self.owner.name_and_production(cx);
         self.review = Some(open_review(self.grid.clone(), name, production, window, cx));
     }
@@ -757,7 +897,12 @@ impl Render for Browser {
             delegate.count(),
             delegate.last_read(),
             self.filters.read(cx).conditions().len(),
+            Around::of(delegate),
         );
+        let dragging = delegate.drag.is_some();
+        let notice = render_notice(delegate, &palette);
+        let actions = (delegate.selection.is_rows() && delegate.pasted.is_none())
+            .then(|| self.render_selection_actions(&palette, cx));
 
         v_flex()
             .id("table-browser")
@@ -790,14 +935,29 @@ impl Render for Browser {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .on_action(cx.listener(Self::copy))
+                    .relative()
+                    .on_action(self.on_selection::<CopyCell>(cx, |grid, window, cx| {
+                        Grid::copy(grid, false, window, cx)
+                    }))
+                    .on_action(self.on_selection::<CutCells>(cx, Grid::cut))
+                    .on_action(self.on_selection::<PasteCells>(cx, Grid::paste))
+                    .on_action(self.on_selection::<SelectAllRows>(cx, |grid, _, cx| {
+                        let rows = grid.delegate().rows_count(cx);
+                        let all = grid.delegate().selection.all(rows);
+                        Grid::select(grid, all, cx);
+                    }))
+                    .map(|rows| self.step_actions(rows, cx))
                     .on_action(cx.listener(Self::edit_cell))
                     .on_action(cx.listener(Self::open_value_editor))
                     .on_action(cx.listener(Self::peek_reference))
-                    .on_action(cx.listener(Self::delete_row))
-                    .on_action(cx.listener(Self::duplicate_row))
-                    .on_action(cx.listener(Self::set_cell_null))
-                    .on_action(cx.listener(Self::use_cell_default))
+                    .on_action(self.on_selection::<DeleteRow>(cx, Grid::delete_or_restore))
+                    .on_action(cx.listener(|this, _: &DuplicateRow, window, cx| {
+                        this.act(Grid::duplicate, window, cx)
+                    }))
+                    .on_action(self.on_selection::<SetCellNull>(cx, Grid::set_null))
+                    .on_action(self.on_selection::<UseCellDefault>(cx, |grid, _, cx| {
+                        Grid::use_default(grid, cx)
+                    }))
                     .on_action(cx.listener(|this, _: &UndoEdit, _, cx| {
                         this.grid
                             .update(cx, |grid, cx| Grid::cross_step(grid, true, cx));
@@ -809,10 +969,13 @@ impl Render for Browser {
                     .child(
                         DataTable::new(&grid)
                             .focus_ring(false)
-                            .with_size(px(28.))
+                            .with_size(drag::ROW_HEIGHT)
                             .bordered(false)
                             .accessibility_label(self.title.clone()),
-                    ),
+                    )
+                    .child(Grid::render_outline(&grid, palette.accent))
+                    .when(dragging, |rows| rows.child(Grid::drag_listener(&grid)))
+                    .children(notice),
             )
             .children(reference)
             .child(
@@ -828,12 +991,166 @@ impl Render for Browser {
                     .border_color(palette.border)
                     .bg(palette.panel)
                     .text_size(px(11.))
-                    .child(Label::new(status).text_color(palette.muted)),
+                    .map(|line| match actions {
+                        Some(actions) => line.gap_4().child(Label::new(status)).child(actions),
+                        None => line.child(Label::new(status).text_color(palette.muted)),
+                    }),
             )
     }
 }
 
+/// The message over the rows, such as "Copied 3 rows".
+fn render_notice(grid: &Grid, palette: &Palette) -> Option<impl IntoElement + use<>> {
+    let notice = grid.notice.as_ref()?;
+    let dot = if notice.refused {
+        palette.warning
+    } else {
+        palette.success
+    };
+    Some(
+        h_flex()
+            .absolute()
+            .bottom(px(24.))
+            .left_0()
+            .right_0()
+            .justify_center()
+            .child(
+                h_flex()
+                    .id("grid-notice")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(notice.text.clone())
+                    .h(px(32.))
+                    .px_3()
+                    .gap_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.elevated)
+                    .shadow_md()
+                    .text_size(px(12.))
+                    .child(div().size(px(6.)).rounded_full().bg(dot))
+                    .child(Label::new(notice.text.clone()).id("grid-notice-text")),
+            ),
+    )
+}
+
 impl Browser {
+    /// The keys that move the selected cell, alone and with Shift. The
+    /// table's own moves would count the row number as a cell and run on
+    /// from the last cell to the first, so they end here.
+    fn step_actions(&self, rows: Div, cx: &mut Context<Self>) -> Div {
+        fn go<A: Action>(
+            this: &Browser,
+            step: Step,
+            cx: &mut Context<Browser>,
+        ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+            this.on_selection::<A>(cx, move |grid, _, cx| {
+                Grid::step_selection(grid, step, false, cx);
+                cx.stop_propagation();
+            })
+        }
+        fn step<A: Action>(
+            this: &Browser,
+            step: Step,
+            cx: &mut Context<Browser>,
+        ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+            this.on_selection::<A>(cx, move |grid, _, cx| {
+                Grid::step_selection(grid, step, true, cx)
+            })
+        }
+        let rows = rows
+            .capture_action(go::<SelectUp>(self, Step::Up, cx))
+            .capture_action(go::<SelectDown>(self, Step::Down, cx))
+            .capture_action(go::<SelectPrevColumn>(self, Step::Left, cx))
+            .capture_action(go::<SelectNextColumn>(self, Step::Right, cx))
+            .capture_action(go::<SelectFirst>(self, Step::Home, cx))
+            .capture_action(go::<SelectLast>(self, Step::End, cx))
+            .capture_action(go::<SelectPageUp>(self, Step::PageUp, cx))
+            .capture_action(go::<SelectPageDown>(self, Step::PageDown, cx));
+        rows.on_action(step::<ExtendUp>(self, Step::Up, cx))
+            .on_action(step::<ExtendDown>(self, Step::Down, cx))
+            .on_action(step::<ExtendLeft>(self, Step::Left, cx))
+            .on_action(step::<ExtendRight>(self, Step::Right, cx))
+            .on_action(step::<ExtendHome>(self, Step::Home, cx))
+            .on_action(step::<ExtendEnd>(self, Step::End, cx))
+            .on_action(step::<ExtendPageUp>(self, Step::PageUp, cx))
+            .on_action(step::<ExtendPageDown>(self, Step::PageDown, cx))
+    }
+
+    /// What the footer offers for the selected rows, each with its key.
+    fn render_selection_actions(
+        &self,
+        palette: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        const PRIMARY: &str = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        let grid = self.grid.read(cx).delegate();
+        let editable = grid.edits().is_some();
+        let delete = if grid.all_marked() {
+            "Restore"
+        } else {
+            "Delete"
+        };
+        let (text, muted, hover) = (palette.text, palette.muted, palette.hover);
+        type Act = fn(&mut TableState<Grid>, &mut Window, &mut Context<TableState<Grid>>);
+        let action = |id: &'static str, label: &'static str, key: String, color: Hsla, act: Act| {
+            h_flex()
+                .id(id)
+                .test_support()
+                .role(Role::Button)
+                .aria_label(label)
+                .px_1()
+                .gap(px(6.))
+                .rounded(px(3.))
+                .cursor_pointer()
+                .text_color(color)
+                .hover(|action| action.bg(hover).text_color(text))
+                .child(label)
+                .child(div().text_color(muted).child(key))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.act_by_click(act, window, cx)),
+                )
+        };
+        h_flex()
+            .gap_2()
+            .child(action(
+                "selection-copy",
+                "Copy",
+                format!("{PRIMARY} C"),
+                text,
+                |grid, window, cx| Grid::copy(grid, false, window, cx),
+            ))
+            .when(editable, |actions| {
+                actions
+                    .child(action(
+                        "selection-duplicate",
+                        "Duplicate",
+                        format!("{PRIMARY} D"),
+                        text,
+                        Grid::duplicate,
+                    ))
+                    .child(action(
+                        "selection-delete",
+                        delete,
+                        "Del".into(),
+                        text,
+                        Grid::delete_or_restore,
+                    ))
+            })
+            .child(action(
+                "selection-clear",
+                "Clear",
+                "Esc".into(),
+                muted,
+                |grid, _, cx| Grid::select(grid, Selection::Nothing, cx),
+            ))
+    }
+
     fn render_toolbar(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let delegate = self.grid.read(cx).delegate();
         let count = delegate.count();
@@ -967,11 +1284,11 @@ impl Browser {
                     .xsmall()
                     .custom(quiet)
                     .icon(lucide("trash"))
-                    .tooltip("Mark the selected row for delete (Delete)")
+                    .tooltip("Mark the selected rows for delete (Delete)")
                     .accessibility_label("Delete row")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.delete_row(&DeleteRow, window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.act_by_click(Grid::delete_or_restore, window, cx)
+                    })),
             )
             .children(steps)
             .when(pending > 0, |controls| {
@@ -1052,18 +1369,70 @@ fn row_count_text(count: RowCount) -> SharedString {
     }
 }
 
-/// The status line: the rows on screen, the total, the number of filters, and
-/// the last read time.
+/// What the status line says besides the rows on screen.
+#[derive(Default)]
+struct Around {
+    /// The selection, in front.
+    selected: Option<String>,
+    /// Only the selection shows, to make room for its actions.
+    alone: bool,
+    /// New rows that wait to be applied.
+    new: usize,
+    reading: bool,
+    /// What the last paste did, at the end.
+    pasted: Vec<String>,
+}
+
+impl Around {
+    fn of(grid: &Grid) -> Self {
+        let selection = &grid.selection;
+        let about = match grid.count() {
+            RowCount::Estimate(_) if selection.is_open() => "about ",
+            _ => "",
+        };
+        let rows = format!("{about}{}", many(grid.selected_rows(), "row"));
+        let columns = selection.columns(grid.columns().len()).len();
+        let selected = match selection {
+            _ if grid.pasted.is_some() || selection.single_cell().is_some() => None,
+            Selection::Nothing => None,
+            Selection::Rows(_) => Some(format!("{rows} selected")),
+            Selection::Block { .. } => {
+                Some(format!("{rows} × {} selected", many(columns, "column")))
+            }
+        };
+        Self {
+            alone: selection.is_rows() && selected.is_some(),
+            selected,
+            new: grid.drafts_at(Place::Top) + grid.drafts_at(Place::End),
+            reading: grid.reading.is_some(),
+            pasted: grid.pasted.map(|pasted| pasted.parts()).unwrap_or_default(),
+        }
+    }
+}
+
+/// The status line: what is selected, the rows on screen, the total, the
+/// number of filters, the last read time, and what a paste did.
 fn status_line(
     visible: std::ops::Range<usize>,
     count: RowCount,
     last_read: Option<std::time::Duration>,
     filters: usize,
+    around: Around,
 ) -> SharedString {
-    let mut parts = Vec::new();
+    let mut parts: Vec<String> = around.selected.into_iter().collect();
+    if around.reading {
+        parts.push("Reading rows…".into());
+    }
+    if around.alone {
+        return parts.join("  ·  ").into();
+    }
+    let new = match around.new {
+        0 => String::new(),
+        new => format!(" + {} new", thousands(new as u64)),
+    };
     match count {
         RowCount::Unknown => {}
-        _ if count.rows() == 0 => parts.push("No rows".to_string()),
+        _ if count.rows() == 0 => parts.push(format!("No rows{new}")),
         RowCount::Estimate(total) | RowCount::Exact(total) => {
             let about = if matches!(count, RowCount::Estimate(_)) {
                 "about "
@@ -1073,7 +1442,7 @@ fn status_line(
             let end = (visible.end as u64).min(total);
             let start = (visible.start as u64 + 1).min(end);
             parts.push(format!(
-                "Rows {}–{} of {about}{}",
+                "Rows {}–{} of {about}{}{new}",
                 thousands(start),
                 thousands(end),
                 thousands(total)
@@ -1088,6 +1457,7 @@ fn status_line(
     if let Some(took) = last_read {
         parts.push(format!("last page {} ms", took.as_millis()));
     }
+    parts.extend(around.pasted);
     parts.join("  ·  ").into()
 }
 
@@ -1135,8 +1505,10 @@ pub(crate) fn review_dialog_max_height(viewport: Size<Pixels>) -> Pixels {
 /// height (clamped to 160..340 px) for longer SQL.
 pub(crate) fn review_sql_height(sql: &str, viewport: Size<Pixels>) -> Pixels {
     let max_h = (viewport.height * 0.28).clamp(px(160.), px(340.));
+    // More lines than this are past `max_h` in any window.
     let visual_lines: usize = sql
         .lines()
+        .take(50)
         .map(|line| line.chars().count().div_ceil(100).max(1))
         .sum::<usize>()
         .max(1);
@@ -1167,8 +1539,8 @@ mod tests {
 
     // Not a glob import: `gpui_kit::*` would shadow `#[test]`.
     use super::{
-        RowCount, review_dialog_max_height, review_dialog_width, review_sql_height, row_count_text,
-        status_line, thousands,
+        Around, RowCount, review_dialog_max_height, review_dialog_width, review_sql_height,
+        row_count_text, status_line, thousands,
     };
 
     #[test]
@@ -1191,19 +1563,23 @@ mod tests {
                 0..30,
                 RowCount::Estimate(1_000_000),
                 Some(Duration::from_millis(38)),
-                2
+                2,
+                Around::default()
             ),
             "Rows 1–30 of about 1,000,000  ·  2 filters  ·  last page 38 ms"
         );
         assert_eq!(
-            status_line(0..30, RowCount::Exact(3), None, 0),
+            status_line(0..30, RowCount::Exact(3), None, 0, Around::default()),
             "Rows 1–3 of 3"
         );
         assert_eq!(
-            status_line(0..0, RowCount::Exact(0), None, 1),
+            status_line(0..0, RowCount::Exact(0), None, 1, Around::default()),
             "No rows  ·  1 filter"
         );
-        assert_eq!(status_line(0..0, RowCount::Unknown, None, 0), "");
+        assert_eq!(
+            status_line(0..0, RowCount::Unknown, None, 0, Around::default()),
+            ""
+        );
     }
 
     #[test]

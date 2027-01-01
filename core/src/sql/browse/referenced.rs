@@ -1,6 +1,6 @@
 use super::{seek, seekable};
 use crate::{
-    model::{Cell, Column, ColumnKind, Direction, Filter, Op, Sort},
+    model::{BYTES_PREVIEW_LEN, Cell, Column, ColumnKind, Direction, Filter, Op, Sort},
     sql::{Browse, ColumnInfo, ForeignKey, Seek, TableDetails, TableRef},
 };
 
@@ -178,6 +178,7 @@ impl ReferencedRows {
             limit: REFERENCED_PAGE_ROWS,
             offset: 0,
             seek,
+            keep_bytes: BYTES_PREVIEW_LEN,
         }
     }
 }
@@ -221,7 +222,7 @@ impl Typed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::{ForeignKeyColumn, ReferentialAction};
+    use crate::sql::{ForeignKeyColumn, KeyOptions, ReferentialAction, TableKind};
 
     fn info(name: &str, db_type: &str, kind: ColumnKind, nullable: bool) -> ColumnInfo {
         ColumnInfo {
@@ -235,6 +236,9 @@ mod tests {
             comment: None,
             collation: None,
             on_update: None,
+            attributes: Vec::new(),
+            check: None,
+            generated: false,
         }
     }
 
@@ -245,6 +249,7 @@ mod tests {
             foreign_keys: Vec::new(),
             indexes: Vec::new(),
             estimated_rows: None,
+            kind: TableKind::Table,
         }
     }
 
@@ -261,6 +266,7 @@ mod tests {
             referenced_table: TableRef::new("shop", "customers"),
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
+            options: KeyOptions::default(),
         }
     }
 

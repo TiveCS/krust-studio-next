@@ -1,4 +1,4 @@
-/// How many leading bytes a [`Cell::Bytes`] keeps.
+/// How many leading bytes of a binary value the grid holds.
 pub const BYTES_PREVIEW_LEN: usize = 64;
 
 /// Rows that a statement returned. Every row has one cell per column.
@@ -58,6 +58,17 @@ impl ResultSet {
         &self.cells[index * width..(index + 1) * width]
     }
 
+    /// The cell at `column` of row `index`.
+    ///
+    /// # Panics
+    ///
+    /// When either is out of range.
+    pub fn cell_mut(&mut self, index: usize, column: usize) -> &mut Cell {
+        let width = self.columns.len();
+        assert!(column < width, "column {column} of {width}");
+        &mut self.cells[index * width + column]
+    }
+
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &[Cell]> {
         (0..self.rows).map(|index| self.row(index))
     }
@@ -98,12 +109,19 @@ pub enum ColumnKind {
 pub enum Cell {
     Null,
     Text(String),
-    /// A binary value: its full length and its first [`BYTES_PREVIEW_LEN`]
-    /// bytes.
+    /// A binary value: its full length and its first bytes, usually up to
+    /// [`BYTES_PREVIEW_LEN`].
     Bytes {
         len: u64,
         preview: Vec<u8>,
     },
+}
+
+impl Cell {
+    /// Whether the cell holds only the first bytes of a binary value.
+    pub fn is_cut(&self) -> bool {
+        matches!(self, Self::Bytes { len, preview } if (preview.len() as u64) < *len)
+    }
 }
 
 #[cfg(test)]

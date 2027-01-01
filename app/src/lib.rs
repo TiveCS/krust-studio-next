@@ -14,18 +14,24 @@ pub mod table_browser;
 mod theme;
 pub mod value_editor;
 
-use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use krust_core::{
     connections::{ConnectionStore, StoreError},
     preferences::Preferences,
     ssh::KnownHosts,
     update::{Release, Version, latest_release},
+    workspace::MAIN_WINDOW,
 };
 
 use crate::{
-    activity::Activity, connections::Connections, sessions::Sessions, settings::config_folder,
-    shell::Shell,
+    activity::Activity,
+    connections::Connections,
+    sessions::Sessions,
+    settings::config_folder,
+    shell::{
+        Shell,
+        windows::{self, Windows},
+    },
 };
 
 /// Initializes gpui-kit with the Krust dark theme. krust has no light mode.
@@ -42,7 +48,8 @@ pub fn init(cx: &mut App) {
 
 /// State that every window shares: the saved connections, open sessions, the
 /// `known_hosts` file used for SSH host-key verification, a newer krust
-/// release when there is one, and the user's preferences.
+/// release when there is one, the user's preferences, and the windows
+/// themselves.
 #[derive(Clone)]
 pub struct AppState {
     pub connections: Entity<Connections>,
@@ -55,6 +62,7 @@ pub struct AppState {
     pub preferences: Entity<Preferences>,
     /// Uploads and downloads of every connection.
     pub activity: Entity<Activity>,
+    pub windows: Entity<Windows>,
 }
 
 impl AppState {
@@ -90,6 +98,7 @@ impl AppState {
             update: cx.new(|_| None),
             preferences: cx.new(|_| preferences),
             activity: cx.new(|_| Activity::default()),
+            windows: cx.new(|_| Windows::default()),
         }
     }
 }
@@ -119,17 +128,6 @@ pub fn open_main_window(
     state: AppState,
     cx: &mut App,
 ) -> Task<Result<(AnyWindowHandle, Entity<Shell>)>> {
-    let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions {
-            title: Some("krust".into()),
-            ..TitleBar::title_bar_options()
-        }),
-        window_min_size: Some(size(px(960.), px(600.))),
-        ..TitleBar::window_options()
-    };
-    gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Shell::new(state, window, cx))
-    })
+    let bounds = windows::default_bounds(cx);
+    windows::open(state, |_| MAIN_WINDOW, bounds, true, cx, |_, _, _| {})
 }

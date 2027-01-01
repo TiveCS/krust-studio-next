@@ -175,6 +175,58 @@ pub fn label(window: &Window, id: impl Into<ElementId>) -> String {
         .unwrap_or_default()
 }
 
+/// Saves a connection to a dev store, with its password.
+pub fn save_connection(
+    cx: &mut TestAppContext,
+    fixture: &Fixture,
+    id: &str,
+    name: &str,
+    config: ConnectionConfig,
+) {
+    let icon = match &config {
+        ConnectionConfig::Redis(_) => "layers",
+        _ => "database",
+    };
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            connections.save(
+                Connection {
+                    id: ConnectionId::new(id),
+                    name: name.into(),
+                    color: ColorPreset::Blue,
+                    icon: icon.into(),
+                    production: false,
+                    config,
+                },
+                PasswordChange::Set(Secret::new("krust-dev")),
+                PasswordChange::Keep,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+}
+
+/// Puts the password of connection `id` back after a restart. Tests keep
+/// the keychain in memory.
+pub fn keep_password(cx: &mut TestAppContext, fixture: &Fixture, id: &ConnectionId) {
+    cx.update(|cx| {
+        fixture.state.connections.update(cx, |connections, cx| {
+            let connection = connections
+                .get(id)
+                .cloned()
+                .expect("connections.json keeps the connection");
+            connections.save(
+                connection,
+                PasswordChange::Set(Secret::new("krust-dev")),
+                PasswordChange::Keep,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+}
+
 /// Opens the main window with a connection to the dev Postgres, connects,
 /// and opens `table` from the object tree.
 pub fn open_table(cx: &mut TestAppContext, dir: &Path, table: &str) -> AnyWindowHandle {

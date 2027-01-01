@@ -45,7 +45,9 @@ impl Dialect {
 
 #[cfg(test)]
 mod tests {
-    use crate::sql::{Dialect, ForeignKey, ForeignKeyColumn, ReferentialAction, TableRef};
+    use crate::sql::{
+        Dialect, ForeignKey, ForeignKeyColumn, KeyOptions, ReferentialAction, TableRef,
+    };
 
     #[test]
     fn only_quoted_names_go_into_the_check() {
@@ -64,6 +66,7 @@ mod tests {
             referenced_table: TableRef::new("public", "zones"),
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
+            options: KeyOptions::default(),
         };
         let table = TableRef::new("public", "orders");
         assert_eq!(
