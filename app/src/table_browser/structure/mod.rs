@@ -1018,7 +1018,7 @@ impl Structure {
                             parent.structure_changed(table, details, moved, window, cx)
                         });
                         let lost = lost.unwrap_or_default();
-                        if lost.changes > 0 && lost != dropped {
+                        if !lost.changes.is_empty() && lost != dropped {
                             let text = dropped_text(&lost);
                             this.notice = Some(text.clone().into());
                             this.parent

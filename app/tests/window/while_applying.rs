@@ -500,3 +500,39 @@ fn text_typed_in_a_new_row_while_it_is_inserted_is_named(cx: &mut TestAppContext
     press(cx, window, "delete");
     assert_eq!(shown(cx, window, "pending-count"), "4 changes");
 }
+
+/// The user agreed to lose the change of one row, and makes another one in
+/// the same column while the apply runs.
+#[gpui_kit::test]
+fn a_change_that_nobody_agreed_to_lose_is_named(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "wa_agreed");
+    let window = fixture.window;
+    change(cx, window, 0, 3, "agreed");
+    view(cx, window, "view-structure");
+    delete_column(cx, window, 2);
+    click(cx, window, "structure-review-open");
+    table.run(HOLD_DDL);
+    structure::apply_review(cx, window);
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("discard-dialog").is_some()
+    });
+    click(cx, window, "discard-confirm");
+    press(cx, window, "escape");
+    settle_waiting(cx, window, &table);
+    view(cx, window, "view-data");
+    press(cx, window, "ctrl-z");
+    change(cx, window, 1, 3, "late");
+    assert_eq!(shown(cx, window, "pending-count"), "1 change");
+    table.run("COMMIT");
+    says(
+        cx,
+        window,
+        "grid-notice",
+        "Dropped the values of 1 pending change to a row in column note, which the table no \
+         longer has.",
+    );
+}

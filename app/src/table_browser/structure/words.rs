@@ -35,7 +35,7 @@ pub fn will_drop(lost: &Lost) -> String {
 
 /// What the pending changes to rows lost, when nobody was asked first.
 pub fn dropped(lost: &Lost) -> String {
-    let changes = match lost.changes {
+    let changes = match lost.changes.len() {
         1 => "1 pending change to a row".to_owned(),
         n => format!("{n} pending changes to rows"),
     };

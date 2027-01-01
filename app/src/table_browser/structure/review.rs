@@ -499,16 +499,17 @@ impl ReviewSql {
             return true;
         };
         let lost = structure.read(cx).lost_rows(cx);
-        if lost.changes == 0 || lost == self.dropped {
+        if lost.changes.is_empty() || lost == self.dropped {
             return true;
         }
         self.state = State::Idle;
         cx.notify();
+        let count = lost.changes.len();
         let text = Discard {
             title: format!(
                 "Discard {} {} to {}?",
-                lost.changes,
-                changes_word(lost.changes),
+                count,
+                changes_word(count),
                 self.table.name
             )
             .into(),

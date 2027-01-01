@@ -25,8 +25,8 @@ pub struct Shape {
 /// The edits that a [`Shape`] has no place for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lost {
-    /// How many changes lose something, as Review & apply counts them.
-    pub changes: usize,
+    /// The changes that lose something, as Review & apply counts them.
+    pub changes: Vec<Target>,
     /// The columns that are gone and that they have values for, by their old
     /// names.
     pub columns: Vec<String>,
@@ -191,7 +191,7 @@ impl Edits {
             lost.key |= carried.is_none();
             let (kept, missing) = carried.unwrap_or_default();
             if kept.is_none() || !missing.is_empty() {
-                lost.changes += 1;
+                lost.changes.push(entry.target());
             }
             gone.extend(missing);
             entries.extend(kept.map(Arc::new));

@@ -482,9 +482,9 @@ fn shape(columns: &[&str], key: &[&str], moved: &[(&str, Option<&str>)]) -> Shap
     }
 }
 
-fn lost(changes: usize, columns: &[&str]) -> Lost {
+fn lost(changes: &[Target], columns: &[&str]) -> Lost {
     Lost {
-        changes,
+        changes: changes.to_vec(),
         key: false,
         columns: columns.iter().map(|name| name.to_string()).collect(),
     }
@@ -512,7 +512,7 @@ fn edits_follow_their_columns_and_key_into_a_changed_table() {
     );
     let (carried, gone) = edits.carry(&to);
     let (mut carried, carry) = carried.unwrap();
-    assert_eq!(gone, lost(0, &[]));
+    assert_eq!(gone, lost(&[], &[]));
     assert_eq!(
         sql(&carried),
         [
@@ -546,38 +546,41 @@ fn edits_follow_their_columns_and_key_into_a_changed_table() {
 
 #[test]
 fn what_a_changed_table_has_no_place_for_is_counted() {
-    let (edits, _) = three_changes();
+    let (edits, draft) = three_changes();
+    let (alpha, draft) = (Target::Row(key("1")), Target::Draft(draft));
+    let both = [alpha.clone(), draft];
     // The mark on row 2 needs no column but the key.
     let to = shape(&["id", "name"], &["id"], &[("note", None)]);
     let (carried, gone) = edits.carry(&to);
-    assert_eq!(gone, lost(2, &["note"]));
+    assert_eq!(gone, lost(&both, &["note"]));
     let (carried, _) = carried.unwrap();
     assert_eq!(carried.len(), 3);
     assert_eq!(carried.entries()[0].target(), Target::Row(key("1")));
 
     // A new column with the name of a deleted or renamed one is another one.
     let again = shape(&["id", "name", "note"], &["id"], &[("note", None)]);
-    assert_eq!(edits.carry(&again).1, lost(2, &["note"]));
+    assert_eq!(edits.carry(&again).1, lost(&both, &["note"]));
     let taken = shape(
         &["id", "note"],
         &["id"],
         &[("note", None), ("name", Some("note"))],
     );
-    assert_eq!(edits.carry(&taken).1, lost(2, &["note"]));
+    assert_eq!(edits.carry(&taken).1, lost(&both, &["note"]));
 
     // Without its old key, a row cannot be found. A new row needs none.
     let other = shape(&["id", "name", "note"], &["name"], &[]);
     let (carried, gone) = edits.carry(&other);
+    let rows = [alpha, Target::Row(key("2"))];
     let without_key = |changes| Lost {
         key: true,
         ..lost(changes, &[])
     };
-    assert_eq!(gone, without_key(2));
+    assert_eq!(gone, without_key(&rows));
     assert_eq!(carried.unwrap().0.len(), 1);
     let none = shape(&["name", "note"], &[], &[("id", None)]);
     let (carried, gone) = edits.carry(&none);
     assert!(carried.is_none());
-    assert_eq!(gone, without_key(3));
+    assert_eq!(gone, without_key(&[&rows[..], &both[1..]].concat()));
 }
 
 #[test]
