@@ -201,8 +201,11 @@ MVP status, 2026-12-15: `P0`, `P1`, `P3`, `P4` and `P6` are built on the `mvp` b
   - Open SQL editor tabs on Postgres and MariaDB with SQL syntax highlighting, schema-backed completions, statement/selection/script execution, multi-statement result tabs, error line diagnostics, query cancellation, and per-connection query history.
   - Browse S3 buckets and folders, preview, upload (also by drag and drop), download and delete objects, and copy presigned URLs, with an activity tray (`P9`).
   - Read and edit long text and JSON in a large editor (`F3`), see and pick the row behind a foreign key (`F11`), and mix `AND` and `OR` in filter chips (`F12`).
+  - On `claude/festive-albattani-xjpnjh`, not on `main` yet:
+    - Split the window into panes, and move a tab to its own window (`P3c`).
+    - Select many cells and rows, and copy, cut, paste, set `NULL`, delete, restore or duplicate them in one step (`F7`, `F17`).
+    - Change a column's type, default, key and foreign key from its own row (`F14`).
 - Deferred:
-  - `P3c` splits and pop-out windows.
   - `P7` dump and restore.
   - The `Ctrl K` palette and side inspectors (`P3` findings).
 - Decided, 2026-12-14:
@@ -721,7 +724,7 @@ P8 findings, 2026-12-14 (Windows 11, Redis 7.4.9 in Podman, `redis` crate 1.8.5)
 
 ### P10: packaging and release
 
-- [ ] Depends on: every PR above. Built early, after `P3b`, at the operator's request; `P3c`, `P5`, `P7`, `P8` and `P9` are not built.
+- [ ] Depends on: every PR above. Built early, after `P3b`, at the operator's request. Of the PRs above, only `P7` is not built.
 - [x] Files: `.github/workflows/release.yml`, `app/packaging/`. Also `app/Cargo.toml` (`[package.metadata.packager]`), `app/build.rs`, `app/assets/fonts/`, `app/src/{theme,lib,main}.rs`, `app/src/shell/mod.rs`, `core/src/update.rs`, `core/tests/update.rs`, `app/tests/update_check.rs`.
 - [x] Change: builds for Windows (MSI), macOS (DMG), and Linux (AppImage and deb), plus an update check. Windows also gets a per-user setup.exe. Unsigned: on 2026-12-14 the operator chose not to pay for signing certificates (a Windows code-signing certificate or Azure Trusted Signing, and an Apple Developer ID). Windows SmartScreen warns on first run ("More info", then "Run anyway"), and macOS asks to allow the app in Privacy & Security.
 - [ ] Live: install the Windows build on a clean machine and run the manual steps of the definition of done. Not a clean machine: the setup.exe was installed, run and uninstalled on the dev machine.
@@ -758,7 +761,16 @@ The operator ran `v0.1.0` (tagged on `main` at `e723434`, 2026-12-14) on the wor
 
 For the next agent picking up this work:
 
-- Update, 2026-12-25, evening (read this first): Tier 1 (PR #51), the `Ctrl+C` fix of `F7` with undo and redo (`F17` item 1, PR #52), and the S3 browser with the activity tray (`P9`, PR #53) are on `main`. `F3`, `F11` and the rest of `F12` are built on `claude/dreamy-darwin-8ux2k3`, with the bump to `0.5.0`. See the findings in each section.
+- Update, 2027-01-01 (read this first): `v0.5.0` is released, and everything up to it is on `main` (PR #54). Split panes and pop-out windows (`P3c`), grid selection, paste and bulk actions (`F7`, and `F17` items 2 to 4) and the Structure tab redesign (`F14`, with `F13` items 2 and 3, the Add index chips and the Databases to show search) are built on `claude/festive-albattani-xjpnjh`, from `main` at `101f3dc`. No PR is open for it.
+  - Read "P3c findings", "F7 findings, 2026-12-30", "F14 findings", "F14 review findings" and "Findings of the three features together, 2027-01-01". Each lists its choices and what stays open.
+  - Evidence: `fmt` and `clippy` are clean, and `KRUST_LIVE=1 cargo test --workspace -j 2` has 850 passed and 2 failed. The two are the container failures described in the next update (`verify_checks_the_certificate_and_takes_a_ca_file`, `reads_the_latest_release_of_a_public_repo`). All 11 `verify-krust` recipes passed in the real app on X11.
+  - Next: `P7` (dump and restore). It waits for the operator's go.
+  - To check on Windows and macOS: a tab dropped outside its window, window positions after a restart, and the clipboard in the grid. The `Ctrl+C` and S3 items of the next update are still open.
+  - Waiting for the operator:
+    - Whether a MariaDB draft runs as one `ALTER TABLE`. It is all or nothing and closes the cases where a changed foreign key can still be lost, but it changes Review SQL, and an error no longer names one change (`F14`).
+    - Two paste rules that go beyond the approved text (`F7`): a paste on a new top row goes on in more new rows, and copied whole rows leave out a generated key.
+    - Still from before: the MariaDB move warning wording, the Production typed name for a column delete, asking before "Delete table" drops a tab's pending changes, Redis `TTL` wording (`F13`), the SQL formatter (`F18` item 10) and "Undo shown" (`F16`).
+- Update, 2026-12-25, evening: Tier 1 (PR #51), the `Ctrl+C` fix of `F7` with undo and redo (`F17` item 1, PR #52), and the S3 browser with the activity tray (`P9`, PR #53) are on `main`. `F3`, `F11` and the rest of `F12` are built on `claude/dreamy-darwin-8ux2k3`, with the bump to `0.5.0`. See the findings in each section.
   - Next, in the order the operator got (win for the effort): `F7` with `F17` items 2 to 4 (selection, copy, paste, bulk actions), `F14`, then `P7` and `P3c`. Each waits for the operator's go.
   - To confirm on Windows: `Ctrl+C` in the grid, and S3 file pickers and drag and drop (also right after typing, see below).
   - `verify-krust` (`.claude/skills/verify-krust/`) drives the real app on Linux by accessible names, with recipes that run as scripts (`krustctl recipe <name>`). Building it found two bugs, both fixed with a test that fails without the fix:
@@ -768,7 +780,7 @@ For the next agent picking up this work:
   - In a cloud container `verify_checks_the_certificate_and_takes_a_ca_file` can fail with `BadSignature` (probably another `CN=localhost` root in the system store), and `reads_the_latest_release_of_a_public_repo` fails where GitHub's API is blocked. Both failed the same way without these changes or do not touch them.
   - The canvas can be read without Troupe: `design.figcraft` is a zip with a `document.json` of absolute positions.
   - The CI failure of `hidden_databases_stay_out_of_quick_open` on Linux (also seen on `main` and PR #51) was a race in the test: quick open draws 10 rows, and with every database shown the scratch databases of parallel tests, which sort before `krust`, could fill them. The test now searches for each table. Reproduce with a database that sorts first and holds 12 tables.
-- Update, 2026-12-25 (read this first): Tier 1 quick wins are built and verified locally on branch `tier-1-quick-wins` (8 code commits ahead of `main`: `be1c419` through `199548c`, not pushed yet). All 471 workspace tests pass with `KRUST_LIVE=1 cargo test --workspace -j 2` (73 `app` lib, 123 `app` window, 198 `krust-core` lib, 77 `krust-core` live integration tests), plus `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. See "Tier 1 quick wins findings, 2026-12-25" under `F19`.
+- Update, 2026-12-25: Tier 1 quick wins are built and verified locally on branch `tier-1-quick-wins` (8 code commits ahead of `main`: `be1c419` through `199548c`, not pushed yet). All 471 workspace tests pass with `KRUST_LIVE=1 cargo test --workspace -j 2` (73 `app` lib, 123 `app` window, 198 `krust-core` lib, 77 `krust-core` live integration tests), plus `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`. See "Tier 1 quick wins findings, 2026-12-25" under `F19`.
   - Built on `tier-1-quick-wins`:
     - Dependabot monthly schedule and skipping Release packaging on Dependabot PRs (`be1c419`).
     - `F15`: inline editor typography, mono font, height, and padding matching cells in Data grid, Structure, and Redis (`76a9162`).
@@ -780,7 +792,7 @@ For the next agent picking up this work:
   - Still open after Tier 1:
     - Designed and approved, not built: `F17` items 1–4 (undo/redo, multi-row/cell selection, bulk actions), `F7` (grid copy/paste & Windows `Ctrl+C`), `F11` (foreign key peek and picker), `F14` (Structure tab redesign, taking in `F13`'s Add foreign key card, Type/Default free-text pickers, Add index chips, and Databases to show search), `F12` (filter bar option `A`), `F3` (value editor).
     - Waiting for operator go / decisions: pushing `tier-1-quick-wins` & opening PR, "Undo shown" in Review search (`F16`), Redis `TTL` wording (`F13`), SQL formatter (`F18` item 10), `F11` click-on-`FK` behavior, three Structure tab decisions, and go for `P9` (S3), `P7` (dump and restore), and `P3c` (splits and pop-out windows).
-- Update, 2026-12-22 (read this first): the operator approved the designs for `F14` (Structure tab, with `F13`'s pickers), `F11` (foreign key peek and picker), the rest of `F12` (filter bar, option `A`) and `F17` (grid selection, undo and redo). Their canvas rows are listed in each section. None is built, and building them waits for the operator's go. Pictures of every approved screen that is not built are in `docs/design/` (see its `README.md`), for agents that cannot open the canvas.
+- Update, 2026-12-22: the operator approved the designs for `F14` (Structure tab, with `F13`'s pickers), `F11` (foreign key peek and picker), the rest of `F12` (filter bar, option `A`) and `F17` (grid selection, undo and redo). Their canvas rows are listed in each section. None is built, and building them waits for the operator's go. Pictures of every approved screen that is not built are in `docs/design/` (see its `README.md`), for agents that cannot open the canvas.
   - The operator builds from a remote session, not on the laptop, which is short on disk space.
   - Build order proposed to the operator, ranked by win for the effort (estimates, not measured). It replaces the older "build `F7` first" order below. The operator has not said go yet:
     1. `F16` and `F19`: Review dialog size and SQL highlighting.
