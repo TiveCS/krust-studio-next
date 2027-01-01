@@ -464,6 +464,17 @@ impl TableBrowser {
         lost
     }
 
+    /// Says `text` over the rows.
+    fn say(&self, text: String, cx: &mut Context<Self>) {
+        if let Load::Ready(Views {
+            data: Some(data), ..
+        }) = &self.state
+        {
+            let grid = data.read(cx).grid.clone();
+            grid.update(cx, |grid, cx| Grid::say(grid, text, true, cx));
+        }
+    }
+
     /// Reloads rows from the database when the table is ready, and the
     /// structure when its last read failed.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -699,6 +710,11 @@ impl Browser {
         self.filters
             .update(cx, |filters, cx| filters.take_in(columns, &shape, cx));
         let lost = self.grid.update(cx, |grid, cx| {
+            // What the user typed in a cell that goes counts as lost, and the
+            // rows get the keyboard.
+            if !grid.delegate().editor_fits(&shape) {
+                Grid::commit(grid, window, cx);
+            }
             let lost = grid.delegate_mut().take_in(details, &shape);
             grid.refresh(cx);
             lost

@@ -403,3 +403,32 @@ fn review_shows_the_sql_of_the_columns_as_they_are_now(cx: &mut TestAppContext) 
     let sql = shown(cx, window, "review-sql");
     assert!(sql.contains("SET \"remark\""), "{sql}");
 }
+
+#[gpui_kit::test]
+fn text_in_an_open_cell_is_named_when_its_column_goes(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "wa_open");
+    let window = fixture.window;
+    view(cx, window, "view-structure");
+    delete_column(cx, window, 2);
+    start_structure(cx, window, &table);
+    view(cx, window, "view-data");
+    step(cx, window, |window, cx| {
+        window.double_click(cell_id(0, 3), cx)
+    });
+    step(cx, window, |window, cx| window.input("typed", cx));
+    table.run("COMMIT");
+    let gone = "Dropped the values of 1 pending change to a row in column note, which the table \
+                no longer has.";
+    // Data says it too: the user is there.
+    says(cx, window, "grid-notice", gone);
+    // The rows have the keyboard.
+    press(cx, window, "ctrl-a");
+    press(cx, window, "delete");
+    assert_eq!(shown(cx, window, "pending-count"), "3 changes");
+    view(cx, window, "view-structure");
+    assert_eq!(shown(cx, window, "structure-error"), gone);
+}

@@ -256,6 +256,17 @@ impl Grid {
         self.table = table;
     }
 
+    /// Whether the cell of the open editor has a place in `shape`.
+    pub(super) fn editor_fits(&self, shape: &Shape) -> bool {
+        let (Some(editor), Some(edits)) = (&self.editing, &self.edits) else {
+            return true;
+        };
+        edits.fits(shape)
+            || edits.carry(shape).0.is_some_and(|(_, carry)| {
+                carry.target(&editor.target).is_some() && carry.column(editor.column).is_some()
+            })
+    }
+
     /// Takes in the table as `details` has it now, in `shape`. The pending
     /// edits follow their columns and the primary key; what the table has no
     /// place for is returned. The rows still have to be read again.

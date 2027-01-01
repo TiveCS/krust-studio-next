@@ -1019,7 +1019,11 @@ impl Structure {
                         });
                         let lost = lost.unwrap_or_default();
                         if lost.changes > 0 && lost != dropped {
-                            this.notice = Some(dropped_text(&lost).into());
+                            let text = dropped_text(&lost);
+                            this.notice = Some(text.clone().into());
+                            this.parent
+                                .update(cx, |parent, cx| parent.say(text, cx))
+                                .ok();
                         }
                         return this.refresh(cx);
                     }
