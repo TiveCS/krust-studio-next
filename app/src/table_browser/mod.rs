@@ -313,13 +313,21 @@ impl TableBrowser {
         }
     }
 
-    /// Reads the views that report to a window, for
+    /// Reads every view of the tab that runs callbacks in its window, for
     /// [`TabBody::claim`](crate::shell::tabs::TabBody::claim).
     pub fn claim(&self, cx: &App) {
-        if let Load::Ready(views) = &self.state {
-            views.structure.read(cx);
-            if let Some(data) = &views.data {
-                data.read(cx);
+        let Load::Ready(Views { data, structure }) = &self.state else {
+            return;
+        };
+        if let Some(review) = &structure.read(cx).review {
+            review.read(cx);
+        }
+        if let Some(data) = data {
+            let data = data.read(cx);
+            data.grid.read(cx);
+            data.filters.read(cx);
+            if let Some(review) = &data.review {
+                review.read(cx);
             }
         }
     }
@@ -740,6 +748,13 @@ impl Browser {
             .is_none_or(|edits| edits.is_empty())
         {
             return;
+        }
+        // An apply goes on after its dialog closes. Another one would write
+        // the same changes again.
+        if let Some(review) = &self.review
+            && review.read(cx).applying()
+        {
+            return Review::show(review, window, cx);
         }
         let (name, production) = self.owner.name_and_production(cx);
         self.review = Some(open_review(self.grid.clone(), name, production, window, cx));

@@ -78,7 +78,15 @@ pub enum Making {
     },
 }
 
-type OnMade = Rc<dyn Fn(String, &mut Window, &mut App)>;
+/// Closes dialog `id` in the window it was opened in, if that is still there.
+fn close(id: Option<DialogId>, cx: &mut AsyncWindowContext) {
+    if let Some(id) = id {
+        cx.update(|window, cx| window.close_dialog_by_id(id, cx))
+            .ok();
+    }
+}
+
+type OnMade = Rc<dyn Fn(String, &mut App)>;
 
 /// Asks for the name of a new bucket or folder and makes it.
 pub struct NameDialog {
@@ -100,7 +108,7 @@ impl NameDialog {
         making: Making,
         window: &mut Window,
         cx: &mut App,
-        on_made: impl Fn(String, &mut Window, &mut App) + 'static,
+        on_made: impl Fn(String, &mut App) + 'static,
     ) {
         let dialog = cx.new(|cx| {
             let name = cx.new(|cx| {
@@ -177,21 +185,21 @@ impl NameDialog {
         let this = cx.entity();
         cx.spawn_in(window, async move |_, cx| {
             let result = making.await;
-            this.update_in(cx, |this, window, cx| {
+            // The folder is there, whether or not this window still is.
+            let id = this.update(cx, |this, cx| {
                 this.running = false;
+                cx.notify();
                 match result {
                     Ok(Ok(())) => {
-                        if let Some(id) = this.id {
-                            window.close_dialog_by_id(id, cx);
-                        }
-                        (this.on_made.clone())(made, window, cx);
+                        (this.on_made.clone())(made, cx);
+                        return this.id;
                     }
                     Ok(Err(error)) => this.error = Some(error.to_string().into()),
                     Err(error) => this.error = Some(error.to_string().into()),
                 }
-                cx.notify();
-            })
-            .ok();
+                None
+            });
+            close(id, cx);
         })
         .detach();
         cx.notify();
@@ -243,7 +251,7 @@ enum DeleteState {
     Failed(SharedString),
 }
 
-type OnDeleted = Rc<dyn Fn(&mut Window, &mut App)>;
+type OnDeleted = Rc<dyn Fn(&mut App)>;
 
 /// Asks before objects go, and deletes them.
 pub struct DeleteDialog {
@@ -275,7 +283,7 @@ impl DeleteDialog {
         versioned: bool,
         window: &mut Window,
         cx: &mut App,
-        on_deleted: impl Fn(&mut Window, &mut App) + 'static,
+        on_deleted: impl Fn(&mut App) + 'static,
     ) {
         let dialog = cx.new(|cx| {
             let mut dialog = Self {
@@ -365,21 +373,18 @@ impl DeleteDialog {
         let this = cx.entity();
         cx.spawn_in(window, async move |_, cx| {
             let result = deleting.await;
-            this.update_in(cx, |this, window, cx| {
+            let id = this.update(cx, |this, cx| {
+                // Also after a failure: some objects may be gone.
+                (this.on_deleted.clone())(cx);
+                cx.notify();
                 match result {
-                    Ok(Ok(())) => {
-                        if let Some(id) = this.id {
-                            window.close_dialog_by_id(id, cx);
-                        }
-                    }
+                    Ok(Ok(())) => return this.id,
                     Ok(Err(error)) => this.state = DeleteState::Failed(error.to_string().into()),
                     Err(error) => this.state = DeleteState::Failed(error.to_string().into()),
                 }
-                // Also after a failure: some objects may be gone.
-                (this.on_deleted.clone())(window, cx);
-                cx.notify();
-            })
-            .ok();
+                None
+            });
+            close(id, cx);
         })
         .detach();
         cx.notify();

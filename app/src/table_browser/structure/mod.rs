@@ -239,7 +239,7 @@ pub struct Structure {
     /// What is known about the rows each new foreign key would refuse.
     checks: HashMap<CardId, Check>,
     /// The last Review SQL; held so its apply outlives the close.
-    review: Option<Entity<ReviewSql>>,
+    pub(super) review: Option<Entity<ReviewSql>>,
     /// Why the structure could not be read again after an apply.
     notice: Option<SharedString>,
     /// `Some` in a New table tab until the table exists.
@@ -841,6 +841,12 @@ impl Structure {
         self.close_popover(window, cx);
         if self.draft.is_empty() {
             return;
+        }
+        // An apply goes on after its dialog closes.
+        if let Some(review) = &self.review
+            && review.read(cx).applying()
+        {
+            return ReviewSql::show(review, window, cx);
         }
         if self.draft.is_new_table() {
             match self.new_name(cx) {

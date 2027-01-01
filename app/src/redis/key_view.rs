@@ -18,7 +18,7 @@ use krust_core::redis::{
 
 use super::{key_type_color, quiet_danger_variant};
 use crate::{
-    shell::{production_tag, tree::Load},
+    shell::{opened_dialog::OpenedDialog, production_tag, tree::Load},
     table_browser::{Owner, one_line},
     theme::{Palette, lucide},
     value_editor::{Access, OpenValue, ValueEditor, ValueEditorEvent, needs_value_editor},
@@ -45,6 +45,7 @@ pub(crate) struct ProdDeleteDialog {
     confirmed: bool,
     applying: bool,
     error: Option<SharedString>,
+    dialog: Option<OpenedDialog>,
 }
 
 impl EventEmitter<ProdDeleteEvent> for ProdDeleteDialog {}
@@ -68,15 +69,18 @@ impl ProdDeleteDialog {
             confirmed: !production,
             applying: false,
             error: None,
+            dialog: None,
         });
         let content = dialog.clone();
-        window.open_dialog(cx, move |surface, _, _| {
+        let id = window.open_dialog(cx, move |surface, _, _| {
             surface
                 .w(px(560.))
                 .p_0()
                 .close_button(false)
                 .child(content.clone())
         });
+        let opened = OpenedDialog::new(id, window);
+        dialog.update(cx, |this, _| this.dialog = Some(opened));
         dialog
     }
 
@@ -100,7 +104,9 @@ impl ProdDeleteDialog {
                 this.applying = false;
                 match result {
                     Ok(Ok(_)) => {
-                        window.close_dialog(cx);
+                        if let Some(dialog) = this.dialog.take() {
+                            dialog.close(window, cx);
+                        }
                         cx.emit(ProdDeleteEvent::Deleted);
                     }
                     Ok(Err(error)) => {
@@ -379,6 +385,14 @@ pub(crate) fn inline_value_input(
 }
 
 impl RedisKeyView {
+    /// Reads the dialog that runs callbacks in the window of the tab, for
+    /// [`TabBody::claim`](crate::shell::tabs::TabBody::claim).
+    pub fn claim(&self, cx: &App) {
+        if let Some((dialog, _)) = &self.prod_delete_dialog {
+            dialog.read(cx);
+        }
+    }
+
     pub fn active_inline_input(&self) -> Option<Entity<InputState>> {
         self.editing_hash
             .as_ref()

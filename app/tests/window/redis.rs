@@ -20,7 +20,12 @@ use krust_core::{
     redis::{KeyType, RedisDriver, RedisKey, RedisValue, StreamEntry, Ttl},
 };
 
-use crate::common::{Fixture, LIVE_WAIT, block, label, live, open, settle};
+use crate::{
+    common::{Fixture, LIVE_WAIT, block, label, live, open, settle},
+    panes::menu,
+    together::leave_before_the_answer,
+    windows::popped_one,
+};
 
 pub(crate) fn dev_redis_config(database: u32) -> RedisConfig {
     RedisConfig {
@@ -713,6 +718,61 @@ fn production_delete_requires_review_and_apply_tick(cx: &mut TestAppContext) {
         let k = prod_key.clone();
         assert_eq!(block(async move { v.inspect(&k).await.unwrap() }), None);
     }
+}
+
+#[gpui_kit::test]
+fn a_production_delete_closes_the_tab_after_its_window_closed(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let verifier = dev_redis_driver(0);
+    let mut guard = RedisKeyGuard::new();
+    let key = guard.track(0, format!("{}secret", unique_prefix("prodwin")));
+    block({
+        let (verifier, key) = (verifier.clone(), key.clone());
+        async move { verifier.set_string(&key, "gone", false).await.unwrap() }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, main) = open_redis_connection(cx, dir.path(), true);
+    let pattern = key.to_string();
+    step(cx, main, |window, cx| {
+        window.click("redis-pattern", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input(&pattern, cx);
+        window.press("enter", cx);
+    });
+    let folder = pattern.trim_end_matches(":secret");
+    for row in [
+        format!("redis-folder:{folder}"),
+        format!("redis-key:{pattern}"),
+    ] {
+        let row = ElementId::from(SharedString::from(row));
+        settle(cx, main, LIVE_WAIT, |window, _| {
+            window.try_find(row.clone()).is_some()
+        });
+        step(cx, main, |window, cx| window.click(row, cx));
+    }
+    let tab = ElementId::from(SharedString::from(format!("tab:db0:{key}")));
+    menu(cx, main, tab.clone(), "Move to new window");
+    let second = popped_one(cx, &fixture).window;
+    settle(cx, second, LIVE_WAIT, |window, _| {
+        label(window, "redis-key-type") == "String"
+    });
+    step(cx, second, |window, cx| {
+        window.click("redis-delete-key", cx)
+    });
+    step(cx, second, |window, cx| {
+        window.click("redis-prod-delete-check", cx)
+    });
+    leave_before_the_answer(cx, second, "redis-prod-delete-apply");
+    settle(cx, main, LIVE_WAIT, |window, _| {
+        window.try_find(tab.clone()).is_none()
+    });
+    assert_eq!(
+        block(async move { verifier.inspect(&key).await.unwrap() }),
+        None
+    );
 }
 
 /// Creating a key through the modal opens its tab, and switching databases

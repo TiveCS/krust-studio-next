@@ -952,7 +952,7 @@ impl S3Browser {
             self.versioning == Some(true),
             window,
             cx,
-            move |_, cx| {
+            move |cx| {
                 browser
                     .update(cx, |this, cx| {
                         this.reload(cx);
@@ -974,7 +974,7 @@ impl S3Browser {
             },
             window,
             cx,
-            move |prefix, _, cx| {
+            move |prefix, cx| {
                 browser
                     .update(cx, |this, cx| {
                         // `a/b` made `a/` here.

@@ -4,6 +4,7 @@
 
 pub(crate) mod discard;
 mod menus;
+pub(crate) mod opened_dialog;
 mod panes;
 mod rename;
 pub mod tabs;

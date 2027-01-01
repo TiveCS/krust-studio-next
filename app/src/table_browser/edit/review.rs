@@ -30,7 +30,7 @@ use super::super::{
 };
 use super::ApplyReview;
 use crate::{
-    shell::production_tag,
+    shell::{opened_dialog::OpenedDialog, production_tag},
     theme::{Palette, lucide},
 };
 
@@ -71,6 +71,7 @@ pub struct Review {
     /// Draws a long list of changes: only the ones on screen.
     long_list: ListState,
     state: State,
+    dialog: Option<OpenedDialog>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -129,22 +130,11 @@ pub fn open_review(
             prepared: Prepared::default(),
             long_list: ListState::new(0, ListAlignment::Top, px(400.)),
             state: State::Idle,
+            dialog: None,
             _subscriptions: subscriptions,
         }
     });
-    let content = review.clone();
-    let first_build = std::cell::Cell::new(true);
-    window.open_dialog(cx, move |surface, window, cx| {
-        if first_build.replace(false) {
-            let focus = content.read(cx).focus_handle.clone();
-            window.focus(&focus, cx);
-        }
-        surface
-            .w(review_dialog_width(window.viewport_size()))
-            .p_0()
-            .close_button(false)
-            .child(content.clone())
-    });
+    Review::show(&review, window, cx);
     review
 }
 
@@ -191,7 +181,26 @@ impl Review {
         self.sql_editor.clone()
     }
 
-    fn applying(&self) -> bool {
+    /// Opens the dialog of `review`.
+    pub(crate) fn show(review: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let content = review.clone();
+        let first_build = std::cell::Cell::new(true);
+        let id = window.open_dialog(cx, move |surface, window, cx| {
+            if first_build.replace(false) {
+                let focus = content.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+            }
+            surface
+                .w(review_dialog_width(window.viewport_size()))
+                .p_0()
+                .close_button(false)
+                .child(content.clone())
+        });
+        let dialog = OpenedDialog::new(id, window);
+        review.update(cx, |review, _| review.dialog = Some(dialog));
+    }
+
+    pub(crate) fn applying(&self) -> bool {
         matches!(self.state, State::Applying { .. })
     }
 
@@ -257,7 +266,9 @@ impl Review {
         match applied.stop {
             None => {
                 self.state = State::Idle;
-                window.close_dialog(cx);
+                if let Some(dialog) = self.dialog.take() {
+                    dialog.close(window, cx);
+                }
             }
             Some(stop) => {
                 let error = stop.text();

@@ -29,7 +29,7 @@ use super::{
     words::{default_text, key_columns, key_target, rows, table_name},
 };
 use crate::{
-    shell::production_tag,
+    shell::{opened_dialog::OpenedDialog, production_tag},
     table_browser::{
         edit::ApplyReview, new_sql_preview_editor, review_dialog_max_height, review_dialog_width,
         review_sql_height,
@@ -91,6 +91,7 @@ pub struct ReviewSql {
     search: Entity<InputState>,
     sql_editor: Entity<EditorState>,
     state: State,
+    dialog: Option<OpenedDialog>,
     /// `None` while the server is asked how the type changes convert.
     casts: Option<Casts>,
     _subscriptions: Vec<Subscription>,
@@ -153,6 +154,7 @@ pub fn open_review_sql(
             search,
             sql_editor,
             state: State::Idle,
+            dialog: None,
             casts: None,
             _subscriptions: subscriptions,
             _asking: None,
@@ -161,30 +163,7 @@ pub fn open_review_sql(
         cx.defer_in(window, |review, _, cx| review.ask_casts(cx));
         review
     });
-    let content = review.clone();
-    let first_build = std::cell::Cell::new(true);
-    window.open_dialog(cx, move |surface, window, cx| {
-        if first_build.replace(false) {
-            let rename = match &content.read(cx).source {
-                Source::Rename(name) => Some(name.clone()),
-                Source::Draft(_) | Source::Drop => None,
-            };
-            if let Some(name) = rename {
-                name.update(cx, |name, cx| {
-                    name.focus(window, cx);
-                    name.select_all(window, cx);
-                });
-            } else {
-                let focus = content.read(cx).focus_handle.clone();
-                window.focus(&focus, cx);
-            }
-        }
-        surface
-            .w(review_dialog_width(window.viewport_size()))
-            .p_0()
-            .close_button(false)
-            .child(content.clone())
-    });
+    ReviewSql::show(&review, window, cx);
     review
 }
 
@@ -318,7 +297,37 @@ impl ReviewSql {
             .collect()
     }
 
-    fn applying(&self) -> bool {
+    /// Opens the dialog of `review`.
+    pub(crate) fn show(review: &Entity<Self>, window: &mut Window, cx: &mut App) {
+        let content = review.clone();
+        let first_build = std::cell::Cell::new(true);
+        let id = window.open_dialog(cx, move |surface, window, cx| {
+            if first_build.replace(false) {
+                let rename = match &content.read(cx).source {
+                    Source::Rename(name) => Some(name.clone()),
+                    Source::Draft(_) | Source::Drop => None,
+                };
+                if let Some(name) = rename {
+                    name.update(cx, |name, cx| {
+                        name.focus(window, cx);
+                        name.select_all(window, cx);
+                    });
+                } else {
+                    let focus = content.read(cx).focus_handle.clone();
+                    window.focus(&focus, cx);
+                }
+            }
+            surface
+                .w(review_dialog_width(window.viewport_size()))
+                .p_0()
+                .close_button(false)
+                .child(content.clone())
+        });
+        let dialog = OpenedDialog::new(id, window);
+        review.update(cx, |review, _| review.dialog = Some(dialog));
+    }
+
+    pub(crate) fn applying(&self) -> bool {
         matches!(self.state, State::Applying { .. })
     }
 
@@ -483,7 +492,9 @@ impl ReviewSql {
         match ran.stop {
             None => {
                 self.state = State::Idle;
-                window.close_dialog(cx);
+                if let Some(dialog) = self.dialog.take() {
+                    dialog.close(window, cx);
+                }
             }
             Some(Stop { card, error, .. }) => {
                 let message = if together {

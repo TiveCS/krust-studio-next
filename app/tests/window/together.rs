@@ -5,15 +5,18 @@
 use std::path::Path;
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, ElementId, MouseButton, SharedString, TestAppContext,
+    AnyWindowHandle, AppContext as _, ElementId, Entity, MouseButton, SharedString, TestAppContext,
     VisualTestContext, Window,
     test::{TestEventExt as _, TestWindowExt as _},
 };
+
+use app::table_browser::TableBrowser;
 
 use crate::{
     common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell_id, label, live, settle},
     panes::{menu, step, strips, tab_id},
     structure::{self, items, open_structure},
+    windows::popped_one,
 };
 
 /// Presses and releases the mouse on `target` with a frame between the two,
@@ -327,4 +330,202 @@ fn the_keyboard_follows_the_section_of_structure(cx: &mut TestAppContext) {
         assert!(window.try_find("structure-editor").is_some());
     })
     .unwrap();
+}
+
+/// Moves the tab of `table` to window 2, beside a query tab that is shown
+/// there. The main window keeps a query tab.
+fn popped_behind_a_query(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    table: &str,
+) -> (Fixture, AnyWindowHandle, Entity<TableBrowser>) {
+    let fixture = open(cx, dir, table);
+    let main = fixture.window;
+    step(cx, main, |window, cx| window.press("ctrl-n", cx));
+    menu(
+        cx,
+        main,
+        tab_id(&format!("public.{table}")),
+        "Move to new window",
+    );
+    let popped = popped_one(cx, &fixture);
+    let second = popped.window;
+    let browser = cx.read(|cx| popped.shell.read(cx).active_table_browser());
+    step(cx, second, |window, cx| window.press("ctrl-n", cx));
+    step(cx, second, |window, cx| {
+        window.click(tab_id(&format!("public.{table}")), cx)
+    });
+    settle(cx, second, LIVE_WAIT, |window, _| {
+        common::cell(window, 0, 1).is_some()
+    });
+    (fixture, second, browser.expect("the table moved"))
+}
+
+/// Shows the query tab of window 2, then sends its tabs back to the main
+/// window, which goes on showing that query.
+fn back_to_main(cx: &mut TestAppContext, second: AnyWindowHandle) {
+    step(cx, second, |window, cx| window.click(tab_id("Query 2"), cx));
+    cx.update_window(second, |_, window, cx| window.click("back-to-main", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update_window(second, |_, _, _| ()).is_err());
+}
+
+fn notes(prefix: &str) -> Scratch {
+    Scratch::create(
+        prefix,
+        "id serial PRIMARY KEY, note text",
+        "INSERT INTO {table} (note) VALUES ('one'), ('two')",
+    )
+}
+
+/// Adds a row with `note` and leaves it pending.
+fn add_note(cx: &mut TestAppContext, window: AnyWindowHandle, note: &str) {
+    step(cx, window, |window, cx| window.click("add-row", cx));
+    step(cx, window, |window, cx| {
+        window.input(note, cx);
+        window.press("enter", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(common::cell(window, 0, 2).as_deref(), Some(note));
+    })
+    .unwrap();
+}
+
+/// Clicks Review & apply, then Apply. A lock of another session holds the
+/// apply back.
+fn start_apply(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    step(cx, window, |window, cx| window.click("review-open", cx));
+    step(cx, window, |window, cx| window.click("review-apply", cx));
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(window.find("review-apply").disabled(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn an_apply_that_ends_after_its_window_closed_is_not_applied_again(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = notes("tog_apply");
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, second, browser) = popped_behind_a_query(cx, dir.path(), &table.name);
+    add_note(cx, second, "three");
+    table.run("BEGIN; LOCK TABLE {table} IN EXCLUSIVE MODE");
+    start_apply(cx, second);
+    step(cx, second, |window, cx| window.press("escape", cx));
+    back_to_main(cx, second);
+    table.run("COMMIT");
+
+    settle(cx, fixture.window, LIVE_WAIT, |_, cx| {
+        browser.read(cx).pending_edits(cx) == 0
+    });
+    assert_eq!(table.rows("note", "id").len(), 3);
+}
+
+#[gpui_kit::test]
+fn a_copy_that_reads_rows_goes_on_after_its_window_closed(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = notes("tog_copy");
+    table.run("INSERT INTO {table} (note) SELECT 'more' FROM generate_series(1, 2000)");
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, second, _) = popped_behind_a_query(cx, dir.path(), &table.name);
+    step(cx, second, |window, cx| window.click(cell_id(0, 2), cx));
+    table.run("BEGIN; LOCK TABLE {table}");
+    step(cx, second, |window, cx| window.press("ctrl-a", cx));
+    step(cx, second, |window, cx| window.press("ctrl-c", cx));
+    cx.update_window(second, |_, window, _| {
+        assert!(label(window, "grid-status").contains("Reading rows…"));
+    })
+    .unwrap();
+    back_to_main(cx, second);
+    table.run("COMMIT");
+    settle(cx, fixture.window, LIVE_WAIT, |_, cx| {
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        copied.is_some_and(|text| text.lines().count() == 2_002)
+    });
+}
+
+#[gpui_kit::test]
+fn a_structure_apply_that_ends_after_its_window_closed_is_known(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = notes("tog_ddl");
+    let dir = tempfile::tempdir().unwrap();
+    let (fixture, second, browser) = popped_behind_a_query(cx, dir.path(), &table.name);
+    step(cx, second, |window, cx| window.click("view-structure", cx));
+    settle(cx, second, LIVE_WAIT, |window, _| {
+        window.try_find("structure-columns").is_some()
+    });
+    structure::edit(cx, second, 1, structure::NAME, "remark");
+    step(cx, second, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    table.run("BEGIN; LOCK TABLE {table} IN ACCESS SHARE MODE");
+    structure::apply_review(cx, second);
+    step(cx, second, |window, cx| window.press("escape", cx));
+    back_to_main(cx, second);
+    table.run("COMMIT");
+    settle(cx, fixture.window, LIVE_WAIT, |_, cx| {
+        browser.read(cx).pending_edits(cx) == 0
+    });
+    let columns = structure::describe(Store::Postgres, &table.name).columns;
+    assert_eq!(columns[1].column.name, "remark");
+}
+
+/// An apply goes on after Escape. Review & apply shows that one again, and
+/// its end closes its own dialog, not one that the user opened since.
+#[gpui_kit::test]
+fn a_running_apply_is_shown_again_and_not_started_twice(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = notes("tog_twice");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), &table.name).window;
+    add_note(cx, window, "three");
+    table.run("BEGIN; LOCK TABLE {table} IN EXCLUSIVE MODE");
+    start_apply(cx, window);
+    step(cx, window, |window, cx| window.press("escape", cx));
+    step(cx, window, |window, cx| window.click("review-open", cx));
+    step(cx, window, |window, cx| window.click("review-apply", cx));
+    step(cx, window, |window, cx| window.press("escape", cx));
+    step(cx, window, |window, cx| window.press("ctrl-,", cx));
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("settings-dialog").is_some());
+    })
+    .unwrap();
+    table.run("COMMIT");
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "pending-count").is_empty()
+    });
+    assert_eq!(table.rows("note", "id").len(), 3);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("settings-dialog").is_some());
+    })
+    .unwrap();
+}
+
+/// Clicks `target` in the dialog of window `second`, closes the dialog and
+/// sends the tabs back to the main window, all before the server can answer.
+pub(crate) fn leave_before_the_answer(
+    cx: &mut TestAppContext,
+    second: AnyWindowHandle,
+    target: &'static str,
+) {
+    cx.update_window(second, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(target, cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.click("back-to-main", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.update_window(second, |_, _, _| ()).is_err());
 }

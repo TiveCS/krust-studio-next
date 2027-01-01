@@ -32,9 +32,9 @@ use crate::{
     structure,
 };
 
-struct Popped {
-    window: AnyWindowHandle,
-    shell: Entity<Shell>,
+pub(crate) struct Popped {
+    pub window: AnyWindowHandle,
+    pub shell: Entity<Shell>,
 }
 
 /// The windows besides the main one, once `count` of them are open.
@@ -56,7 +56,7 @@ fn popped(cx: &mut TestAppContext, fixture: &Fixture, count: usize) -> Vec<Poppe
     open
 }
 
-fn popped_one(cx: &mut TestAppContext, fixture: &Fixture) -> Popped {
+pub(crate) fn popped_one(cx: &mut TestAppContext, fixture: &Fixture) -> Popped {
     popped(cx, fixture, 1).remove(0)
 }
 

@@ -209,11 +209,16 @@ impl TabBody {
     /// A view that moved here behind another tab is not drawn, and the window
     /// it came from may be gone, so a query that ends in it would report to
     /// nobody. Call this once while drawing the new window.
+    ///
+    /// A view inside another one is drawn apart from it, so each view of a
+    /// tab that runs callbacks in its window (`spawn_in`, `subscribe_in` and
+    /// the like) needs a read of its own here or in the `claim` that this
+    /// calls. A dialog counts: it reports after the user closed it.
     pub fn claim(&self, cx: &App) {
         match self {
             Self::Table(browser) => browser.read(cx).claim(cx),
             Self::Query(editor) => _ = editor.read(cx),
-            Self::RedisKey(key_view) => _ = key_view.read(cx),
+            Self::RedisKey(key_view) => key_view.read(cx).claim(cx),
             Self::RedisConsole(console) => _ = console.read(cx),
             Self::S3Folder(browser) => _ = browser.read(cx),
         }

@@ -18,7 +18,12 @@ use krust_core::{
     s3::{S3Client, Transfer},
 };
 
-use crate::common::{self, Fixture, LIVE_WAIT, block, label};
+use crate::{
+    common::{self, Fixture, LIVE_WAIT, block, label},
+    panes::menu,
+    together::leave_before_the_answer,
+    windows::popped_one,
+};
 
 fn minio() -> S3Config {
     S3Config {
@@ -539,4 +544,35 @@ fn upload_of(bucket: &Bucket, path: &Path) -> app::activity::Job {
         path: path.to_owned(),
         size: 4,
     }
+}
+
+#[gpui_kit::test]
+fn a_delete_and_a_new_folder_show_after_their_window_closed(cx: &mut TestAppContext) {
+    if !common::live() {
+        return;
+    }
+    let bucket = Bucket::create("krust-tog", &[("a.txt", b"a"), ("b.txt", b"b")]);
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open(cx, dir.path(), &bucket, false);
+    let main = fixture.window;
+    let tab = ElementId::from(SharedString::from(format!("tab:{}/", bucket.name)));
+    wait_rows(cx, main, &["a.txt", "b.txt"]);
+
+    menu(cx, main, tab.clone(), "Move to new window");
+    let second = popped_one(cx, &fixture).window;
+    step(cx, second, |window, cx| window.click(row(0), cx));
+    step(cx, second, |window, cx| window.click("s3-delete", cx));
+    common::settle(cx, second, LIVE_WAIT, |window, _| {
+        let confirm = window.try_find("s3-delete-confirm");
+        confirm.is_some_and(|confirm| confirm.disabled() != Some(true))
+    });
+    leave_before_the_answer(cx, second, "s3-delete-confirm");
+    wait_rows(cx, main, &["b.txt"]);
+
+    menu(cx, main, tab, "Move to new window");
+    let second = popped_one(cx, &fixture).window;
+    step(cx, second, |window, cx| window.click("s3-new-folder", cx));
+    step(cx, second, |window, cx| window.input("made", cx));
+    leave_before_the_answer(cx, second, "s3-name-create");
+    wait_rows(cx, main, &["made/", "b.txt"]);
 }

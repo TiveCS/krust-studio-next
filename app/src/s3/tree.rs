@@ -280,7 +280,7 @@ impl S3Tree {
             Making::Bucket,
             window,
             cx,
-            move |bucket, _, cx| {
+            move |bucket, cx| {
                 tree.update(cx, |tree, cx| {
                     tree.reload(cx);
                     let prefix = String::new();
@@ -620,7 +620,7 @@ fn place_menu(menu: PopupMenu, tree: WeakEntity<S3Tree>, place: Place) -> PopupM
             },
             window,
             cx,
-            move |_, _, cx| {
+            move |_, cx| {
                 this.update(cx, |tree, cx| {
                     tree.refresh(&place, cx);
                     tree.expand(place.clone(), cx);
