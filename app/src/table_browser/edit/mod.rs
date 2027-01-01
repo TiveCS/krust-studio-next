@@ -7,6 +7,8 @@
 
 mod review;
 
+use std::sync::Arc;
+
 use gpui_kit::base::input::{Copy, Cut, Paste, SelectAll};
 use gpui_kit::component::{
     ActiveTheme as _,
@@ -19,7 +21,10 @@ use gpui_kit::*;
 pub use krust_core::sql::edit::Target;
 use krust_core::{
     model::{BYTES_PREVIEW_LEN, Cell, ColumnKind, Value},
-    sql::{ColumnDefault, ColumnInfo, edit::Place},
+    sql::{
+        ColumnDefault, ColumnInfo,
+        edit::{Entry, Place},
+    },
 };
 
 pub use self::review::{Review, open_review};
@@ -774,6 +779,36 @@ impl Grid {
             grid.stage(&editor.target, editor.row.as_deref(), values);
         }
         Self::close_editor(table, window, cx);
+    }
+
+    /// Takes in the changes `ran`, and names the rows that lose what the user
+    /// changed in them since.
+    fn applied(
+        table: &mut TableState<Self>,
+        ran: &[Arc<Entry>],
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        // A new row that ran has no cells to go on editing in.
+        let gone = |target: &Target| {
+            matches!(target, Target::Draft(_)) && ran.iter().any(|entry| entry.target() == *target)
+        };
+        let grid = table.delegate_mut();
+        if let Some(open) = &mut grid.value_editor {
+            open.cell.take_if(|(target, ..)| gone(target));
+        }
+        if grid.editing.as_ref().is_some_and(|open| gone(&open.target)) {
+            Self::commit(table, window, cx);
+        }
+        let edits = table.delegate_mut().edits.as_mut();
+        let lost = edits.map_or(0, |edits| edits.applied(ran));
+        if lost > 0 {
+            let text = match lost {
+                1 => "Dropped the changes made to 1 row while it was applied.".into(),
+                n => format!("Dropped the changes made to {n} rows while they were applied."),
+            };
+            Self::say(table, text, true, cx);
+        }
     }
 
     /// The popover that picks a row for a foreign key cell.

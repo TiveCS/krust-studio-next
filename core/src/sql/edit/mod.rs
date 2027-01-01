@@ -8,7 +8,10 @@
 mod carry;
 mod index;
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 pub use self::carry::{Carry, Lost, Moved, Shape};
 use self::index::Index;
@@ -343,16 +346,58 @@ impl Edits {
         &self.history
     }
 
-    /// Drops the entries of `targets` once their changes are applied. The
-    /// steps go too: undo must not bring back a change that the table already
-    /// has.
-    pub fn applied(&mut self, targets: &[Target]) {
-        if targets.is_empty() {
-            return;
+    /// Drops the entries `ran` once their changes are applied. What the user
+    /// changed in such a row since then stays pending, on the row as the table
+    /// has it now. Returns how many rows lose such a change: a new row, whose
+    /// key the database may have chosen, and a deleted one. The steps go too:
+    /// undo must not bring back a change that the table already has.
+    pub fn applied(&mut self, ran: &[Arc<Entry>]) -> usize {
+        if ran.is_empty() {
+            return 0;
         }
         self.history.clear();
-        let targets: HashSet<&Target> = targets.iter().collect();
-        self.keep(|entry| !targets.contains(&entry.target()));
+        let ran: HashMap<Target, &Entry> =
+            ran.iter().map(|entry| (entry.target(), &**entry)).collect();
+        let (mut left, mut lost) = (Vec::new(), 0);
+        for entry in &self.entries {
+            match (&**entry, ran.get(&entry.target())) {
+                (_, None) => left.push(entry.clone()),
+                (Entry::Row(now), Some(Entry::Row(ran))) if !ran.deleted => {
+                    let rest = Entry::Row(self.since(now, ran));
+                    if !rest.is_idle() {
+                        left.push(Arc::new(rest));
+                    }
+                }
+                (Entry::Row(now), _) => lost += usize::from(!now.deleted),
+                (now, Some(ran)) => lost += usize::from(now != *ran),
+            }
+        }
+        self.entries = left;
+        self.reindex();
+        lost
+    }
+
+    /// What `now` changes in the row once `ran` is in the table.
+    fn since(&self, now: &RowEdit, ran: &RowEdit) -> RowEdit {
+        let mut before = now.before.clone();
+        for (column, value) in &ran.after {
+            before[*column] = match value {
+                Value::Null => Cell::Null,
+                Value::Text(text) => Cell::Text(text.clone()),
+                Value::Bytes(bytes) => Cell::Bytes {
+                    len: bytes.len() as u64,
+                    preview: bytes.clone(),
+                },
+            };
+        }
+        let after = now.after.iter();
+        let after = after.filter(|(column, value)| !same(&before[*column], value));
+        RowEdit {
+            key: self.key(&before).unwrap_or_else(|| now.key.clone()),
+            after: after.cloned().collect(),
+            before,
+            deleted: now.deleted,
+        }
     }
 
     pub fn clear(&mut self) {

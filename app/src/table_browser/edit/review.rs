@@ -2,7 +2,7 @@
 //! will run, and applies the change set. See "Table browser and Review &
 //! apply" and "Production connections" in the UI spec.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -242,6 +242,7 @@ impl Review {
         };
         let statements = edits.statements(grid.dialect(), grid.table());
         let total = statements.len();
+        let sent = edits.entries().to_vec();
         let driver = grid.driver();
         let one_transaction = self.one_transaction;
         let running = krust_core::spawn(run(driver, statements, one_transaction));
@@ -253,7 +254,7 @@ impl Review {
                     one_transaction,
                 });
                 this.update_in(cx, |this, window, cx| {
-                    this.finish(applied, total, window, cx)
+                    this.finish(applied, sent, total, window, cx)
                 })
                 .ok();
                 drop(turn);
@@ -262,20 +263,24 @@ impl Review {
         cx.notify();
     }
 
-    /// Drops the applied changes, reloads the rows, and closes the dialog,
+    /// Drops the changes of `sent` that were applied, reloads the rows, and closes the dialog,
     /// or shows why the apply stopped.
     fn finish(
         &mut self,
         applied: Applied,
+        sent: Vec<Arc<Entry>>,
         total: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let done = applied.targets.len();
+        let targets: HashSet<&Target> = applied.targets.iter().collect();
+        let ran = sent.into_iter();
+        let ran: Vec<_> = ran
+            .filter(|entry| targets.contains(&entry.target()))
+            .collect();
         self.grid.update(cx, |table, cx| {
-            if let Some(edits) = &mut table.delegate_mut().edits {
-                edits.applied(&applied.targets);
-            }
+            Grid::applied(table, &ran, window, cx);
             if done > 0 {
                 Grid::reload(table, cx);
             }

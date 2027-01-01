@@ -229,14 +229,15 @@ fn an_applied_change_leaves_the_rest_pending() {
     let alpha = row("1", "alpha", None);
     edits.set(&alpha, 1, Value::Text("a".into()));
     edits.set_deleted(&alpha, true);
-    let draft = edits.add_draft();
-    edits.applied(&[Target::Row(key("1"))]);
+    edits.add_draft();
+    let ran = edits.entries().to_vec();
+    edits.applied(&ran[..1]);
     assert!(
         edits.row(&alpha).is_none(),
         "the edits went with the delete"
     );
     assert_eq!(edits.len(), 1);
-    edits.applied(&[Target::Draft(draft)]);
+    edits.applied(&ran[1..]);
     assert!(edits.is_empty());
 
     edits.set(&alpha, 1, Value::Text("a".into()));
@@ -311,8 +312,51 @@ fn undo_does_not_bring_back_an_applied_change() {
     let mut edits = edits();
     let ada = row("1", "ada", None);
     edits.step("delete row", |edits| edits.set_deleted(&ada, true));
-    edits.applied(&[Target::Row(key("1"))]);
+    let ran = edits.entries().to_vec();
+    edits.applied(&ran);
     assert!(!edits.undo_step());
+    assert!(edits.is_empty());
+}
+
+#[test]
+fn a_change_made_while_its_row_is_applied_stays_pending() {
+    let mut edits = edits();
+    let (ada, bob) = (row("1", "ada", None), row("2", "bob", None));
+    let text = |text: &str| Value::Text(text.into());
+    edits.set(&ada, 0, text("7"));
+    edits.set(&ada, 1, text("first"));
+    edits.set(&bob, 1, text("same"));
+    let ran = edits.entries().to_vec();
+    edits.set(&ada, 1, text("second"));
+    edits.set(&ada, 2, text("late"));
+    assert_eq!(edits.applied(&ran), 0);
+    assert_eq!(
+        sql(&edits),
+        [statement(
+            r#"UPDATE "public"."items" SET "name" = $1, "note" = $2 WHERE "id" = $3"#,
+            &["second", "late", "7"]
+        )]
+    );
+    // The row has the name that ran, so typing it takes the edit back.
+    let now = row("7", "first", None);
+    edits.set(&now, 1, text("first"));
+    edits.revert(&now, 2);
+    assert!(edits.is_empty());
+}
+
+#[test]
+fn a_change_to_a_row_that_was_inserted_or_deleted_meanwhile_is_counted() {
+    let mut edits = edits();
+    let (ada, bob) = (row("1", "ada", None), row("2", "bob", None));
+    let (late, same) = (edits.add_draft(), edits.add_draft());
+    edits.set_deleted(&ada, true);
+    edits.set_deleted(&bob, true);
+    let ran = edits.entries().to_vec();
+    edits.set_draft(late, 1, Some(Value::Text("late".into())));
+    edits.set_draft(same, 1, None);
+    edits.set_deleted(&ada, false);
+    edits.set(&ada, 1, Value::Text("late".into()));
+    assert_eq!(edits.applied(&ran), 2);
     assert!(edits.is_empty());
 }
 

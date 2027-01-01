@@ -432,3 +432,71 @@ fn text_in_an_open_cell_is_named_when_its_column_goes(cx: &mut TestAppContext) {
     view(cx, window, "view-structure");
     assert_eq!(shown(cx, window, "structure-error"), gone);
 }
+
+#[gpui_kit::test]
+fn a_change_made_to_a_row_while_it_is_applied_stays(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "wa_late");
+    let window = fixture.window;
+    change(cx, window, 0, 3, "sent");
+    click(cx, window, "review-open");
+    table.run(HOLD_ROWS);
+    click(cx, window, "review-apply");
+    press(cx, window, "escape");
+    change(cx, window, 0, 3, "late");
+    table.run("COMMIT");
+    settle(cx, window, LIVE_WAIT, |_, _| {
+        table.rows("note", "id")[0] == some(&["sent"])
+    });
+    let browser = cx.read(|cx| fixture.shell.read(cx).active_table_browser());
+    let browser = browser.expect("the table's tab");
+    settle(cx, window, LIVE_WAIT, |window, cx| {
+        browser.read(cx).applying(cx).is_none() && common::cell(window, 0, 1).is_some()
+    });
+    assert_eq!(shown(cx, window, "pending-count"), "1 change");
+    assert_eq!(shown(cx, window, cell_id(0, 3)), "late");
+    apply_rows(cx, window);
+    assert_eq!(table.rows("note", "id")[0], some(&["late"]));
+}
+
+#[gpui_kit::test]
+fn text_typed_in_a_new_row_while_it_is_inserted_is_named(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "wa_new");
+    let window = fixture.window;
+    click(cx, window, "add-row");
+    for text in ["9", "new"] {
+        step(cx, window, |window, cx| window.input(text, cx));
+        press(cx, window, "tab");
+    }
+    press(cx, window, "escape");
+    click(cx, window, "review-open");
+    table.run(HOLD_ROWS);
+    click(cx, window, "review-apply");
+    press(cx, window, "escape");
+    step(cx, window, |window, cx| {
+        window.double_click(cell_id(0, 3), cx)
+    });
+    step(cx, window, |window, cx| window.input("late", cx));
+    table.run("COMMIT");
+    says(
+        cx,
+        window,
+        "grid-notice",
+        "Dropped the changes made to 1 row while it was applied.",
+    );
+    assert_eq!(shown(cx, window, "pending-count"), "");
+    // The rows have the keyboard.
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        common::cell(window, 3, 1).as_deref() == Some("9")
+    });
+    press(cx, window, "ctrl-a");
+    press(cx, window, "delete");
+    assert_eq!(shown(cx, window, "pending-count"), "4 changes");
+}
