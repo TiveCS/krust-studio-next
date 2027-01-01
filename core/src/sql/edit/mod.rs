@@ -5,10 +5,12 @@
 //! Rows are keyed by primary key, never by position. A sort, a filter or a
 //! reload moves rows, and each edit finds its row again by key.
 
+mod carry;
 mod index;
 
 use std::{collections::HashSet, sync::Arc};
 
+pub use self::carry::{Carry, Lost, Moved, Shape};
 use self::index::Index;
 use super::{Dialect, Statement, TableRef};
 use crate::{
@@ -49,7 +51,8 @@ pub enum Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowEdit {
     pub key: RowKey,
-    /// The row as the grid showed it when the user first changed it.
+    /// The row as the grid showed it, each cell from when the user first
+    /// changed it.
     pub before: Vec<Cell>,
     /// New values by column position, in column order.
     pub after: Vec<(usize, Value)>,
@@ -215,17 +218,19 @@ impl Edits {
         let Some(edit) = self.row_entry(row) else {
             return false;
         };
-        let unchanged = same(&edit.before[column], &value);
         match edit
             .after
             .binary_search_by_key(&column, |(staged, _)| *staged)
         {
-            Ok(index) if unchanged => {
+            Ok(index) if same(&edit.before[column], &value) => {
                 edit.after.remove(index);
             }
             Ok(index) => edit.after[index].1 = value,
-            Err(_) if unchanged => {}
-            Err(index) => edit.after.insert(index, (column, value)),
+            Err(_) if same(&row[column], &value) => {}
+            Err(index) => {
+                edit.before[column] = row[column].clone();
+                edit.after.insert(index, (column, value));
+            }
         }
         self.drop_idle();
         true

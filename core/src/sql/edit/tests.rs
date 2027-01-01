@@ -425,3 +425,132 @@ fn a_new_row_with_the_key_of_a_deleted_row_goes_after_the_delete() {
     });
     assert_eq!(order, want);
 }
+
+fn shape(columns: &[&str], key: &[&str], moved: &[(&str, Option<&str>)]) -> Shape {
+    let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+    Shape {
+        columns: names(columns),
+        primary_key: names(key),
+        moved: moved
+            .iter()
+            .map(|(was, now)| (was.to_string(), now.map(str::to_owned)))
+            .collect(),
+    }
+}
+
+fn lost(changes: usize, columns: &[&str]) -> Lost {
+    Lost {
+        changes,
+        key: false,
+        columns: columns.iter().map(|name| name.to_string()).collect(),
+    }
+}
+
+/// An edit of row 1, a mark on row 2 and a new row.
+fn three_changes() -> (Edits, DraftId) {
+    let mut edits = edits();
+    let alpha = row("1", "alpha", Some("first"));
+    edits.set(&alpha, 1, Value::Text("renamed".into()));
+    edits.set(&alpha, 2, Value::Null);
+    edits.set_deleted(&row("2", "beta", None), true);
+    let draft = edits.add_draft();
+    edits.set_draft(draft, 2, Some(Value::Text("new".into())));
+    (edits, draft)
+}
+
+#[test]
+fn edits_follow_their_columns_and_key_into_a_changed_table() {
+    let (edits, draft) = three_changes();
+    let to = shape(
+        &["added", "note", "code", "name"],
+        &["code"],
+        &[("id", Some("code"))],
+    );
+    let (carried, gone) = edits.carry(&to);
+    let (mut carried, carry) = carried.unwrap();
+    assert_eq!(gone, lost(0, &[]));
+    assert_eq!(
+        sql(&carried),
+        [
+            statement(
+                r#"UPDATE "public"."items" SET "note" = NULL, "name" = $1 WHERE "code" = $2"#,
+                &["renamed", "1"],
+            ),
+            statement(r#"DELETE FROM "public"."items" WHERE "code" = $1"#, &["2"]),
+            statement(
+                r#"INSERT INTO "public"."items" ("note") VALUES ($1)"#,
+                &["new"]
+            ),
+        ]
+    );
+    // The same new row: an apply that runs still finds it, and the next one
+    // gets another id.
+    assert_eq!(
+        carry.target(&Target::Draft(draft)),
+        Some(Target::Draft(draft))
+    );
+    assert!(carried.draft(draft).is_some());
+    assert_ne!(carried.add_draft(), draft);
+
+    // The row's own value of the added column is the one that counts.
+    let now = vec![text("5"), text("first"), text("1"), text("alpha")];
+    carried.set(&now, 0, Value::Null);
+    let edit = carried.row(&now).unwrap();
+    assert_eq!(edit.value(0), Some(&Value::Null));
+    assert_eq!(edit.before[0], text("5"));
+}
+
+#[test]
+fn what_a_changed_table_has_no_place_for_is_counted() {
+    let (edits, _) = three_changes();
+    // The mark on row 2 needs no column but the key.
+    let to = shape(&["id", "name"], &["id"], &[("note", None)]);
+    let (carried, gone) = edits.carry(&to);
+    assert_eq!(gone, lost(2, &["note"]));
+    let (carried, _) = carried.unwrap();
+    assert_eq!(carried.len(), 3);
+    assert_eq!(carried.entries()[0].target(), Target::Row(key("1")));
+
+    // A new column with the name of a deleted or renamed one is another one.
+    let again = shape(&["id", "name", "note"], &["id"], &[("note", None)]);
+    assert_eq!(edits.carry(&again).1, lost(2, &["note"]));
+    let taken = shape(
+        &["id", "note"],
+        &["id"],
+        &[("note", None), ("name", Some("note"))],
+    );
+    assert_eq!(edits.carry(&taken).1, lost(2, &["note"]));
+
+    // Without its old key, a row cannot be found. A new row needs none.
+    let other = shape(&["id", "name", "note"], &["name"], &[]);
+    let (carried, gone) = edits.carry(&other);
+    let without_key = |changes| Lost {
+        key: true,
+        ..lost(changes, &[])
+    };
+    assert_eq!(gone, without_key(2));
+    assert_eq!(carried.unwrap().0.len(), 1);
+    let none = shape(&["name", "note"], &[], &[("id", None)]);
+    let (carried, gone) = edits.carry(&none);
+    assert!(carried.is_none());
+    assert_eq!(gone, without_key(3));
+}
+
+#[test]
+fn the_parts_of_a_key_may_change_places() {
+    let columns = || vec!["a".into(), "b".into(), "note".into()];
+    let mut edits = Edits::new(columns(), &["a".into(), "b".into()]).unwrap();
+    edits.set_deleted(&[text("1"), text("2"), Cell::Null], true);
+    let to = shape(&["a", "b", "note"], &["b", "a"], &[]);
+    assert!(!edits.fits(&to));
+    let (carried, gone) = edits.carry(&to);
+    assert_eq!(gone, Lost::default());
+    assert_eq!(
+        sql(&carried.unwrap().0),
+        [statement(
+            r#"DELETE FROM "public"."items" WHERE "b" = $1 AND "a" = $2"#,
+            &["2", "1"],
+        )]
+    );
+    assert!(edits.fits(&shape(&["a", "b", "note"], &["a", "b"], &[])));
+}

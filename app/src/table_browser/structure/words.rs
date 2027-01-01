@@ -1,7 +1,9 @@
 //! Database terms and naming helpers for the Structure tab: defaults,
 //! referential action help text, and generated key and index names.
 
-use krust_core::sql::{ColumnDefault, Dialect, ForeignKey, ReferentialAction, TableRef};
+use krust_core::sql::{
+    ColumnDefault, Dialect, ForeignKey, ReferentialAction, TableRef, edit::Lost,
+};
 
 /// What a column's default reads as in the list and its editor: `'gold'` for
 /// a value, `0` for a number value, the SQL of an expression, `AUTO_INCREMENT`
@@ -20,6 +22,40 @@ pub fn default_text(default: Option<&ColumnDefault>, nullable: bool, dialect: Di
         None if nullable => "NULL".into(),
         None => String::new(),
     }
+}
+
+/// What applying the structure drops from the pending changes to rows.
+pub fn will_drop(lost: &Lost) -> String {
+    if lost.key {
+        "Applying changes the primary key that names their rows, and drops them.".into()
+    } else {
+        format!("Applying drops their values in {}.", columns(&lost.columns))
+    }
+}
+
+/// What the pending changes to rows lost, when nobody was asked first.
+pub fn dropped(lost: &Lost) -> String {
+    let changes = match lost.changes {
+        1 => "1 pending change to a row".to_owned(),
+        n => format!("{n} pending changes to rows"),
+    };
+    if lost.key {
+        format!("Dropped {changes}: the primary key changed.")
+    } else {
+        format!(
+            "Dropped the values of {changes} in {}, which the table no longer has.",
+            columns(&lost.columns)
+        )
+    }
+}
+
+fn columns(names: &[String]) -> String {
+    let word = if names.len() == 1 {
+        "column"
+    } else {
+        "columns"
+    };
+    format!("{word} {}", names.join(", "))
 }
 
 /// The server's own term for an auto-incrementing / identity column.

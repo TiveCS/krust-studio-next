@@ -40,6 +40,7 @@ use krust_core::sql::{
             CardId, ColumnKey, ColumnState, Draft, DraftColumn, KeyRef, NewForeignKey, Pending,
         },
     },
+    edit::{Lost, Moved},
 };
 
 pub use self::key_details::Check;
@@ -47,7 +48,10 @@ use self::list::{CellEditor, Line, List, ListKind, Mark, Style, Target, Text};
 use self::options::KeyKind;
 use self::popover::{At, NamedTypes, Popover};
 use self::review::{ReviewSql, Source, open_review_sql};
-use self::words::{default_text, key_columns, key_target, new_column_type, new_name, table_name};
+use self::words::{
+    default_text, dropped as dropped_text, key_columns, key_target, new_column_type, new_name,
+    table_name,
+};
 use super::{
     Owner, TableBrowser, View,
     edit::{EditCell, OpenReview, RedoEdit, UndoEdit, close_on_blur, discard_label},
@@ -874,21 +878,55 @@ impl Structure {
         ));
     }
 
+    /// The pending changes to rows that the table has no place for once the
+    /// draft is applied.
+    fn lost_rows(&self, cx: &App) -> Lost {
+        let shape = self.draft.shape(&self.details.primary_key);
+        let parent = self.parent.upgrade();
+        parent.map_or_else(Lost::default, |parent| parent.read(cx).lost_in(&shape, cx))
+    }
+
     /// Takes in the changes that ran, then reads the structure again. A
-    /// change of which only a part ran is not in `ran`.
-    pub(super) fn applied(&mut self, ran: &[CardId], window: &mut Window, cx: &mut Context<Self>) {
+    /// change of which only a part ran is not in `ran`. The user agreed to
+    /// lose `dropped`.
+    pub(super) fn applied(
+        &mut self,
+        ran: &[CardId],
+        dropped: Lost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // What it shows may name a card that ran.
         self.close_popover(window, cx);
+        let moved = self.draft.moved(ran);
         self.draft.applied(ran);
         // Undo must not bring back a change that the table already has.
         self.history.clear();
         self.forget_checks();
-        self.reload(window, cx);
+        self.reload(moved, dropped, window, cx);
     }
 
-    /// Reads the table's structure again, keeps the drafts that still fit
-    /// it, and has the Data view follow.
-    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The table has the name `table` now.
+    pub(super) fn retarget(
+        &mut self,
+        table: TableRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.table = table;
+        self.reload(Vec::new(), Lost::default(), window, cx);
+    }
+
+    /// Reads the table's structure again after the columns in `moved`
+    /// changed, keeps the drafts that still fit it, and has the Data view
+    /// follow. Says which changes to rows did not fit, except `dropped`.
+    fn reload(
+        &mut self,
+        moved: Vec<Moved>,
+        dropped: Lost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let driver = self.driver.clone();
         let table = self.table.clone();
         let describing = krust_core::spawn(async move { driver.describe(&table).await });
@@ -903,11 +941,13 @@ impl Structure {
                         }
                         this.load_used_by(cx);
                         let table = this.table.clone();
-                        this.parent
-                            .update(cx, |parent, cx| {
-                                parent.structure_changed(table, details, window, cx)
-                            })
-                            .ok();
+                        let lost = this.parent.update(cx, |parent, cx| {
+                            parent.structure_changed(table, details, moved, window, cx)
+                        });
+                        let lost = lost.unwrap_or_default();
+                        if lost.changes > 0 && lost != dropped {
+                            this.notice = Some(dropped_text(&lost).into());
+                        }
                     }
                     Ok(Ok(_)) => {
                         this.notice =

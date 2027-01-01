@@ -22,14 +22,19 @@ use krust_core::sql::{
     ColumnDefault, Dialect, ForeignKey, ReferentialAction, SqlDriver, SqlError, TableDetails,
     TableRef,
     ddl::{ChangeSql, ColumnDef, DdlWarning, SchemaChange, draft::CardId, temporary_key_name},
+    edit::Lost,
 };
 
 use super::{
     Check, Structure,
-    words::{default_text, key_columns, key_target, rows, table_name},
+    words::{default_text, key_columns, key_target, rows, table_name, will_drop},
 };
 use crate::{
-    shell::{opened_dialog::OpenedDialog, production_tag},
+    shell::{
+        discard::{self, Discard},
+        opened_dialog::OpenedDialog,
+        production_tag,
+    },
     table_browser::{
         edit::ApplyReview, new_sql_preview_editor, review_dialog_max_height, review_dialog_width,
         review_sql_height,
@@ -94,6 +99,8 @@ pub struct ReviewSql {
     dialog: Option<OpenedDialog>,
     /// `None` while the server is asked how the type changes convert.
     casts: Option<Casts>,
+    /// The pending changes to rows that the user agreed to lose.
+    dropped: Lost,
     _subscriptions: Vec<Subscription>,
     _asking: Option<Task<()>>,
 }
@@ -156,6 +163,7 @@ pub fn open_review_sql(
             state: State::Idle,
             dialog: None,
             casts: None,
+            dropped: Lost::default(),
             _subscriptions: subscriptions,
             _asking: None,
         };
@@ -365,8 +373,9 @@ impl ReviewSql {
             _task: cx.spawn_in(window, async move |this, cx| {
                 if let Some(reading) = reading {
                     let read = reading.await;
-                    let goes_on =
-                        this.update_in(cx, |this, window, cx| this.check_shown(read, window, cx));
+                    let goes_on = this.update_in(cx, |this, window, cx| {
+                        this.check_shown(read, window, cx) && this.may_drop_rows(window, cx)
+                    });
                     if !goes_on.unwrap_or(false) {
                         return;
                     }
@@ -448,6 +457,43 @@ impl ReviewSql {
         false
     }
 
+    /// Whether the draft leaves a place in the table for every pending change
+    /// to its rows, or the user agreed to lose the others. Asks when neither
+    /// is so, and applies once they agree.
+    fn may_drop_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Source::Draft(structure) = &self.source else {
+            return true;
+        };
+        let lost = structure.read(cx).lost_rows(cx);
+        if lost.changes == 0 || lost == self.dropped {
+            return true;
+        }
+        self.state = State::Idle;
+        cx.notify();
+        let text = Discard {
+            title: format!(
+                "Discard {} {} to {}?",
+                lost.changes,
+                changes_word(lost.changes),
+                self.table.name
+            )
+            .into(),
+            detail: format!("They wait for Review & apply. {}", will_drop(&lost)).into(),
+            action: "Discard and apply",
+        };
+        let review = cx.entity().downgrade();
+        discard::confirm(text, window, cx, move |window, cx| {
+            let lost = lost.clone();
+            review
+                .update(cx, |review, cx| {
+                    review.dropped = lost;
+                    review.apply(window, cx);
+                })
+                .ok();
+        });
+        false
+    }
+
     /// Hands the changes that ran to the view, and closes the dialog, or
     /// shows why the apply stopped.
     fn finish(
@@ -465,7 +511,10 @@ impl ReviewSql {
             && (done > 0 || halfway.is_some())
         {
             let cards = ran.cards.clone();
-            structure.update(cx, |structure, cx| structure.applied(&cards, window, cx));
+            let dropped = std::mem::take(&mut self.dropped);
+            structure.update(cx, |structure, cx| {
+                structure.applied(&cards, dropped, window, cx)
+            });
         }
         // MariaDB changes a key that keeps its name in two statements.
         let misnamed = halfway.and_then(|stop| {

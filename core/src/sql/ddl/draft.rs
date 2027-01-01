@@ -12,6 +12,7 @@ use super::{ColumnDef, SchemaChange, temporary_key_name, term::close};
 use crate::sql::{
     Dialect, ForeignKey, ForeignKeyColumn, IndexInfo, KeyOptions, ReferentialAction, TableDetails,
     TableRef,
+    edit::{Moved, Shape},
 };
 
 /// Names one card, for Undo.
@@ -1023,6 +1024,41 @@ impl Draft {
         changes
     }
 
+    /// What the cards of `ran` make of the columns as read.
+    pub fn moved(&self, ran: &[CardId]) -> Vec<Moved> {
+        let cards = self.cards.iter().filter(|card| ran.contains(&card.id));
+        cards
+            .filter_map(|card| match &card.pending {
+                Pending::AlterColumn { from, to } if from.name != to.name => {
+                    Some((from.name.clone(), Some(to.name.clone())))
+                }
+                Pending::DropColumn(column) => Some((column.name.clone(), None)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The table once every card has run, when `primary_key` is its key as
+    /// read. A key goes with a column of it.
+    pub fn shape(&self, primary_key: &[String]) -> Shape {
+        let every: Vec<CardId> = self.cards.iter().map(|card| card.id).collect();
+        let moved = self.moved(&every);
+        let now = |name: &String| match moved.iter().find(|(was, _)| was == name) {
+            Some((_, now)) => now.clone(),
+            None => Some(name.clone()),
+        };
+        let primary_key = primary_key.iter().map(now).collect::<Option<_>>();
+        let columns = self.columns().into_iter();
+        Shape {
+            columns: columns
+                .filter(|column| column.state != ColumnState::Deleted)
+                .map(|column| column.column.name)
+                .collect(),
+            primary_key: primary_key.unwrap_or_default(),
+            moved,
+        }
+    }
+
     /// Drops the cards in `ran`, whose changes are in the table now. Once a
     /// new table's `CREATE TABLE` ran, its columns are the table's. A column
     /// that was added or renamed is a column the table has, by its name now,
@@ -1081,12 +1117,21 @@ impl Draft {
     /// what the user changed: the other parts are as the table has them now,
     /// and the card goes when nothing is left of it. A changed key that
     /// MariaDB left under its temporary name ([`temporary_key_name`]) keeps
-    /// its card, which has only the name to change then.
+    /// its card, which has only the name to change then. A new key that points
+    /// at its own table follows the table to another name.
     pub fn rebase(&mut self, table: &TableRef, details: &TableDetails) {
         if self.new_table.is_some() {
             return;
         }
-        self.table = Some(table.clone());
+        let was = self.table.replace(table.clone());
+        for card in &mut self.cards {
+            if let Pending::AddForeignKey(key) | Pending::ChangeForeignKey { to: key, .. } =
+                &mut card.pending
+                && was.as_ref() == Some(&key.referenced_table)
+            {
+                key.referenced_table = table.clone();
+            }
+        }
         self.read = details.columns.iter().map(ColumnDef::from).collect();
         self.indexes = details.indexes.clone();
         self.foreign_keys = details.foreign_keys.clone();
@@ -1927,6 +1972,51 @@ mod tests {
         details.indexes.clear();
         draft.rebase(&table(), &details);
         assert_eq!(kinds(&draft), ["drop", "add"]);
+    }
+
+    #[test]
+    fn a_draft_follows_its_table_to_another_name() {
+        let mut draft = Draft::of(&table(), &orders());
+        draft.edit_column(&read("note"), |column| column.name = "remark".into());
+        let mut own = new_key("orders_self_fk", read("customer_id"));
+        own.referenced_table = table();
+        draft.add_foreign_key(own);
+        draft.add_foreign_key(new_key("orders_other_fk", read("customer_id")));
+        let renamed = TableRef::new("public", "sales");
+        draft.rebase(&renamed, &orders());
+        let keys = draft.added_keys().into_iter();
+        let targets: Vec<TableRef> = keys.map(|(_, key)| key.referenced_table).collect();
+        assert_eq!(targets, [renamed, TableRef::new("public", "customers")]);
+        assert_eq!(draft.len(), 3);
+    }
+
+    #[test]
+    fn the_shape_of_the_table_after_the_draft() {
+        let mut draft = Draft::of(&table(), &orders());
+        assert_eq!(draft.shape(&["id".into()]).primary_key, ["id"]);
+        draft.edit_column(&read("id"), |column| column.name = "code".into());
+        draft.edit_column(&read("customer_id"), |column| column.nullable = false);
+        draft.delete_column(&read("note"));
+        draft.add_column(ColumnDef::new("note", "integer"));
+        let moved = vec![
+            ("id".to_owned(), Some("code".to_owned())),
+            ("note".into(), None),
+        ];
+        assert_eq!(
+            draft.shape(&["id".into()]),
+            Shape {
+                columns: vec!["code".into(), "customer_id".into(), "note".into()],
+                primary_key: vec!["code".into()],
+                moved: moved.clone(),
+            }
+        );
+        assert_eq!(draft.moved(&[draft.cards()[0].id]), moved[..1]);
+        assert!(
+            draft
+                .shape(&["id".into(), "note".into()])
+                .primary_key
+                .is_empty()
+        );
     }
 
     #[test]

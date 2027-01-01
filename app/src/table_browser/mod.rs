@@ -36,7 +36,7 @@ use krust_core::{
     sql::{
         SqlDriver, TableDetails, TableRef,
         browse::{Query, RowCount, search_filter},
-        edit::Place,
+        edit::{Lost, Moved, Place, Shape},
     },
 };
 
@@ -240,10 +240,18 @@ impl TableBrowser {
             .map(|info| info.column.name.clone())
     }
 
-    /// The table was renamed: the tab reads it again under `table`.
+    /// The table was renamed: the tab goes on under `table`, with its pending
+    /// changes, and reads the structure again.
     pub fn retarget(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
-        self.table = table;
-        self.load(window, cx);
+        self.table = table.clone();
+        let Load::Ready(views) = &self.state else {
+            return self.load(window, cx);
+        };
+        if let Some(data) = &views.data {
+            data.update(cx, |data, cx| data.rename(table.clone(), cx));
+        }
+        let structure = views.structure.clone();
+        structure.update(cx, |structure, cx| structure.retarget(table, window, cx));
     }
 
     /// Reads the table's columns, then builds both views.
@@ -383,31 +391,52 @@ impl TableBrowser {
         }
     }
 
-    /// The structure of `table` changed: the Data view reads the new
-    /// columns, and the sidebar reads the schema again. A New table tab
-    /// becomes the table's tab.
+    /// The pending changes to rows that the table has no place for in
+    /// `shape`.
+    fn lost_in(&self, shape: &Shape, cx: &App) -> Lost {
+        let Load::Ready(Views {
+            data: Some(data), ..
+        }) = &self.state
+        else {
+            return Lost::default();
+        };
+        let edits = data.read(cx).grid.read(cx).delegate().edits();
+        edits.map_or_else(Lost::default, |edits| edits.carry(shape).1)
+    }
+
+    /// The structure of `table` changed, and the columns in `moved` with it:
+    /// the Data view goes on in the new columns, and the sidebar reads the
+    /// schema again. A New table tab becomes the table's tab. Returns the
+    /// pending changes to rows that the table has no place for.
     fn structure_changed(
         &mut self,
         table: TableRef,
         details: TableDetails,
+        moved: Vec<Moved>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Lost {
         let created = self.is_new();
         self.table = table.clone();
+        let mut lost = Lost::default();
         if let Load::Ready(views) = &mut self.state {
-            let parent = cx.entity().downgrade();
-            let (driver, owner) = (self.driver.clone(), self.owner.clone());
-            views.data =
-                Some(cx.new(|cx| {
-                    Browser::new(driver, owner, parent, table.clone(), details, window, cx)
-                }));
+            if let Some(data) = &views.data {
+                lost = data.update(cx, |data, cx| data.take_in(details, moved, window, cx));
+            } else {
+                let parent = cx.entity().downgrade();
+                let (driver, owner) = (self.driver.clone(), self.owner.clone());
+                let table = table.clone();
+                let data =
+                    cx.new(|cx| Browser::new(driver, owner, parent, table, details, window, cx));
+                views.data = Some(data);
+            }
         }
         if created {
             cx.emit(TableTabEvent::Created(table.clone()));
         }
         cx.emit(TableTabEvent::StructureChanged(table));
         cx.notify();
+        lost
     }
 
     /// Reloads rows from the database when the table is ready.
@@ -504,6 +533,22 @@ fn view_switch(
 /// Typing in the search box applies after this pause; Enter applies at once.
 const SEARCH_DELAY: Duration = Duration::from_millis(300);
 
+fn title(table: &TableRef) -> SharedString {
+    format!("{}.{}", table.schema, table.name).into()
+}
+
+fn search_placeholder(details: &TableDetails) -> String {
+    let columns = details.columns.iter();
+    match columns
+        .filter(|info| info.column.kind == ColumnKind::Text)
+        .count()
+    {
+        0 => "No text columns to search".to_string(),
+        1 => "Search 1 text column".to_string(),
+        n => format!("Search {n} text columns"),
+    }
+}
+
 /// A table tab once the table's columns are known.
 pub struct Browser {
     title: SharedString,
@@ -530,12 +575,8 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let text_columns = details
-            .columns
-            .iter()
-            .filter(|info| info.column.kind == ColumnKind::Text)
-            .count();
-        let title = format!("{}.{}", table.schema, table.name).into();
+        let searches = search_placeholder(&details);
+        let title = title(&table);
         let filters = cx.new(|_| {
             let columns = details.columns.iter().map(|info| info.column.clone());
             FilterBar::new(columns.collect())
@@ -550,13 +591,7 @@ impl Browser {
             Grid::reload(&mut state, cx);
             state
         });
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(match text_columns {
-                0 => "No text columns to search".to_string(),
-                1 => "Search 1 text column".to_string(),
-                n => format!("Search {n} text columns"),
-            })
-        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(searches));
         let subscriptions = vec![
             cx.observe(&grid, |_, grid, cx| {
                 grid.update(cx, Grid::sync_selection);
@@ -584,7 +619,7 @@ impl Browser {
             // The Filter button in the toolbar shows the state of the bar.
             cx.observe(&filters, |_, _, cx| cx.notify()),
             cx.subscribe_in(&filters, window, |this, _, event, window, cx| match event {
-                FilterBarEvent::Changed => this.requery(cx),
+                FilterBarEvent::Changed => _ = this.requery(cx),
                 FilterBarEvent::Released => {
                     window.focus(&this.grid.focus_handle(cx), cx);
                 }
@@ -602,6 +637,49 @@ impl Browser {
             filters,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn rename(&mut self, table: TableRef, cx: &mut Context<Self>) {
+        self.title = title(&table);
+        self.grid
+            .update(cx, |grid, _| grid.delegate_mut().rename(table));
+        cx.notify();
+    }
+
+    /// Goes on with the table as `details` has it now, after the columns in
+    /// `moved` changed. Returns the pending changes that it has no place for.
+    fn take_in(
+        &mut self,
+        details: TableDetails,
+        moved: Vec<Moved>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Lost {
+        let columns: Vec<_> = details
+            .columns
+            .iter()
+            .map(|info| info.column.clone())
+            .collect();
+        let shape = Shape {
+            columns: columns.iter().map(|column| column.name.clone()).collect(),
+            primary_key: details.primary_key.clone(),
+            moved,
+        };
+        let searches = search_placeholder(&details);
+        self.search.update(cx, |search, cx| {
+            search.set_placeholder(searches, window, cx)
+        });
+        self.filters
+            .update(cx, |filters, cx| filters.take_in(columns, &shape, cx));
+        let lost = self.grid.update(cx, |grid, cx| {
+            let lost = grid.delegate_mut().take_in(details, &shape);
+            grid.refresh(cx);
+            lost
+        });
+        if !self.requery(cx) {
+            self.grid.update(cx, Grid::reload);
+        }
+        lost
     }
 
     fn focus_column(&mut self, column: &str, cx: &mut Context<Self>) {
@@ -622,8 +700,8 @@ impl Browser {
     }
 
     /// Shows the rows that pass the applied conditions and the search, in
-    /// the current sort.
-    fn requery(&mut self, cx: &mut Context<Self>) {
+    /// the current sort. `false` when those are on screen already.
+    fn requery(&mut self, cx: &mut Context<Self>) -> bool {
         let grid = self.grid.read(cx).delegate();
         let columns: Vec<_> = grid
             .columns()
@@ -638,11 +716,13 @@ impl Browser {
                 .filter(search_filter(&columns, &self.searched)),
             sort: grid.query().sort.clone(),
         };
-        if &query != grid.query() {
+        let differs = &query != grid.query();
+        if differs {
             self.grid
                 .update(cx, |grid, cx| Grid::set_query(grid, query, cx));
         }
         cx.notify();
+        differs
     }
 
     fn apply_search(&mut self, cx: &mut Context<Self>) {

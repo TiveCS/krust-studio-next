@@ -15,7 +15,8 @@ use app::table_browser::TableBrowser;
 use crate::{
     common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell_id, label, live, settle},
     panes::{menu, step, strips, tab_id},
-    structure::{self, items, open_structure},
+    structure::{self, DropTable, items, open_structure},
+    structure_cells::on_both_stores,
     windows::popped_one,
 };
 
@@ -528,4 +529,362 @@ pub(crate) fn leave_before_the_answer(
     .unwrap();
     cx.run_until_parked();
     assert!(cx.update_window(second, |_, _, _| ()).is_err());
+}
+
+on_both_stores!(
+    changes_to_rows_follow_an_applied_structure => follow_the_structure,
+    an_apply_asks_before_it_drops_changes_to_rows => ask_first,
+    a_rename_in_another_window_keeps_every_change => rename_elsewhere,
+);
+
+/// `items` with three rows, its tab open and its window in front.
+fn open_items(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    store: Store,
+    prefix: &str,
+) -> (Scratch, Fixture) {
+    let table = items(store, prefix);
+    table.run("INSERT INTO {table} (id, name, qty) VALUES (2, 'beta', 1), (3, 'gamma', 7)");
+    let fixture = common::open_table_fixture(cx, dir, store, &table.name, false);
+    step(cx, fixture.window, |window, _| window.activate_window());
+    (table, fixture)
+}
+
+/// Types `text` in a cell of the rows and leaves it pending.
+fn change(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize, text: &str) {
+    step(cx, window, |window, cx| {
+        window.double_click(cell_id(row, col), cx)
+    });
+    step(cx, window, |window, cx| {
+        window.press("ctrl-a", cx);
+        window.input(text, cx);
+        window.press("enter", cx);
+    });
+}
+
+fn view(cx: &mut TestAppContext, window: AnyWindowHandle, button: &'static str) {
+    step(cx, window, |window, cx| window.click(button, cx));
+}
+
+/// Opens Review SQL and applies, until the dialog closes.
+fn apply_structure(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    structure::apply_review(cx, window);
+    applied(cx, window);
+}
+
+fn applied(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+            && window.try_find("structure-pending").is_none()
+    });
+}
+
+fn apply_rows(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    step(cx, window, |window, cx| window.click("review-open", cx));
+    step(cx, window, |window, cx| window.click("review-apply", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("review-apply").is_none() && label(window, "pending-count").is_empty()
+    });
+}
+
+fn shown(cx: &mut TestAppContext, window: AnyWindowHandle, id: impl Into<ElementId>) -> String {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        label(window, id)
+    })
+    .unwrap()
+}
+
+fn some(values: &[&str]) -> Vec<Option<String>> {
+    values.iter().map(|value| Some(value.to_string())).collect()
+}
+
+fn follow_the_structure(cx: &mut TestAppContext, store: Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), store, "tog_follow");
+    let window = fixture.window;
+    // Sorted by name, and only the rows with qty 1.
+    step(cx, window, |window, cx| window.click(("th", 2usize), cx));
+    step(cx, window, |window, cx| window.click("filter-toggle", cx));
+    for keys in ["enter", "qty", "enter", "1", "enter"] {
+        step(cx, window, |window, cx| match keys {
+            "enter" => window.press(keys, cx),
+            text => window.input(text, cx),
+        });
+    }
+    change(cx, window, 0, 2, "changed");
+    step(cx, window, |window, cx| window.click(cell_id(1, 0), cx));
+    step(cx, window, |window, cx| window.press("delete", cx));
+    step(cx, window, |window, cx| window.click("add-row", cx));
+    step(cx, window, |window, cx| window.input("9", cx));
+    step(cx, window, |window, cx| window.press("tab", cx));
+    step(cx, window, |window, cx| window.input("new", cx));
+    step(cx, window, |window, cx| window.press("enter", cx));
+    assert_eq!(shown(cx, window, "pending-count"), "3 changes");
+
+    // The key, the changed column and the filtered one get other names, and
+    // a column comes before they are applied.
+    view(cx, window, "view-structure");
+    for (was, now) in [("id", "code"), ("name", "title"), ("qty", "amount")] {
+        let row = structure::row_of(cx, window, was);
+        structure::edit(cx, window, row, structure::NAME, now);
+    }
+    step(cx, window, |window, cx| {
+        window.click("structure-add-column", cx)
+    });
+    structure::type_and_enter(cx, window, "extra");
+    apply_structure(cx, window);
+    view(cx, window, "view-data");
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        common::cell(window, 1, 2).as_deref() == Some("changed")
+    });
+    assert_eq!(shown(cx, window, "pending-count"), "3 changes");
+    assert_eq!(shown(cx, window, ("filter-chip", 0usize)), "amount = 1");
+    assert_eq!(shown(cx, window, ("th", 2usize)), "Sort by title");
+    assert_eq!(shown(cx, window, cell_id(0, 2)), "new");
+    assert_eq!(shown(cx, window, cell_id(2, 2)), "beta");
+    assert_eq!(shown(cx, window, "grid-status").matches("of 2").count(), 1);
+
+    apply_rows(cx, window);
+    assert_eq!(
+        table.rows("code, title", "code"),
+        [
+            some(&["1", "changed"]),
+            some(&["3", "gamma"]),
+            some(&["9", "new"])
+        ]
+    );
+}
+
+fn ask_first(cx: &mut TestAppContext, store: Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), store, "tog_ask");
+    let window = fixture.window;
+    change(cx, window, 0, 2, "changed");
+    change(cx, window, 0, 3, "a note");
+    change(cx, window, 1, 3, "another");
+    assert_eq!(shown(cx, window, "pending-count"), "2 changes");
+
+    view(cx, window, "view-structure");
+    let note = structure::row_of(cx, window, "note");
+    structure::menu(
+        cx,
+        window,
+        "structure-columns",
+        cell_id(note, structure::NAME),
+        "Delete column",
+    );
+    let ask = |cx: &mut TestAppContext| {
+        structure::apply_review(cx, window);
+        settle(cx, window, LIVE_WAIT, |window, _| {
+            window.try_find("discard-dialog").is_some()
+        });
+        cx.update_window(window, |_, window, _| {
+            assert_eq!(
+                label(window, "discard-dialog"),
+                format!("Discard 2 changes to {}?", table.name)
+            );
+            assert_eq!(
+                label(window, "discard-detail"),
+                "They wait for Review & apply. Applying drops their values in column note."
+            );
+        })
+        .unwrap();
+    };
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    ask(cx);
+    step(cx, window, |window, cx| window.click("discard-cancel", cx));
+    assert_eq!(structure::describe(store, &table.name).columns.len(), 4);
+    assert_eq!(shown(cx, window, "structure-pending"), "1 change");
+
+    ask(cx);
+    step(cx, window, |window, cx| window.click("discard-confirm", cx));
+    applied(cx, window);
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        structure::column_in(window, "structure-columns", 0) == ["id", "name", "qty"]
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("structure-error").is_none());
+    })
+    .unwrap();
+    view(cx, window, "view-data");
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        common::cell(window, 0, 2).as_deref() == Some("changed")
+    });
+    assert_eq!(shown(cx, window, "pending-count"), "1 change");
+
+    // Without the key no change finds its row.
+    view(cx, window, "view-structure");
+    structure::menu(
+        cx,
+        window,
+        "structure-columns",
+        cell_id(0, structure::NAME),
+        "Delete column",
+    );
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    structure::apply_review(cx, window);
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "discard-dialog") == format!("Discard 1 change to {}?", table.name)
+    });
+    assert_eq!(
+        shown(cx, window, "discard-detail"),
+        "They wait for Review & apply. Applying changes the primary key that names their rows, \
+         and drops them."
+    );
+    step(cx, window, |window, cx| window.click("discard-confirm", cx));
+    applied(cx, window);
+    view(cx, window, "view-data");
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("read-only").is_some()
+    });
+}
+
+fn rename_elsewhere(cx: &mut TestAppContext, store: Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), store, "tog_rename");
+    let main = fixture.window;
+    let renamed = format!("{}_b", table.name);
+    let _drop = DropTable(store, renamed.clone());
+    let tab = tab_id(&format!("{}.{}", store.schema(), table.name));
+    menu(cx, main, tab, "Move to new window");
+    let second = popped_one(cx, &fixture).window;
+    settle(cx, second, LIVE_WAIT, |window, _| {
+        common::cell(window, 0, 1).is_some()
+    });
+    change(cx, second, 0, 2, "changed");
+    view(cx, second, "view-structure");
+    structure::edit(cx, second, 3, structure::NAME, "amount");
+    view(cx, second, "view-data");
+    step(cx, second, |window, cx| {
+        window.double_click(cell_id(1, 3), cx)
+    });
+    step(cx, second, |window, cx| window.input("half ", cx));
+
+    step(cx, main, |window, _| window.activate_window());
+    let row = format!("table:{}.{}", store.schema(), table.name);
+    structure::tree_menu(cx, main, row, "Rename table");
+    step(cx, main, |window, cx| {
+        window.click("structure-rename", cx);
+        window.press("ctrl-a", cx);
+        window.input(&renamed, cx);
+    });
+    step(cx, main, |window, cx| {
+        window.click("structure-review-apply", cx)
+    });
+    let tab = tab_id(&format!("{}.{renamed}", store.schema()));
+    settle(cx, second, LIVE_WAIT, |window, _| {
+        window.try_find(tab.clone()).is_some() && common::cell(window, 0, 2).is_some()
+    });
+
+    // The editor that was open goes on, and undo still goes back.
+    step(cx, second, |window, _| window.activate_window());
+    step(cx, second, |window, cx| window.input("done", cx));
+    step(cx, second, |window, cx| window.press("enter", cx));
+    assert_eq!(shown(cx, second, cell_id(0, 2)), "changed");
+    assert_eq!(shown(cx, second, cell_id(1, 3)), "half done");
+    assert_eq!(shown(cx, second, "pending-count"), "2 changes");
+    step(cx, second, |window, cx| window.press("ctrl-z", cx));
+    step(cx, second, |window, cx| window.press("ctrl-z", cx));
+    assert_eq!(shown(cx, second, cell_id(0, 2)), "alpha");
+    step(cx, second, |window, cx| window.press("ctrl-y", cx));
+    apply_rows(cx, second);
+    view(cx, second, "view-structure");
+    assert_eq!(shown(cx, second, "structure-pending"), "1 change");
+    apply_structure(cx, second);
+    let names = structure::describe(store, &renamed).columns;
+    assert_eq!(names[3].column.name, "amount");
+    let driver = store.driver();
+    let sql = format!(
+        "SELECT name FROM {} WHERE id = 1",
+        structure::quoted(store, &renamed)
+    );
+    let rows = common::block(async move { driver.execute(&sql).await }).unwrap();
+    assert!(format!("{rows:?}").contains("changed"), "{rows:?}");
+}
+
+/// A change made while the apply runs was in no question.
+#[gpui_kit::test]
+fn changes_that_an_apply_dropped_unasked_are_named(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "tog_late");
+    let window = fixture.window;
+    view(cx, window, "view-structure");
+    structure::menu(
+        cx,
+        window,
+        "structure-columns",
+        cell_id(2, structure::NAME),
+        "Delete column",
+    );
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    table.run("BEGIN; LOCK TABLE {table} IN ACCESS SHARE MODE");
+    structure::apply_review(cx, window);
+    step(cx, window, |window, cx| window.press("escape", cx));
+    view(cx, window, "view-data");
+    change(cx, window, 0, 3, "late");
+    view(cx, window, "view-structure");
+    table.run("COMMIT");
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "structure-error")
+            == "Dropped the values of 1 pending change to a row in column note, which the table \
+                no longer has."
+    });
+}
+
+/// The value editor outlives the end of an apply that moves its column.
+#[gpui_kit::test]
+fn a_value_is_saved_in_its_column_after_another_one_went(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "tog_value");
+    let window = fixture.window;
+    view(cx, window, "view-structure");
+    structure::menu(
+        cx,
+        window,
+        "structure-columns",
+        cell_id(1, structure::NAME),
+        "Delete column",
+    );
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    table.run("BEGIN; LOCK TABLE {table} IN ACCESS SHARE MODE");
+    structure::apply_review(cx, window);
+    step(cx, window, |window, cx| window.press("escape", cx));
+    view(cx, window, "view-data");
+    step(cx, window, |window, cx| window.click(cell_id(0, 3), cx));
+    step(cx, window, |window, cx| window.press("shift-enter", cx));
+    step(cx, window, |window, cx| {
+        assert!(window.try_find("value-editor").is_some());
+        window.press("ctrl-a", cx);
+        window.input("long", cx);
+    });
+    table.run("COMMIT");
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, ("th", 2usize)) == "Sort by note"
+    });
+    step(cx, window, |window, cx| window.press("ctrl-s", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("value-editor").is_none()
+            && common::cell(window, 0, 2).as_deref() == Some("long")
+    });
+    apply_rows(cx, window);
+    assert_eq!(table.rows("note, qty", "id")[0], some(&["long", "1"]));
 }

@@ -26,7 +26,9 @@ pub use self::review::{Review, open_review};
 use super::{
     CopyCell,
     bulk::many,
-    grid::{CELL_FONT_SIZE, CELL_PAD_X, Grid, Line, Peek, Shown, byte_size, hex, mono_kind},
+    grid::{
+        CELL_FONT_SIZE, CELL_PAD_X, Grid, Line, OpenedValue, Peek, Shown, byte_size, hex, mono_kind,
+    },
     reference::{Choice, Reference, ReferenceCell, ReferenceEvent},
     selection::{Selection, Spot},
 };
@@ -250,6 +252,19 @@ pub(crate) fn cell_input(
 }
 
 impl CellEditor {
+    /// The editor on the cell that its own is now, by `cell`.
+    pub(super) fn moved(
+        mut self,
+        cell: impl FnOnce(
+            &Target,
+            &Option<Vec<Cell>>,
+            usize,
+        ) -> Option<(Target, Option<Vec<Cell>>, usize)>,
+    ) -> Option<Self> {
+        (self.target, self.row, self.column) = cell(&self.target, &self.row, self.column)?;
+        Some(self)
+    }
+
     pub(super) fn render(
         &self,
         row: usize,
@@ -604,18 +619,25 @@ impl Grid {
         // The dialog gives the keyboard back to what had it.
         table.focus_handle(cx).focus(window, cx);
         let editor = ValueEditor::open(value, window, cx);
-        let events = cx.subscribe_in(&editor, window, move |table, editor, event, window, cx| {
+        let events = cx.subscribe_in(&editor, window, |table, editor, event, window, cx| {
             let ValueEditorEvent::Save(text) = event;
-            if let Some((target, cells)) = &target {
-                let value = Some(Value::Text(text.clone()));
-                table
-                    .delegate_mut()
-                    .stage(target, cells.as_deref(), vec![(column, value)]);
-            }
+            let open = table.delegate().value_editor.as_ref();
+            let Some((target, cells, column)) = open.and_then(|open| open.cell.clone()) else {
+                let gone = "The table changed and has no such cell any more";
+                return editor.update(cx, |editor, cx| editor.failed(gone, cx));
+            };
+            let value = Some(Value::Text(text.clone()));
+            table
+                .delegate_mut()
+                .stage(&target, cells.as_deref(), vec![(column, value)]);
             editor.update(cx, |editor, cx| editor.saved(window, cx));
             cx.notify();
         });
-        table.delegate_mut().value_editor = Some((editor, events));
+        table.delegate_mut().value_editor = Some(OpenedValue {
+            _editor: editor,
+            cell: target.map(|(target, cells)| (target, cells, column)),
+            _events: events,
+        });
     }
 
     /// Whether the values of a column can be longer than a cell shows.

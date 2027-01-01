@@ -28,7 +28,7 @@ use krust_core::{
         ColumnDefault, ColumnInfo, Dialect, ForeignKey, SqlDriver, SqlError, TableDetails,
         TableRef,
         browse::{PAGE_ROWS, PageCache, Query, RowCount, Ticket},
-        edit::{Draft, Edits, Place},
+        edit::{Draft, Edits, Lost, Place, Shape},
     },
 };
 
@@ -90,7 +90,7 @@ pub struct Grid {
     /// The inline editor, while one is open.
     pub(super) editing: Option<CellEditor>,
     /// The last value editor; held so its events outlive the close.
-    pub(super) value_editor: Option<(Entity<ValueEditor>, Subscription)>,
+    pub(super) value_editor: Option<OpenedValue>,
     /// The peek at a referenced row, while it is open.
     pub(super) peek: Option<Peek>,
     /// The columns the user picked for each referenced table.
@@ -108,6 +108,14 @@ pub struct Grid {
     pub(super) notice: Option<Notice>,
     /// The foreign key cell under the mouse, by row and data column.
     hovered: Option<(usize, usize)>,
+}
+
+/// A value editor and the cell that it writes.
+pub(super) struct OpenedValue {
+    pub _editor: Entity<ValueEditor>,
+    /// `None` when the cell cannot be edited, or is gone.
+    pub cell: Option<(edit::Target, Option<Vec<Cell>>, usize)>,
+    pub _events: Subscription,
 }
 
 /// An open peek and the cell it belongs to, by row and data column.
@@ -241,6 +249,66 @@ impl Grid {
 
     pub fn table(&self) -> &TableRef {
         &self.table
+    }
+
+    /// The table has the name `table` now.
+    pub(super) fn rename(&mut self, table: TableRef) {
+        self.table = table;
+    }
+
+    /// Takes in the table as `details` has it now, in `shape`. The pending
+    /// edits follow their columns and the primary key; what the table has no
+    /// place for is returned. The rows still have to be read again.
+    pub(super) fn take_in(&mut self, details: TableDetails, shape: &Shape) -> Lost {
+        let lost = match &self.edits {
+            Some(edits) if edits.fits(shape) => Lost::default(),
+            Some(edits) => {
+                let (carried, lost) = edits.carry(shape);
+                let (edits, carry) = carried.unzip();
+                let carry = carry.as_ref();
+                let cell = |target: &edit::Target, cells: &Option<Vec<Cell>>, column| {
+                    let (carry, cells) = (carry?, cells.as_deref());
+                    Some((
+                        carry.target(target)?,
+                        cells.map(|cells| carry.cells(cells)),
+                        carry.column(column)?,
+                    ))
+                };
+                self.edits = edits;
+                self.editing = self.editing.take().and_then(|editor| editor.moved(cell));
+                if let Some(open) = &mut self.value_editor {
+                    let now = open.cell.take();
+                    open.cell =
+                        now.and_then(|(target, cells, column)| cell(&target, &cells, column));
+                }
+                lost
+            }
+            None => {
+                self.edits = Edits::new(shape.columns.clone(), &shape.primary_key);
+                Lost::default()
+            }
+        };
+        let names = self.columns.iter().map(|info| &info.column.name);
+        if !shape.moved.is_empty() || !names.eq(&shape.columns) {
+            self.widths.clear();
+            self.peek = None;
+        }
+        if let Some(sort) = self.query.sort.take() {
+            self.query.sort = shape.now(&sort.column).map(|now| Sort {
+                column: now.to_owned(),
+                ..sort
+            });
+        }
+        self.hovered = None;
+        self.read_columns = details
+            .columns
+            .iter()
+            .map(|info| info.column.clone())
+            .collect();
+        self.columns = details.columns;
+        self.primary_key = details.primary_key;
+        self.foreign_keys = details.foreign_keys;
+        lost
     }
 
     pub fn driver(&self) -> Arc<dyn SqlDriver> {

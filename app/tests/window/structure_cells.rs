@@ -46,6 +46,7 @@ macro_rules! on_both_stores {
         }
     };
 }
+pub(crate) use on_both_stores;
 
 on_both_stores!(
     type_and_default_are_picked_or_typed => type_and_default,

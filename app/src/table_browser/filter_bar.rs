@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use krust_core::{
     model::{Column, ColumnKind},
-    sql::browse::OpKind,
+    sql::{browse::OpKind, edit::Shape},
 };
 
 use super::filters::{Chain, Condition, Conditions, Joiner, Term, op_for_new_column};
@@ -214,6 +214,40 @@ impl FilterBar {
             button: Bounds::default(),
             anchor: Bounds::default(),
         }
+    }
+
+    /// The table has `columns` now, in `shape`. The conditions follow their
+    /// columns; the ones on a column that is gone go.
+    pub fn take_in(&mut self, columns: Vec<Column>, shape: &Shape, cx: &mut Context<Self>) {
+        if self.columns == columns && shape.moved.is_empty() {
+            return;
+        }
+        let kind = |columns: &[Column], name: &str| {
+            let column = columns.iter().find(|column| column.name == name);
+            column.map(|column| column.kind)
+        };
+        for chip in (0..self.conditions.len()).rev() {
+            let Some(mut condition) = self.conditions.get(chip).cloned() else {
+                continue;
+            };
+            let from = kind(&self.columns, &condition.column);
+            let now = shape.now(&condition.column).map(str::to_owned);
+            let to = now.as_deref().and_then(|now| kind(&columns, now));
+            match (now, from, to) {
+                (Some(now), Some(from), Some(to)) => {
+                    condition.column = now;
+                    if from != to {
+                        condition.op = op_for_new_column(condition.op, from, to);
+                    }
+                    self.conditions.change(chip, condition);
+                }
+                _ => self.conditions.remove(chip),
+            }
+        }
+        self.columns = columns;
+        self.editor = None;
+        self.menu = None;
+        cx.notify();
     }
 
     pub fn conditions(&self) -> &Conditions {
