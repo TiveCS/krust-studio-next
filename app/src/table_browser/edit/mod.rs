@@ -328,6 +328,21 @@ impl CellEditor {
     }
 }
 
+/// Runs `close` on an inline editor that lost the keyboard. Closing gives the
+/// keyboard to the rows, as Enter and Escape need it, but here the place that
+/// the user went to keeps it.
+pub(super) fn close_on_blur<T>(
+    window: &mut Window,
+    cx: &mut Context<T>,
+    close: impl FnOnce(&mut Window, &mut Context<T>),
+) {
+    let taken = window.focused(cx);
+    close(window, cx);
+    if let Some(taken) = taken {
+        window.focus(&taken, cx);
+    }
+}
+
 /// The `NULL` chip of the inline editor. It acts on mouse down and keeps the
 /// focus where it is, so the input does not lose it and write its text first.
 fn set_null_chip(
@@ -504,7 +519,7 @@ impl Grid {
                     if !input.read(cx).has_selection_focus(window, cx)
                         && !reference.is_some_and(choosing)
                     {
-                        Self::commit(table, window, cx);
+                        close_on_blur(window, cx, |window, cx| Self::commit(table, window, cx));
                     }
                 }
                 InputEvent::Change => {

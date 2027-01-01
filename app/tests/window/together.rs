@@ -1,0 +1,298 @@
+//! Split panes and windows, the grid's bulk edits and the Structure tab used
+//! together: no pending edit is lost or applied twice, and the keys go to the
+//! place the user is in.
+
+use std::path::Path;
+
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, ElementId, MouseButton, SharedString, TestAppContext,
+    VisualTestContext, Window,
+    test::{TestEventExt as _, TestWindowExt as _},
+};
+
+use crate::{
+    common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell_id, label, live, settle},
+    panes::{menu, step, strips, tab_id},
+    structure::{self, items},
+};
+
+/// Presses and releases the mouse on `target` with a frame between the two,
+/// as a hand does. A press alone moves the keyboard.
+fn click(cx: &mut TestAppContext, window: AnyWindowHandle, pane: &str, target: ElementId) {
+    let mut at = None;
+    step(cx, window, |window, cx| {
+        let pane = pane_of(window, pane);
+        let target = window.within(pane).find(target).bounds().center();
+        at = Some(target);
+        window.pointer_down(target, MouseButton::Left, cx);
+    });
+    step(cx, window, |window, cx| {
+        window.pointer_up(at.expect("the press ran"), MouseButton::Left, cx)
+    });
+}
+
+/// The pane with the tab of `table` on its strip.
+fn pane_of(window: &Window, table: &str) -> ElementId {
+    let tab = window.find(tab_id(table));
+    let is_pane =
+        |id: &&ElementId| matches!(id, ElementId::NamedInteger(name, _) if name == "pane");
+    let pane = tab.path().iter().find(is_pane);
+    pane.expect("the tab is in a pane").clone()
+}
+
+fn double_click(cx: &mut TestAppContext, window: AnyWindowHandle, pane: &str, target: ElementId) {
+    step(cx, window, |window, cx| {
+        let pane = pane_of(window, pane);
+        window.within(pane).double_click(target, cx)
+    });
+}
+
+fn path_of(table: &Scratch) -> String {
+    format!("public.{}", table.name)
+}
+
+/// Opens `table`. Only the window in front hears that the keyboard moved.
+fn open(cx: &mut TestAppContext, dir: &Path, table: &str) -> Fixture {
+    let fixture = common::open_table_fixture(cx, dir, Store::Postgres, table, false);
+    step(cx, fixture.window, |window, _| window.activate_window());
+    fixture
+}
+
+/// Opens quick open with its key and closes it again. The key works only
+/// while krust has the keyboard.
+fn shortcuts_work(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    step(cx, window, |window, cx| window.press("ctrl-p", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("quick-open-input").is_some()
+    });
+    step(cx, window, |window, cx| window.press("escape", cx));
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("quick-open").is_none()
+    });
+}
+
+/// `table` on the left, and on the right `other`, which the sidebar opens.
+fn two_tables(cx: &mut TestAppContext, dir: &Path, table: &Scratch, other: &Scratch) -> Fixture {
+    let fixture = open(cx, dir, &table.name);
+    let window = fixture.window;
+    let row = ElementId::from(SharedString::from(format!("table:{}", path_of(other))));
+    step(cx, window, |window, cx| window.click(row, cx));
+    menu(cx, window, tab_id(&path_of(other)), "Split right");
+    assert_eq!(
+        strips(cx, window),
+        [format!("{}*", table.name), format!("{}*!", other.name)]
+    );
+    let other = path_of(other);
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        let pane = pane_of(window, &other);
+        let cell = window.within(pane).try_find(cell_id(0, 1));
+        cell.is_some_and(|cell| cell.label().is_some())
+    });
+    fixture
+}
+
+/// Whether the pane of `table` shows pending changes.
+fn pending(cx: &mut TestAppContext, window: AnyWindowHandle, table: &str) -> bool {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let pane = pane_of(window, table);
+        let count = window.within(pane).try_find("pending-count");
+        count.is_some()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn the_keys_go_to_the_table_that_was_clicked_from_an_open_editor(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let left = items(Store::Postgres, "tog_left");
+    let right = items(Store::Postgres, "tog_right");
+    let dir = tempfile::tempdir().unwrap();
+    let window = two_tables(cx, dir.path(), &left, &right).window;
+    let (left, right) = (path_of(&left), path_of(&right));
+
+    // An editor that nobody typed in closes without a change.
+    double_click(cx, window, &left, cell_id(0, 2));
+    click(cx, window, &right, cell_id(0, 2));
+    step(cx, window, |window, cx| window.press("delete", cx));
+    assert_eq!(
+        (pending(cx, window, &left), pending(cx, window, &right)),
+        (false, true)
+    );
+    step(cx, window, |window, cx| window.press("ctrl-z", cx));
+
+    // What the user typed stays, and the next key still goes to the right.
+    double_click(cx, window, &left, cell_id(0, 2));
+    step(cx, window, |window, cx| window.input("typed", cx));
+    click(cx, window, &right, cell_id(0, 3));
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("pasted".into()));
+    step(cx, window, |window, cx| window.press("ctrl-v", cx));
+    cx.update_window(window, |_, window, _| {
+        let shown = |window: &mut Window, table: &str, col| {
+            let pane = pane_of(window, table);
+            label_in(window, pane, cell_id(0, col))
+        };
+        assert_eq!(shown(window, &left, 2), "typed");
+        assert_eq!(shown(window, &left, 3), "first");
+        assert_eq!(shown(window, &right, 3), "pasted");
+    })
+    .unwrap();
+
+    // So it does from the inline editor of a Structure tab.
+    let pane = |window: &Window| pane_of(window, &left);
+    step(cx, window, |window, cx| {
+        let pane = pane(window);
+        window.within(pane).click("view-structure", cx)
+    });
+    double_click(cx, window, &left, cell_id(1, structure::NAME));
+    step(cx, window, |window, cx| {
+        assert!(window.try_find("structure-editor").is_some());
+        window.input("renamed", cx);
+    });
+    click(cx, window, &right, cell_id(0, 2));
+    step(cx, window, |window, cx| window.press("ctrl-v", cx));
+    cx.update_window(window, |_, window, _| {
+        let (from, to) = (pane(window), pane_of(window, &right));
+        assert_eq!(label_in(window, from.clone(), cell_id(1, 0)), "renamed");
+        assert_eq!(label_in(window, from, "structure-pending"), "1 change");
+        assert_eq!(label_in(window, to, cell_id(0, 2)), "pasted");
+    })
+    .unwrap();
+}
+
+fn label_in(window: &mut Window, scope: ElementId, id: impl Into<ElementId>) -> String {
+    let found = window.within(scope).try_find(id);
+    found
+        .and_then(|element| element.label().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// A press outside closes each of these; the place pressed keeps the keys.
+#[gpui_kit::test]
+fn the_keys_go_to_the_table_that_was_clicked_from_an_open_popover(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let right = items(Store::Postgres, "tog_right");
+    let left = Scratch::create(
+        "tog_left",
+        &format!(
+            "id int PRIMARY KEY, item int REFERENCES {} (id)",
+            structure::quoted(Store::Postgres, &right.name)
+        ),
+        "INSERT INTO {table} VALUES (1, 1)",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let window = two_tables(cx, dir.path(), &left, &right).window;
+    let (left, right) = (path_of(&left), path_of(&right));
+    for popover in ["filter-editor", "reference", "structure-popover"] {
+        match popover {
+            "filter-editor" => click(cx, window, &left, "filter-toggle".into()),
+            "reference" => {
+                click(cx, window, &left, cell_id(0, 2));
+                step(cx, window, |window, cx| window.press("alt-enter", cx));
+            }
+            _ => {
+                click(cx, window, &left, "view-structure".into());
+                click(cx, window, &left, cell_id(1, structure::TYPE));
+            }
+        }
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find(popover).is_some(), "{popover} opens");
+        })
+        .unwrap();
+        click(cx, window, &right, cell_id(0, 2));
+        step(cx, window, |window, cx| window.press("delete", cx));
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find(popover).is_none(), "{popover} closes");
+        })
+        .unwrap();
+        assert_eq!(
+            (pending(cx, window, &left), pending(cx, window, &right)),
+            (false, true),
+            "after {popover}"
+        );
+        step(cx, window, |window, cx| window.press("ctrl-z", cx));
+    }
+}
+
+#[gpui_kit::test]
+fn sql_typed_after_a_click_from_an_open_editor_reaches_the_sql_editor(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = items(Store::Postgres, "tog_sql");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open(cx, dir.path(), &table.name);
+    let window = fixture.window;
+    step(cx, window, |window, cx| window.press("ctrl-n", cx));
+    menu(cx, window, tab_id("Query 1"), "Split right");
+    let sql = cx
+        .read(|cx| fixture.shell.read(cx).active_sql_editor())
+        .expect("the query tab is active");
+    for typed in ["", "typed"] {
+        double_click(cx, window, &path_of(&table), cell_id(0, 2));
+        if !typed.is_empty() {
+            step(cx, window, |window, cx| window.input(typed, cx));
+        }
+        crate::panes::click_below(cx, window, "Query 1");
+        step(cx, window, |window, cx| window.input("x", cx));
+    }
+    let text = cx.read(|cx| sql.read(cx).editor().read(cx).value().to_string());
+    assert_eq!(text, "xx");
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(label(window, "pending-count"), "1 change");
+        assert_eq!(common::cell(window, 0, 2).as_deref(), Some("typed"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_keyboard_outlives_an_editor_that_the_view_switch_closes(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = items(Store::Postgres, "tog_switch");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), &table.name).window;
+    let tab = path_of(&table);
+
+    double_click(cx, window, &tab, cell_id(0, 2));
+    step(cx, window, |window, cx| window.input("typed", cx));
+    click(cx, window, &tab, "view-structure".into());
+    shortcuts_work(cx, window);
+    double_click(cx, window, &tab, cell_id(1, structure::NAME));
+    step(cx, window, |window, cx| window.input("renamed", cx));
+    click(cx, window, &tab, "view-data".into());
+    shortcuts_work(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(common::cell(window, 0, 2).as_deref(), Some("typed"));
+    })
+    .unwrap();
+
+    // Enter, Escape and Tab keep the keyboard in the rows.
+    for key in ["enter", "escape", "tab"] {
+        double_click(cx, window, &tab, cell_id(0, 3));
+        step(cx, window, |window, cx| window.press(key, cx));
+        if key == "tab" {
+            step(cx, window, |window, cx| window.press("escape", cx));
+        }
+        shortcuts_work(cx, window);
+    }
+
+    // Another program in front leaves the editor open.
+    double_click(cx, window, &tab, cell_id(0, 3));
+    step(cx, window, |window, cx| window.input("kept", cx));
+    VisualTestContext::from_window(window, cx).deactivate_window();
+    step(cx, window, |window, _| window.activate_window());
+    step(cx, window, |window, cx| {
+        window.input("!", cx);
+        window.press("enter", cx);
+    });
+    cx.update_window(window, |_, window, _| {
+        assert_eq!(common::cell(window, 0, 3).as_deref(), Some("kept!"));
+    })
+    .unwrap();
+}

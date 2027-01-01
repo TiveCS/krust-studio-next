@@ -23,6 +23,7 @@ mod structure;
 mod structure_cells;
 mod table_browser;
 mod table_ux;
+mod together;
 mod update_check;
 mod value_editor;
 mod windows;

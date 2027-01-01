@@ -825,11 +825,20 @@ impl Render for Reference {
                     }))
                     .on_action(cx.listener(|this, _: &ScrollUp, _, cx| this.scroll_by(-1., cx)))
                     .on_action(cx.listener(|this, _: &ScrollDown, _, cx| this.scroll_by(1., cx)))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                         // The column menu reaches past this popover.
-                        if !this.choosing_columns() {
-                            cx.emit(ReferenceEvent::Close);
+                        if this.choosing_columns() {
+                            return;
                         }
+                        // The press gives the keyboard to what it lands on,
+                        // if that takes it.
+                        cx.defer_in(window, |this, window, cx| {
+                            let stays = this.focus_handle.contains_focused(window, cx);
+                            cx.emit(match stays {
+                                true => ReferenceEvent::Close,
+                                false => ReferenceEvent::Left,
+                            });
+                        });
                     })),
                 Mode::Pick { .. } => panel,
             })

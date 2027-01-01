@@ -50,7 +50,7 @@ use self::review::{ReviewSql, Source, open_review_sql};
 use self::words::{default_text, key_columns, key_target, new_column_type, new_name, table_name};
 use super::{
     Owner, TableBrowser, View,
-    edit::{EditCell, OpenReview, RedoEdit, UndoEdit, discard_label},
+    edit::{EditCell, OpenReview, RedoEdit, UndoEdit, close_on_blur, discard_label},
     step_buttons, view_switch,
 };
 use crate::{
@@ -608,7 +608,7 @@ impl Structure {
                 InputEvent::PressEnter { .. } => this.commit_edit(window, cx),
                 InputEvent::Blur => {
                     if !input.read(cx).has_selection_focus(window, cx) {
-                        this.commit_edit(window, cx);
+                        close_on_blur(window, cx, |window, cx| this.commit_edit(window, cx));
                     }
                 }
                 InputEvent::Change => {
