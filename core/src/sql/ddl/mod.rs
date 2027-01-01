@@ -23,7 +23,7 @@ use std::{
 
 use super::{
     ColumnDefault, ColumnInfo, Deferrable, Dialect, ForeignKey, IndexInfo, ReferentialAction,
-    TableRef,
+    TableRef, edit::Moved,
 };
 
 /// A column as a create or an alter writes it.
@@ -141,6 +141,17 @@ impl SchemaChange {
     /// Production connection, Review SQL asks for the typed name first.
     pub fn deletes_data(&self) -> bool {
         matches!(self, Self::DropTable | Self::DropColumn { .. })
+    }
+
+    /// What the change makes of a column that the table had.
+    pub fn moved(&self) -> Option<Moved> {
+        match self {
+            Self::AlterColumn { from, to, .. } if from.name != to.name => {
+                Some((from.name.clone(), Some(to.name.clone())))
+            }
+            Self::DropColumn { name } => Some((name.clone(), None)),
+            _ => None,
+        }
     }
 }
 

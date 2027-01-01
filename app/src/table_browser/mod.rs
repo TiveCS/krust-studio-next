@@ -12,8 +12,9 @@ mod grid;
 mod reference;
 mod selection;
 pub mod structure;
+pub mod turn;
 
-use std::{sync::Arc, time::Duration};
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::base::actions::{
     SelectDown, SelectFirst, SelectLast, SelectNextColumn, SelectPageDown, SelectPageUp,
@@ -51,6 +52,7 @@ pub use self::grid::Grid;
 pub(crate) use self::grid::one_line;
 use self::selection::{Selection, Step};
 use self::structure::Structure;
+use self::turn::Work;
 use crate::{
     connections::Connections,
     shell::tree::{Load, ObjectTree},
@@ -338,6 +340,24 @@ impl TableBrowser {
                 review.read(cx);
             }
         }
+    }
+
+    /// The apply that runs in this tab.
+    pub fn applying(&self, cx: &App) -> Option<Work> {
+        let Load::Ready(views) = &self.state else {
+            return None;
+        };
+        views.structure.read(cx).applying()
+    }
+
+    /// Gives the turn to apply in this tab to `work`: see [`turn::Turn`].
+    /// `None` while the tab has no table.
+    fn begin(&self, work: Work, cx: &mut Context<Self>) -> Option<Result<Rc<Work>, Work>> {
+        let Load::Ready(views) = &self.state else {
+            return None;
+        };
+        let structure = views.structure.clone();
+        Some(structure.update(cx, |structure, _| structure.begin(work)))
     }
 
     /// How many edits wait for Review & apply or Review SQL.

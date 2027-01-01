@@ -1024,25 +1024,11 @@ impl Draft {
         changes
     }
 
-    /// What the cards of `ran` make of the columns as read.
-    pub fn moved(&self, ran: &[CardId]) -> Vec<Moved> {
-        let cards = self.cards.iter().filter(|card| ran.contains(&card.id));
-        cards
-            .filter_map(|card| match &card.pending {
-                Pending::AlterColumn { from, to } if from.name != to.name => {
-                    Some((from.name.clone(), Some(to.name.clone())))
-                }
-                Pending::DropColumn(column) => Some((column.name.clone(), None)),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// The table once every card has run, when `primary_key` is its key as
     /// read. A key goes with a column of it.
     pub fn shape(&self, primary_key: &[String]) -> Shape {
-        let every: Vec<CardId> = self.cards.iter().map(|card| card.id).collect();
-        let moved = self.moved(&every);
+        let changes = self.changes().into_iter();
+        let moved: Vec<Moved> = changes.filter_map(|(_, change)| change.moved()).collect();
         let now = |name: &String| match moved.iter().find(|(was, _)| was == name) {
             Some((_, now)) => now.clone(),
             None => Some(name.clone()),
@@ -1998,19 +1984,14 @@ mod tests {
         draft.edit_column(&read("customer_id"), |column| column.nullable = false);
         draft.delete_column(&read("note"));
         draft.add_column(ColumnDef::new("note", "integer"));
-        let moved = vec![
-            ("id".to_owned(), Some("code".to_owned())),
-            ("note".into(), None),
-        ];
         assert_eq!(
             draft.shape(&["id".into()]),
             Shape {
                 columns: vec!["code".into(), "customer_id".into(), "note".into()],
                 primary_key: vec!["code".into()],
-                moved: moved.clone(),
+                moved: vec![("note".into(), None), ("id".into(), Some("code".into())),],
             }
         );
-        assert_eq!(draft.moved(&[draft.cards()[0].id]), moved[..1]);
         assert!(
             draft
                 .shape(&["id".into(), "note".into()])

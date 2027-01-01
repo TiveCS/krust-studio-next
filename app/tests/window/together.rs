@@ -538,7 +538,7 @@ on_both_stores!(
 );
 
 /// `items` with three rows, its tab open and its window in front.
-fn open_items(
+pub(crate) fn open_items(
     cx: &mut TestAppContext,
     dir: &Path,
     store: Store,
@@ -552,7 +552,13 @@ fn open_items(
 }
 
 /// Types `text` in a cell of the rows and leaves it pending.
-fn change(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usize, text: &str) {
+pub(crate) fn change(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    row: usize,
+    col: usize,
+    text: &str,
+) {
     step(cx, window, |window, cx| {
         window.double_click(cell_id(row, col), cx)
     });
@@ -563,7 +569,7 @@ fn change(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize, col: usi
     });
 }
 
-fn view(cx: &mut TestAppContext, window: AnyWindowHandle, button: &'static str) {
+pub(crate) fn view(cx: &mut TestAppContext, window: AnyWindowHandle, button: &'static str) {
     step(cx, window, |window, cx| window.click(button, cx));
 }
 
@@ -583,7 +589,7 @@ fn applied(cx: &mut TestAppContext, window: AnyWindowHandle) {
     });
 }
 
-fn apply_rows(cx: &mut TestAppContext, window: AnyWindowHandle) {
+pub(crate) fn apply_rows(cx: &mut TestAppContext, window: AnyWindowHandle) {
     step(cx, window, |window, cx| window.click("review-open", cx));
     step(cx, window, |window, cx| window.click("review-apply", cx));
     settle(cx, window, LIVE_WAIT, |window, _| {
@@ -591,7 +597,11 @@ fn apply_rows(cx: &mut TestAppContext, window: AnyWindowHandle) {
     });
 }
 
-fn shown(cx: &mut TestAppContext, window: AnyWindowHandle, id: impl Into<ElementId>) -> String {
+pub(crate) fn shown(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    id: impl Into<ElementId>,
+) -> String {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         label(window, id)
@@ -599,7 +609,7 @@ fn shown(cx: &mut TestAppContext, window: AnyWindowHandle, id: impl Into<Element
     .unwrap()
 }
 
-fn some(values: &[&str]) -> Vec<Option<String>> {
+pub(crate) fn some(values: &[&str]) -> Vec<Option<String>> {
     values.iter().map(|value| Some(value.to_string())).collect()
 }
 

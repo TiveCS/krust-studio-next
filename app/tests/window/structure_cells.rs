@@ -1816,10 +1816,10 @@ fn a_typed_key_name_is_kept_unless_escape_takes_it_back(cx: &mut TestAppContext)
 }
 
 /// The table's structure is read again under an open search: it reads its
-/// tables again too. An apply that ends under the popover of a new column,
-/// which the table has now, closes it.
+/// tables again too. While the draft is applied it cannot change, so no
+/// popover opens.
 #[gpui_kit::test]
-fn an_open_popover_survives_the_end_of_an_apply(cx: &mut TestAppContext) {
+fn a_popover_survives_a_read_and_does_not_open_during_an_apply(cx: &mut TestAppContext) {
     if !common::live() {
         return;
     }
@@ -1870,12 +1870,24 @@ fn an_open_popover_survives_the_end_of_an_apply(cx: &mut TestAppContext) {
         window.try_find("structure-review").is_none()
     });
     let extra = row_of(cx, window, "extra");
-    open_cell(cx, window, extra, TYPE);
-    common::block(async move { holder.execute("ROLLBACK").await }).unwrap();
-    common::settle(cx, window, LIVE_WAIT, |window, _| {
-        window.try_find("structure-popover").is_none()
-            && window.try_find("structure-pending").is_none()
+    step(cx, window, |window, cx| {
+        window
+            .within("structure-columns")
+            .click(cell_id(extra, TYPE), cx);
     });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("structure-popover").is_none());
+        assert_eq!(
+            label(window, "structure-error"),
+            "The draft did not change: an apply of it still ran."
+        );
+    })
+    .unwrap();
+    common::block(async move { holder.execute("ROLLBACK").await }).unwrap();
+    common::settle(cx, window, LIVE_WAIT, |window, cx| {
+        window.try_find("structure-pending").is_none() && browser.read(cx).applying(cx).is_none()
+    });
+    open_cell(cx, window, extra, TYPE);
     let details = describe(store, &child.name);
     assert_eq!(column(&details, "extra").column.db_type, "text");
 }

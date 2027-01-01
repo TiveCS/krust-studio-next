@@ -26,5 +26,6 @@ mod table_ux;
 mod together;
 mod update_check;
 mod value_editor;
+mod while_applying;
 mod windows;
 mod workspace;

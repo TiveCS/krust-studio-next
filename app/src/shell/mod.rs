@@ -12,7 +12,7 @@ pub mod tree;
 pub mod windows;
 mod workspace;
 
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::component::{
     Disableable as _, Sizable as _, TitleBar, WindowExt as _,
@@ -59,7 +59,8 @@ use crate::{
     sql_editor::{RunMode, SqlEditor, SqlEditorEvent},
     table_browser::{
         TableBrowser, TableTabEvent, View,
-        structure::review::{ReviewEvent, ReviewSql, Source, open_review_sql},
+        structure::review::{ReviewEvent, ReviewSql, Running, Source, open_review_sql},
+        turn::Work,
     },
     theme::{Palette, connection_color, lucide},
 };
@@ -1008,15 +1009,25 @@ impl Shell {
             return;
         };
         let (name, production) = (connection.name.clone().into(), connection.production);
+        let target = TabTarget::Table {
+            connection: id.clone(),
+            table: table.clone(),
+        };
+        let windows = self.state.windows.clone();
+        let running: Running = Rc::new(move |cx| {
+            let mut shells = windows.read(cx).open().iter().filter_map(OpenWindow::shell);
+            shells.find_map(|shell| shell.read(cx).applying(&target, cx))
+        });
         let source = if rename {
             let current = table.name.clone();
-            Source::Rename(cx.new(|cx| {
+            let name = cx.new(|cx| {
                 gpui_kit::component::input::InputState::new(window, cx)
                     .placeholder("New name")
                     .default_value(current)
-            }))
+            });
+            Source::Rename(name, running)
         } else {
-            Source::Drop
+            Source::Drop(running)
         };
         let review = open_review_sql(source, driver, table.clone(), name, production, window, cx);
         let (connection, table) = (id.clone(), table.clone());
@@ -1033,6 +1044,15 @@ impl Shell {
             },
         );
         self.table_review = Some((review, applied));
+    }
+
+    /// The apply that runs in this window's tab of the table `target`.
+    fn applying(&self, target: &TabTarget, cx: &App) -> Option<Work> {
+        let tab = self.layout.get(self.position(target)?)?;
+        match tab.body()? {
+            TabBody::Table(browser) => browser.read(cx).applying(cx),
+            _ => None,
+        }
     }
 
     /// `changes` ran on `table`: a renamed table's tabs follow it, a deleted

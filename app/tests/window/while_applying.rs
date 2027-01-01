@@ -1,0 +1,319 @@
+//! What a user does to a table while a slow apply still runs: no pending
+//! edit lands in another column, and none goes without a word. A lock of
+//! another session holds the apply back, and Escape leaves its dialog.
+
+use std::{path::Path, sync::Arc};
+
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, TestAppContext, Window, test::TestWindowExt as _,
+};
+
+use krust_core::sql::SqlDriver;
+
+use crate::{
+    common::{self, Fixture, LIVE_WAIT, Scratch, Store, cell_id, label, live, settle},
+    panes::{menu, step, tab_id},
+    structure::{self, DropTable, NAME},
+    together::{apply_rows, change, open_items, shown, some, view},
+    windows::popped_one,
+};
+
+/// Every DDL statement waits for this lock. Reads and row edits do not.
+const HOLD_DDL: &str = "BEGIN; LOCK TABLE {table} IN ACCESS SHARE MODE";
+/// Writes to rows wait for this one. Reads do not.
+const HOLD_ROWS: &str = "BEGIN; LOCK TABLE {table} IN EXCLUSIVE MODE";
+
+/// A table with `status` and the column that will take its name.
+fn statuses(prefix: &str) -> Scratch {
+    Scratch::create(
+        prefix,
+        "id int PRIMARY KEY, status text, status_new text",
+        "INSERT INTO {table} VALUES (1, 'old one', 'new one'), (2, 'old two', 'new two')",
+    )
+}
+
+fn open(cx: &mut TestAppContext, dir: &Path, table: &Scratch) -> Fixture {
+    let fixture = common::open_table_fixture(cx, dir, Store::Postgres, &table.name, false);
+    step(cx, fixture.window, |window, _| window.activate_window());
+    fixture
+}
+
+/// Drafts that `status` goes and `status_new` takes its name.
+fn draft_the_swap(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    view(cx, window, "view-structure");
+    let row = structure::row_of(cx, window, "status");
+    delete_column(cx, window, row);
+    let row = structure::row_of(cx, window, "status_new");
+    structure::edit(cx, window, row, NAME, "status");
+    assert_eq!(shown(cx, window, "structure-pending"), "2 changes");
+}
+
+fn delete_column(cx: &mut TestAppContext, window: AnyWindowHandle, row: usize) {
+    let cell = cell_id(row, NAME);
+    structure::menu(cx, window, "structure-columns", cell, "Delete column");
+}
+
+fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str) {
+    step(cx, window, |window, cx| window.press(key, cx));
+}
+
+fn click(cx: &mut TestAppContext, window: AnyWindowHandle, target: &'static str) {
+    step(cx, window, |window, cx| window.click(target, cx));
+}
+
+/// Applies the drafts of Structure and leaves the dialog. The apply goes on
+/// until `table` runs `COMMIT`.
+fn start_structure(cx: &mut TestAppContext, window: AnyWindowHandle, table: &Scratch) {
+    click(cx, window, "structure-review-open");
+    table.run(HOLD_DDL);
+    structure::apply_review(cx, window);
+    press(cx, window, "escape");
+    settle_waiting(cx, window, table);
+}
+
+/// Waits until a statement waits for the lock on `table`.
+fn settle_waiting(cx: &mut TestAppContext, window: AnyWindowHandle, table: &Scratch) {
+    settle(cx, window, LIVE_WAIT, |_, _| {
+        let waiting = "(SELECT count(*) FROM pg_locks \
+                       WHERE NOT granted AND relation = '{table}'::regclass)";
+        table.rows(waiting, "1")[0] == some(&["1"])
+    });
+}
+
+/// The app's own session, where each call waits for the one before it.
+fn session(cx: &mut TestAppContext, fixture: &Fixture) -> Arc<dyn SqlDriver> {
+    cx.read(|cx| {
+        let id = fixture.state.connections.read(cx).list()[0].id.clone();
+        fixture
+            .state
+            .sessions
+            .read(cx)
+            .sql(&id)
+            .expect("it is open")
+    })
+}
+
+/// Waits until Data has exactly `columns`.
+fn settle_columns(cx: &mut TestAppContext, window: AnyWindowHandle, columns: &[&str]) {
+    view(cx, window, "view-data");
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        let sort = |at: usize| label(window, ("th", at + 1));
+        columns
+            .iter()
+            .enumerate()
+            .all(|(at, name)| sort(at) == format!("Sort by {name}"))
+            && sort(columns.len()).is_empty()
+            && common::cell(window, 0, 1).is_some()
+    });
+}
+
+fn says(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str, text: &str) {
+    settle(cx, window, LIVE_WAIT, |window: &mut Window, _| {
+        label(window, id) == text
+    });
+}
+
+const STRUCTURE_RUNS: &str =
+    "Nothing was changed: an apply of structure changes still ran on this table.";
+const ROWS_RUN: &str = "Nothing was changed: an apply of changes to rows still ran on this table.";
+
+#[gpui_kit::test]
+fn undo_during_a_structure_apply_moves_no_edit_to_another_column(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = statuses("wa_undo");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), &table).window;
+    change(cx, window, 0, 2, "edited");
+    draft_the_swap(cx, window);
+    click(cx, window, "structure-review-open");
+    table.run(HOLD_DDL);
+    structure::apply_review(cx, window);
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("discard-dialog").is_some()
+    });
+    click(cx, window, "discard-confirm");
+    press(cx, window, "escape");
+    settle_waiting(cx, window, &table);
+    press(cx, window, "ctrl-z");
+    press(cx, window, "ctrl-z");
+    assert_eq!(shown(cx, window, "structure-pending"), "2 changes");
+    assert_eq!(
+        shown(cx, window, "structure-error"),
+        "The draft did not change: an apply of it still ran."
+    );
+    table.run("COMMIT");
+    settle_columns(cx, window, &["id", "status"]);
+    assert_eq!(shown(cx, window, "pending-count"), "");
+    assert_eq!(shown(cx, window, cell_id(0, 2)), "new one");
+}
+
+#[gpui_kit::test]
+fn undo_during_a_rename_keeps_the_edits_of_the_column(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "wa_rename");
+    let window = fixture.window;
+    change(cx, window, 0, 3, "kept");
+    view(cx, window, "view-structure");
+    structure::edit(cx, window, 2, NAME, "remark");
+    start_structure(cx, window, &table);
+    press(cx, window, "ctrl-z");
+    // No editor opens on a draft that cannot change.
+    step(cx, window, |window, cx| {
+        window
+            .within("structure-columns")
+            .double_click(cell_id(2, NAME), cx)
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("structure-editor").is_none());
+    })
+    .unwrap();
+    table.run("COMMIT");
+    settle_columns(cx, window, &["id", "name", "remark", "qty"]);
+    assert_eq!(shown(cx, window, "pending-count"), "1 change");
+    apply_rows(cx, window);
+    assert_eq!(table.rows("remark", "id")[0], some(&["kept"]));
+}
+
+#[gpui_kit::test]
+fn changes_to_rows_wait_for_a_structure_apply(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = statuses("wa_rows");
+    let dir = tempfile::tempdir().unwrap();
+    let window = open(cx, dir.path(), &table).window;
+    draft_the_swap(cx, window);
+    start_structure(cx, window, &table);
+    view(cx, window, "view-data");
+    change(cx, window, 0, 2, "for the old column");
+    click(cx, window, "review-open");
+    click(cx, window, "review-apply");
+    says(cx, window, "review-error", STRUCTURE_RUNS);
+    press(cx, window, "escape");
+    table.run("COMMIT");
+    settle_columns(cx, window, &["id", "status"]);
+    assert_eq!(
+        table.rows("status", "id"),
+        [some(&["new one"]), some(&["new two"])]
+    );
+    assert_eq!(shown(cx, window, "pending-count"), "");
+
+    // The tab is free again.
+    change(cx, window, 0, 2, "for the new one");
+    apply_rows(cx, window);
+    assert_eq!(table.rows("status", "id")[0], some(&["for the new one"]));
+}
+
+/// The apply ends when the tab has the new columns, not with its last
+/// statement. Another statement of the session holds the read back.
+#[gpui_kit::test]
+fn changes_to_rows_wait_until_the_tab_has_the_new_columns(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let table = statuses("wa_taken");
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = open(cx, dir.path(), &table);
+    let window = fixture.window;
+    draft_the_swap(cx, window);
+    start_structure(cx, window, &table);
+    let session = session(cx, &fixture);
+    krust_core::spawn(async move { session.execute("SELECT pg_sleep(3)").await });
+    table.run("COMMIT");
+    settle(cx, window, LIVE_WAIT, |_, _| {
+        structure::describe(Store::Postgres, &table.name)
+            .columns
+            .len()
+            == 2
+    });
+    view(cx, window, "view-data");
+    change(cx, window, 0, 2, "for the old column");
+    click(cx, window, "review-open");
+    click(cx, window, "review-apply");
+    says(cx, window, "review-error", STRUCTURE_RUNS);
+    press(cx, window, "escape");
+    settle_columns(cx, window, &["id", "status"]);
+    assert_eq!(table.rows("status", "id")[0], some(&["new one"]));
+}
+
+#[gpui_kit::test]
+fn a_structure_apply_waits_for_changes_to_rows(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "wa_ddl");
+    let window = fixture.window;
+    change(cx, window, 0, 3, "first");
+    change(cx, window, 1, 3, "second");
+    click(cx, window, "review-open");
+    click(cx, window, "review-transaction");
+    table.run(HOLD_ROWS);
+    click(cx, window, "review-apply");
+    press(cx, window, "escape");
+    view(cx, window, "view-structure");
+    structure::edit(cx, window, 2, NAME, "remark");
+    click(cx, window, "structure-review-open");
+    structure::apply_review(cx, window);
+    says(cx, window, "structure-review-error", ROWS_RUN);
+    table.run("COMMIT");
+    settle(cx, window, LIVE_WAIT, |_, _| {
+        table.rows("note", "id")[1] == some(&["second"])
+    });
+    step(cx, window, |_, _| {});
+    structure::apply_review(cx, window);
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        window.try_find("structure-review").is_none()
+    });
+    settle_columns(cx, window, &["id", "name", "remark", "qty"]);
+    assert_eq!(shown(cx, window, "pending-count"), "");
+}
+
+/// The sidebar of another window renames the table under the apply.
+#[gpui_kit::test]
+fn a_rename_of_the_table_waits_for_an_apply_in_its_tab(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "wa_side");
+    let main = fixture.window;
+    let renamed = format!("{}_b", table.name);
+    let _drop = DropTable(Store::Postgres, renamed.clone());
+    let path = format!("public.{}", table.name);
+    menu(cx, main, tab_id(&path), "Move to new window");
+    let second = popped_one(cx, &fixture).window;
+    settle(cx, second, LIVE_WAIT, |window, _| {
+        common::cell(window, 0, 1).is_some()
+    });
+    step(cx, second, |window, _| window.activate_window());
+    change(cx, second, 0, 3, "kept");
+    view(cx, second, "view-structure");
+    structure::edit(cx, second, 2, NAME, "remark");
+    start_structure(cx, second, &table);
+
+    step(cx, main, |window, _| window.activate_window());
+    structure::tree_menu(cx, main, format!("table:{path}"), "Rename table");
+    step(cx, main, |window, cx| {
+        window.click("structure-rename", cx);
+        window.press("ctrl-a", cx);
+        window.input(&renamed, cx);
+    });
+    click(cx, main, "structure-review-apply");
+    says(cx, main, "structure-review-error", STRUCTURE_RUNS);
+    table.run("COMMIT");
+    settle_columns(cx, second, &["id", "name", "remark", "qty"]);
+
+    click(cx, main, "structure-review-apply");
+    let tab = tab_id(&format!("public.{renamed}"));
+    settle(cx, second, LIVE_WAIT, |window, _| {
+        window.try_find(tab.clone()).is_some() && common::cell(window, 0, 3).is_some()
+    });
+    assert_eq!(shown(cx, second, cell_id(0, 3)), "kept");
+    assert_eq!(shown(cx, second, "pending-count"), "1 change");
+}

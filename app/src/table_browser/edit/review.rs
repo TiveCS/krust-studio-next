@@ -27,6 +27,7 @@ use krust_core::{
 use super::super::{
     grid::{Grid, hex},
     new_sql_preview_editor, review_dialog_max_height, review_dialog_width, review_sql_height,
+    turn::Work,
 };
 use super::ApplyReview;
 use crate::{
@@ -220,6 +221,19 @@ impl Review {
         if !self.can_apply(cx) {
             return;
         }
+        let tab = self.grid.read(cx).delegate().parent.clone();
+        // A tab that closed has no other apply.
+        let turn = tab.update(cx, |tab, cx| tab.begin(Work::Rows, cx));
+        let turn = match turn.ok().flatten().transpose() {
+            Ok(turn) => turn,
+            Err(work) => {
+                self.state = State::Failed {
+                    message: work.refusal(),
+                    missing: None,
+                };
+                return cx.notify();
+            }
+        };
         let grid = self.grid.read(cx).delegate();
         let Some(edits) = grid.edits() else {
             return;
@@ -240,6 +254,7 @@ impl Review {
                     this.finish(applied, total, window, cx)
                 })
                 .ok();
+                drop(turn);
             }),
         };
         cx.notify();

@@ -127,6 +127,9 @@ impl Structure {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_held() {
+            return cx.notify();
+        }
         let at = At::Cell(column.clone(), col);
         if let Some(open) = self.popover.as_ref().filter(|open| open.at == at) {
             open.content.focus(window, cx);
@@ -516,6 +519,9 @@ impl Structure {
 
     /// Opens Add index under its button, or closes it.
     pub(super) fn toggle_add_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_held() {
+            return cx.notify();
+        }
         let open = self.popover_at(&At::AddIndex);
         self.commit_edit(window, cx);
         self.close_popover(window, cx);

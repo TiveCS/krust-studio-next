@@ -5,7 +5,7 @@
 //! deletes data waits for the table's typed name. See "P11: table
 //! management" in `docs/plan.md`.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
@@ -37,7 +37,7 @@ use crate::{
     },
     table_browser::{
         edit::ApplyReview, new_sql_preview_editor, review_dialog_max_height, review_dialog_width,
-        review_sql_height,
+        review_sql_height, turn::Work,
     },
     theme::{Palette, lucide},
 };
@@ -49,14 +49,17 @@ struct SqlOpen(bool);
 
 impl Global for SqlOpen {}
 
+/// The apply that runs in the tab of the table, in whichever window that is.
+pub type Running = Rc<dyn Fn(&App) -> Option<Work>>;
+
 /// What the review applies.
 pub enum Source {
     /// The drafts of a Structure view. Each card has Undo.
     Draft(Entity<Structure>),
     /// Renames the table to what the input holds.
-    Rename(Entity<InputState>),
+    Rename(Entity<InputState>, Running),
     /// Deletes the table.
-    Drop,
+    Drop(Running),
 }
 
 /// What an apply did, for whoever opened the review.
@@ -68,8 +71,9 @@ pub enum ReviewEvent {
 
 enum State {
     Idle,
-    /// Holds the apply while it runs.
+    /// Holds the apply while it runs, and what it changes.
     Applying {
+        changes: Vec<(CardId, SchemaChange)>,
         _task: Task<()>,
     },
     Failed {
@@ -139,7 +143,7 @@ pub fn open_review_sql(
             Source::Draft(structure) => {
                 subscriptions.push(cx.observe(structure, |_, _, cx| cx.notify()))
             }
-            Source::Rename(name) => subscriptions.push(cx.subscribe_in(
+            Source::Rename(name, _) => subscriptions.push(cx.subscribe_in(
                 name,
                 window,
                 |this: &mut ReviewSql, _, event: &InputEvent, window, cx| match event {
@@ -147,7 +151,7 @@ pub fn open_review_sql(
                     _ => cx.notify(),
                 },
             )),
-            Source::Drop => {}
+            Source::Drop(_) => {}
         }
         let review = ReviewSql {
             source,
@@ -269,8 +273,9 @@ impl ReviewSql {
 
     fn cards(&self, cx: &App) -> Vec<Card> {
         let changes = match &self.source {
+            _ if let State::Applying { changes, .. } = &self.state => changes.clone(),
             Source::Draft(structure) => structure.read(cx).draft().changes(),
-            Source::Rename(name) => {
+            Source::Rename(name, _) => {
                 let to = name.read(cx).value().trim().to_string();
                 if to.is_empty() || to == self.table.name {
                     Vec::new()
@@ -278,7 +283,7 @@ impl ReviewSql {
                     vec![(CardId::CREATE_TABLE, SchemaChange::RenameTable { to })]
                 }
             }
-            Source::Drop => vec![(CardId::CREATE_TABLE, SchemaChange::DropTable)],
+            Source::Drop(_) => vec![(CardId::CREATE_TABLE, SchemaChange::DropTable)],
         };
         let dialect = self.dialect();
         changes
@@ -312,8 +317,8 @@ impl ReviewSql {
         let id = window.open_dialog(cx, move |surface, window, cx| {
             if first_build.replace(false) {
                 let rename = match &content.read(cx).source {
-                    Source::Rename(name) => Some(name.clone()),
-                    Source::Draft(_) | Source::Drop => None,
+                    Source::Rename(name, _) => Some(name.clone()),
+                    Source::Draft(_) | Source::Drop(_) => None,
                 };
                 if let Some(name) = rename {
                     name.update(cx, |name, cx| {
@@ -358,6 +363,25 @@ impl ReviewSql {
         if !self.can_apply(&cards, cx) {
             return;
         }
+        let turn = match &self.source {
+            Source::Draft(structure) => structure
+                .update(cx, |structure, _| structure.begin(Work::Structure))
+                .map(Some),
+            Source::Rename(_, running) | Source::Drop(running) => match running(cx) {
+                Some(work) => Err(work),
+                None => Ok(None),
+            },
+        };
+        let turn = match turn {
+            Ok(turn) => turn,
+            Err(work) => {
+                self.state = State::Failed {
+                    message: work.refusal(),
+                    card: None,
+                };
+                return cx.notify();
+            }
+        };
         let batches: Vec<(CardId, Vec<String>)> = cards
             .iter()
             .filter_map(|card| Some((card.id, card.sql.as_ref().ok()?.statements.clone())))
@@ -370,6 +394,7 @@ impl ReviewSql {
         let driver = self.driver.clone();
         let reading = self.read_again(cx);
         self.state = State::Applying {
+            changes: changes.clone(),
             _task: cx.spawn_in(window, async move |this, cx| {
                 if let Some(reading) = reading {
                     let read = reading.await;
@@ -385,10 +410,17 @@ impl ReviewSql {
                     cards: Vec::new(),
                     stop: Some(Stop::before_any(format!("the call stopped: {error}"))),
                 });
+                let taking_in = this.update_in(cx, |this, window, cx| {
+                    this.hand_over(&ran, &changes, window, cx)
+                });
+                if let Ok(Some(taking_in)) = taking_in {
+                    taking_in.await;
+                }
                 this.update_in(cx, |this, window, cx| {
                     this.finish(ran, changes, together, window, cx)
                 })
                 .ok();
+                drop(turn);
             }),
         };
         cx.notify();
@@ -494,8 +526,34 @@ impl ReviewSql {
         false
     }
 
-    /// Hands the changes that ran to the view, and closes the dialog, or
-    /// shows why the apply stopped.
+    /// Hands the changes that ran to the view. Returns the read that brings
+    /// them into the tab.
+    fn hand_over(
+        &mut self,
+        ran: &Ran,
+        changes: &[(CardId, SchemaChange)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        let Source::Draft(structure) = &self.source else {
+            return None;
+        };
+        let halfway = ran.stop.as_ref().is_some_and(|stop| stop.halfway);
+        if ran.cards.is_empty() && !halfway {
+            return None;
+        }
+        let moved = changes
+            .iter()
+            .filter(|(id, _)| ran.cards.contains(id))
+            .filter_map(|(_, change)| change.moved())
+            .collect();
+        let dropped = std::mem::take(&mut self.dropped);
+        Some(structure.update(cx, |structure, cx| {
+            structure.applied(&ran.cards, moved, dropped, window, cx)
+        }))
+    }
+
+    /// Closes the dialog, or shows why the apply stopped.
     fn finish(
         &mut self,
         ran: Ran,
@@ -507,15 +565,6 @@ impl ReviewSql {
         let total = changes.len();
         let done = ran.cards.len();
         let halfway = ran.stop.as_ref().filter(|stop| stop.halfway);
-        if let Source::Draft(structure) = &self.source
-            && (done > 0 || halfway.is_some())
-        {
-            let cards = ran.cards.clone();
-            let dropped = std::mem::take(&mut self.dropped);
-            structure.update(cx, |structure, cx| {
-                structure.applied(&cards, dropped, window, cx)
-            });
-        }
         // MariaDB changes a key that keeps its name in two statements.
         let misnamed = halfway.and_then(|stop| {
             changes.iter().find_map(|(id, change)| match change {
@@ -720,8 +769,8 @@ impl Render for ReviewSql {
             .collect();
         let shown = rendered.len();
         let title = match &self.source {
-            Source::Rename(_) => "Rename table".to_string(),
-            Source::Drop => "Delete table".to_string(),
+            Source::Rename(..) => "Rename table".to_string(),
+            Source::Drop(_) => "Delete table".to_string(),
             Source::Draft(_) if filtering => {
                 format!(
                     "Review {shown} of {total} structure {}",
@@ -797,7 +846,7 @@ impl Render for ReviewSql {
                     .gap_3()
                     .when_some(
                         match &self.source {
-                            Source::Rename(name) => Some(name.clone()),
+                            Source::Rename(name, _) => Some(name.clone()),
                             _ => None,
                         },
                         |body, name| {
@@ -851,7 +900,7 @@ impl Render for ReviewSql {
                             .when(rendered.is_empty(), |list| {
                                 list.child(
                                     Label::new(match self.source {
-                                        Source::Rename(_) => "Type the new name.",
+                                        Source::Rename(..) => "Type the new name.",
                                         _ if total == 0 => "No changes left.",
                                         _ => "No matching changes.",
                                     })
@@ -915,8 +964,8 @@ impl Render for ReviewSql {
                                 "Applying…".to_string()
                             } else {
                                 match &self.source {
-                                    Source::Rename(_) => "Rename table".to_string(),
-                                    Source::Drop => "Delete table".to_string(),
+                                    Source::Rename(..) => "Rename table".to_string(),
+                                    Source::Drop(_) => "Delete table".to_string(),
                                     Source::Draft(_) => {
                                         format!("Apply {total} {}", changes_word(total))
                                     }

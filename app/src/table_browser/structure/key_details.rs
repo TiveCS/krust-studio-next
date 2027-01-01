@@ -266,7 +266,10 @@ impl Structure {
         let recount = now.columns != was.columns || now.referenced_table != was.referenced_table;
         let checked = self.check_of(&at).cloned();
         let label = format!("change foreign key {}", was.name);
-        let key = self.step(label, |draft| draft.edit_foreign_key(&at, |key| *key = now));
+        let changed = self.step(label, |draft| draft.edit_foreign_key(&at, |key| *key = now));
+        let Some(key) = changed else {
+            return;
+        };
         self.show_key(key.clone(), window, cx);
         match (&key, checked) {
             (KeyRef::New(id), Some(check)) if !recount => {
@@ -325,9 +328,12 @@ impl Structure {
                     on_update: ReferentialAction::NoAction,
                     options: KeyOptions::default(),
                 };
-                let id = self.step(format!("add foreign key {name}"), |draft| {
+                let added = self.step(format!("add foreign key {name}"), |draft| {
                     draft.add_foreign_key(key)
                 });
+                let Some(id) = added else {
+                    return;
+                };
                 self.show_key(KeyRef::New(id), window, cx);
                 self.recheck(&KeyRef::New(id), cx);
                 self.refresh(cx);

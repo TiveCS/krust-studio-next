@@ -14,7 +14,7 @@ mod popover;
 pub mod review;
 pub mod words;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{
@@ -55,7 +55,9 @@ use self::words::{
 use super::{
     Owner, TableBrowser, View,
     edit::{EditCell, OpenReview, RedoEdit, UndoEdit, close_on_blur, discard_label},
-    step_buttons, view_switch,
+    step_buttons,
+    turn::{Turn, Work},
+    view_switch,
 };
 use crate::{
     shell::tree::{Load, ObjectTree},
@@ -242,9 +244,12 @@ pub struct Structure {
     named_types: NamedTypes,
     /// What is known about the rows each new foreign key would refuse.
     checks: HashMap<CardId, Check>,
+    /// The apply that the tab runs, also one of its rows.
+    turn: Turn,
     /// The last Review SQL; held so its apply outlives the close.
     pub(super) review: Option<Entity<ReviewSql>>,
-    /// Why the structure could not be read again after an apply.
+    /// What the last apply lost, why the structure could not be read after
+    /// it, or why the draft did not change.
     notice: Option<SharedString>,
     /// `Some` in a New table tab until the table exists.
     naming: Option<Naming>,
@@ -324,6 +329,7 @@ impl Structure {
             popover: None,
             named_types: None,
             checks: HashMap::new(),
+            turn: Turn::default(),
             review: None,
             notice: None,
             naming: None,
@@ -502,14 +508,41 @@ impl Structure {
 
     /// Runs one user action that changes the draft, as one step of undo
     /// named `label` (`delete column note`). An action that changes nothing
-    /// is no step.
-    fn step<R>(&mut self, label: impl Into<String>, act: impl FnOnce(&mut Draft) -> R) -> R {
+    /// is no step. `None` when the draft cannot change now.
+    fn step<R>(
+        &mut self,
+        label: impl Into<String>,
+        act: impl FnOnce(&mut Draft) -> R,
+    ) -> Option<R> {
+        if self.is_held() {
+            return None;
+        }
         let before = self.draft.clone();
         let result = act(&mut self.draft);
         if self.draft != before {
             self.history.record(label, before);
         }
-        result
+        Some(result)
+    }
+
+    /// Whether an apply of the draft runs, so the draft has to stay as it is.
+    /// Says so then.
+    fn is_held(&mut self) -> bool {
+        let held = self.turn.now() == Some(Work::Structure);
+        if held {
+            self.notice = Some("The draft did not change: an apply of it still ran.".into());
+        }
+        held
+    }
+
+    /// The apply that runs in this tab.
+    pub(super) fn applying(&self) -> Option<Work> {
+        self.turn.now()
+    }
+
+    /// Gives the turn to apply to `work`: see [`Turn`].
+    pub(super) fn begin(&mut self, work: Work) -> Result<Rc<Work>, Work> {
+        self.turn.take(work)
     }
 
     /// Takes back the last step (`back`), or does the last one taken back
@@ -517,6 +550,9 @@ impl Structure {
     fn cross_step(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing.is_some() {
             return;
+        }
+        if self.is_held() {
+            return cx.notify();
         }
         // An open popover shows the draft it opened on.
         self.close_popover(window, cx);
@@ -570,6 +606,9 @@ impl Structure {
         };
         if !self.offers(col) {
             return;
+        }
+        if self.is_held() {
+            return cx.notify();
         }
         if picks(col) {
             self.open_popover(&key, col, window, cx);
@@ -729,7 +768,9 @@ impl Structure {
             .find(|name| !names.contains(name))
             .unwrap_or_default();
         let column = ColumnDef::new(name, new_column_type(self.driver.dialect()));
-        let key = self.step("add column", |draft| draft.add_column(column));
+        let Some(key) = self.step("add column", |draft| draft.add_column(column)) else {
+            return cx.notify();
+        };
         self.set_section(Section::Columns, window, cx);
         self.refresh(cx);
         self.edit_cell(&key, NAME, window, cx);
@@ -886,24 +927,22 @@ impl Structure {
         parent.map_or_else(Lost::default, |parent| parent.read(cx).lost_in(&shape, cx))
     }
 
-    /// Takes in the changes that ran, then reads the structure again. A
-    /// change of which only a part ran is not in `ran`. The user agreed to
-    /// lose `dropped`.
+    /// Takes in the changes that ran, which made `moved` of the columns, then
+    /// reads the structure again. A change of which only a part ran is not in
+    /// `ran`. The user agreed to lose `dropped`.
     pub(super) fn applied(
         &mut self,
         ran: &[CardId],
+        moved: Vec<Moved>,
         dropped: Lost,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        // What it shows may name a card that ran.
-        self.close_popover(window, cx);
-        let moved = self.draft.moved(ran);
+    ) -> Task<()> {
         self.draft.applied(ran);
         // Undo must not bring back a change that the table already has.
         self.history.clear();
         self.forget_checks();
-        self.reload(moved, dropped, window, cx);
+        self.reload(moved, dropped, window, cx)
     }
 
     /// The table has the name `table` now.
@@ -914,7 +953,8 @@ impl Structure {
         cx: &mut Context<Self>,
     ) {
         self.table = table;
-        self.reload(Vec::new(), Lost::default(), window, cx);
+        self.reload(Vec::new(), Lost::default(), window, cx)
+            .detach();
     }
 
     /// Reads the table's structure again after the columns in `moved`
@@ -926,7 +966,7 @@ impl Structure {
         dropped: Lost,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<()> {
         let driver = self.driver.clone();
         let table = self.table.clone();
         let describing = krust_core::spawn(async move { driver.describe(&table).await });
@@ -960,7 +1000,6 @@ impl Structure {
             })
             .ok();
         })
-        .detach();
     }
 
     /// Takes in the table's structure as the server has it now, with the
