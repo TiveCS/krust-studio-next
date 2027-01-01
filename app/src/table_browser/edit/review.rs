@@ -19,7 +19,7 @@ use gpui_kit::*;
 use krust_core::{
     model::{Cell, ColumnKind, Value},
     sql::{
-        ColumnInfo, Param, SqlDriver, SqlError, Statement,
+        ColumnInfo, Param, SqlDriver, SqlError, Statement, TableRef,
         edit::{Entry, Target},
     },
 };
@@ -80,11 +80,13 @@ pub struct Review {
 /// A shorter list draws all of them, and the dialog is as high as they are.
 const LONG_LIST: usize = 200;
 
-/// What the dialog shows, made again only when the changes or the search do:
-/// a bulk action can leave thousands of changes.
+/// What the dialog shows, made again only when the changes, the names in
+/// their SQL or the search do: a bulk action can leave thousands of changes.
 #[derive(Default)]
 struct Prepared {
     entries: Vec<Arc<Entry>>,
+    /// The table and its columns: an entry has the place of a column only.
+    names: Option<(TableRef, Vec<String>)>,
     one_transaction: bool,
     query: SharedString,
     /// The changes that match the search, by place in `entries`.
@@ -607,7 +609,14 @@ impl Review {
             return;
         };
         let prepared = &mut self.prepared;
-        let changed = prepared.entries != edits.entries();
+        let names = prepared.names.as_ref();
+        let renamed = names.is_none_or(|(table, columns)| {
+            table != grid.table() || columns.as_slice() != edits.columns()
+        });
+        if renamed {
+            prepared.names = Some((grid.table().clone(), edits.columns().to_vec()));
+        }
+        let changed = renamed || prepared.entries != edits.entries();
         if changed || prepared.one_transaction != self.one_transaction {
             let statements = edits.statements(grid.dialect(), grid.table());
             let statements = statements.iter().map(|(_, statement)| statement);

@@ -80,6 +80,14 @@ fn settle_waiting(cx: &mut TestAppContext, window: AnyWindowHandle, table: &Scra
     });
 }
 
+/// Opens Review & apply with its SQL shown.
+fn open_review_sql(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    click(cx, window, "review-open");
+    if shown(cx, window, "review-sql").is_empty() {
+        click(cx, window, "review-sql-toggle");
+    }
+}
+
 /// The app's own session, where each call waits for the one before it.
 fn session(cx: &mut TestAppContext, fixture: &Fixture) -> Arc<dyn SqlDriver> {
     cx.read(|cx| {
@@ -311,6 +319,8 @@ fn a_rename_of_the_table_waits_for_an_apply_in_its_tab(cx: &mut TestAppContext) 
     table.run("COMMIT");
     settle_columns(cx, second, &["id", "name", "remark", "qty"]);
 
+    // A review that is open there goes on with the new name.
+    open_review_sql(cx, second);
     click(cx, main, "structure-review-apply");
     let tab = tab_id(&format!("public.{renamed}"));
     settle(cx, second, LIVE_WAIT, |window, _| {
@@ -318,6 +328,11 @@ fn a_rename_of_the_table_waits_for_an_apply_in_its_tab(cx: &mut TestAppContext) 
     });
     assert_eq!(shown(cx, second, cell_id(0, 3)), "kept");
     assert_eq!(shown(cx, second, "pending-count"), "1 change");
+    let sql = shown(cx, second, "review-sql");
+    assert!(
+        sql.contains(&format!("UPDATE \"public\".\"{renamed}\"")),
+        "{sql}"
+    );
 }
 
 /// The table goes by another name for a moment when the tab reads it again:
@@ -364,4 +379,27 @@ fn edits_follow_their_column_after_a_read_that_failed(cx: &mut TestAppContext) {
     assert_eq!(shown(cx, window, "pending-count"), "1 change");
     apply_rows(cx, window);
     assert_eq!(table.rows("state", "id")[0], some(&["kept"]));
+}
+
+#[gpui_kit::test]
+fn review_shows_the_sql_of_the_columns_as_they_are_now(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "wa_sql");
+    let window = fixture.window;
+    change(cx, window, 0, 3, "kept");
+    view(cx, window, "view-structure");
+    structure::edit(cx, window, 2, NAME, "remark");
+    start_structure(cx, window, &table);
+    view(cx, window, "view-data");
+    open_review_sql(cx, window);
+    assert!(shown(cx, window, "review-sql").contains("SET \"note\""));
+    table.run("COMMIT");
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, ("th", 3usize)) == "Sort by remark"
+    });
+    let sql = shown(cx, window, "review-sql");
+    assert!(sql.contains("SET \"remark\""), "{sql}");
 }
