@@ -811,6 +811,37 @@ fn rename_elsewhere(cx: &mut TestAppContext, store: Store) {
     assert!(format!("{rows:?}").contains("changed"), "{rows:?}");
 }
 
+/// The question counts a column that someone else deleted.
+#[gpui_kit::test]
+fn an_apply_asks_about_a_column_that_went_on_the_server(cx: &mut TestAppContext) {
+    if !live() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (table, fixture) = open_items(cx, dir.path(), Store::Postgres, "tog_gone");
+    let window = fixture.window;
+    change(cx, window, 0, 3, "a note");
+    view(cx, window, "view-structure");
+    structure::edit(cx, window, 1, structure::NAME, "title");
+    table.run("ALTER TABLE {table} DROP COLUMN note");
+    step(cx, window, |window, cx| {
+        window.click("structure-review-open", cx)
+    });
+    structure::apply_review(cx, window);
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, "discard-detail").ends_with("drops their values in column note.")
+    });
+    let columns = structure::describe(Store::Postgres, &table.name).columns;
+    assert_eq!(columns[1].column.name, "name", "nothing ran");
+    step(cx, window, |window, cx| window.click("discard-confirm", cx));
+    applied(cx, window);
+    view(cx, window, "view-data");
+    settle(cx, window, LIVE_WAIT, |window, _| {
+        label(window, ("th", 2usize)) == "Sort by title"
+            && label(window, "pending-count").is_empty()
+    });
+}
+
 /// A change made while the apply runs was in no question.
 #[gpui_kit::test]
 fn changes_that_an_apply_dropped_unasked_are_named(cx: &mut TestAppContext) {
